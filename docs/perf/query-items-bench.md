@@ -262,8 +262,26 @@ Two runs at the official scale, 10 boards × 10,000 tasks, with the default runs
 | OR group of three agents, page 21 | 32.81 / 60.78 / 102.44 | 33.66 / 44.51 / 55.83 |
 
 - **One agent** (the "Waiting on you" list): about 1 ms at p99, as the other keyed orders, well under the bar of p95 < 40 ms and p99 < 50 ms.
-- **Several agents or an OR group** still read every wait of those agents and sort them, about 35 ms at p50; their tails grow with the load, and in the second run one walk to page 21 reached the 500 ms budget at load1 over 40. A follow-up reads at most limit + 1 rows per agent through `items_waiting_since` and merges them, so no page sorts all waits.
+- **Several agents or an OR group** still read every wait of those agents and sort them, about 35 ms at p50; their tails grow with the load, and in the second run one walk to page 21 reached the 500 ms budget at load1 over 40. The merge below removes that sort.
 - `facet_counts owner, all boards, priority>=high` in the second run: p95 17.59 ms, p99 22.54 ms.
+
+## The waiting order of several agents: the merge (after `0041`)
+
+One run at the official scale on the bounded merge of this change (each agent's read merged into the page at once, at most limit + 1 rows kept): 2026-12-02 03:06Z to 03:16Z; load1 4.42 to 12.82, load5 7.54 to 15.04; the fixture took 547.3 s to build. The default runs, warm-up, limit, depth and budget, and the same fixture as above (10,100 waits). Several agents or an OR group read at most limit + 1 matching waits of each agent through `items_waiting_since`, one read per agent from the same token, and merge each read into the page by `(waiting_since, id)`; one agent seeks as before. The "before" column is the second run above (after `0041`, the multi-agent shapes still sorted).
+
+| Shape | Before: p50 / p95 / p99 ms | Merge: p50 / p95 / p99 ms |
+|---|---|---|
+| two agents, first page | 35.27 / 84.97 / 257.39 | 0.23 / 0.24 / 0.25 |
+| two agents, page 21 | the budget stopped the walk (no samples) | 0.23 / 0.25 / 0.26 |
+| OR group of three agents, first page | 35.07 / 43.97 / 52.43 | 0.21 / 0.22 / 0.23 |
+| OR group of three agents, page 21 | 33.66 / 44.51 / 55.83 | 0.22 / 0.23 / 0.25 |
+| one agent, first page | 0.45 / 0.88 / 1.64 | 0.19 / 0.20 / 0.21 |
+| one agent, page 21 | 0.77 / 9.34 / 15.17 | 0.19 / 0.20 / 0.22 |
+| one agent and `priority>=high`, page 21 | 0.28 / 0.70 / 0.73 | 0.21 / 0.22 / 0.23 |
+| `waiting:@bench-rare` (the small set) | 0.59 / 1.19 / 1.50 | 0.32 / 0.34 / 0.36 |
+
+- **Several agents or an OR group**: under 0.3 ms at p99 on the first page and on page 21, well under the bar of p95 < 40 ms and p99 < 50 ms. Each agent's read returns at most limit + 1 matching rows from its token, and the page keeps at most limit + 1 rows plus one read at a time. The index has no board or kind, so a read also visits the agent's waits that the scope or another condition rejects; that work is not bounded by the limit and runs under the page deadline. On this fixture page 21 costs what page 1 costs.
+- **One agent** is no worse (the one-agent seek did not change; the load of this run was lower).
 
 ## Counts that seek on the priority (before and after)
 
