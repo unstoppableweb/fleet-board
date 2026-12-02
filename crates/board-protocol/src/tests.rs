@@ -2931,6 +2931,7 @@ fn results() -> Vec<(String, Value)> {
                     rewritten
                 }],
                 cursor: private_cursor,
+                more: true,
             })
             .unwrap(),
         ),
@@ -3639,6 +3640,19 @@ fn manifest_lists_exact_methods_events_and_features() {
     for old_name in ["create_project", "create_task", "move_task", "task_history"] {
         assert!(!manifest.has_method(old_name));
     }
+}
+
+/// `more` on an `inbox_after` batch is
+/// additive. A batch from an older daemon (no `more`) decodes as `false` and
+/// encodes again with no `more`; `more: true` survives a round trip.
+#[test]
+fn inbox_batch_more_is_optional() {
+    let old = json!({"events": [], "cursor": cursor()});
+    let batch: InboxEventBatch = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), old);
+    let more = json!({"events": [], "cursor": cursor(), "more": true});
+    let batch: InboxEventBatch = serde_json::from_value(more.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), more);
 }
 
 #[test]
