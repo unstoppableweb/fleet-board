@@ -220,24 +220,37 @@ impl UnreadBudget {
         }
         let start = tokio::time::Instant::now();
         let read = tokio::time::timeout(left, board.store().unread_count(agent)).await;
+        let elapsed = start.elapsed();
         {
-            let mut left = self
+            let mut budget = self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *left = left.saturating_sub(start.elapsed());
+            *budget = budget.saturating_sub(elapsed);
         }
-        match read {
-            Ok(Ok(count)) => Some(count),
-            Ok(Err(_)) => {
-                note_unread_miss(UnreadMiss::StoreError);
-                None
-            }
-            Err(_) => {
-                note_unread_miss(UnreadMiss::Timeout);
+        match unread_outcome(&read, elapsed, left) {
+            Ok(count) => Some(count),
+            Err(miss) => {
+                note_unread_miss(miss);
                 None
             }
         }
+    }
+}
+
+/// The outcome of one unread-count read. A count that came after the time
+/// left takes the timeout path, as a read that the timer cut: the timer can
+/// let a read that ends late through when both are ready together.
+fn unread_outcome(
+    read: &Result<Result<u64, board_store::StoreError>, tokio::time::error::Elapsed>,
+    elapsed: Duration,
+    left: Duration,
+) -> Result<u64, UnreadMiss> {
+    match read {
+        Ok(Ok(_)) | Err(_) if elapsed > left => Err(UnreadMiss::Timeout),
+        Ok(Ok(count)) => Ok(*count),
+        Ok(Err(_)) => Err(UnreadMiss::StoreError),
+        Err(_) => Err(UnreadMiss::Timeout),
     }
 }
 
@@ -251,9 +264,9 @@ enum UnreadMiss {
 /// Unread-count misses since the last summary line.
 static UNREAD_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static UNREAD_STORE_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// When the last summary line went out (milliseconds since
-/// [`UNREAD_LOG_EPOCH`]); `u64::MAX` before the first one.
-static UNREAD_LAST_LOG_MS: std::sync::atomic::AtomicU64 =
+/// When the last summary line went out (nanoseconds since
+/// [`UNREAD_LOG_EPOCH`], full precision); `u64::MAX` before the first one.
+static UNREAD_LAST_LOG_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 static UNREAD_LOG_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// Whether a summary line is being written now. At most one write is in
@@ -272,15 +285,22 @@ impl Drop for UnreadLogInFlight {
     }
 }
 
-/// Milliseconds since the first unread summary check ([`UNREAD_LOG_EPOCH`]).
-fn unread_log_now_ms() -> u64 {
+/// Nanoseconds since the first unread summary check ([`UNREAD_LOG_EPOCH`]),
+/// at full precision (u64 nanoseconds last for centuries).
+fn unread_log_now_ns() -> u64 {
     u64::try_from(
         UNREAD_LOG_EPOCH
             .get_or_init(std::time::Instant::now)
             .elapsed()
-            .as_millis(),
+            .as_nanos(),
     )
     .unwrap_or(u64::MAX - 1)
+}
+
+/// Whether a summary line may go out at `now`: the first one, or a full
+/// second after the last one, compared at full precision.
+fn unread_log_due(last_ns: u64, now_ns: u64) -> bool {
+    last_ns == u64::MAX || now_ns.saturating_sub(last_ns) >= 1_000_000_000
 }
 
 /// Counts a miss and, at most once a second, hands one summary line to the
@@ -314,9 +334,7 @@ fn note_unread_miss(miss: UnreadMiss) {
         return;
     }
     let in_flight = UnreadLogInFlight;
-    let now = unread_log_now_ms();
-    let last = UNREAD_LAST_LOG_MS.load(Relaxed);
-    if last != u64::MAX && now.saturating_sub(last) < 1_000 {
+    if !unread_log_due(UNREAD_LAST_LOG_NS.load(Relaxed), unread_log_now_ns()) {
         // Dropping the claim releases it.
         return;
     }
@@ -333,7 +351,7 @@ fn note_unread_miss(miss: UnreadMiss) {
         // The time of the line is when its write ends, recorded before the
         // claim is released, so a late write cannot let the next line out
         // less than a second after it (#221 review run 4, R4-D02).
-        UNREAD_LAST_LOG_MS.store(unread_log_now_ms(), Relaxed);
+        UNREAD_LAST_LOG_NS.store(unread_log_now_ns(), Relaxed);
     }));
 }
 
@@ -1807,6 +1825,25 @@ pub mod test_support {
 
     /// The task wait's longest backoff after a stopped read.
     pub const TASK_WAIT_BACKOFF: std::time::Duration = super::mcp::TASK_WAIT_BACKOFF;
+
+    /// The outcome of an unread-count read that returned `count` after
+    /// `elapsed`, with `left` of the request's budget: the count, or `None`
+    /// when it takes the timeout path.
+    #[must_use]
+    pub fn unread_count_in_time(
+        count: u64,
+        elapsed: std::time::Duration,
+        left: std::time::Duration,
+    ) -> Option<u64> {
+        super::unread_outcome(&Ok(Ok(count)), elapsed, left).ok()
+    }
+
+    /// Whether the unread summary log may write a line at `now_ns`, the
+    /// last one at `last_ns` (`u64::MAX`: none yet).
+    #[must_use]
+    pub fn unread_log_due(last_ns: u64, now_ns: u64) -> bool {
+        super::unread_log_due(last_ns, now_ns)
+    }
 
     /// [`crate::serve`] with its own `/mcp` body deadline, so a test checks
     /// the deadline, the caps and the shutdown without racing real time.
