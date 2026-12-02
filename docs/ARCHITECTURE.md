@@ -2269,8 +2269,8 @@ generation right before they send:
   that delete, nor its timeout result. Every JSON reply (a `tools/call` or `events/poll` result, a
   tool error, `tools/list`) gets the last check `LastCheck::Mcp`, except a
   reply whose call ran a first-run mutation or a mutation that failed (a
-  failed mutation can follow its commit), which has no last check yet
-  (the open paths below).
+  failed mutation can follow its commit), which gets no last check: a
+  committed write does not get a retryable error (the open paths below).
   The request guard runs it after its own awaits (the unread count),
   with no await after it and no wait at the credential lock: it checks the
   unknown count, the revocation flag, the credential's expiry and

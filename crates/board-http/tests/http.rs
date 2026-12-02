@@ -8594,8 +8594,7 @@ async fn mcp_events_a_stream_goes_on_after_a_pending_change_is_refused() -> Test
 /// A credential change that is pending before its store commit and then
 /// commits: while it is pending, the held frames wait at the credential
 /// lock and the stream does not end; the producer queues no end before the
-/// change is released (an early `unauthorized` end that waits at the lock
-/// fails this row); after the confirmed revocation no held frame leaves, and
+/// change is released; after the confirmed revocation no held frame leaves, and
 /// the stream ends with `terminated` (`unauthorized`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_events_no_frame_leaves_after_a_pending_change_is_confirmed() -> TestResult {
@@ -8652,8 +8651,7 @@ async fn mcp_events_no_frame_leaves_after_a_pending_change_is_confirmed() -> Tes
 
 /// An `events/stream` during a credential change that stays pending past
 /// the bound (here 2 s) ends retryable. The producer queues no `terminated`
-/// and no `unauthorized` end (an early `unauthorized` end that waits at the
-/// lock fails this row); its final message is the retryable pending-change
+/// and no `unauthorized` end; its final message is the retryable pending-change
 /// JSON-RPC error. The change ends (refused) while that final frame waits at
 /// the lock, so the frame leaves: the client gets that error as the last
 /// message, and a bare EOF fails this row. The token, which the refused
@@ -8711,8 +8709,7 @@ async fn mcp_events_a_change_pending_past_the_bound_ends_the_stream_retryable() 
             }
             queued = held.until("", 1, "the stream did not end at the bound") => queued?,
         }
-        // The instant the producer queued the final frame, not when this
-        // test read it.
+        // The instant that the producer queued the final frame.
         let queued_at = gate
             .queued_at("a credential change is in progress")
             .ok_or("the final frame was not queued")?;
@@ -10507,8 +10504,7 @@ async fn mcp_a_cancel_after_a_rotation_of_its_token_cancels_nothing() -> TestRes
 /// An inbox wait over `/mcp` that waits on the inbox stream while a delete
 /// of other text commits, and then gets a matching message: the reply is the
 /// message (HTTP 200). The redaction generation that the last check compares
-/// is the one of the read that found the message, not one noted before the
-/// wait.
+/// is the one of the read that found the message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_an_inbox_wait_across_an_unrelated_delete_gives_its_message() -> TestResult {
     let (h, _gate) = start_mcp_held(Duration::from_secs(10)).await?;
@@ -10664,7 +10660,7 @@ async fn mcp_an_open_wait_during_a_pending_change_answers_within_the_bound() -> 
 
 /// A `/mcp` wait that times out (here after 1 s) while a delete of other
 /// text commits: the reply is its timeout result (HTTP 200, `matched:
-/// false`, `reason: "timeout"`), not a retryable 503. A timeout holds no
+/// false`, `reason: "timeout"`). A timeout holds no
 /// stored text, and the reads before the wait hold none of the reply's
 /// data. The inbox wait and the task wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10718,13 +10714,13 @@ async fn mcp_a_wait_timeout_across_an_unrelated_delete_is_its_timeout_result() -
     finish_shared(h).await
 }
 
-/// Fails when `answered` came 2 s or more after `released`: with a 10 s
-/// credential bound, only a wait at the credential lock takes that long.
+/// Fails when `answered` came 2 s or more after `released` (the
+/// credential bound is 10 s): the answer must come at once.
 fn assert_at_once(what: &str, released: std::time::Instant) {
     let elapsed = released.elapsed();
     assert!(
         elapsed < Duration::from_secs(2),
-        "{what} answered {} ms after its check met the pending change (a wait at the credential lock)",
+        "{what} did not answer at once: {} ms after its check met the pending change",
         elapsed.as_millis()
     );
 }
@@ -10879,7 +10875,7 @@ async fn mcp_no_path_waits_at_the_credential_lock_for_a_pending_change() -> Test
 /// A `/mcp` wait whose tool deadline (here 1 s) passes during a read before
 /// it waits (held at that read's credential check), while a delete of other
 /// text then commits: the reply is its timeout result (HTTP 200,
-/// `reason: "timeout"`), not a retryable 503. The dropped wait leaves no
+/// `reason: "timeout"`). The dropped wait leaves no
 /// read of the reply's data behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_a_wait_timeout_during_a_setup_read_is_its_timeout_result() -> TestResult {
@@ -10923,9 +10919,7 @@ async fn mcp_a_wait_timeout_during_a_setup_read_is_its_timeout_result() -> TestR
 
 /// An ordinary `/mcp` wait whose result is held before its credential check
 /// while a rotation of its token commits: the reply is 401 with the
-/// challenge, and holds no result. This replaces a row in which the wait
-/// waited at the credential lock for a pending change and then answered
-/// 401; a pending change is now the retryable 503 at once.
+/// challenge, and holds no result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_a_wait_result_after_a_revocation_is_refused() -> TestResult {
     let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
@@ -11021,8 +11015,7 @@ async fn mcp_an_open_wait_result_during_a_pending_change_is_the_503_at_once() ->
 /// A wait result whose credential check meets a pending change (the backend
 /// answers the retryable pending-change error), and the store then refuses
 /// the change before the reply's last check: the reply stays the exact
-/// retryable pending-change answer at HTTP 503, not that error as a tool
-/// result at HTTP 200.
+/// retryable pending-change answer at HTTP 503.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_a_pending_refusal_stays_the_503_after_the_change_is_refused() -> TestResult {
     let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
@@ -11063,8 +11056,8 @@ async fn mcp_a_pending_refusal_stays_the_503_after_the_change_is_refused() -> Te
 /// A `notifications/cancelled` of the old token whose credential check
 /// passed, and a rotation of that token around its effect: it never cancels
 /// a call that the new token started with the same request id. The cancel
-/// is held between its check and its effect. Without the credential
-/// decision across both, the rotation completes in that window.
+/// is held between its check and its effect. The cancel holds the
+/// credential decision across both, so the rotation waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_a_cancel_across_a_rotation_does_not_reach_a_new_call() -> TestResult {
     let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
@@ -11084,7 +11077,8 @@ async fn mcp_a_cancel_across_a_rotation_does_not_reach_a_new_call() -> TestResul
     let mut rotate = spawn_rotation(&h);
     let fresh = if let Ok(joined) = tokio::time::timeout(Duration::from_secs(2), &mut rotate).await
     {
-        // The rotation completed between the cancel's check and its effect.
+        // The rotation ended while the cancel was held: the cancel must then
+        // cancel nothing (checked below).
         rotated_token(&joined?)?
     } else {
         // The cancel holds the credential decision: the rotation waits for
@@ -11139,8 +11133,8 @@ async fn mcp_a_cancel_across_a_rotation_does_not_reach_a_new_call() -> TestResul
 /// A wait cancelled during a read before it waits (held at that read's
 /// credential check), while a delete of other text committed after that
 /// read: the reply is its cancel answer (HTTP 200, the retryable
-/// `unavailable` tool error), not a retryable 503 from the redaction
-/// compare. A cancelled wait leaves no read of the reply's data behind.
+/// `unavailable` tool error). A cancelled wait leaves no read of the reply's
+/// data behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_a_cancelled_wait_across_an_unrelated_delete_is_its_cancel_answer() -> TestResult {
     let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;

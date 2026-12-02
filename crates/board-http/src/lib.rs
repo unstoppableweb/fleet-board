@@ -933,8 +933,7 @@ async fn last_check(
                 return Err(refusal);
             }
             // The reply's own check met a pending change that has ended
-            // since: the answer stays the retryable 503, never the error
-            // as a tool result at HTTP 200.
+            // since: the answer stays the retryable 503.
             if pending {
                 return Err(board_daemon::board::credential_change_pending());
             }
@@ -2135,7 +2134,7 @@ pub mod test_support {
         }
 
         /// When the producer queued the first reported chunk whose text
-        /// holds `needle` (the queue time, not when a test read it).
+        /// holds `needle` (the instant that the producer queued it).
         #[must_use]
         pub fn queued_at(&self, needle: &str) -> Option<std::time::Instant> {
             self.queued_log

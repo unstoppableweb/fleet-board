@@ -450,7 +450,7 @@ async fn serve_request(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
     // A first-run write's reply gets no last check: a committed write must
-    // not get a retryable error (ARCHITECTURE §5, the known window).
+    // not get a retryable error (ARCHITECTURE §5).
     if response.status() == StatusCode::OK && json && !calls.wrote.load(Ordering::Relaxed) {
         response.extensions_mut().insert(LastCheck::Mcp {
             generation: calls.generation(),
