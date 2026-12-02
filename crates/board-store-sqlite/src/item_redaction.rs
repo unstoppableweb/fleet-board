@@ -1220,7 +1220,7 @@ impl Removal {
     /// deleted item, or a deleted item of a board delete), so it does not
     /// answer success while that file stays. Erasures of
     /// other items and boards stay theirs only.
-    fn record_blob_erasures(&self, m: &mut Mutation<'_>) -> Result<()> {
+    fn record_blob_erasures(&self, m: &Mutation<'_>) -> Result<()> {
         let keys = self.blob_keys.iter().cloned().collect::<Vec<_>>();
         // The source is the deleted item or board id here.
         attachments::record_unused_erasures(m, &keys, &[self.source.as_str()])?;

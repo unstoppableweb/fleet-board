@@ -667,7 +667,6 @@ pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEv
         mention_notices: Vec::new(),
         replayed: false,
         checkpoint: false,
-        durable: false,
     };
     loop {
         let mut statement = conn

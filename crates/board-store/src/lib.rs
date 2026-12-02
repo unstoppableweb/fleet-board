@@ -1644,6 +1644,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Lists the blob keys that a comment delete left for erasure:
     /// files that no attachment used any more when the delete committed.
+    /// Every key that it returns is on disk (the commit that recorded it is
+    /// durable) when it returns `Ok`: the daemon unlinks a file only for a
+    /// key from this call, so every unlink follows a durable sync that
+    /// covers its record. When the records cannot be made durable, it
+    /// returns an error and the caller unlinks nothing.
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
     }

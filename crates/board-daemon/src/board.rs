@@ -5510,13 +5510,15 @@ fn unfinished_erase(what: &str, keyed: bool) -> ApiError {
 }
 
 /// Whether a delete whose erase failed is retryable, and what the answer
-/// tells the caller to do. A retry is safe when it acts on the same deleted
-/// object: a keyed retry replays the result, and a comment or attachment
-/// delete names its target by id. An unkeyed item or board delete would
-/// resolve its number, key or slug again, which can now name another item
-/// or board, so it is not retryable.
+/// tells the caller to do. An unkeyed item or board delete answers a
+/// non-retryable unavailable; a keyed delete stays retryable.
 fn erase_retry(what: &str, keyed: bool) -> (bool, String) {
-    if keyed || !matches!(what, "item" | "board") {
+    if !keyed && what == "attachment" {
+        (
+            true,
+            "the daemon erases the file at its next collector pass".to_owned(),
+        )
+    } else if keyed || !matches!(what, "item" | "board") {
         (true, "retry the delete".to_owned())
     } else {
         (

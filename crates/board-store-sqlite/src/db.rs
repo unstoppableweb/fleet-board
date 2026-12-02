@@ -1683,7 +1683,6 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
             .transpose()?,
         replayed: true,
         checkpoint: false,
-        durable: false,
         generation: 0,
     }))
 }
@@ -1706,11 +1705,6 @@ pub(crate) struct Mutation<'a> {
     /// transaction, and the writer truncates the WAL after the commit and
     /// compacts the store later.
     pub(crate) checkpoint: bool,
-    /// Set by a write that records a blob erasure: the writer syncs this
-    /// commit to disk before it replies, because the daemon unlinks the
-    /// file after the reply. The row removal is on disk before its
-    /// file is unlinked.
-    pub(crate) durable: bool,
 }
 
 #[derive(Clone, Copy)]

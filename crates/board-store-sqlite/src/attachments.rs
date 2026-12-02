@@ -270,14 +270,12 @@ pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTre
 /// comment, an item, a board or an attachment id
 /// (`blob_erasure_sources.comment_id` holds any of them).
 pub(crate) fn record_unused_erasures(
-    mutation: &mut db::Mutation<'_>,
+    mutation: &db::Mutation<'_>,
     keys: &[String],
     sources: &[&str],
 ) -> Result<()> {
     let used = keys_referenced(mutation.conn, keys)?;
     for key in keys.iter().filter(|key| !used.contains(key.as_str())) {
-        // The commit that records it is synced before the reply.
-        mutation.durable = true;
         mutation
             .conn
             .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")

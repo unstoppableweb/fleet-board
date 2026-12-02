@@ -242,10 +242,20 @@ async fn setup_with(
     admitted: Option<board_daemon::attachments::UploadHook>,
     deleted: Option<board_daemon::attachments::UploadHook>,
 ) -> TestResult<(TempDir, Arc<Board>, ActorRef, ItemId)> {
+    let (temp, board, actor, item, _) = Box::pin(setup_parts(blobs, admitted, deleted)).await?;
+    Ok((temp, board, actor, item))
+}
+
+/// [`setup_with`], and the SQLite store, for its test-support switches.
+async fn setup_parts(
+    blobs: Arc<dyn BlobStore>,
+    admitted: Option<board_daemon::attachments::UploadHook>,
+    deleted: Option<board_daemon::attachments::UploadHook>,
+) -> TestResult<(TempDir, Arc<Board>, ActorRef, ItemId, Arc<SqliteStore>)> {
     let temp = tempfile::tempdir()?;
     let database = temp.path().join("board.db");
     let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&database)).await??);
-    let store_trait: Arc<dyn Store> = store;
+    let store_trait: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
     let mut board = Board::new(store_trait, meta()).with_attachments(
         blobs,
         BlobLock::default(),
@@ -282,7 +292,7 @@ async fn setup_with(
     )
     .await?;
     let item = serde_json::from_value::<ItemId>(created["item"]["id"].clone())?;
-    Ok((temp, board, actor, item))
+    Ok((temp, board, actor, item, store))
 }
 
 fn upload_request(item: ItemId, size: u64) -> UploadRequest {
@@ -1540,6 +1550,123 @@ async fn a_parent_delete_answers_for_an_earlier_failed_attachment_erase() -> Tes
             "{case}"
         );
     }
+    Ok(())
+}
+
+/// Data deletion: every unlink of a freed file comes after a durable sync
+/// that covers its erasure record. While the WAL sync fails, the delete
+/// does not answer success, no sweep unlinks the file, and the record
+/// stays; once the sync succeeds, the next sweep erases the file and its
+/// record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_unlinks_a_freed_file_only_after_its_record_is_on_disk() -> TestResult {
+    const FILE: &[u8] = b"a file whose erasure record goes to disk first";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_board_home, board, actor, item, sqlite) =
+        Box::pin(setup_parts(blobs, None, None)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let uploaded = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, true);
+    let deleted = dispatch(
+        &board,
+        &actor,
+        json!({
+            "method":"delete_attachment",
+            "params":{"attachment":uploaded.attachment.id},
+            "meta":{"idempotency_key":"durable-sweep-1"}
+        }),
+    )
+    .await;
+    assert!(deleted.is_err(), "the delete answered success: {deleted:?}");
+    assert!(holds_file(&local, FILE).await?, "the delete kept the file");
+    let swept = service.erase_pending_blobs().await;
+    assert!(
+        holds_file(&local, FILE).await?,
+        "a sweep kept the file while its erasure record is not on disk: {swept:?}"
+    );
+
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, false);
+    service.erase_pending_blobs().await?;
+    assert!(
+        !holds_file(&local, FILE).await?,
+        "the next sweep erased the file"
+    );
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// Data deletion: a delete whose file erase cannot be made durable answers
+/// `unavailable`. For an unkeyed item delete that answer is not retryable;
+/// a keyed item delete stays retryable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unkeyed_item_delete_whose_erase_is_not_durable_is_not_retryable() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_board_home, board, actor, item, sqlite) =
+        Box::pin(setup_parts(blobs, None, None)).await?;
+    let created = dispatch(
+        &board,
+        &actor,
+        json!({"method":"create_item","params":{"board":"attachments-race","kind":"task","title":"Keyed target"}}),
+    )
+    .await?;
+    let keyed_item = serde_json::from_value::<ItemId>(created["item"]["id"].clone())?;
+    for (target, bytes) in [
+        (item, b"the unkeyed item's file".as_slice()),
+        (keyed_item, b"the keyed item's file".as_slice()),
+    ] {
+        let comment = erase_case_comment(&board, &actor, target).await?;
+        erase_case_upload(&board, &actor, target, &comment, bytes).await?;
+    }
+
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, true);
+    let unkeyed = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_item","params":{"item":item}}),
+    )
+    .await;
+    assert!(
+        matches!(
+            &unkeyed,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: false,
+                ..
+            })
+        ),
+        "an unkeyed item delete answers a non-retryable unavailable: {unkeyed:?}"
+    );
+    let keyed = dispatch(
+        &board,
+        &actor,
+        json!({
+            "method":"delete_item",
+            "params":{"item":keyed_item},
+            "meta":{"idempotency_key":"durable-item-1"}
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            &keyed,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "a keyed item delete answers a retryable unavailable: {keyed:?}"
+    );
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, false);
     Ok(())
 }
 

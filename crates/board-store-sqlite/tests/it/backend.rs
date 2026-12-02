@@ -15360,3 +15360,25 @@ async fn the_token_count_refuses_a_wal_copy_and_a_file_that_is_not_a_board_datab
     );
     Ok(())
 }
+
+/// Data deletion: the WAL sync before an unlink covers the WAL file that SQLite writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wal_sync_covers_the_wal_file_that_sqlite_writes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let real = dir.path().join("real");
+    let links = dir.path().join("links");
+    std::fs::create_dir(&real)?;
+    std::fs::create_dir(&links)?;
+    std::fs::File::create(real.join("board.db"))?;
+    let link = links.join("board.db");
+    std::os::unix::fs::symlink(real.join("board.db"), &link)?;
+    let store: Arc<dyn Store> =
+        Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&link)).await??);
+    board_store::conformance::attachment_usage_contract(Arc::clone(&store)).await?;
+    assert!(
+        real.join("board.db-wal").exists(),
+        "SQLite writes its WAL next to the resolved database file"
+    );
+    drop(store);
+    Ok(())
+}

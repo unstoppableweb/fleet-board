@@ -6945,15 +6945,25 @@ impl Store for SqliteStore {
             .await
     }
     async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
+        let wal = Arc::clone(&self.wal);
         self.read(move |conn, _| {
             let mut statement = conn
                 .prepare("SELECT key FROM blob_erasures ORDER BY at,key")
                 .map_err(db::error)?;
-            statement
+            let keys = statement
                 .query_map([], |row| row.get::<_, String>(0))
                 .map_err(db::error)?
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(db::error)
+                .map_err(db::error)?;
+            // Every record returned is on disk: the caller unlinks files
+            // from them.
+            if !keys.is_empty() {
+                wal.sync().map_err(|error| {
+                    tracing::error!(error_kind = ?error.kind(), "sqlite.wal_sync.failed");
+                    StoreError::Unavailable("the erasure records are not on disk yet".into())
+                })?;
+            }
+            Ok(keys)
         })
         .await
     }
