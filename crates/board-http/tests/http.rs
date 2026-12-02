@@ -10438,8 +10438,9 @@ async fn mcp_a_tool_reply_after_a_rotation_during_the_request_guard_is_refused()
 }
 
 /// A `notifications/cancelled` whose token is rotated after rmcp accepted
-/// it, before its effect: it cancels nothing. A wait of the new token with
-/// the id that it names goes on and matches.
+/// it, before its effect: it answers 401 with the challenge and cancels
+/// nothing. A wait of the new token with the id that it names goes on and
+/// matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_a_cancel_after_a_rotation_of_its_token_cancels_nothing() -> TestResult {
     let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
@@ -10476,7 +10477,15 @@ async fn mcp_a_cancel_after_a_rotation_of_its_token_cancels_nothing() -> TestRes
         .send(())
         .map_err(|()| "the cancel stopped waiting")?;
     let cancelled = cancelling.await??;
-    assert_eq!(cancelled.status, StatusCode::ACCEPTED, "the cancel reply");
+    assert_eq!(
+        cancelled.status,
+        StatusCode::UNAUTHORIZED,
+        "the cancel of a rotated token"
+    );
+    assert!(
+        cancelled.headers.contains_key("www-authenticate"),
+        "no challenge on a confirmed revocation"
+    );
     let (status, _) = h
         .rpc_as(
             true,
@@ -10724,9 +10733,9 @@ fn assert_at_once(what: &str, released: std::time::Instant) {
 /// change: while a change stays pending (held), a tool reply (at its last
 /// check in the request guard), a poll reply (at the store-backed check of
 /// its read), an ordinary wait's result (at its credential check) and a
-/// cancellation (at its check before its effect) each answer at once: the
-/// exact retryable pending-change answer at HTTP 503, and the cancel's 202
-/// with no effect. The credential bound is the default 10 s; each answer
+/// cancellation (at its check before its effect) each answer at once with
+/// the exact retryable pending-change answer at HTTP 503; the cancellation
+/// takes no effect. The credential bound is the default 10 s; each answer
 /// must come within 2 s of its check (a fair margin for a loaded machine).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_no_path_waits_at_the_credential_lock_for_a_pending_change() -> TestResult {
@@ -10809,7 +10818,7 @@ async fn mcp_no_path_waits_at_the_credential_lock_for_a_pending_change() -> Test
     refused_change(rotate, release_change).await?;
 
     // A cancellation of a live wait, held before its check and its effect:
-    // during the pending change it cancels nothing.
+    // during the pending change it answers the 503 and takes no effect.
     let (status, listed) = h
         .rpc(json!({"method":"list_inbox","params":{"unread_only":true}}))
         .await?;
@@ -10843,7 +10852,11 @@ async fn mcp_no_path_waits_at_the_credential_lock_for_a_pending_change() -> Test
     let released = std::time::Instant::now();
     let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
     assert_at_once("a cancellation", released);
-    assert_eq!(reply.status, StatusCode::ACCEPTED, "the cancel reply");
+    assert!(
+        is_pending_change(&reply),
+        "cancellation: {}",
+        reply_shape(&reply)
+    );
     refused_change(rotate, release_change).await?;
     // The wait is still live: a message arrives, and it matches.
     let (status, _) = h
@@ -11164,6 +11177,169 @@ async fn mcp_a_cancelled_wait_across_an_unrelated_delete_is_its_cancel_answer() 
         "not the cancel answer ({})",
         reply_shape(&reply)
     );
+    finish_shared(h).await
+}
+
+/// A live inbox wait of the harness agent with request `id`, which follows
+/// the inbox stream from its head; returns once it is open.
+async fn open_live_wait(h: &Arc<Harness>, id: u64) -> TestResult<JoinHandle<TestResult<McpReply>>> {
+    let (status, listed) = h
+        .rpc(json!({"method":"list_inbox","params":{"unread_only":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "list_inbox failed");
+    let after = listed["result"]["cursor"].clone();
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = spawn_mcp_call(
+        h,
+        id,
+        "board_inbox_wait",
+        json!({ "after": after, "timeout_secs": 30 }),
+    );
+    until("the live wait is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    Ok(live)
+}
+
+/// A `notifications/cancelled` of request `id` with the harness's token, on
+/// its own task.
+fn spawn_cancel(h: &Arc<Harness>, id: u64) -> JoinHandle<TestResult<McpReply>> {
+    let h = Arc::clone(h);
+    tokio::spawn(async move {
+        let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": id } });
+        h.mcp(true, Some(&h.token), &cancel).await
+    })
+}
+
+/// Checks that `live` ends with its cancel answer (HTTP 200, the retryable
+/// `unavailable` tool error) within 10 s.
+async fn assert_cancelled(live: JoinHandle<TestResult<McpReply>>) -> TestResult {
+    let reply = tokio::time::timeout(Duration::from_secs(10), live)
+        .await
+        .map_err(|_| "the cancelled wait did not end")???;
+    assert!(
+        reply.status == StatusCode::OK && reply.tool_error_code() == "unavailable",
+        "not the cancel answer ({})",
+        reply_shape(&reply)
+    );
+    Ok(())
+}
+
+/// A cancel during a credential change answers the exact retryable
+/// pending-change answer at HTTP 503 at once and takes no effect: the call
+/// that it names goes on. After the change ends, a cancel of that call takes
+/// effect: it answers 202, and the call ends with its cancel answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_during_a_credential_change_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 30).await?;
+    // The cancel is held before its decision while the change starts.
+    let (held, release) = gate.hold_next_cancel();
+    let cancelling = spawn_cancel(&h, 30);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let released = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
+    assert_at_once("a cancellation", released);
+    assert!(
+        is_pending_change(&reply),
+        "the cancel during the change: {}",
+        reply_shape(&reply)
+    );
+    assert!(!live.is_finished(), "the named call ended");
+    refused_change(rotate, release_change).await?;
+    let again = spawn_cancel(&h, 30).await??;
+    assert_eq!(
+        again.status,
+        StatusCode::ACCEPTED,
+        "the cancel after the change"
+    );
+    assert_cancelled(live).await?;
+    finish_shared(h).await
+}
+
+/// A cancel whose decision lock another cancel of the agent holds for a
+/// short time waits for it (at most the decision bound) and then takes
+/// effect: it answers 202, and the call that it names ends with its cancel
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_waits_briefly_for_another_decision_and_takes_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 31).await?;
+    // Another cancel (of a request that does not run) holds the decision.
+    let (holding, release_holder) = gate.hold_next_cancel_effect();
+    let holder = spawn_cancel(&h, 51);
+    tokio::time::timeout(Duration::from_secs(10), holding).await??;
+    let (retrying, release_retry) = gate.hold_next_cancel_retry();
+    let cancelling = spawn_cancel(&h, 31);
+    tokio::time::timeout(Duration::from_secs(10), retrying).await??;
+    // The holder lets go before the cancel tries again.
+    release_holder
+        .send(())
+        .map_err(|()| "the holder stopped waiting")?;
+    let held = tokio::time::timeout(Duration::from_secs(10), holder).await???;
+    assert_eq!(held.status, StatusCode::ACCEPTED, "the holder's cancel");
+    release_retry
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), cancelling).await???;
+    assert_eq!(
+        reply.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        reply_shape(&reply)
+    );
+    assert_cancelled(live).await?;
+    finish_shared(h).await
+}
+
+/// A cancel whose decision lock another cancel of the agent holds past the
+/// decision bound answers the retryable `unavailable` at HTTP 503 (not the
+/// pending-change answer, no challenge) and takes no effect: the call that
+/// it names goes on. After the holder ends, a cancel of that call takes
+/// effect: it answers 202, and the call ends with its cancel answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_past_the_decision_bound_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 32).await?;
+    // Another cancel (of a request that does not run) holds the decision.
+    let (holding, release_holder) = gate.hold_next_cancel_effect();
+    let holder = spawn_cancel(&h, 52);
+    tokio::time::timeout(Duration::from_secs(10), holding).await??;
+    let (retrying, release_retry) = gate.hold_next_cancel_retry();
+    let cancelling = spawn_cancel(&h, 32);
+    tokio::time::timeout(Duration::from_secs(10), retrying).await??;
+    release_retry
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), cancelling).await???;
+    assert!(
+        reply.status == StatusCode::SERVICE_UNAVAILABLE
+            && reply.body["error"]["code"] == "unavailable"
+            && reply.body["error"]["retryable"] == true
+            && !reply.headers.contains_key("www-authenticate")
+            && !is_pending_change(&reply),
+        "the cancel past the bound: {}",
+        reply_shape(&reply)
+    );
+    assert!(!live.is_finished(), "the named call ended");
+    release_holder
+        .send(())
+        .map_err(|()| "the holder stopped waiting")?;
+    let held = tokio::time::timeout(Duration::from_secs(10), holder).await???;
+    assert_eq!(held.status, StatusCode::ACCEPTED, "the holder's cancel");
+    let again = spawn_cancel(&h, 32).await??;
+    assert_eq!(
+        again.status,
+        StatusCode::ACCEPTED,
+        "the cancel after the holder"
+    );
+    assert_cancelled(live).await?;
     finish_shared(h).await
 }
 

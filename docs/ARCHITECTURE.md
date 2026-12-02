@@ -2197,8 +2197,8 @@ generation right before they send:
   credential check never waits for a change: a check of a read, a keyed
   replay or a wait's result and the reply's last check that meet a pending
   or unknown change answer the retryable `unavailable` (HTTP 503) at once,
-  and a cancel's check then cancels nothing and keeps its `202` (the
-  `/mcp` JSON reply, below). The
+  and a cancel then answers the same 503 and takes no effect (the `/mcp`
+  JSON reply, below). The
   client keeps its token, waits a short backoff and sends the request
   again, or reconnects (a stream with its last cursor).
   The bound is 10 s (`CHANGE_WAIT`, `crates/board-http/src/mcp.rs`), also
@@ -2285,13 +2285,21 @@ generation right before they send:
   the reply's data: its timeout or cancel answer is not compared with
   `started`. A reply whose own credential check met a pending change stays
   the retryable `unavailable` (HTTP 503) also when the change has ended
-  before the last check. A `notifications/cancelled` takes the agent's
-  credential decision without a wait (a try of the lock that a change
-  holds from before its commit until its signal) and, while it holds it,
-  makes the same checks and its effect with no await: when a change holds
-  the lock, or a check fails, it cancels nothing, so a cancel never crosses
-  a rotation. Its `202` holds no data and gets no last check; the client
-  can send the cancel again.
+  before the last check. A `notifications/cancelled` answers `202` only
+  when it took effect (or when no call of its agent runs with the id that
+  it names). It takes the agent's credential decision lock (the lock that
+  a change holds from before its commit until its signal) and, while it
+  holds it, makes the same checks and its effect with no await, so a
+  cancel never crosses a rotation. A pending or unknown credential change
+  is the retryable pending-change `unavailable` (HTTP 503) at once, and a
+  confirmed revocation or an expiry is `unauthorized` (HTTP 401 with the
+  challenge): a cancel never waits for a credential change. While another
+  cancel or a stream frame of the same agent holds the decision lock, the
+  cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
+  `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
+  answers the retryable `unavailable` (HTTP 503). A cancel that answers
+  503 took no effect, and the client sends it again after a short
+  backoff. A cancel reply holds no data and gets no last check.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
@@ -4502,7 +4510,12 @@ its 250 ms budget is left out of that reply).
   re-checked with `still_valid` before it is answered, as RPC reads are,
   and every JSON reply that ran no first-run write gets the request
   guard's last check, which never waits for a credential change (§5, the
-  `/mcp` JSON reply).
+  `/mcp` JSON reply). A `notifications/cancelled` answers `202` only when
+  it took effect: during a credential change it answers the retryable
+  `unavailable` (HTTP 503) at once, and it waits at most 100 ms
+  (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
+  agent, never for a credential change, then answers the same retryable
+  503 (§5).
   Each request gets its own MCP server bound to the authenticated agent;
   the call and wait caps are per agent across both listeners. Without the
   flag, `/mcp` is 404 and the manifest has no `mcp.http`.

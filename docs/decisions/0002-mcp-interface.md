@@ -221,6 +221,12 @@ lists these methods:
 - end on a client disconnect, on `notifications/cancelled`, on the
   credential's revocation (`unauthorized`: on HTTP the reply's last check
   makes it a 401) and on daemon shutdown. Nothing is stored, so nothing needs cleaning up.
+- on HTTP, answer a `notifications/cancelled` with `202` only when it took
+  effect: during a credential change it is the retryable `unavailable`
+  (HTTP 503) at once; it waits at most 100 ms for another cancel or stream
+  frame of the same agent, never for a credential change, and past that
+  bound it is the same retryable 503. The client sends it again after a
+  short backoff.
 
 ## Errors
 

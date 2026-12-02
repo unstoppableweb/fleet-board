@@ -437,17 +437,11 @@ async fn serve_request(
         if let Some(hold) = &hold {
             hold.at_cancel().await;
         }
-        // The cancel's last credential check and its effect, under one
-        // credential decision taken without a wait: when a change holds it,
-        // or the check fails, it cancels nothing (the 202 stays), so a
-        // cancel never crosses a rotation.
-        if let Some(_decision) = canceller.credential.try_decide()
-            && credential_refusal(canceller).is_none()
+        // The 202 goes out only when the cancel took effect.
+        if let Err(error) =
+            apply_cancel(canceller, hold.as_ref(), || limits.cancel(agent, id)).await
         {
-            if let Some(hold) = &hold {
-                hold.at_cancel_effect().await;
-            }
-            limits.cancel(agent, id);
+            return refused(error);
         }
     }
     let json = response
@@ -473,6 +467,61 @@ async fn serve_request(
         response.map(|body| gate.wrap(Body::new(body)))
     } else {
         response.map(Body::new)
+    }
+}
+
+/// The longest time that a cancel waits for another decision of its agent (a
+/// cancel or a stream frame) that holds the credential decision lock. It
+/// never waits for a credential change.
+const CANCEL_DECISION_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The pause between two tries of the decision lock within
+/// [`CANCEL_DECISION_RETRY`].
+const CANCEL_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Runs `effect` (the cancel) under the agent's credential decision, after
+/// the same checks as a last check, so a cancel and a credential change
+/// never overlap. A pending or unknown change is the retryable
+/// pending-change answer at once, and a revocation or an expiry is
+/// `unauthorized`. While another decision of the agent holds the lock, the
+/// cancel tries again for at most [`CANCEL_DECISION_RETRY`], then answers
+/// the retryable `unavailable`. `Ok` only when `effect` ran.
+async fn apply_cancel(
+    canceller: &Authenticated,
+    hold: Option<&crate::test_support::Hold>,
+    effect: impl FnOnce(),
+) -> Result<(), ApiError> {
+    let mut until = None;
+    loop {
+        if let Some(_decision) = canceller.credential.try_decide() {
+            if let Some(refusal) = credential_refusal(canceller) {
+                return Err(refusal);
+            }
+            if let Some(hold) = hold {
+                hold.at_cancel_effect().await;
+            }
+            effect();
+            return Ok(());
+        }
+        // A change takes the lock and then sets its flag, before its commit:
+        // the check of the next try sees that flag, so the cancel waits at
+        // most one retry step for a change.
+        if let Some(refusal) = credential_refusal(canceller) {
+            return Err(refusal);
+        }
+        if until.is_none() {
+            if let Some(hold) = hold {
+                hold.at_cancel_retry().await;
+            }
+            until = Some(tokio::time::Instant::now() + CANCEL_DECISION_RETRY);
+        }
+        if until.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(ApiError::unavailable(
+                "another request of this agent holds the cancellation; send it again",
+                true,
+            ));
+        }
+        tokio::time::sleep(CANCEL_RETRY_STEP).await;
     }
 }
 
