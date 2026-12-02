@@ -77,7 +77,7 @@ const EXPIRED: &str = "deliveries.started_at + (COALESCE((SELECT json_extract(c.
 
 /// Fail closed (§8.5 "Cut attempts"): cuts each started attempt that no
 /// worker will finish (all of them at a start-up, or those past the attempt
-/// timeout plus one minute, `expired_before`), instead of sending it again.
+/// timeout plus one minute, `expired_before`), and never sends it again.
 /// For each such batch: its in-flight rows are dead, its detached rows lose
 /// their `started_at`, each still unread message of its frozen payload gets
 /// a cut on the channel, live copies of a cut message stop, and one
@@ -88,7 +88,7 @@ const EXPIRED: &str = "deliveries.started_at + (COALESCE((SELECT json_extract(c.
 fn cut_started(m: &mut Mutation<'_>, expired_before: Option<i64>) -> Result<()> {
     let keys: Vec<String> = {
         // A batch in flight, or rows a repoint detached from a running
-        // attempt whose message would otherwise go out again.
+        // attempt that can still go out (`REARMABLE`).
         let mut statement = m
             .conn
             .prepare(&format!(
@@ -1106,13 +1106,13 @@ pub(crate) fn finish(
     if !current(m.conn, batch)? {
         let cut = outcome == DeliveryOutcome::Cut;
         if cut {
-            // The rows are no longer this attempt's, so the channel's health
-            // stays; the cut still holds, and a retry of the same frozen
-            // batch, a later attempt of it already in flight, or a re-armed
-            // copy of its messages would send the prompt again. The cuts go
-            // by the frozen ids and retire those copies (`record_cuts`), and
-            // an attempt in flight stops at its next check: this write
-            // raises the redaction generation (`Mutation::cut`).
+            // The rows are not this attempt's, so the channel's health
+            // stays, and the cut still holds. The cuts go by the frozen ids
+            // and retire each live copy of the cut messages (a retry of the
+            // same frozen batch, a later attempt of it in flight, a re-armed
+            // copy) (`record_cuts`), and an attempt in flight stops at its
+            // next check: this write raises the redaction generation
+            // (`Mutation::cut`).
             let dead = m
                 .conn
                 .execute(
@@ -1345,9 +1345,8 @@ fn retire_cut_copies(m: &Mutation<'_>, batch: &DeliveryBatch) -> Result<usize> {
 }
 
 /// Ends this attempt's hold on rows that were cancelled while it was in
-/// flight: with `rearm`, their messages go back to the channel (as the repoint
-/// that cancelled them would have done at once); without it (a cut), they
-/// stay where they are.
+/// flight: with `rearm`, their messages go back to the channel; without it
+/// (a cut), they stay where they are.
 fn settle_detached(m: &Mutation<'_>, batch: &DeliveryBatch, rearm: bool) -> Result<()> {
     let attempt = batch.attempt;
     if rearm {

@@ -4898,8 +4898,7 @@ pending | retrying → cancelled
   too, whatever its exit status (0, a failure, or none): the receiver can
   act on that part, and the exit does not show what it got. One that takes
   none of it and exits 0 is a retry with the backoff, not a reload at once:
-  nothing went out, and a relay that never reads would otherwise loop with
-  no wait. "Went out" counts the whole attempt: after a `fleet send`
+  nothing went out. "Went out" counts the whole attempt: after a `fleet send`
   that took the payload and was refused, a stop before the first byte of
   the next send is a cut, also when the attempt timeout ends that send. A
   stop before any byte of the attempt is not a cut: the

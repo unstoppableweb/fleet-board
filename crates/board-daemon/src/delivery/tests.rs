@@ -2014,8 +2014,7 @@ async fn process_stdin_stops_when_a_delete_commits_mid_payload() -> TestResult {
 
 /// A cut payload on an older fleet: the guarded send takes part of the
 /// prompt, the delete commits, and the child then refuses the guarded-send
-/// flags (an ordinary failure, which a normal retry would send again). The
-/// attempt is cut whatever the child did: it never goes on to `session
+/// flags. The attempt is cut whatever the child did: it never goes on to `session
 /// show` and a fallback send, the store records a cut for each message on
 /// the channel, and the batch is dead, so no later claim sends it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2133,7 +2132,7 @@ async fn a_partial_stdin_before_a_fallback_refusal_is_a_cut() -> TestResult {
 /// A store error before the first byte (the database is locked when the
 /// worker renews its lease): nothing went out, so the attempt ends as
 /// unsent and the batch goes back for a later attempt, which delivers it
-/// once. It is not left to the maintenance pass, which would cut it.
+/// once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_error_before_the_first_byte_sends_the_batch_later() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::AStoreErrorBeforeTheFirstByte).await

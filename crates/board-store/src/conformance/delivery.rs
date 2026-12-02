@@ -2674,8 +2674,7 @@ pub async fn a_repoint_does_not_rearm_an_in_flight_batch(store: Arc<dyn Store>) 
 
 /// A repoint detaches a running attempt, and the attempt never ends: past
 /// the attempt timeout the maintenance backstop cuts its messages (they may
-/// have gone out in part) instead of re-arming them, and nothing claims them
-/// again. The attempt's late Cut finish then changes nothing.
+/// have gone out in part), and nothing claims them again. The attempt's late Cut finish then changes nothing.
 async fn the_backstop_cuts_a_detached_attempt(store: &dyn Store) -> CaseResult {
     let (owner, owner_id, channel) =
         cut_owner(store, "cut-backstop", fleet_channel("ses_backstop_a")?).await?;

@@ -522,9 +522,8 @@ async fn deliver_batch(
                     return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await;
                 }
             }
-            // The reload reads the batch by key whatever its state: a cut
-            // or a cancel can have ended this claim, so check it after each
-            // reload.
+            // Each reload checks the claim again: the reload reads the batch
+            // by key whatever its state.
             if !still_claimed(store.as_ref(), &batch, pause.as_deref()).await {
                 return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await;
             }
@@ -533,8 +532,7 @@ async fn deliver_batch(
                 pause.hold_reloaded().await;
             }
         }
-        // A stale attempt can outlast the claim: a retry with no reload
-        // checks it too. Otherwise send nothing more: a cancelled or cut
+        // A retry with no reload checks the claim too: a cancelled or cut
         // batch is never sent.
         if std::mem::replace(&mut retry, true)
             && !reloaded
