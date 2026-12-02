@@ -21,8 +21,8 @@ use board_core::{
 };
 use board_daemon::{Authenticated, Board, InboxHubItem};
 use board_mcp::{
-    Backend, DaemonLimits, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, SharedLimits,
-    StreamTiming, TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
+    Backend, DaemonLimits, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, MissedFlag,
+    SharedLimits, StreamTiming, TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
 };
 use board_protocol::rpc::{
     GetAgentMethod, GetAgentParams, GetBoardMethod, GetBoardParams, GetItemMethod, GetItemParams,
@@ -1027,7 +1027,11 @@ impl HttpBackend {
         }
     }
 
-    async fn task_match(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+    async fn task_match(
+        &self,
+        target: TaskWaitTarget,
+        missed: MissedFlag,
+    ) -> Result<TaskWaitEnd, ApiError> {
         // Follow the task by its stable id: a reference such as `web#3` stops
         // naming it once it moves to another board.
         let card = self
@@ -1076,8 +1080,11 @@ impl HttpBackend {
                 .await
             {
                 Ok(page) => page,
-                // The cursor left the retained range: a new snapshot.
+                // The cursor left the retained range: a new snapshot. The
+                // events in between are skipped, so a timeout says the task
+                // may have passed the status (#217 review run 2, R2-D01).
                 Err(board_store::StoreError::SnapshotRequired) => {
+                    missed.set();
                     match self.snapshot(id).await? {
                         None => return Ok(TaskWaitEnd::Deleted),
                         Some((now, at)) => {
@@ -1643,8 +1650,12 @@ impl Backend for HttpBackend {
         self.while_valid(self.inbox_match(filter)).await
     }
 
-    async fn task_wait(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
-        self.while_valid(self.task_match(target)).await
+    async fn task_wait(
+        &self,
+        target: TaskWaitTarget,
+        missed: MissedFlag,
+    ) -> Result<TaskWaitEnd, ApiError> {
+        self.while_valid(self.task_match(target, missed)).await
     }
 
     async fn log_moved(&self, watch: LogWatch) -> Result<(), ApiError> {

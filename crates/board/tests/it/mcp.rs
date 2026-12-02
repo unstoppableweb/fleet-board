@@ -581,6 +581,44 @@ fn mcp_reads_a_self_rotated_token_of_the_identity_it_started_as() -> Result<()> 
     Ok(())
 }
 
+/// A stdio task wait whose credential is rotated while it waits re-reads
+/// the token and starts a new watch round, which skips the events in
+/// between; when it then times out, the result says so with
+/// `may_have_missed: true` (#217 review run 5, R5-D02).
+#[test]
+fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
+    let home = setup()?;
+    let created = home.ok(
+        Some("alice"),
+        &["-b", "web", "task", "create", "Rotate while waiting"],
+    )?;
+    let item = created["item"]["id"]
+        .as_str()
+        .context("item id")?
+        .to_owned();
+    let mut mcp = home.mcp(Some("alice"))?;
+    let pending = mcp.send(
+        "tools/call",
+        json!({ "name": "board_task_wait",
+                "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
+    )?;
+    // The wait follows the event stream by now; the rotation revokes the
+    // token that the stream uses, so the stream ends and the wait re-reads
+    // the credential file.
+    thread::sleep(Duration::from_secs(1));
+    home.ok(Some("alice"), &["agent", "rotate-token"])?;
+    let result = mcp.reply(pending)?["result"].clone();
+    assert_eq!(
+        result["structuredContent"]["reason"], "timeout",
+        "the wait did not time out: {result}"
+    );
+    assert_eq!(
+        result["structuredContent"]["may_have_missed"], true,
+        "a timeout after a credential retry does not say so: {result}"
+    );
+    Ok(())
+}
+
 /// An MCP claim racing a CLI claim of the same task: exactly one owner each
 /// time, and the loser is told `already_owned` (AGENTS.md: race guard).
 #[test]

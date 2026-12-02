@@ -205,7 +205,10 @@ lists these methods:
   `{matched: false, reason: "timeout"}` as a **normal result**, never an
   error (the CLI's exit 0 on timeout); a `board_task_wait` whose item is
   deleted returns `{matched: false, reason: "item_deleted"}` (the CLI's
-  exit 5);
+  exit 5); a `board_task_wait` that times out after it skipped events and
+  took a new snapshot (a `reset`, `snapshot_required`, or on stdio a new
+  watch round after a credential retry or a resume) adds the optional
+  `may_have_missed: true` (feature `task.wait_missed`);
 - on HTTP (M1b), answer with one JSON response when the wait ends, with no
   keep-alive. **Changed from the first draft** (an SSE response with
   keep-alive comments every 15 s): in stateless mode, rmcp 3.10 sends the
@@ -611,7 +614,8 @@ comments, so no hand-rolled JSON-RPC layer is needed.
     - The hub replay that SSE `/api/v1/events` uses is not budgeted, so the
       stdio task wait (`board mcp`) and `board task wait`, which follow that
       stream, catch up outside the query budget; a follow-up budgets that
-      replay.
+      replay. After a `reset` they take a new snapshot and follow again
+      from its cursor, and a timeout then says `may_have_missed: true`.
 - `snapshot_required` becomes `truncated: true` and the head cursor, never a
   silent skip. Listening never marks anything read. No `events/subscribe`
   (webhooks) in M1–M3.

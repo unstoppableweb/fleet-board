@@ -7506,7 +7506,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "error.read_first",
         "text.token_guard",
         "query.waiting_order",
-        "wait.identity"
+        "wait.identity",
+        "task.wait_missed"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,
