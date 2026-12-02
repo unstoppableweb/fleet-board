@@ -219,22 +219,22 @@ lists these methods:
 - on HTTP, check the credential again before a match is returned, so a
   match and a revocation that are ready together answer `unauthorized`;
 - end on a client disconnect, on `notifications/cancelled`, on the
-  credential's revocation (a final `unauthorized` tool error) and on daemon
-  shutdown. Nothing is stored, so nothing needs cleaning up.
+  credential's revocation (`unauthorized`: on HTTP the reply's last check
+  makes it a 401) and on daemon shutdown. Nothing is stored, so nothing needs cleaning up.
 
 ## Errors
 
 | Daemon `ErrorCode` | MCP surface |
 |---|---|
 | `invalid_request`, `forbidden`, `not_found`, `conflict` (with `details.reason`), `snapshot_required`, `rate_limited`, `timeout`, `unavailable` | **Tool execution error:** `isError: true`, `structuredContent: {error: {code, message, details?, retryable}}`, text `"<code>: <message>"`. The body is the RPC error envelope, so a model can re-read, retry with its key, or pick another task. |
-| `unauthorized` | HTTP: a token that fails at the transport (missing, malformed, invalid, rotated or disabled when the request arrives) gets **401**, before JSON-RPC, with `WWW-Authenticate: Bearer realm="fleet-board"`. A token that is revoked **during** a call ends that call with an `unauthorized` tool execution error (HTTP 200, `isError: true`), as an open wait does; the next request gets 401. stdio: a tool execution error, after one re-read of the credential file. |
+| `unauthorized` | HTTP: a token that fails at the transport (missing, malformed, invalid, rotated or disabled when the request arrives) gets **401**, before JSON-RPC, with `WWW-Authenticate: Bearer realm="fleet-board"`. A token that is revoked **during** a read, a keyed replay, a wait or a poll gets **401** with the challenge at the reply's last check in the request guard (a credential change still pending or unknown at that check is HTTP 503, retryable, at once: `/mcp` never waits for a credential change, and the client sends the request again after a short backoff). A first-run write has no last check (a known window that a later change closes): its transaction refuses a revoked token, and the reply is an `unauthorized` tool execution error at HTTP 200. The next request gets 401. stdio: a tool execution error, after one re-read of the credential file. |
 | `unsupported` (the method is absent from the manifest) | The tool is not listed. Called anyway: JSON-RPC **`-32602`** "Unknown tool". |
 | `internal` | JSON-RPC **`-32603`**. |
 | Arguments that do not decode into the params type, or that name a field the tool's schema does not have | Tool execution error, `invalid_request`, naming the field (the spec treats input validation as an execution error). An unknown field is refused, not ignored. |
 | A malformed `CallToolRequest`, a header mismatch, an unsupported MCP version | rmcp's protocol errors, as rmcp classifies them (a `tools/call` whose params do not decode is `-32601` in rmcp 3.10); `-32020` with HTTP 400; HTTP 400 for the version. |
 | Tasks (M3): a missing client capability; an unknown **or foreign** `taskId` | `-32021`; `-32602` (one answer for both, so there is no existence oracle). |
 | Events (M2): an unknown event name; a missing subscription target; the stream or poll cap; an invalid or foreign cursor or an argument over a limit | `-32023` (`data.kind`: `event`, `board`, `item` or `agent`); `-32025` (`data.limit`, `retryable: true`); `-32602`. Provisional codes, pinned with the draft commit. |
-| Events (M2): a daemon error | `data` keeps the daemon's code (`reason`), `retryable` and `details`, redacted. `forbidden` and `unauthorized` (a token revoked during the poll) are `-32024` Forbidden; `invalid_request` and `not_found` are `-32602`; `rate_limited`, and `unavailable` with `details.reason` `query_busy` or `query_budget`, are `-32025`; others are `-32603`. |
+| Events (M2): a daemon error | `data` keeps the daemon's code (`reason`), `retryable` and `details`, redacted. `forbidden` and `unauthorized` (a token revoked during the poll on stdio; on HTTP the reply's last check makes it a 401) are `-32024` Forbidden; `invalid_request` and `not_found` are `-32602`; `rate_limited`, and `unavailable` with `details.reason` `query_busy` or `query_budget`, are `-32025`; others are `-32603`. |
 
 `retryable` is the daemon's own `ApiError.retryable`, passed through
 unchanged, with one exception. When the response to a change sent without

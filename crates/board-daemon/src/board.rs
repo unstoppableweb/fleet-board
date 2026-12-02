@@ -277,6 +277,12 @@ impl CredentialLock {
         tokio::time::timeout(limit, self.lock.write()).await.ok()
     }
 
+    /// The exclusive side for one decision, only when it is free now (no
+    /// wait): `None` while a change (or another decision) holds the lock.
+    pub fn try_decide(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.lock.try_write().ok()
+    }
+
     /// How many changes of this agent ended in an unknown state. A response
     /// notes it when it starts; a change in the count closes the response.
     pub fn unknowns(&self) -> u64 {

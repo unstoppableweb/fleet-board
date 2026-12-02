@@ -43,7 +43,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
-use super::{api_error, needs_credential_recheck, wait_revoked, wait_shutdown};
+use super::{LastCheck, api_error, needs_credential_recheck, wait_revoked, wait_shutdown};
 
 /// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -376,6 +376,11 @@ async fn serve_request(
         .unwrap_or_else(crate::UnreadBudget::new);
     let request = http::Request::from_parts(parts, Body::from(bytes));
     let agent = auth.agent.id;
+    // The cancellation's credential, for its last check before its effect.
+    let canceller = cancels.is_some().then(|| auth.clone());
+    // What the calls did, for the reply's last check (ARCHITECTURE §5, the
+    // `/mcp` JSON reply).
+    let calls = Arc::new(Calls::default());
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -389,7 +394,7 @@ async fn serve_request(
         auth.unknowns,
         limits.credential_wait,
         Arc::clone(board.store()),
-        hold,
+        hold.clone(),
     );
     let backend = HttpBackend {
         board,
@@ -397,6 +402,8 @@ async fn serve_request(
         manifest,
         cancel,
         credential_wait: limits.credential_wait,
+        hold: hold.clone(),
+        calls: Arc::clone(&calls),
         unread,
     };
     // Built per request: the server is bound to this request's agent.
@@ -418,15 +425,44 @@ async fn serve_request(
             .with_sse_keep_alive(None)
             .with_max_request_body_bytes(MAX_BODY_BYTES),
     );
-    let response = match service.oneshot(request).await {
+    let mut response = match service.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
     };
     // rmcp accepts a notification with 202; anything else is a refusal.
     if let Some(id) = cancels
         && response.status() == StatusCode::ACCEPTED
+        && let Some(canceller) = &canceller
     {
-        limits.cancel(agent, id);
+        if let Some(hold) = &hold {
+            hold.at_cancel().await;
+        }
+        // The cancel's last credential check and its effect, under one
+        // credential decision taken without a wait: when a change holds it,
+        // or the check fails, it cancels nothing (the 202 stays), so a
+        // cancel never crosses a rotation.
+        if let Some(_decision) = canceller.credential.try_decide()
+            && credential_refusal(canceller).is_none()
+        {
+            if let Some(hold) = &hold {
+                hold.at_cancel_effect().await;
+            }
+            limits.cancel(agent, id);
+        }
+    }
+    let json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    // A first-run write's reply gets no last check: a committed write must
+    // not get a retryable error (ARCHITECTURE §5, the known window).
+    if response.status() == StatusCode::OK && json && !calls.wrote.load(Ordering::Relaxed) {
+        response.extensions_mut().insert(LastCheck::Mcp {
+            generation: calls.generation(),
+            replay: calls.replayed.load(Ordering::Relaxed),
+            pending: calls.pending.load(Ordering::Relaxed),
+        });
     }
     let streamed = response
         .headers()
@@ -445,6 +481,20 @@ async fn serve_request(
 /// `expires_at > now`).
 fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
     expires_at.is_some_and(|at| at.millis() <= board_core::Timestamp::now().millis())
+}
+
+/// The credential checks of a last check, with no await and no wait: a
+/// change that became unknown since the authentication, or a pending change
+/// (the retryable pending-change answer at once), the revocation flag
+/// ([`Authenticated::refusal`]), and the expiry.
+pub(crate) fn credential_refusal(auth: &Authenticated) -> Option<ApiError> {
+    if auth.credential.unknowns() != auth.unknowns {
+        return Some(board_daemon::board::credential_change_pending());
+    }
+    auth.refusal().or_else(|| {
+        expired(auth.agent.expires_at)
+            .then(|| ApiError::unauthorized("the agent credential expired"))
+    })
 }
 
 /// Ends when a credential that expires at `expires_at` has expired (never
@@ -705,7 +755,7 @@ fn ends_the_stream(frame: &[u8]) -> bool {
 /// The response to a refused credential: the challenge goes only with a
 /// 401 (a confirmed revocation). A pending credential change or a retryable
 /// check error keeps its retryable status, so the client keeps its token.
-fn refused(error: ApiError) -> Response {
+pub(crate) fn refused(error: ApiError) -> Response {
     let challenge = error.code == ErrorCode::Unauthorized;
     let mut response = api_error(error);
     if challenge {
@@ -862,8 +912,91 @@ struct HttpBackend {
     cancel: CancellationToken,
     /// The bound on a wait for a pending credential change ([`CHANGE_WAIT`]).
     credential_wait: std::time::Duration,
+    /// A test's hold on a wait's result before its credential check; `None`
+    /// in production.
+    hold: Option<crate::test_support::Hold>,
+    /// What this request's calls did, for its reply's last check.
+    calls: Arc<Calls>,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
+}
+
+/// What the calls of one `/mcp` request did: a keyed replay, a write (a
+/// first-run mutation, or a failed mutation, which can follow its commit)
+/// whose reply gets no last check, and the oldest redaction generation
+/// noted before a read of the reply's data.
+#[derive(Debug)]
+pub(crate) struct Calls {
+    replayed: std::sync::atomic::AtomicBool,
+    wrote: std::sync::atomic::AtomicBool,
+    /// `u64::MAX` until a read of the reply's data notes its generation.
+    floor: AtomicU64,
+    /// A credential check of this request answered the retryable
+    /// pending-change error: the reply's last check answers the same, also
+    /// when the change has ended since.
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl Default for Calls {
+    fn default() -> Self {
+        Self {
+            replayed: std::sync::atomic::AtomicBool::default(),
+            wrote: std::sync::atomic::AtomicBool::default(),
+            floor: AtomicU64::new(u64::MAX),
+            pending: std::sync::atomic::AtomicBool::default(),
+        }
+    }
+}
+
+impl Calls {
+    /// Notes a pending-change refusal of one of this request's checks.
+    fn note_refusal(&self, error: &ApiError) {
+        if *error == board_daemon::board::credential_change_pending() {
+            self.pending.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A read of the reply's data starts after `finished`.
+    fn note(&self, finished: u64) {
+        self.floor.fetch_min(finished, Ordering::Relaxed);
+    }
+
+    /// The reads from here on hold the reply's data: a wait's earlier
+    /// reads are not in its result, so a delete during a long wait does
+    /// not refuse a result that it read after that delete.
+    fn restart(&self) {
+        self.floor.store(u64::MAX, Ordering::Relaxed);
+    }
+
+    /// The generation that the reply's last check compares; `None` for a
+    /// reply that holds no stored data (no read of its data noted one: a
+    /// wait's timeout result, `tools/list`, a tool error before any read).
+    fn generation(&self) -> Option<u64> {
+        match self.floor.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            noted => Some(noted),
+        }
+    }
+}
+
+/// Clears the reply's data reads when a wait is dropped before it ends
+/// (its tool deadline or a cancel): the reply is then a timeout or a cancel
+/// answer, which holds no stored data, so a delete after those reads does
+/// not refuse it.
+struct ReadsUnlessEnded<'a>(Option<&'a Calls>);
+
+impl ReadsUnlessEnded<'_> {
+    fn ended(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ReadsUnlessEnded<'_> {
+    fn drop(&mut self) {
+        if let Some(calls) = self.0 {
+            calls.restart();
+        }
+    }
 }
 
 impl HttpBackend {
@@ -882,6 +1015,7 @@ impl HttpBackend {
         &self,
         wait: impl Future<Output = Result<T, ApiError>>,
     ) -> Result<T, ApiError> {
+        let reads = ReadsUnlessEnded(Some(&self.calls));
         let result = tokio::select! {
             // Revocation first: a match and a revocation ready together end
             // the wait as revoked.
@@ -890,18 +1024,34 @@ impl HttpBackend {
                 &self.auth,
                 "the agent token was revoked during the wait",
                 self.credential_wait,
-            ) => Err(error),
-            () = wait_shutdown(self.board.shutdown_receiver()) => Err(ApiError::unavailable(
-                "the board daemon is shutting down",
-                true,
-            )),
-            () = self.cancel.cancelled() => Err(ApiError::unavailable(
-                "the client cancelled the wait",
-                true,
-            )),
+            ) => {
+                self.calls.restart();
+                Err(error)
+            }
+            () = wait_shutdown(self.board.shutdown_receiver()) => {
+                self.calls.restart();
+                Err(ApiError::unavailable("the board daemon is shutting down", true))
+            }
+            // A cancel, a shutdown or a revocation ends the wait with an
+            // answer that holds no stored data: its earlier reads do not
+            // count.
+            () = self.cancel.cancelled() => {
+                self.calls.restart();
+                Err(ApiError::unavailable("the client cancelled the wait", true))
+            }
             result = wait => result,
         };
-        recheck(&self.board, &self.auth, result).await
+        if result.is_ok()
+            && let Some(hold) = &self.hold
+        {
+            hold.at_wait_check().await;
+        }
+        let result = recheck(&self.board, &self.auth, result).await;
+        if let Err(error) = &result {
+            self.calls.note_refusal(error);
+        }
+        reads.ended();
+        result
     }
 
     async fn inbox_match(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
@@ -915,23 +1065,33 @@ impl HttpBackend {
         };
         let store_id = self.board.store().store_id();
         loop {
-            let stream = self.board.inbox_stream(self.auth.agent.id, Some(cursor));
+            let stream = self
+                .board
+                .inbox_stream_tagged(self.auth.agent.id, Some(cursor));
             futures::pin_mut!(stream);
             let reset = loop {
+                // A wait point: the reads before it hold none of the reply's
+                // data (a timeout result holds none).
+                self.calls.restart();
                 match stream.next().await {
-                    Some(InboxHubItem::Event(event)) => {
+                    Some((generation, InboxHubItem::Event(event))) => {
                         let envelope = InboxEventEnvelope::from_event(store_id, &event);
                         if let Ok(Some(InboxEventBody::MessageReceived { message })) =
                             envelope.body()
                             && filters.matches(&message)
                         {
+                            // The message is the result's data: the hub read
+                            // it after `generation` and checked it at its
+                            // hand-off, so a delete during the wait does not
+                            // refuse it.
+                            self.calls.note(generation);
                             return Ok(InboxWaitMatch {
                                 message,
                                 cursor: envelope.cursor,
                             });
                         }
                     }
-                    Some(InboxHubItem::Reset(_)) => break true,
+                    Some((_, InboxHubItem::Reset(_))) => break true,
                     None => break false,
                 }
             };
@@ -1008,6 +1168,7 @@ impl HttpBackend {
         &self,
         filters: &InboxFilters,
     ) -> Result<(Option<MessageSummary>, Cursor), ApiError> {
+        self.calls.restart();
         let mut page = self.read::<ListInboxMethod>(filters.params(None)).await?;
         let cursor = page.cursor;
         loop {
@@ -1058,6 +1219,10 @@ impl HttpBackend {
             if observed.meets(&target.condition) {
                 return self.matched(id).await;
             }
+            // A wait point: the reads before it (the snapshot, a status or
+            // card read of an earlier page) hold none of the reply's data, so
+            // a timeout result holds none.
+            self.calls.restart();
             // From the snapshot on, the wait reads the log in budgeted pages
             // (every event, filtered here: the task's own events on any
             // board, as it may move, and the statuses of the board it is on).
@@ -1277,6 +1442,8 @@ impl HttpBackend {
 
     /// The task's card by its stable id, or `None` when it is gone.
     async fn card(&self, id: ItemId) -> Result<Option<board_core::ItemCard>, ApiError> {
+        // A task that is gone ends the wait with this read only.
+        self.calls.restart();
         match self
             .read::<GetItemMethod>(GetItemParams {
                 item: ItemRef::Id(id),
@@ -1292,6 +1459,7 @@ impl HttpBackend {
     /// The task as `get_item` returns it after the match, or `item_deleted`
     /// when it was deleted after the matching event.
     async fn matched(&self, id: ItemId) -> Result<TaskWaitEnd, ApiError> {
+        self.calls.restart();
         let read = match self
             .read::<GetItemMethod>(GetItemParams {
                 item: ItemRef::Id(id),
@@ -1574,7 +1742,9 @@ fn name_matches(name: &StatusName, wanted: &StatusName) -> bool {
 }
 
 /// Checks the credential again before a wait's result is returned: a wait
-/// that ended as its token was revoked must not answer under it.
+/// that ended as its token was revoked must not answer under it, and a
+/// pending or unknown change is the retryable pending-change answer at
+/// once (no wait).
 pub async fn recheck<T>(
     board: &Board,
     auth: &Authenticated,
@@ -1613,6 +1783,8 @@ impl Backend for HttpBackend {
         let body: RequestBody = serde_json::from_value(value)
             .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))?;
         let mutates = body.mutates();
+        self.calls
+            .note(self.board.store().redaction_generation().finished);
         let request = Request {
             body,
             meta: RequestMeta {
@@ -1629,8 +1801,25 @@ impl Backend for HttpBackend {
             Some(board_core::Surface::Mcp),
         ))
         .await;
-        if needs_credential_recheck(mutates, &result) {
-            self.board.still_valid(&self.auth).await?;
+        let reread = needs_credential_recheck(mutates, &result);
+        if mutates {
+            let did = if reread {
+                &self.calls.replayed
+            } else {
+                &self.calls.wrote
+            };
+            did.store(true, Ordering::Relaxed);
+        }
+        if reread {
+            // A pending or unknown change is the retryable pending-change
+            // answer at once: `/mcp` never waits for one.
+            if let Some(hold) = &self.hold {
+                hold.at_store_check().await;
+            }
+            if let Err(error) = self.board.still_valid(&self.auth).await {
+                self.calls.note_refusal(&error);
+                return Err(error);
+            }
         }
         result
     }
