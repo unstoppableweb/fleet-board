@@ -2670,7 +2670,10 @@ appends `comment_revisions_purged` when it removed anything.
   sorted filter, O(log k).
 - `get_board_view` and every list return the `cursor` their snapshot is consistent
   with (read in the same read transaction), so "pull, then follow from the
-  pull's cursor" never misses or double-applies a change.
+  pull's cursor" never double-applies a change, and misses none unless the
+  stream sends `reset`. A `reset` (a cursor that left the retained log, or a
+  lag the replay cannot cover) is a gap: the client takes a new snapshot and
+  follows again from that snapshot's cursor.
 
 ### Why SSE, not WebSocket
 
@@ -4444,7 +4447,14 @@ its 250 ms budget is left out of that reply).
   budgeted pages, woken by the store feed, with no hub subscription (a
   feed event right after its cursor is applied from memory, so a live
   change costs no page read);
-  on stdio it follows the SSE stream, whose hub replay has no budget yet.
+  on stdio it follows the SSE stream, whose hub replay has no budget yet. A
+  task wait that skipped events and took a new snapshot (a `reset`,
+  `snapshot_required`, or on stdio a new watch round after a credential
+  retry or a resume) and then times out says so: the result carries
+  `may_have_missed: true` (feature `task.wait_missed`), because the task
+  may have reached and left the status in that gap. A timeout without the
+  flag says that the wait saw no match. After a `reset` the CLI and stdio
+  wait reopen their stream from the new snapshot's cursor.
   Durable waits are M3's operations.
 - **stdio, `board mcp` (Phase 13).** An rmcp server in the `board` binary
   over `board-client` and the Unix socket. It always acts as a registered

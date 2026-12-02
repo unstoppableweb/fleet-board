@@ -166,6 +166,11 @@ pub struct SqliteStore {
     /// (`test_support::set_unread_delay`). Built only with `test-support`.
     #[cfg(feature = "test-support")]
     unread_delay_ms: AtomicU64,
+    /// An error that the next budgeted event read returns instead of
+    /// reading (`test_support::fail_next_events_after_budgeted`). Built only
+    /// with `test-support`.
+    #[cfg(feature = "test-support")]
+    pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
@@ -295,6 +300,8 @@ impl SqliteStore {
             commit_probe,
             #[cfg(feature = "test-support")]
             unread_delay_ms: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            next_events_after_error: Mutex::new(None),
             redaction,
             #[cfg(feature = "test-support")]
             compaction,
@@ -1430,6 +1437,18 @@ pub mod test_support {
         store
             .unread_delay_ms
             .store(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Makes the next budgeted event read (`events_after_budgeted`) return
+    /// `error` instead of reading, once. A test drives a task wait into a
+    /// `snapshot_required` this way.
+    pub fn fail_next_events_after_budgeted(
+        store: &crate::SqliteStore,
+        error: board_store::StoreError,
+    ) {
+        if let Ok(mut next) = store.next_events_after_error.lock() {
+            *next = Some(error);
+        }
     }
 
     /// The open receivers of the store's event feed. A task wait that
