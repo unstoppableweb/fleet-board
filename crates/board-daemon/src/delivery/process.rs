@@ -28,6 +28,14 @@ pub(super) enum RunError {
     /// A comment delete or purge began after the channel's check: stdin
     /// closed without the payload.
     Stale,
+    /// The check failed after part of the payload went out in this attempt,
+    /// or the child took part of it and then exited 0 or gave no exit
+    /// status: it can have acted on that part (ARCHITECTURE §8.5 "Cut
+    /// attempts").
+    Cut,
+    /// The child exited 0 but took none of its input: nothing went, and
+    /// nothing was delivered.
+    Unread,
 }
 
 /// The bytes that a run writes to the child's stdin, and the redaction check
@@ -38,6 +46,33 @@ pub(super) enum RunError {
 pub(super) struct Input<'a> {
     bytes: &'a [u8],
     current: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// The attempt's progress, shared by each command of one attempt.
+    progress: Option<&'a Progress>,
+}
+
+/// What one attempt's commands did to the payload, so a caller that drops a
+/// run before it returns (an attempt timeout during the child's clean-up)
+/// still knows.
+#[derive(Debug, Default)]
+pub(super) struct Progress {
+    /// Some bytes of the payload went to a pipe in this attempt.
+    sent: std::sync::atomic::AtomicBool,
+    /// The attempt is a known cut.
+    cut: std::sync::atomic::AtomicBool,
+}
+
+impl Progress {
+    pub(super) const fn new() -> Self {
+        Self {
+            sent: std::sync::atomic::AtomicBool::new(false),
+            cut: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the attempt is a known cut.
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl<'a> Input<'a> {
@@ -46,14 +81,21 @@ impl<'a> Input<'a> {
         Self {
             bytes,
             current: None,
+            progress: None,
         }
     }
 
-    /// Bytes whose `current` check runs right before the write.
-    pub(super) const fn checked(bytes: &'a [u8], current: &'a (dyn Fn() -> bool + Sync)) -> Self {
+    /// Bytes whose `current` check runs right before the write, in an
+    /// attempt whose `progress` the write updates.
+    pub(super) const fn checked(
+        bytes: &'a [u8],
+        current: &'a (dyn Fn() -> bool + Sync),
+        progress: &'a Progress,
+    ) -> Self {
         Self {
             bytes,
             current: Some(current),
+            progress: Some(progress),
         }
     }
 
@@ -61,35 +103,62 @@ impl<'a> Input<'a> {
     fn is_current(self) -> bool {
         self.current.is_none_or(|current| current())
     }
+
+    /// Whether some bytes of the payload went out in this attempt, in this
+    /// run or an earlier one.
+    fn sent(self) -> bool {
+        self.progress
+            .is_some_and(|progress| progress.sent.load(std::sync::atomic::Ordering::SeqCst))
+    }
 }
 
 /// How a run's input went to the child's stdin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Feed {
-    /// No check failed: all the bytes went, or the child closed its stdin.
+    /// No check failed, and the pipe took all the bytes.
     Current,
-    /// The check failed before the first byte: the child got nothing.
+    /// No check failed, but no byte went: the child closed its stdin (a
+    /// broken pipe), or the run ended first.
+    Incomplete,
+    /// No check failed, and some bytes went but not all: the child closed
+    /// its stdin, or the run ended first. The child can act on the part it
+    /// got, and its exit status does not show what it got.
+    Short,
+    /// The check failed before any byte of the payload went out in this
+    /// attempt: the child got nothing.
     Stale,
-    /// The check failed after some bytes went: the child can act on them.
+    /// The check failed after some bytes went out in this attempt (to this
+    /// child or to an earlier command of the attempt): the receiver can act
+    /// on them.
     Cut,
 }
 
 /// Writes `input` to `writer` and runs its check right before each write
 /// that hands bytes to the pipe, with no await between them: a full pipe
 /// takes part of the bytes and waits for the rest. When the check fails,
-/// the rest of the bytes are not written.
+/// the rest of the bytes are not written. `began` is set once the pipe
+/// takes a byte, and the attempt's progress notes it, so a later check
+/// failure in the same attempt is a cut: it is set before the cut is known,
+/// so an attempt timeout that drops the run during the child's clean-up
+/// still sees it.
 pub(super) async fn write_checked(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     input: Input<'_>,
+    began: &mut bool,
 ) -> std::io::Result<Feed> {
     let mut rest = input.bytes;
     std::future::poll_fn(|cx| {
         while !rest.is_empty() {
             if !input.is_current() {
-                let feed = if rest.len() == input.bytes.len() {
-                    Feed::Stale
-                } else {
+                let feed = if *began || input.sent() {
+                    if let Some(progress) = input.progress {
+                        progress
+                            .cut
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     Feed::Cut
+                } else {
+                    Feed::Stale
                 };
                 return std::task::Poll::Ready(Ok(feed));
             }
@@ -97,7 +166,15 @@ pub(super) async fn write_checked(
                 std::task::Poll::Ready(Ok(0)) => {
                     return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
                 }
-                std::task::Poll::Ready(Ok(written)) => rest = &rest[written..],
+                std::task::Poll::Ready(Ok(written)) => {
+                    rest = &rest[written..];
+                    *began = true;
+                    if let Some(progress) = input.progress {
+                        progress
+                            .sent
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
                 std::task::Poll::Ready(Err(error)) => return std::task::Poll::Ready(Err(error)),
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             }
@@ -117,8 +194,10 @@ pub(super) async fn drive<S>(
     exit: impl std::future::Future<Output = std::io::Result<S>>,
     deadline: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> (Option<std::io::Result<S>>, Feed) {
-    let mut feed = Feed::Current;
-    let fed = &mut feed;
+    // Only a write that took every byte makes the feed `Current`.
+    let mut feed = Feed::Incomplete;
+    let mut began = false;
+    let (fed, wrote) = (&mut feed, &mut began);
     // The deadline covers writing the input and the child's exit, nothing
     // else: once the direct child has exited, its status is the outcome.
     let exited = tokio::select! {
@@ -127,7 +206,7 @@ pub(super) async fn drive<S>(
             // A child may deliberately exit without reading input. BrokenPipe
             // must not hide its exit status (notably EX_TEMPFAIL).
             let write = async move {
-                match write_checked(&mut stdin, input).await {
+                match write_checked(&mut stdin, input, wrote).await {
                     Ok(written) => *fed = written,
                     Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
                     Err(error) => return Err(error),
@@ -139,35 +218,55 @@ pub(super) async fn drive<S>(
         } => Some(status),
         () = deadline => None,
     };
+    if feed == Feed::Incomplete && began {
+        feed = Feed::Short;
+    }
     (exited, feed)
 }
 
-/// A run's outcome once its child is gone: `Stale` when the check failed
-/// before the first byte, also after a timeout, so the worker reloads the
-/// payload at once. Otherwise the child's own outcome, also after a cut
-/// input: the child can have acted on the part it got, so it is never
-/// retried as stale. A normal failure retry can still send the whole payload
-/// again; a follow-up change closes that.
+/// A run's outcome once its child is gone. The feed decides first, also
+/// after a timeout: `Stale` when the check failed before the first byte, so
+/// the worker reloads the payload at once; `Cut` when it failed after some
+/// bytes went, whatever the child then did: the child can have acted on the
+/// part it got, so the worker records the cut and never sends that payload
+/// again on the channel. A short write is a cut too, whatever the exit
+/// status: after an exit 0 or no exit status it is `Cut` here; after a
+/// failure exit status the output is marked `short`, so a caller can read
+/// that status first (a fleet refusal), and then the caller cuts. After no
+/// byte, the child's own outcome decides, marked as not taking the whole
+/// input, but an exit 0 is no delivery (`Unread`).
 pub(super) fn settle(
     feed: Feed,
     outcome: Result<ProcessOutput, RunError>,
 ) -> Result<ProcessOutput, RunError> {
-    if feed == Feed::Stale {
-        return Err(RunError::Stale);
-    }
-    outcome.map(|output| ProcessOutput {
-        cut: feed == Feed::Cut,
+    let incomplete = |output| ProcessOutput {
+        input_complete: false,
         ..output
-    })
+    };
+    match (feed, outcome) {
+        (Feed::Stale, _) => Err(RunError::Stale),
+        (Feed::Current, outcome) => outcome,
+        (Feed::Short, Ok(output)) if output.code != Some(0) => Ok(ProcessOutput {
+            short: true,
+            ..incomplete(output)
+        }),
+        (Feed::Cut | Feed::Short, _) => Err(RunError::Cut),
+        (Feed::Incomplete, Ok(output)) if output.code == Some(0) => Err(RunError::Unread),
+        (Feed::Incomplete, outcome) => outcome.map(incomplete),
+    }
 }
 
 pub(super) struct ProcessOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// Part of the input went to stdin, then the check failed ([`Feed::Cut`]):
-    /// the outcome is the child's own, and the caller sends nothing more.
-    pub cut: bool,
+    /// The pipe took the whole input ([`Feed::Current`]). When it did not,
+    /// the exit status does not show how much of a payload the child got.
+    pub input_complete: bool,
+    /// The pipe took part of the input, not all ([`Feed::Short`]): the child
+    /// can act on that part, so the attempt is a cut whatever its exit
+    /// status.
+    pub short: bool,
 }
 
 /// Installs tokio's SIGCHLD handler (once for the process; it stays after
@@ -476,7 +575,8 @@ pub(super) async fn run_in_group(
                 code: status.code(),
                 stdout,
                 stderr,
-                cut: false,
+                input_complete: true,
+                short: false,
             })
         }
         _ => None,

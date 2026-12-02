@@ -45,9 +45,12 @@ const QUERY_OWNER_RANK_INDEX_SCHEMA_VERSION: u32 = 40;
 /// Migration 0041 indexes one agent's waits in the waiting order, so a page
 /// of that order seeks to its token.
 const WAITING_ORDER_INDEX_SCHEMA_VERSION: u32 = 41;
+/// Migration 0042 adds `delivery_cuts` (ids and a time only) and the index of
+/// in-flight batches that a repoint cancelled.
+const DELIVERY_CUTS_SCHEMA_VERSION: u32 = 42;
 
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = WAITING_ORDER_INDEX_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = DELIVERY_CUTS_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -965,6 +968,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", WAITING_ORDER_INDEX_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < DELIVERY_CUTS_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0042_delivery_cuts.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", DELIVERY_CUTS_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1683,6 +1692,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
             .transpose()?,
         replayed: true,
         checkpoint: false,
+        cut: false,
         generation: 0,
     }))
 }
@@ -1705,6 +1715,11 @@ pub(crate) struct Mutation<'a> {
     /// transaction, and the writer truncates the WAL after the commit and
     /// compacts the store later.
     pub(crate) checkpoint: bool,
+    /// Set by a write that recorded a delivery cut (ARCHITECTURE §8.5): the
+    /// writer raises the redaction generation around its commit, so a send
+    /// of the cut batch whose last check ran before the commit stops at that
+    /// check (a later attempt of the same batch).
+    pub(crate) cut: bool,
 }
 
 #[derive(Clone, Copy)]

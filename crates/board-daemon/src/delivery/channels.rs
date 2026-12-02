@@ -36,6 +36,11 @@ pub enum Attempt {
     /// Permanent refusal, such as an HTTP 4xx, an unsafe destination or a
     /// caller fleet refuses (`unauthorized_caller`).
     Dead(DeliveryFailure),
+    /// Part of a process payload went out, then a delete made the rest stale:
+    /// the receiver can have acted on the part it got. The worker finishes
+    /// the batch as `DeliveryOutcome::Cut`, so it never goes out again on
+    /// this channel while its messages stay unread.
+    Cut,
 }
 impl Attempt {
     pub(super) const fn retry(failure: DeliveryFailure) -> Self {
@@ -54,7 +59,7 @@ impl Attempt {
     pub(super) const fn failure(&self) -> Option<&DeliveryFailure> {
         match self {
             Self::Retry { failure, .. } | Self::Dead(failure) => Some(failure),
-            Self::Delivered | Self::Wait => None,
+            Self::Delivered | Self::Wait | Self::Cut => None,
         }
     }
 }
@@ -79,14 +84,18 @@ fn exit_failure(output: &process::ProcessOutput) -> DeliveryFailure {
     }
 }
 
-/// A process that gave no exit status.
-fn run_failure(error: process::RunError) -> DeliveryFailure {
-    failure(match error {
+/// A process that gave no exit status: a cut run is [`Attempt::Cut`], any
+/// other a retry.
+fn run_attempt(error: process::RunError) -> Attempt {
+    let reason = match error {
+        process::RunError::Cut => return Attempt::Cut,
         process::RunError::Spawn => DeliveryFailureReason::SpawnFailed,
         process::RunError::Timeout => DeliveryFailureReason::Timeout,
+        process::RunError::Unread => DeliveryFailureReason::ExitStatus,
         // A stale run sent nothing; the checked callers never get here.
         process::RunError::Stale => DeliveryFailureReason::Network,
-    })
+    };
+    Attempt::retry(failure(reason))
 }
 
 /// A failing HTTP status (the response body is never kept).
@@ -124,7 +133,7 @@ impl DeliveryChannel for ExecChannel {
         payload: &DeliveryPayload,
         _key: &str,
     ) -> Attempt {
-        self.deliver_checked(registration, agent, payload, &super::SendCheck::ALWAYS)
+        self.deliver_checked(registration, agent, payload, &super::SendCheck::always())
             .await
             .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
@@ -198,22 +207,30 @@ impl ExecChannel {
             return Ok(Attempt::refused());
         };
         let current = || check.is_current();
-        Ok(
-            match process::run(
+        exec_outcome(
+            process::run(
                 "exec",
                 command,
-                process::Input::checked(&input, &current),
+                process::Input::checked(&input, &current, &check.progress),
                 Duration::from_secs(u64::from(*timeout_secs)),
             )
-            .await
-            {
-                Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                Ok(output) => Attempt::retry(exit_failure(&output)),
-                Err(process::RunError::Stale) => return Err(Stale),
-                Err(error) => Attempt::retry(run_failure(error)),
-            },
+            .await,
         )
     }
+}
+
+/// The outcome of an exec relay's run.
+pub(super) fn exec_outcome(
+    ran: Result<process::ProcessOutput, process::RunError>,
+) -> Result<Attempt, Stale> {
+    Ok(match ran {
+        // Part of the payload went out, whatever the relay then reported.
+        Ok(output) if output.short => Attempt::Cut,
+        Ok(output) if output.code == Some(0) => Attempt::Delivered,
+        Ok(output) => Attempt::retry(exit_failure(&output)),
+        Err(process::RunError::Stale) => return Err(Stale),
+        Err(error) => run_attempt(error),
+    })
 }
 
 /// Pinned HTTP transport. Remote HTTPS requires daemon configuration.
@@ -340,9 +357,15 @@ impl DeliveryChannel for WebhookChannel {
         payload: &DeliveryPayload,
         key: &str,
     ) -> Attempt {
-        self.deliver_checked(registration, agent, payload, key, &super::SendCheck::ALWAYS)
-            .await
-            .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+        self.deliver_checked(
+            registration,
+            agent,
+            payload,
+            key,
+            &super::SendCheck::always(),
+        )
+        .await
+        .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 impl WebhookChannel {
@@ -394,7 +417,7 @@ impl WebhookChannel {
             payload,
             key,
             addresses,
-            &super::SendCheck::ALWAYS,
+            &super::SendCheck::always(),
         )
         .await
         .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
@@ -628,6 +651,16 @@ fn fleet_exit5_json(stderr: &[u8]) -> Option<FleetExit5Refusal> {
 /// fleet's exit code for an error it has no dedicated code for, the caller
 /// refusal included (fleet-rs `crates/fleet/src/main.rs`, `ExitCode::FAILURE`).
 const FLEET_FAILURE: i32 = 1;
+
+/// A `send` that is a cut: it took part of the payload, whatever its exit
+/// status, or it is a refusal (a usage error or exit 5) whose stdin closed
+/// before it took the whole payload. The exit status cannot show what fleet
+/// got.
+fn cut_part_way(output: &process::ProcessOutput) -> bool {
+    output.short
+        || (matches!(output.code, Some(FLEET_USAGE_ERROR | FLEET_NO_SEND_OPTIONS))
+            && !output.input_complete)
+}
 
 /// A fleet command that exited without delivering. It is `unauthorized_caller`
 /// (dead at once: only the operator can fix it) only when fleet exited 1 and
@@ -903,9 +936,14 @@ impl DeliveryChannel for FleetChannel {
         payload: &DeliveryPayload,
         _key: &str,
     ) -> Attempt {
-        self.deliver_checked(registration, channel_id, payload, &super::SendCheck::ALWAYS)
-            .await
-            .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+        self.deliver_checked(
+            registration,
+            channel_id,
+            payload,
+            &super::SendCheck::always(),
+        )
+        .await
+        .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 
@@ -990,6 +1028,10 @@ impl FleetChannel {
         };
         // Each `send` checks again after its process starts.
         let current = || check.is_current();
+        // Set once a `send` took the whole payload and was refused (a usage
+        // error or exit 5): from then on a stop is a cut, never a stale
+        // reload, since that command already had the payload.
+        let mut accepted = false;
         if !self.known_old() {
             let no_steering = self.known_no_steering(channel_id);
             let (states, steer) = fleet_predicate(wake, !no_steering);
@@ -1008,25 +1050,45 @@ impl FleetChannel {
             send.args(["--if-state", &states]);
             check.current().await?;
             match self
-                .run_fleet(send, process::Input::checked(&input, &current), budget())
+                .run_fleet(
+                    send,
+                    process::Input::checked(&input, &current, &check.progress),
+                    budget(),
+                )
                 .await?
             {
+                // A refusal that did not take the whole payload (its stdin
+                // closed early) is a cut, with no fallback: the exit status
+                // cannot show what fleet got. What the refusal shows is
+                // still remembered first, so the next payload takes the
+                // right path.
                 Ok(output) => match output.code {
+                    // `settle` gives exit 0 only after the whole payload.
                     Some(0) => return Ok(Attempt::Delivered),
-                    // A cut payload gets the child's own outcome (§5 "Buffered
-                    // copies"): no other send of it, so never a stale retry.
-                    Some(FLEET_USAGE_ERROR | FLEET_NO_SEND_OPTIONS) if output.cut => {
-                        return Ok(fleet_failure(channel_id, session, &output));
-                    }
                     // A CLI that rejects the guarded-send flags is older fleet.
-                    Some(FLEET_USAGE_ERROR) => self.mark_old(),
+                    Some(FLEET_USAGE_ERROR) => {
+                        self.mark_old();
+                        if cut_part_way(&output) {
+                            return Ok(Attempt::Cut);
+                        }
+                        accepted = true;
+                    }
                     // Exit 5 covers both missing daemon send options and a
                     // harness that rejects steering; only the former is a
                     // per-daemon compatibility decision.
                     Some(FLEET_NO_SEND_OPTIONS) => match classify_fleet_exit5(&output.stderr) {
-                        FleetExit5Refusal::OlderFleet => self.mark_old(),
+                        FleetExit5Refusal::OlderFleet => {
+                            self.mark_old();
+                            if cut_part_way(&output) {
+                                return Ok(Attempt::Cut);
+                            }
+                            accepted = true;
+                        }
                         FleetExit5Refusal::NoSteering => {
                             self.mark_no_steering(channel_id);
+                            if cut_part_way(&output) {
+                                return Ok(Attempt::Cut);
+                            }
                             let (states, _) = fleet_predicate(wake, false);
                             if states.is_empty() {
                                 // A refusal, as above: never a wait.
@@ -1037,33 +1099,41 @@ impl FleetChannel {
                             if budget().is_zero() {
                                 return Ok(Attempt::retry(failure(DeliveryFailureReason::Timeout)));
                             }
-                            check.current().await?;
+                            // The refused send took the payload: a stop now
+                            // is a cut.
+                            if check.current().await.is_err() {
+                                return Ok(Attempt::Cut);
+                            }
                             return Ok(
                                 match self
                                     .run_fleet(
                                         retry,
-                                        process::Input::checked(&input, &current),
+                                        process::Input::checked(&input, &current, &check.progress),
                                         budget(),
                                     )
-                                    .await?
+                                    .await
                                 {
-                                    Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                                    Ok(output) if output.code == Some(FLEET_STATE_MISMATCH) => {
+                                    Err(Stale) => Attempt::Cut,
+                                    Ok(Ok(output)) if cut_part_way(&output) => Attempt::Cut,
+                                    Ok(Ok(output)) if output.code == Some(0) => Attempt::Delivered,
+                                    Ok(Ok(output)) if output.code == Some(FLEET_STATE_MISMATCH) => {
                                         Attempt::Wait
                                     }
-                                    Ok(output) => fleet_failure(channel_id, session, &output),
-                                    Err(error) => Attempt::retry(run_failure(error)),
+                                    Ok(Ok(output)) => fleet_failure(channel_id, session, &output),
+                                    Ok(Err(error)) => run_attempt(error),
                                 },
                             );
                         }
                     },
+                    // Any other exit after part of the payload went out.
+                    _ if output.short => return Ok(Attempt::Cut),
                     // Exit 4 (`state_mismatch`: the session is in no wake
                     // state, nothing happened) waits without counting toward
                     // the batch's failing time.
                     Some(FLEET_STATE_MISMATCH) => return Ok(Attempt::Wait),
                     _ => return Ok(fleet_failure(channel_id, session, &output)),
                 },
-                Err(error) => return Ok(Attempt::retry(run_failure(error))),
+                Err(error) => return Ok(run_attempt(error)),
             }
         }
         if budget().is_zero() {
@@ -1074,7 +1144,7 @@ impl FleetChannel {
             .await?
         {
             Ok(output) => output,
-            Err(error) => return Ok(Attempt::retry(run_failure(error))),
+            Err(error) => return Ok(run_attempt(error)),
         };
         if output.code != Some(0) {
             return Ok(fleet_failure(channel_id, session, &output));
@@ -1127,15 +1197,32 @@ impl FleetChannel {
         if budget().is_zero() {
             return Ok(Attempt::retry(failure(DeliveryFailureReason::Timeout)));
         }
-        check.current().await?;
+        // After a refused guarded send that took the payload, a stop is a
+        // cut; with no send before it, a stop sent nothing and reloads.
+        let stopped = || {
+            if accepted {
+                Ok(Attempt::Cut)
+            } else {
+                Err(Stale)
+            }
+        };
+        if check.current().await.is_err() {
+            return stopped();
+        }
         Ok(
             match self
-                .run_fleet(send, process::Input::checked(&input, &current), budget())
-                .await?
+                .run_fleet(
+                    send,
+                    process::Input::checked(&input, &current, &check.progress),
+                    budget(),
+                )
+                .await
             {
-                Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                Ok(output) => fleet_failure(channel_id, session, &output),
-                Err(error) => Attempt::retry(run_failure(error)),
+                Err(Stale) => return stopped(),
+                Ok(Ok(output)) if cut_part_way(&output) => Attempt::Cut,
+                Ok(Ok(output)) if output.code == Some(0) => Attempt::Delivered,
+                Ok(Ok(output)) => fleet_failure(channel_id, session, &output),
+                Ok(Err(error)) => run_attempt(error),
             },
         )
     }

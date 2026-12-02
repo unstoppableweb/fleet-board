@@ -105,9 +105,14 @@ caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: 
 a fleet session ([launchd](../../../docs/macos-launchd.md)), then probe again. Three consecutive dead batches (or one
 `unauthorized_caller` refusal) degrade and pause a channel. The worker probes every 15 minutes and the agent's next
 authenticated request nudges a probe. A successful probe recovers the channel
-and re-arms unread messages that lack an active delivery row. Exhausted
-delivery batches leave messages unread and publish a private `delivery_failed`
-event with the channel, batch and message IDs. Degradation and recovery notices
+and re-arms unread messages that lack an active delivery row, except a message
+with a cut on that channel (a cut attempt sent part of its payload, or was
+in flight when the daemon stopped with no drain; that message never goes
+out again on the channel while it stays unread). A message
+whose cancelled attempt is still in flight goes back when that attempt ends,
+unless it was cut, and newer messages on that channel wait for it. Exhausted, refused and cut delivery batches leave messages
+unread and publish a private `delivery_failed` event with the channel, batch
+and message IDs. Degradation and recovery notices
 use `delivery_degraded` and `delivery_recovered`, sent to the channel's
 `escalate=` agent or the `delivery.escalate-to` default. Fleet exit 4
 (`state_mismatch`) waits without counting toward the one-hour failing limit;

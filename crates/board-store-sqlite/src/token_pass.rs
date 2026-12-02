@@ -141,6 +141,8 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("delivery_channels", "data", CHANNEL),
     ("delivery_channels", "pending_session", CHANNEL),
     ("delivery_channels", "repoint_refused", CHANNEL),
+    ("delivery_cuts", "channel_id", ID),
+    ("delivery_cuts", "message_id", ID),
     ("events", "board_id", ID),
     ("events", "item_id", ID),
     ("events", "actor", ID),

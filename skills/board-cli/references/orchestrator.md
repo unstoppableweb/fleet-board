@@ -491,8 +491,12 @@ holds it. History records `reopened` with the previous owner.
 
 - **`delivery_failed`** arrives on the affected agent's own inbox stream
   (`board inbox watch --json`, event kind `delivery_failed`) when a batch
-  exhausts its hour of retries. Its messages stay unread, so `board inbox`
-  still shows them.
+  exhausts its hour of retries, is refused, or is cut (part of a process
+  payload went out and a store write stopped the rest, or the daemon
+  stopped with no drain, or the attempt stalled past its timeout). Its
+  messages stay unread, so `board inbox` still shows them. A cut message
+  is never sent again on that channel while it stays unread: read it with
+  `board inbox`.
 - **`delivery_degraded`** goes to the channel's escalation target after
   three dead batches in a row, or at once when fleet refuses boardd as a
   caller (`unauthorized_caller`). The channel pauses, and **`delivery_recovered`**
@@ -509,8 +513,11 @@ board agent test-delivery orch-w1 --admin
 
 - The worker probes a degraded channel every 15 minutes, and at once on the
   agent's next request. A successful probe, or your `test-delivery`,
-  recovers the channel and re-arms every unread message that has no active
-  delivery.
+  recovers the channel and re-arms each unread message that has no active
+  delivery, except a message with a cut on that channel. A message whose
+  cancelled attempt is still in flight goes back when that attempt ends
+  (unless it was cut, or it stalls past its timeout, which cuts it), not at
+  the recovery, and newer messages on that channel wait for it.
 - `agent show` gives the health and next probe time. `daemon status` shows
   the `fleet` path, or `not found`, in which case fleet deliveries fail
   until `boardd` restarts with one.

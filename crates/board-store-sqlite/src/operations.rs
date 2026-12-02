@@ -3542,6 +3542,31 @@ impl Store for SqliteStore {
         self.read(move |c, _| crate::delivery::current(c, &batch))
             .await
     }
+    async fn delivery_cuts(
+        &self,
+        message: board_core::MessageId,
+    ) -> Result<Vec<board_store::DeliveryCut>> {
+        self.read(move |conn, _| {
+            let mut statement = conn
+                .prepare("SELECT channel_id,message_id,cut_at FROM delivery_cuts WHERE message_id=? ORDER BY channel_id")
+                .map_err(db::error)?;
+            let rows = statement
+                .query_map([message.to_string()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))
+                })
+                .map_err(db::error)?;
+            rows.map(|row| {
+                let (channel_id, message_id, cut_at) = row.map_err(db::error)?;
+                Ok(board_store::DeliveryCut {
+                    channel_id,
+                    message_id: message_id.parse()?,
+                    cut_at: Timestamp(cut_at),
+                })
+            })
+            .collect()
+        })
+        .await
+    }
     async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
         self.read(|conn, _| {
             let mut statement = conn

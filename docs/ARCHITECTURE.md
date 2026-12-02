@@ -2106,13 +2106,20 @@ cascades them through `mentions.item`.
 The other tables that copy a notice hold no comment text: the overflow
 tables (`inbox_overflow_topics`, `inbox_overflow_items`) keep counts only,
 a delivery batch's `messages` keep metadata only (the summary excerpt is the
-one text copy, above), `mention_events` keeps agent ids, and
-`hook_cursors` keeps positions.
+one text copy, above), `mention_events` keeps agent ids,
+`hook_cursors` keeps positions, and `delivery_cuts` keeps a channel id, a
+message id and a time (§8.5, "Cut attempts"), so a delete never rewrites
+it.
 
 **Buffered copies** of stored payloads are reloaded across a delete. The
 store keeps a redaction generation (`started`, `finished`): the writer
 raises `started` before a batch with a delete or a purge commits (such a
-job runs alone, §6) and sets `finished` after the commit. The rule for
+job runs alone, §6) and sets `finished` after the commit. A batch that
+records a delivery cut raises it the same way (§8.5, "Cut attempts"), so
+a send of the cut batch stops at its last check. The generation is
+store-wide, so that rise also stops a send of an unrelated batch: a send
+stopped before its first byte reloads as after a delete, and a send
+stopped after it is cut (§8.5, "Cut attempts"). The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
@@ -2283,21 +2290,25 @@ generation right before they send:
   request fails before its body; the process gets stdin closed without the
   rest of the payload). When no byte of the payload went out, the worker
   reloads and tries again at once, also when the child then runs past its
-  deadline. Before each such retry it renews the batch's lease and checks
-  that the batch is still in flight on an active channel of an active
-  agent, with the registration it was claimed with and no pending repoint.
-  The check that the claim is current (not cancelled, for example by a
-  mark-read, and not reclaimed) runs after that channel lookup, with no
-  other await before the attempt starts. Otherwise it sends nothing more (a
-  cancelled batch is not sent, and a reclaimed one is sent only by its new
-  claim). When part of the payload
-  went to stdin, the child can act on that part (a `fleet send` can send a
-  cut prompt), so the attempt is not retried as stale: it gets the child's
-  own outcome. A child that exits 0 is delivered; any other outcome (a
-  failing exit, a timeout) is an ordinary failure, and a normal failure
-  retry can send the whole payload again, so the session can get the
-  prompt a second time. This is a known window; a follow-up change closes
-  it.
+  deadline. After each reload, and before a retry with no reload, it
+  renews the batch's lease and checks that the batch is still in flight on
+  an active channel of an active agent, with the registration it was
+  claimed with and no pending repoint. The check that the claim is current
+  (not cancelled, for example by a mark-read, and not cut) runs after that
+  channel lookup, with no other await before the attempt starts. Otherwise
+  it sends nothing more: a cancelled or cut batch is not sent. When part of
+  the payload went out, whatever raised the generation, the receiver can
+  act on that part (a `fleet send` can send a cut prompt), so the attempt
+  is cut, whatever the child then does (an exit 0, a failing exit, a
+  timeout): the fleet channel runs no other command, and a stop of a later
+  `fleet` command in the same attempt (after a refused send that took the
+  payload) is a cut too. A process that took part of the payload and then
+  closed its stdin is a cut as well, whatever its exit status, and so is a
+  refused `fleet send` whose stdin closed before it took the whole
+  payload: the exit status does not show what it got. The worker finishes the batch as `Cut`, which records
+  a cut for each unread message on the channel. No automatic delivery
+  sends those messages on that channel again while they stay unread
+  (§8.5, "Cut attempts").
 
 So, except for the known open paths below, nothing that boardd hands to a
 socket, a pipe or a relay after a delete commits holds the removed text,
@@ -3369,7 +3380,17 @@ One database file `$BOARD_HOME/board.db`.
     `items_waiting_on` and sort. It changes no data. The migration keeps the
     `store_id` and cursors, and its upgrade test starts at version 40. Its
     downgrade is lossless: see "41 → 40" below.
-    `CURRENT_SCHEMA_VERSION = 41` (exported as
+  - `0042` adds `delivery_cuts(channel_id, message_id, cut_at)` (primary
+    key `(channel_id, message_id)`, `WITHOUT ROWID`, indexed by
+    `message_id`; the foreign keys to `delivery_channels` and `messages`
+    are `ON DELETE CASCADE`) and the partial index `deliveries_detached`
+    `(channel_id, started_at)` over cancelled rows that keep their
+    `started_at` (§8.5, "Cut
+    attempts" and "Self-service fleet repoint"). The table holds ids and a
+    time only, never message text. It is additive: no data changes and
+    nothing is backfilled. The migration keeps the `store_id` and cursors,
+    and its upgrade test starts at version 41. See "42 → 41" below.
+    `CURRENT_SCHEMA_VERSION = 42` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -3449,6 +3470,54 @@ One database file `$BOARD_HOME/board.db`.
   DROP TABLE downgrade_guard;
   COMMIT;
   ```
+
+  **42 → 41 downgrade (delivery cuts).** A version-41 binary has no cut
+  records, and it sends a started attempt again: its start-up recovery
+  re-arms each batch still in flight, and a channel recovery or a repoint
+  re-arms unread messages, a cut one included. So the downgrade runs only
+  when no attempt is unresolved and no cut message is unread. Stop the
+  daemon and every agent that can start it, in the launchd order above,
+  keep the backup from before the upgrade, and run, with SQLite 3.35 or
+  later and `sqlite3 -bail "$BOARD_HOME/board.db"`:
+
+  ```sql
+  -- 42 → 41: remove the delivery cuts.
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_guard (
+    version_42 INTEGER NOT NULL CHECK(version_42=1),
+    no_started_attempt INTEGER NOT NULL CHECK(no_started_attempt=1),
+    no_unread_cut INTEGER NOT NULL CHECK(no_unread_cut=1));
+  INSERT INTO downgrade_guard SELECT
+    (SELECT user_version FROM pragma_user_version)=42,
+    NOT EXISTS (SELECT 1 FROM deliveries WHERE state='in_flight'
+      OR (state='cancelled' AND started_at IS NOT NULL)),
+    NOT EXISTS (SELECT 1 FROM delivery_cuts k
+      JOIN messages m ON m.id=k.message_id WHERE m.read_at IS NULL);
+  DROP INDEX deliveries_detached;
+  DROP TABLE delivery_cuts;
+  PRAGMA user_version=41;
+  DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  The guard refuses, and nothing changes (the failed statement closes the
+  connection and the transaction rolls back), when its failed check names:
+
+  - `version_42`: the store is not at exactly version 42. A store above 42
+    needs the downgrade steps of the higher versions first, newest first,
+    down to 42; then run this step. This step does not apply to a store
+    below 42.
+  - `no_started_attempt`: a batch is still in flight, or a repoint
+    detached rows from a running attempt. Start the version-42 daemon once
+    and stop it again: its start cuts each such attempt (§8.5,
+    "Restarts"). Then run the step again.
+  - `no_unread_cut`: a cut message is unread. Run the step again after the
+    receiving agents read their cut messages.
+
+  No other data changes. The upgrade test runs this block from this file,
+  and then the version-41 start-up recovery, which finds nothing to send
+  again. To go further back, run it first, then the 41 → 40 step (the
+  waiting order index) below.
 
   **40 → 39 downgrade (the owner seek index).** It is lossless: `0040`
   changes only an index. Stop the daemon and every agent that can start it,
@@ -3541,7 +3610,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
+  above. To return to the schema-37 binary, run 42 → 41, 41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use SQLite 3.35 or later and
   `sqlite3 -bail "$BOARD_HOME/board.db"`, and rehearse on a copy first:
@@ -3782,6 +3851,9 @@ One database file `$BOARD_HOME/board.db`.
       `instruction_revisions(board, version, …)`;
     - `deliveries` (the push outbox) and `hook_cursors(agent, session,
       seq)` (§8.5).
+    - `delivery_cuts(channel_id, message_id, cut_at)` (`0042`; ids and a
+      time only; both foreign keys cascade on delete; §8.5, "Cut
+      attempts").
     - `attachments(id, board, item, comment?, blob_key, name, size, content_type,
       sha256, uploader, created_at)` (`0017`; `item` and `comment` cascade on
       delete), and the per-board `attachment_bytes` counter.
@@ -4616,7 +4688,7 @@ approve.
 
 | Kind | Registration stores | The daemon | Covers |
 |---|---|---|---|
-| `exec` | an argv template (placeholders `{agent}`, `{count}`, `{session}` fill only whole elements, from a strict character set), working dir, timeout (≤ 60 s), an env allowlist | spawns it directly, never through `sh -c`, in its own process group, with the payload as JSON on stdin; exit 0 = delivered, 75 = retry, anything else = failure | anything with a CLI: custom relays, the `fleet` CLI, `opencode` clients |
+| `exec` | an argv template (placeholders `{agent}`, `{count}`, `{session}` fill only whole elements, from a strict character set), working dir, timeout (≤ 60 s), an env allowlist | spawns it directly, never through `sh -c`, in its own process group, with the payload as JSON on stdin; exit 0 = delivered, 75 = retry, anything else = failure; a relay that takes only part of the payload is a cut, whatever its exit status | anything with a CLI: custom relays, the `fleet` CLI, `opencode` clients |
 | `webhook` | URL (no userinfo), `format` (`board_v1`, or `opencode_v1` for OpenCode 1.x's `POST /session/{id}/prompt_async`), an optional secret name, timeout | POSTs the payload with `X-Board-Signature: t=<unix>,v1=<hmac-sha256>` and `Idempotency-Key`; see the security rules below | agents' own servers, OpenCode 1.x, Cursor cloud relays |
 | `fleet` | fleet session id, optional `FLEET_HOME`, `wake` (default `idle`, `parked`, `running`; `stopped` only when listed) | one guarded call, `fleet --json session send <ses> - [--steer] --if-state <wake states>` (fleet-rs #39): fleet checks the state atomically in its daemon, then starts a turn (idle), resumes (parked) or, with `--steer` (added when `running` is listed), adds the notice to the active turn (Claude and Codex sessions; an ACP session refuses). Exit 4 (`state_mismatch`) means nothing happened and is a **wait**, not a failure (see Retries below); exit 1 or 3 is retried, except fleet's caller refusal (exit 1, and stderr exactly the refusal line for this channel's session; see Failure reasons), which is `unauthorized_caller`: dead at once, and the channel degrades at once (see Failure reasons below). Exit 5 is classified from fleet's error (under `--json`, fleet-rs #58 writes one stderr object `{"code":"unsupported_feature","details":{"feature":…}}`; older fleets print a line of text, matched instead). stderr is capped at 8 KiB, never logged and never stored; for the caller refusal, boardd stores only a template detail built from parsed values, as the channel's `last_error` (Failure reasons below). A **steering refusal** (`steer_mid_turn`, or any other exit-5 text, such as "harness cannot steer a running turn") retries the same attempt at once without `--steer` and with `running` dropped from `--if-state`, and that channel alone sends without steering for ten minutes (a wake list of only `running` then cannot be delivered: it is retried as a failure, not a wait, so the channel degrades and its escalation agent is told). A `fleet` without send options (`send_turn.options`, or a usage error for the flags, exit 2) is driven the old way for ten minutes before the guarded call is tried again: `fleet --json session show <ses>`, then `fleet --json session send <ses> -` when the state is idle, parked or (if listed) stopped; any other state is a wait (a running session waits for its turn to end, since an older fleet cannot steer), except that a wake list of only `running` fails as above. **Known limitation, older `fleet` only:** a session that stops between that show and send is restarted even without `wake: stopped`; the window is one CLI round trip. | every harness fleet runs |
 | `mcp` (reserved; deferred) | that the agent is connected through `board mcp` | piggybacks on tool results (that part ships with Phase 13 for every MCP caller, §8.3); would push a `claude/channel` notification where Claude Code channels are enabled. The push waits for a target-client test showing it starts a turn (ADR 0002). | MCP-connected agents |
@@ -4667,10 +4739,13 @@ pending | retrying → cancelled
 ```
 
 - **Worker.** A pool of 8 workers runs at most one delivery in flight per
-  channel, oldest first, so the order is preserved.
+  channel, oldest first, so the order is preserved. A channel with a
+  detached attempt (below) that will re-arm its messages claims nothing
+  newer until that attempt ends, so those messages still go first.
 - **Exclusion snapshot.** `claim_delivery` and `next_delivery_due` take a
   set of channel ids that the worker cannot admit now. The store skips
-  those channels for fresh, retrying and reclaimed rows alike: it does not
+  those channels for fresh and retrying rows alike (an expired lease is
+  cut, never handed out again): it does not
   return or lease their batches, and their due times do not wake the
   worker. Their rows stay as they are and come back when a later snapshot
   leaves the channel out. The worker passes an empty snapshot today.
@@ -4707,7 +4782,9 @@ pending | retrying → cancelled
   in one transaction: health `ok`, and one delivery is re-armed covering
   every unread message of the agent that has no pending, retrying or
   in-flight row on that channel (messages of dead batches included, and
-  whether or not a newer delivery is pending). Re-armed rows get a fresh
+  whether or not a newer delivery is pending), except a message with a
+  cut on that channel and a message whose cancelled attempt is still in
+  flight (see "Self-service fleet repoint"). Re-armed rows get a fresh
   quiet window from the recovery time and follow the usual cancellation
   rules; recovering a healthy channel re-arms nothing.
 - **Escalation.** A channel registration may name an `escalate_to` agent
@@ -4725,6 +4802,23 @@ pending | retrying → cancelled
   reference (passed to fleet as one argument), records it as the channel's
   `pending_session`, cancels that channel's frozen batch and re-arms its
   unread messages once; the channel id and its other options are kept.
+  The messages of a batch **in flight** are not re-armed by the repoint:
+  the cancel keeps those rows' `started_at`, and the finish of that
+  attempt (or a renewal that fails, after which the worker sends nothing)
+  re-arms its unread messages, unless the attempt was cut. Until then
+  the channel claims nothing newer, so its re-armed messages go out
+  first. An attempt that stops before it sends anything (its repoint
+  settlement goes stale, its claim check fails, its payload reload finds
+  no batch, or a store write fails) ends with one store write that checks
+  the claim, tried again a few times: a repoint that commits before that
+  write re-arms those messages at once, and a claim that is still current
+  goes back for a later attempt as a wait (no failure is counted), never
+  left to the maintenance pass, which cuts a lease that runs out. So the
+  messages of a cut attempt never go out again. When the worker never
+  finishes the attempt, the maintenance pass cuts it once the attempt's
+  timeout plus one minute has passed since its last renewal (the attempt
+  can have sent part of its payload), and the channel goes on with the
+  newer messages (the in-flight reclaim rule; index `deliveries_detached`).
   Before that channel's next send, the delivery worker runs
   `fleet --json session show` for the current and the pending session and
   accepts the repoint only when both are shown with the same `worktree_id`
@@ -4789,15 +4883,91 @@ pending | retrying → cancelled
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
   agent is disabled.
-- **Recovery.** Only one daemon runs per data root (§1), so at start-up every
-  row still `in_flight` belongs to a previous process. All of them go back to
-  `retrying`, whatever their age. While running, a delivery whose attempt
-  outlives its timeout plus one minute is reclaimed the same way. The lease
-  clock restarts when the worker actually starts the attempt (after any wait
-  for its channel), and only for the attempt number it holds, so a batch
-  reclaimed while its worker waited is never sent by both.
+- **Restarts.** A payload that started to go out is never sent twice, so
+  recovery fails closed. Only one daemon runs per data root (§1), so at
+  start-up every row still `in_flight` belongs to a previous process that
+  stopped with no drain (a crash, a kill, or a stop that outlasted the
+  service manager's exit timeout). Its attempt can have sent part of its
+  payload, so each such batch, and each batch whose rows a repoint
+  detached from a running attempt, is cut, whatever its age (see "Cut
+  attempts"): its messages stay unread and are not pushed again on that
+  channel. That is at most one batch per channel, up to 100 messages.
+  `started_at` is set at the claim, so an attempt that had not sent a byte
+  yet is cut too. A graceful stop (SIGTERM, which `launchctl kickstart -k`
+  sends, or `board daemon stop`) claims nothing more and waits for each
+  attempt in flight to finish first, and the worker starts only after the
+  start-up signal watcher has stopped, so the drain path owns SIGTERM. A
+  planned restart cuts nothing only when each attempt in flight ends
+  within the service manager's exit timeout: the launchd template sets no
+  `ExitTimeOut`, so launchd's default of about 20 s applies, and a fleet
+  attempt can take about a minute. A stop that outlasts it is a kill, and
+  the next start cuts that attempt. Do updates at a quiet moment. While
+  running, a delivery whose attempt outlives its
+  timeout plus one minute (a stalled worker) is cut the same way; that
+  push is lost and its messages stay unread. The lease clock restarts when
+  the worker actually starts the attempt (after any wait for its channel),
+  and only for the attempt number it holds. A Cut finish that fails is
+  tried again a few times while the worker holds the channel; until it
+  commits, the lease stays, so no claim takes the batch.
 - **Clean-up.** `delivered` and `cancelled` rows are deleted after a day,
-  `dead` ones after seven.
+  `dead` ones after seven. The clean-up never deletes a `delivery_cuts`
+  row: a cut goes when its message is read or deleted, or when its
+  channel row is deleted.
+- **Cut attempts.** A payload that started to go out is never sent twice.
+  An attempt is cut when part of its payload went out and the attempt then
+  stopped (a rise of the redaction generation while a process payload went
+  to stdin, whatever raised it), and when no one can tell what went out (a
+  restart or a lease that ran out, see "Restarts"): the receiver can act
+  on the part it got. A process that takes part of its payload is cut
+  too, whatever its exit status (0, a failure, or none): the receiver can
+  act on that part, and the exit does not show what it got. One that takes
+  none of it and exits 0 is a retry with the backoff, not a reload at once:
+  nothing went out. "Went out" counts the whole attempt: after a `fleet send`
+  that took the payload and was refused, a stop before the first byte of
+  the next send is a cut, also when the attempt timeout ends that send. A
+  stop before any byte of the attempt is not a cut: the
+  worker reloads the payload and sends it again. The first byte is, per
+  transport: the first bytes a process's stdin pipe takes (exec and each
+  `fleet send`); the webhook body, which goes as one frame after its last
+  check, so a webhook stop is always before it. The process stdin driver
+  reports the cut (`Feed::Cut`), and the worker finishes the attempt with
+  the store outcome `Cut`, whatever the child then did (an exit 0, a
+  failing exit, a timeout). In that write's
+  transaction the store records the batch `dead` (health, the dead count
+  and `delivery_failed`, as for `Dead`) and writes one `delivery_cuts`
+  row `(channel_id, message_id, cut_at)` for each message of the
+  batch's frozen payload that is still unread (by the frozen ids, so a
+  re-arm or a later claim of those rows does not hide them). In the same
+  write the store stops each live copy of a cut message on the channel: a
+  re-armed `pending` row is cancelled, and so is each other batch that
+  holds one; that batch's rows that wait for a retry go back to the
+  channel at once unless their message is cut, and its rows in flight
+  keep their `started_at`, so the end of that attempt re-arms the ones
+  that are not cut. When the attempt no longer owns its rows (a repoint took
+  them while it was in flight, or the maintenance pass already cut it), the
+  store writes the cuts it does not have yet and `delivery_failed` for
+  those (the health stays) and marks `dead` the batch's rows still live;
+  a finish that changes nothing (a replay) writes nothing. The same cut,
+  with no health change, is what start-up recovery and the maintenance
+  pass write for an attempt that no worker will finish (see "Restarts").
+  A write that records a cut raises the redaction generation around its
+  commit (§5, "Buffered copies"), so a worker that still runs the attempt
+  and already passed its checks stops at its last check before the
+  hand-off (the stdin write, the webhook body or a `fleet send`); it then
+  reloads, finds the claim no longer current and sends nothing. The
+  channel lock adds a second guard: the worker runs one attempt of a
+  channel at a time, and an attempt's finish commits before it releases
+  the lock. A recovery and a
+  repoint skip a message with a cut on that channel, so no automatic
+  delivery on the channel sends it again while it stays unread. The read
+  of the message deletes its cuts in the read's transaction, with its
+  `messages_read` event; a message delete (an overflow digest that a
+  newer one supersedes, the read retention) and a channel delete cascade.
+  The row holds ids and a time only, never message text, so a comment or
+  item delete never touches it. A partial stdin that ends with no
+  generation rise (an I/O error, a child that closes its stdin early,
+  whatever its exit status, or the deadline with the pipe full) is a cut
+  as well.
 - **Delivery summary.** `get_agent`, `list_agents` and
   `list_members` carry an optional, read-only `delivery` on each agent or
   member (manifest feature `delivery.summary`): `reachable` (at least one

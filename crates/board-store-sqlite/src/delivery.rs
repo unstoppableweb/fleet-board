@@ -16,6 +16,17 @@ use board_store::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 const ACTIVE: &str = "('pending','retrying','in_flight')";
+/// A row whose batch was cancelled while in flight (a repoint, a read or a
+/// channel change took it) and whose attempt has not finished: the cancel
+/// keeps `started_at`, and only the attempt's finish, its failed renewal or
+/// the maintenance backstop clears it (index `deliveries_detached`).
+const DETACHED: &str = "deliveries.state='cancelled' AND deliveries.started_at IS NOT NULL";
+/// A detached row that may go out again: its message is unread, the channel
+/// has no cut for it, and the channel and its agent are active.
+const REARMABLE: &str = "EXISTS(SELECT 1 FROM messages m WHERE m.id=deliveries.message_id AND m.read_at IS NULL) AND NOT EXISTS(SELECT 1 FROM delivery_cuts k WHERE k.channel_id=deliveries.channel_id AND k.message_id=deliveries.message_id) AND EXISTS(SELECT 1 FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.id=deliveries.channel_id AND c.active=1 AND a.state='active')";
+/// Re-arms a row in place as `rearm_unread` does (`?1` is now), with the
+/// channel's quiet window.
+const REARM: &str = "state='pending',created_at=?1,next_at=?1+COALESCE((SELECT json_extract(c.data,'$.quiet_secs') FROM delivery_channels c WHERE c.id=deliveries.channel_id),0)*1000,batch_key=NULL,batch_data=NULL,attempt=0,started_at=NULL,finished_at=NULL,failing_ms=0,interval_at=NULL,waits=0";
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ProbeClaim {
     pub(crate) agent: AgentRef,
@@ -23,16 +34,115 @@ pub(crate) struct ProbeClaim {
     pub(crate) session: String,
 }
 // Visit one indexed live head per channel, rather than scanning every queued
-// message. A future retry or an in-flight head blocks later arrivals. `?1`
-// is the exclusion snapshot as a JSON array of channel ids.
-const DUE_HEADS: &str = "FROM delivery_channels c JOIN agents a ON a.id=c.agent JOIN deliveries d ON d.seq=(SELECT seq FROM deliveries head WHERE head.channel_id=c.id AND head.state IN ('pending','retrying','in_flight') ORDER BY head.seq LIMIT 1) WHERE c.active=1 AND c.state!='degraded' AND a.state='active' AND d.state IN ('pending','retrying') AND c.id NOT IN (SELECT value FROM json_each(?1))";
+// message. A future retry or an in-flight head blocks later arrivals, and so
+// does a detached row that will go out again (`DETACHED` and `REARMABLE`):
+// the end of its attempt re-arms it in place, before the newer rows. `?1`
+// is the exclusion snapshot as a JSON array of channel ids: a channel the
+// worker cannot admit has no due head either. Both conditions apply.
+const DUE_HEADS: &str = "FROM delivery_channels c JOIN agents a ON a.id=c.agent JOIN deliveries d ON d.seq=(SELECT seq FROM deliveries head WHERE head.channel_id=c.id AND head.state IN ('pending','retrying','in_flight') ORDER BY head.seq LIMIT 1) WHERE c.active=1 AND c.state!='degraded' AND a.state='active' AND d.state IN ('pending','retrying') AND NOT EXISTS(SELECT 1 FROM deliveries INDEXED BY deliveries_detached WHERE deliveries.state='cancelled' AND deliveries.started_at IS NOT NULL AND deliveries.channel_id=c.id AND EXISTS(SELECT 1 FROM messages m WHERE m.id=deliveries.message_id AND m.read_at IS NULL) AND NOT EXISTS(SELECT 1 FROM delivery_cuts k WHERE k.channel_id=deliveries.channel_id AND k.message_id=deliveries.message_id)) AND c.id NOT IN (SELECT value FROM json_each(?1))";
 
-pub(crate) fn recover(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "UPDATE deliveries SET state='retrying',next_at=0,started_at=NULL WHERE state='in_flight'",
-        [],
-    )
-    .map_err(db::error)?;
+/// Start-up recovery, fail closed (§8.5 "Restarts"): an attempt that was
+/// in flight when the daemon stopped with no drain can have sent part of
+/// its payload, so each one is cut ([`cut_started`]), in one transaction.
+pub(crate) fn recover(conn: &Connection, now: Timestamp) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(db::error)?;
+    let ctx = board_store::WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        now,
+        idempotency: None,
+        surface: None,
+    };
+    let mut m = Mutation {
+        conn,
+        ctx: &ctx,
+        events: Vec::new(),
+        inbox_events: Vec::new(),
+        mention_notices: Vec::new(),
+        replayed: false,
+        checkpoint: false,
+        cut: false,
+    };
+    match cut_started(&mut m, None) {
+        Ok(()) => conn.execute_batch("COMMIT").map_err(db::error),
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+/// A started attempt is past its timeout (stored in the frozen registration;
+/// fleet has 60 s) plus one minute at time `?1`.
+const EXPIRED: &str = "deliveries.started_at + (COALESCE((SELECT json_extract(c.data,'$.timeout_secs') FROM delivery_channels c WHERE c.id=deliveries.channel_id),60)+60)*1000 < ?1";
+
+/// Fail closed (§8.5 "Cut attempts"): cuts each started attempt that no
+/// worker will finish (all of them at a start-up, or those past the attempt
+/// timeout plus one minute, `expired_before`), and never sends it again.
+/// For each such batch: its in-flight rows are dead, its detached rows lose
+/// their `started_at`, each still unread message of its frozen payload gets
+/// a cut on the channel, live copies of a cut message stop, and one
+/// `delivery_failed` names the new cuts. The channel's health stays, as for
+/// a late cut. A batch with no frozen payload left, or one that cannot be
+/// decoded, is marked dead with no cut: nothing sends it again either, and
+/// the start-up and the maintenance pass do not fail on it.
+fn cut_started(m: &mut Mutation<'_>, expired_before: Option<i64>) -> Result<()> {
+    let keys: Vec<String> = {
+        // A batch in flight, or rows a repoint detached from a running
+        // attempt that can still go out (`REARMABLE`).
+        let mut statement = m
+            .conn
+            .prepare(&format!(
+                "SELECT DISTINCT batch_key FROM deliveries WHERE batch_key IS NOT NULL AND (state='in_flight' OR ({DETACHED} AND {REARMABLE})) AND (?1 IS NULL OR {EXPIRED})"
+            ))
+            .map_err(db::error)?;
+        let rows = statement
+            .query_map([expired_before], |row| row.get(0))
+            .map_err(db::error)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(db::error)?
+    };
+    for key in keys {
+        let dead = m
+            .conn
+            .execute(
+                "UPDATE deliveries SET state='dead',finished_at=?1,started_at=NULL WHERE batch_key=?2 AND state IN ('retrying','in_flight')",
+                params![m.ctx.now.0, key],
+            )
+            .map_err(db::error)?;
+        let detached = m
+            .conn
+            .execute(
+                &format!("UPDATE deliveries SET started_at=NULL WHERE batch_key=?2 AND {DETACHED}"),
+                params![m.ctx.now.0, key],
+            )
+            .map_err(db::error)?;
+        let data: Option<String> = m
+            .conn
+            .query_row(
+                "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db::error)?;
+        let Some(batch) = data.and_then(|data| db::decode::<DeliveryBatch>(&data).ok()) else {
+            m.cut |= dead > 0 || detached > 0;
+            continue;
+        };
+        let (message_ids, changed) = record_cuts(m, &batch)?;
+        m.cut |= dead > 0 || detached > 0 || changed;
+        if !message_ids.is_empty() {
+            crate::inbox::emit(
+                m,
+                batch.agent.id,
+                InboxEventBody::DeliveryFailed {
+                    channel: batch.channel.id.clone(),
+                    batch: batch.key.clone(),
+                    message_ids,
+                },
+            )?;
+        }
+    }
     Ok(())
 }
 pub(crate) fn replace(
@@ -610,7 +720,10 @@ fn notify_recovered(
 
 fn rearm_unread(m: &Mutation<'_>, owner: &Agent, channel: &DeliveryChannel) -> Result<u64> {
     let message_ids: Vec<String> = {
-        let mut statement = m.conn.prepare("SELECT m.id FROM messages m WHERE m.recipient=? AND m.read_at IS NULL AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=? AND d.message_id=m.id AND d.state IN ('pending','retrying','in_flight')) ORDER BY m.seq").map_err(db::error)?;
+        // Skipped: a message with a live row, a row whose cancelled attempt
+        // is still in flight (its finish re-arms it, unless the attempt was
+        // cut) and a message with a cut on this channel (no second prompt).
+        let mut statement = m.conn.prepare("SELECT m.id FROM messages m WHERE m.recipient=?1 AND m.read_at IS NULL AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=?2 AND d.message_id=m.id AND (d.state IN ('pending','retrying','in_flight') OR (d.state='cancelled' AND d.started_at IS NOT NULL))) AND NOT EXISTS(SELECT 1 FROM delivery_cuts k WHERE k.channel_id=?2 AND k.message_id=m.id) ORDER BY m.seq").map_err(db::error)?;
         let rows = statement
             .query_map(params![owner.id.to_string(), channel.id], |row| row.get(0))
             .map_err(db::error)?;
@@ -968,6 +1081,9 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
 }
 pub(crate) fn renew(m: &mut Mutation<'_>, batch: &DeliveryBatch) -> Result<bool> {
     if !current(m.conn, batch)? {
+        // The worker sends nothing after a failed renewal: an attempt that a
+        // repoint detached goes back to its channel at once.
+        settle_detached(m, batch, true)?;
         return Ok(false);
     }
     m.conn
@@ -988,7 +1104,38 @@ pub(crate) fn finish(
     failure: Option<DeliveryFailure>,
 ) -> Result<()> {
     if !current(m.conn, batch)? {
-        return Ok(());
+        let cut = outcome == DeliveryOutcome::Cut;
+        if cut {
+            // The rows are not this attempt's, so the channel's health
+            // stays, and the cut still holds. The cuts go by the frozen ids
+            // and retire each live copy of the cut messages (a retry of the
+            // same frozen batch, a later attempt of it in flight, a re-armed
+            // copy) (`record_cuts`), and an attempt in flight stops at its
+            // next check: this write raises the redaction generation
+            // (`Mutation::cut`).
+            let dead = m
+                .conn
+                .execute(
+                    "UPDATE deliveries SET state='dead',finished_at=?,started_at=NULL WHERE batch_key=? AND state IN ('retrying','in_flight')",
+                    params![m.ctx.now.0, batch.key],
+                )
+                .map_err(db::error)?;
+            // A replay of this finish changes nothing: no event, no rise.
+            let (message_ids, changed) = record_cuts(m, batch)?;
+            m.cut = dead > 0 || changed;
+            if !message_ids.is_empty() {
+                crate::inbox::emit(
+                    m,
+                    batch.agent.id,
+                    InboxEventBody::DeliveryFailed {
+                        channel: batch.channel.id.clone(),
+                        batch: batch.key.clone(),
+                        message_ids,
+                    },
+                )?;
+            }
+        }
+        return settle_detached(m, batch, !cut);
     }
     let (failing_ms, interval_at, waits): (u64, Option<i64>, u64) = m
         .conn
@@ -1039,16 +1186,24 @@ pub(crate) fn finish(
                 waits.saturating_add(1),
             )
         }
-        DeliveryOutcome::Delivered | DeliveryOutcome::Dead => (outcome, failing_ms, waits),
+        DeliveryOutcome::Delivered | DeliveryOutcome::Dead | DeliveryOutcome::Cut => {
+            (outcome, failing_ms, waits)
+        }
     };
     let (state, next) = match outcome {
         DeliveryOutcome::Delivered => ("delivered", m.ctx.now),
         DeliveryOutcome::Retry { next_at } | DeliveryOutcome::Wait { next_at } => {
             ("retrying", next_at)
         }
-        DeliveryOutcome::Dead => ("dead", m.ctx.now),
+        DeliveryOutcome::Dead | DeliveryOutcome::Cut => ("dead", m.ctx.now),
     };
     m.conn.execute("UPDATE deliveries SET state=?,next_at=?,finished_at=?,started_at=NULL,failing_ms=?,interval_at=?,waits=? WHERE batch_key=? AND state='in_flight' AND attempt=?",params![state,next.0,if state=="retrying"{None}else{Some(m.ctx.now.0)},db::integer(failing_ms)?,m.ctx.now.0,db::integer(waits)?,batch.key,batch.attempt]).map_err(db::error)?;
+    if outcome == DeliveryOutcome::Cut {
+        // In the transaction that writes `delivery_failed` below; the batch
+        // went dead, so the write always changes state.
+        record_cuts(m, batch)?;
+        m.cut = true;
+    }
     let dead: u32 = m
         .conn
         .query_row(
@@ -1080,7 +1235,7 @@ pub(crate) fn finish(
             )?;
         }
         DeliveryOutcome::Wait { .. } => {}
-        DeliveryOutcome::Dead => {
+        DeliveryOutcome::Dead | DeliveryOutcome::Cut => {
             // fleet refusing boardd as a caller is fixed only by the operator:
             // degrade at once, so the escalation agent is told and recovery
             // re-arms every unread notice of this batch.
@@ -1119,6 +1274,97 @@ pub(crate) fn finish(
     }
     Ok(())
 }
+/// Writes one `delivery_cuts` row on the batch's channel for each message of
+/// its frozen payload that is still unread (a read message is never
+/// re-armed, so it needs none) and returns the ids of the new cuts, and
+/// whether the write changed any row. It goes by the frozen ids, not by the
+/// batch's rows: a re-arm (the maintenance backstop, or the finish of an
+/// attempt that a repoint detached) clears their `batch_key`, and a later
+/// claim can hold them in another batch. An earlier cut of the same message
+/// keeps its time. Then no live copy of a cut message on the channel goes out
+/// ([`retire_cut_copies`]).
+fn record_cuts(m: &Mutation<'_>, batch: &DeliveryBatch) -> Result<(Vec<MessageId>, bool)> {
+    let mut ids = Vec::new();
+    for &id in &batch.payload.message_ids {
+        let unread: bool = m
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND read_at IS NULL)",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(db::error)?;
+        if unread
+            && m.conn
+                .execute(
+                    "INSERT INTO delivery_cuts(channel_id,message_id,cut_at) VALUES(?,?,?) ON CONFLICT(channel_id,message_id) DO NOTHING",
+                    params![batch.channel.id, id.to_string(), m.ctx.now.0],
+                )
+                .map_err(db::error)?
+                > 0
+        {
+            ids.push(id);
+        }
+    }
+    let retired = retire_cut_copies(m, batch)?;
+    let changed = !ids.is_empty() || retired > 0;
+    Ok((ids, changed))
+}
+
+/// The live batches on channel `?2`, other than batch `?3`, that hold a
+/// message with a cut on that channel.
+const HOLDING_A_CUT: &str = "SELECT d.batch_key FROM deliveries d JOIN delivery_cuts k ON k.channel_id=d.channel_id AND k.message_id=d.message_id WHERE d.channel_id=?2 AND d.batch_key IS NOT NULL AND d.batch_key<>?3 AND d.state IN ('pending','retrying','in_flight')";
+
+/// Stops each live copy of a cut message on the batch's channel, in the
+/// write that records the cut: a pending copy is cancelled, and so is each
+/// other batch that holds one. In such a batch, a row that waits for a retry
+/// goes back to the channel at once if its message has no cut; a row in
+/// flight keeps its `started_at`, so the end of that attempt re-arms it
+/// ([`settle_detached`]), and the attempt stops at its send check
+/// ([`Mutation::cut`]). Returns the number of rows it changed.
+fn retire_cut_copies(m: &Mutation<'_>, batch: &DeliveryBatch) -> Result<usize> {
+    let rearmed = m.conn
+        .execute(
+            &format!("UPDATE deliveries SET {REARM} WHERE state IN ('pending','retrying') AND batch_key IN ({HOLDING_A_CUT}) AND {REARMABLE}"),
+            params![m.ctx.now.0, batch.channel.id, batch.key],
+        )
+        .map_err(db::error)?;
+    let cancelled = m.conn
+        .execute(
+            &format!("UPDATE deliveries SET state='cancelled',finished_at=?1 WHERE state IN {ACTIVE} AND batch_key IN ({HOLDING_A_CUT})"),
+            params![m.ctx.now.0, batch.channel.id, batch.key],
+        )
+        .map_err(db::error)?;
+    let pending = m.conn
+        .execute(
+            "UPDATE deliveries SET state='cancelled',finished_at=?1 WHERE channel_id=?2 AND batch_key IS NULL AND state='pending' AND EXISTS(SELECT 1 FROM delivery_cuts k WHERE k.channel_id=deliveries.channel_id AND k.message_id=deliveries.message_id)",
+            params![m.ctx.now.0, batch.channel.id],
+        )
+        .map_err(db::error)?;
+    Ok(rearmed + cancelled + pending)
+}
+
+/// Ends this attempt's hold on rows that were cancelled while it was in
+/// flight: with `rearm`, their messages go back to the channel; without it
+/// (a cut), they stay where they are.
+fn settle_detached(m: &Mutation<'_>, batch: &DeliveryBatch, rearm: bool) -> Result<()> {
+    let attempt = batch.attempt;
+    if rearm {
+        m.conn
+            .execute(
+                &format!("UPDATE deliveries SET {REARM} WHERE batch_key=?2 AND attempt=?3 AND {DETACHED} AND {REARMABLE}"),
+                params![m.ctx.now.0, batch.key, attempt],
+            )
+            .map_err(db::error)?;
+    }
+    m.conn
+        .execute(
+            &format!("UPDATE deliveries SET started_at=NULL WHERE batch_key=?1 AND attempt=?2 AND {DETACHED}"),
+            params![batch.key, attempt],
+        )
+        .map_err(db::error)?;
+    Ok(())
+}
 pub(crate) fn next_due(conn: &Connection, excluded: &str) -> Result<Option<Timestamp>> {
     let sql = format!("SELECT MIN(d.next_at) {DUE_HEADS}");
     conn.query_row(&sql, [excluded], |r| r.get::<_, Option<i64>>(0))
@@ -1127,8 +1373,21 @@ pub(crate) fn next_due(conn: &Connection, excluded: &str) -> Result<Option<Times
 }
 pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
     cancel_stale(m.conn, m.ctx.now, "[]")?;
-    // Attempt timeout is stored in the frozen registration. Fleet has 60s.
-    m.conn.execute("UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key IN (SELECT d.batch_key FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id WHERE d.state='in_flight' AND d.started_at + (COALESCE(json_extract(c.data,'$.timeout_secs'),60)+60)*1000 < ?)",params![m.ctx.now.0,m.ctx.now.0]).map_err(db::error)?;
+    // An in-flight lease past the attempt timeout (stored in the frozen
+    // registration; fleet has 60 s) plus one minute, and a detached attempt
+    // that never finished (a worker that stopped): either can have sent part
+    // of its payload, so it is cut, never handed out again (fail closed).
+    cut_started(m, Some(m.ctx.now.0))?;
+    // The other detached rows (their message is read, cut, or on a channel
+    // that is gone) lose their detached mark.
+    m.conn
+        .execute(
+            &format!("UPDATE deliveries SET started_at=NULL WHERE {DETACHED} AND {EXPIRED}"),
+            [m.ctx.now.0],
+        )
+        .map_err(db::error)?;
+    // Only `deliveries` rows: `delivery_cuts` stays until the message is read
+    // or deleted (or its channel is deleted below).
     m.conn.execute("DELETE FROM deliveries WHERE (state IN ('delivered','cancelled') AND finished_at<?) OR (state='dead' AND finished_at<?)",params![m.ctx.now.0.saturating_sub(86_400_000),m.ctx.now.0.saturating_sub(7*86_400_000)]).map_err(db::error)?;
     m.conn.execute("DELETE FROM delivery_channels WHERE active=0 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=delivery_channels.id)",[]).map_err(db::error)?;
     Ok(())

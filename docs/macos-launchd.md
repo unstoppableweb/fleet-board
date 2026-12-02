@@ -97,6 +97,14 @@ launchctl kickstart -k "gui/$(id -u)/com.unstoppabledomains.fleet-board.boardd"
 ```
 
 The general command is `launchctl kickstart -k gui/<uid>/<label>`.
+
+`kickstart -k` stops the running daemon with SIGTERM. That is a graceful
+stop: boardd stops claiming deliveries, lets each delivery in flight
+finish, closes its store and starts again. A stop that outlasts launchd's
+exit timeout ends with SIGKILL. A kill or a crash does not drain: at the
+next start, each delivery batch that was in flight is finished as cut, and
+its messages stay unread in the inbox and are not pushed again on that
+channel. Do updates at a quiet moment.
 The agent must already be loaded. Use the installer without `--no-load` if necessary.
 
 Stop the daemon with:

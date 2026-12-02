@@ -7152,7 +7152,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
     // Recreate the exact additive boundary: populated 0003 with no inbox schema.
     let conn = Connection::open(&path)?;
     downgrade_v8_history(&conn)?;
-    conn.execute_batch("DROP TABLE item_pull_requests; ALTER TABLE item_subscribers RENAME TO item_watchers; DROP INDEX item_subscribers_agent; CREATE INDEX item_watchers_agent ON item_watchers(agent,item); DROP TABLE hook_cursors; DROP TABLE deliveries; DROP TABLE delivery_channels; DROP TABLE messages; DROP TABLE inbox_events; DROP TABLE instruction_revisions; DROP TABLE inbox_overflow_topics; DROP TABLE inbox_overflow_items; ALTER TABLE agents DROP COLUMN unread_count; ALTER TABLE agents DROP COLUMN inbox_seq; ALTER TABLE agents DROP COLUMN inbox_tag; ALTER TABLE agents DROP COLUMN overflow_item_count; ALTER TABLE idempotency DROP COLUMN inbox_cursor; PRAGMA user_version=3;")?;
+    conn.execute_batch("DROP TABLE delivery_cuts; DROP TABLE item_pull_requests; ALTER TABLE item_subscribers RENAME TO item_watchers; DROP INDEX item_subscribers_agent; CREATE INDEX item_watchers_agent ON item_watchers(agent,item); DROP TABLE hook_cursors; DROP TABLE deliveries; DROP TABLE delivery_channels; DROP TABLE messages; DROP TABLE inbox_events; DROP TABLE instruction_revisions; DROP TABLE inbox_overflow_topics; DROP TABLE inbox_overflow_items; ALTER TABLE agents DROP COLUMN unread_count; ALTER TABLE agents DROP COLUMN inbox_seq; ALTER TABLE agents DROP COLUMN inbox_tag; ALTER TABLE agents DROP COLUMN overflow_item_count; ALTER TABLE idempotency DROP COLUMN inbox_cursor; PRAGMA user_version=3;")?;
     let reopened = SqliteStore::open(&path)?;
     assert_eq!(reopened.store_id(), timeline);
     assert_eq!(reopened.head().await?, cursor);
@@ -7270,7 +7270,7 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
     tokio::task::spawn_blocking(move||->Result<(),rusqlite::Error>{
         let conn=Connection::open(downgrade)?;
         downgrade_v8_history(&conn)?;
-        conn.execute_batch("DROP TABLE item_pull_requests; ALTER TABLE item_subscribers RENAME TO item_watchers; DROP INDEX item_subscribers_agent; CREATE INDEX item_watchers_agent ON item_watchers(agent,item); DROP TABLE hook_cursors; DROP TABLE deliveries; DROP TABLE delivery_channels; DROP INDEX messages_hook; ALTER TABLE messages DROP COLUMN inbox_seq; DELETE FROM inbox_events; PRAGMA user_version=4;")
+        conn.execute_batch("DROP TABLE delivery_cuts; DROP TABLE item_pull_requests; ALTER TABLE item_subscribers RENAME TO item_watchers; DROP INDEX item_subscribers_agent; CREATE INDEX item_watchers_agent ON item_watchers(agent,item); DROP TABLE hook_cursors; DROP TABLE deliveries; DROP TABLE delivery_channels; DROP INDEX messages_hook; ALTER TABLE messages DROP COLUMN inbox_seq; DELETE FROM inbox_events; PRAGMA user_version=4;")
     }).await??;
     let reopened = path.clone();
     let store = tokio::task::spawn_blocking(move || SqliteStore::open(&reopened)).await??;
@@ -12050,6 +12050,557 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
         SCHEMA_VERSION
     );
+    Ok(())
+}
+
+/// Version 41 to 42 adds `delivery_cuts` (ids and a time only, both foreign
+/// keys cascading) and the `deliveries_detached` index, and keeps every row,
+/// the store id and the cursor. The documented 42 → 41 step refuses a store
+/// with an attempt in flight, a detached row or an unread cut; once a start
+/// cut those attempts and their messages are read, it removes both, and the
+/// version-41 start-up recovery then finds nothing to send again. After the
+/// upgrade a cut attempt records its cut, and the foreign key and integrity
+/// checks pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_upgrade_to_delivery_cuts_keeps_data_and_store_id() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v41-delivery-cuts.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let store_id = store.store_id();
+    let ctx = |now| WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    };
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    store
+        .update_agent(
+            &admin,
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![serde_json::from_value(serde_json::json!({
+                    "kind": "exec",
+                    "argv": ["/unused/test-relay"],
+                    "timeout_secs": 30,
+                }))?]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    let message = board_store::SendMessage {
+        recipients: vec![agent],
+        subject: None,
+        body: board_core::MessageBody::parse("upgrade fixture")?,
+        reference: None,
+        urgent: false,
+    };
+    // One dead batch and one pending row stay through the upgrade.
+    store.send_message(&ctx(10), message.clone()).await?;
+    let batch = store
+        .claim_delivery(Timestamp(10), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("the first batch was not due")?;
+    store
+        .finish_delivery(&batch, board_store::DeliveryOutcome::Dead, Timestamp(11))
+        .await?;
+    // A second agent's batch is in flight when its fleet channel is
+    // repointed, so its two rows are detached; one message gets a cut.
+    let digest = TokenDigest::new([12; 32]);
+    let fleet_agent = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("backend-detached")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: vec![serde_json::from_value(
+                    serde_json::json!({"kind": "fleet", "session": "ses_detached_a"}),
+                )?],
+            },
+            digest,
+        )
+        .await?
+        .value;
+    let to_fleet = board_store::SendMessage {
+        recipients: vec![fleet_agent.id],
+        ..message.clone()
+    };
+    store.send_message(&ctx(12), to_fleet.clone()).await?;
+    store.send_message(&ctx(12), to_fleet).await?;
+    let detached = store
+        .claim_delivery(Timestamp(13), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("the fleet batch was not due")?;
+    let [_, cut_message] = detached.payload.message_ids[..] else {
+        return Err("the fleet batch holds two messages".into());
+    };
+    let fleet_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&fleet_agent),
+            token_digest: digest,
+        },
+        now: Timestamp(13),
+        idempotency: None,
+        surface: None,
+    };
+    store
+        .repoint_fleet_channel(
+            &fleet_ctx,
+            fleet_agent.id,
+            detached.channel.id.clone(),
+            "ses_detached_b".to_owned(),
+        )
+        .await?;
+    // The exec batch is in flight when the daemon stops.
+    store.send_message(&ctx(14), message.clone()).await?;
+    let in_flight = store
+        .claim_delivery(Timestamp(15), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("the exec batch was not due")?;
+    assert_eq!(in_flight.agent.id, agent);
+    store.close().await?;
+    Connection::open(&path)?.execute(
+        "INSERT INTO delivery_cuts(channel_id,message_id,cut_at) VALUES(?,?,14)",
+        params![detached.channel.id, cut_message.to_string()],
+    )?;
+
+    let count = |path: &std::path::Path, sql: &str| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.query_row(sql, [], |row| row.get(0))
+    };
+    let tables = "SELECT (SELECT COUNT(*) FROM messages)*10000 + (SELECT COUNT(*) FROM deliveries)*100 + (SELECT COUNT(*) FROM delivery_channels)";
+    let has_cuts = "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('delivery_cuts','delivery_cuts_message','deliveries_detached')";
+    let version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
+    };
+    // Back to version 41: the documented 42 → 41 downgrade, read from
+    // ARCHITECTURE. It refuses a store with an attempt in flight and
+    // detached rows, and changes nothing.
+    let downgrade = runbook_step("  -- 42 → 41: remove the delivery cuts.")?;
+    assert!(
+        Connection::open(&path)?.execute_batch(&downgrade).is_err(),
+        "the downgrade ran with an attempt in flight"
+    );
+    assert_eq!((version(&path)?, count(&path, has_cuts)?), (42, 3));
+    // A version-42 start cuts those attempts: the cut messages are unread,
+    // so the downgrade still refuses.
+    SqliteStore::open(&path)?.close().await?;
+    assert_eq!(
+        Connection::open(&path)?.query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE state='in_flight' OR (state='cancelled' AND started_at IS NOT NULL)",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?,
+        0
+    );
+    assert!(
+        Connection::open(&path)?.execute_batch(&downgrade).is_err(),
+        "the downgrade ran with unread cut messages"
+    );
+    assert_eq!((version(&path)?, count(&path, has_cuts)?), (42, 3));
+    // The receivers read their messages: the downgrade runs.
+    let reader = SqliteStore::open(&path)?;
+    reader.mark_read(&ctx(16), None).await?;
+    reader
+        .mark_read(
+            &WriteCtx {
+                now: Timestamp(16),
+                ..fleet_ctx
+            },
+            None,
+        )
+        .await?;
+    let head = reader.head().await?;
+    reader.close().await?;
+    // The step runs only at its own version: a copy of this store (which
+    // passes every other check) at a later version is refused, and nothing
+    // changes.
+    let later = dir.path().join("v43-delivery-cuts.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [later.to_str().ok_or("the temporary path is not UTF-8")?],
+    )?;
+    Connection::open(&later)?.pragma_update(None, "user_version", 43)?;
+    let refused = Connection::open(&later)?
+        .execute_batch(&downgrade)
+        .err()
+        .ok_or("the downgrade ran on a store above version 42")?;
+    assert!(
+        refused.to_string().contains("version_42"),
+        "the refusal does not name the version check: {refused}"
+    );
+    assert_eq!((version(&later)?, count(&later, has_cuts)?), (43, 3));
+    Connection::open(&path)?.execute_batch(&downgrade)?;
+    assert_eq!((version(&path)?, count(&path, has_cuts)?), (41, 0));
+    let rows = count(&path, tables)?;
+    // Four messages and four deliveries rows, and two channels.
+    assert_eq!(rows, 40_402);
+    // The version-41 start-up recovery (its statement, as version 41 runs
+    // it) finds no started attempt, and no row of a cut or started batch
+    // is due again.
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.execute(
+            "UPDATE deliveries SET state='retrying',next_at=0,started_at=NULL WHERE state='in_flight'",
+            [],
+        )?,
+        0
+    );
+    assert_eq!(
+        connection.query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE state IN ('pending','retrying','in_flight')",
+            [],
+            |row| row.get::<_, u32>(0),
+        )?,
+        0,
+        "a cut or started batch would go out again on version 41"
+    );
+    drop(connection);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    assert_eq!(count(&path, tables)?, rows);
+    upgraded.send_message(&ctx(20), message).await?;
+    let cut_batch = upgraded
+        .claim_delivery(Timestamp(20), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("a new message was not due after the upgrade")?;
+    upgraded
+        .finish_delivery(&cut_batch, board_store::DeliveryOutcome::Cut, Timestamp(21))
+        .await?;
+    let [message] = cut_batch.payload.message_ids[..] else {
+        return Err("the new batch holds one message".into());
+    };
+    assert_eq!(
+        upgraded.delivery_cuts(message).await?,
+        [board_store::DeliveryCut {
+            channel_id: cut_batch.channel.id.clone(),
+            message_id: message,
+            cut_at: Timestamp(21),
+        }]
+    );
+    upgraded.close().await?;
+
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        SCHEMA_VERSION
+    );
+    assert_eq!(count(&path, has_cuts)?, 3);
+    // The new message and its deliveries row.
+    assert_eq!(count(&path, tables)?, rows + 10_100);
+    let columns: Vec<String> = connection
+        .prepare("SELECT name FROM pragma_table_info('delivery_cuts') ORDER BY cid")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(columns, ["channel_id", "message_id", "cut_at"]);
+    let foreign_keys: Vec<(String, String)> = connection
+        .prepare("SELECT \"table\",\"from\" FROM pragma_foreign_key_list('delivery_cuts') WHERE on_delete='CASCADE' ORDER BY \"from\"")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        foreign_keys,
+        [
+            ("delivery_channels".to_owned(), "channel_id".to_owned()),
+            ("messages".to_owned(), "message_id".to_owned()),
+        ]
+    );
+    let violations: u32 =
+        connection.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(violations, 0);
+    // The partial index exists on `deliveries` with its exact predicate:
+    // `sqlite_master` keeps the text of its CREATE statement.
+    let detached: String = connection.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='deliveries_detached' AND tbl_name='deliveries'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        detached,
+        "CREATE INDEX deliveries_detached ON deliveries(channel_id, started_at) WHERE state='cancelled' AND started_at IS NOT NULL"
+    );
+    let partial: u32 = connection.query_row(
+        "SELECT \"partial\" FROM pragma_index_list('deliveries') WHERE name='deliveries_detached'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(partial, 1);
+    let integrity: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    assert_eq!(integrity, "ok");
+    Ok(())
+}
+
+/// An agent with one fleet channel, and its write context.
+async fn fleet_agent(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+) -> Result<(WriteCtx, board_core::AgentId), Box<dyn std::error::Error>> {
+    let agent = store
+        .register_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(1),
+                idempotency: None,
+                surface: None,
+            },
+            NewAgent {
+                name: AgentName::parse(name)?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: vec![serde_json::from_value(
+                    serde_json::json!({"kind": "fleet", "session": format!("ses_{name}")}),
+                )?],
+            },
+            TokenDigest::new([digest; 32]),
+        )
+        .await?
+        .value;
+    let ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&agent),
+            token_digest: TokenDigest::new([digest; 32]),
+        },
+        now: Timestamp(2),
+        idempotency: None,
+        surface: None,
+    };
+    Ok((ctx, agent.id))
+}
+
+/// Sends two messages from `ctx` to its own agent and returns their ids.
+async fn two_messages(
+    store: &SqliteStore,
+    ctx: &WriteCtx,
+    agent: board_core::AgentId,
+) -> Result<Vec<board_core::MessageId>, Box<dyn std::error::Error>> {
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.extend(
+            store
+                .send_message(
+                    ctx,
+                    board_store::SendMessage {
+                        recipients: vec![agent],
+                        subject: None,
+                        body: board_core::MessageBody::parse("restart fixture")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?
+                .value
+                .ids,
+        );
+    }
+    Ok(ids)
+}
+
+/// The `delivery_failed` events on `agent`'s inbox stream after `cursor`.
+async fn failed_after(
+    store: &SqliteStore,
+    agent: board_core::AgentId,
+    cursor: &Cursor,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    Ok(store
+        .inbox_after(agent, cursor, 100)
+        .await?
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.body,
+                board_core::InboxEventBody::DeliveryFailed { .. }
+            )
+        })
+        .count())
+}
+
+/// Fail closed at a restart: a batch in flight when the daemon stopped with
+/// no drain may have gone out in part, so the next start cuts it, as it cuts
+/// the rows that a repoint detached from a running attempt. The messages
+/// stay unread, each one gets a cut on its channel and one `delivery_failed`
+/// says so, and nothing claims them again, also after the lease bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_cuts_each_started_attempt() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("restart-cut.db");
+    let store = SqliteStore::open(&path)?;
+    let (in_flight_ctx, in_flight_agent) = fleet_agent(&store, "restart-in-flight", 21).await?;
+    let (detached_ctx, detached_agent) = fleet_agent(&store, "restart-detached", 22).await?;
+    let in_flight = two_messages(&store, &in_flight_ctx, in_flight_agent).await?;
+    let first = store
+        .claim_delivery(Timestamp(10), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("the first batch was not due")?;
+    let detached = two_messages(&store, &detached_ctx, detached_agent).await?;
+    let second = store
+        .claim_delivery(Timestamp(11), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("the second batch was not due")?;
+    assert_eq!(
+        (&first.payload.message_ids, &second.payload.message_ids),
+        (&in_flight, &detached)
+    );
+    store
+        .repoint_fleet_channel(
+            &detached_ctx,
+            detached_agent,
+            second.channel.id.clone(),
+            "ses_restart_moved".to_owned(),
+        )
+        .await?;
+    let starts = [
+        store.inbox_head(in_flight_agent).await?,
+        store.inbox_head(detached_agent).await?,
+    ];
+    store.close().await?;
+
+    let reopened = SqliteStore::open(&path)?;
+    for (ids, batch) in [(&in_flight, &first), (&detached, &second)] {
+        for &message in ids {
+            assert_eq!(
+                reopened
+                    .delivery_cuts(message)
+                    .await?
+                    .iter()
+                    .map(|cut| cut.channel_id.as_str())
+                    .collect::<Vec<_>>(),
+                [batch.channel.id.as_str()],
+                "the restart did not cut a started attempt"
+            );
+        }
+    }
+    for (agent, start) in [in_flight_agent, detached_agent].into_iter().zip(&starts) {
+        assert_eq!(failed_after(&reopened, agent, start).await?, 1);
+    }
+    assert!(
+        reopened
+            .claim_delivery(Timestamp(12), &board_store::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "a started attempt was handed out after the restart"
+    );
+    reopened.maintain_deliveries(Timestamp(1_000_000)).await?;
+    assert!(
+        reopened
+            .claim_delivery(Timestamp(1_000_000), &board_store::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    reopened.close().await?;
+    Ok(())
+}
+
+/// A restart between the lease reclaim and the next claim: the reclaim
+/// already cut the batch, so the restart finds nothing to hand out, and it
+/// writes no second `delivery_failed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_a_reclaim_hands_nothing_out() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reclaim-restart.db");
+    let store = SqliteStore::open(&path)?;
+    let (ctx, agent) = fleet_agent(&store, "reclaim-restart", 23).await?;
+    let ids = two_messages(&store, &ctx, agent).await?;
+    let batch = store
+        .claim_delivery(Timestamp(10_000), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("the batch was not due")?;
+    let start = store.inbox_head(agent).await?;
+    // Past the lease (fleet: 60 s, plus 60 s): the reclaim.
+    store.maintain_deliveries(Timestamp(200_000)).await?;
+    store.close().await?;
+
+    let reopened = SqliteStore::open(&path)?;
+    assert!(
+        reopened
+            .claim_delivery(Timestamp(200_001), &board_store::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "a reclaimed batch that started to go out was handed out"
+    );
+    reopened.maintain_deliveries(Timestamp(400_000)).await?;
+    assert!(
+        reopened
+            .claim_delivery(Timestamp(400_000), &board_store::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    for &message in &ids {
+        assert_eq!(
+            reopened.delivery_cuts(message).await?,
+            [board_store::DeliveryCut {
+                channel_id: batch.channel.id.clone(),
+                message_id: message,
+                cut_at: Timestamp(200_000),
+            }]
+        );
+    }
+    assert_eq!(failed_after(&reopened, agent, &start).await?, 1);
+    reopened.close().await?;
+    Ok(())
+}
+
+/// A batch in flight at a restart whose frozen payload cannot be decoded:
+/// the store still opens, the batch is dead with no cut (no message list to
+/// cut), and nothing claims it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undecodable_batch_at_a_restart_is_dead() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("undecodable-restart.db");
+    let store = SqliteStore::open(&path)?;
+    let (ctx, agent) = fleet_agent(&store, "undecodable-restart", 24).await?;
+    let ids = two_messages(&store, &ctx, agent).await?;
+    let batch = store
+        .claim_delivery(Timestamp(10), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("the batch was not due")?;
+    store.close().await?;
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET batch_data='{' WHERE batch_key=? AND batch_data IS NOT NULL",
+        [&batch.key],
+    )?;
+
+    let reopened = SqliteStore::open(&path)?;
+    assert_eq!(
+        Connection::open(&path)?.query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE batch_key=? AND state='dead'",
+            [&batch.key],
+            |row| row.get::<_, u32>(0),
+        )?,
+        2
+    );
+    for &message in &ids {
+        assert_eq!(
+            reopened.delivery_cuts(message).await?,
+            [] as [board_store::DeliveryCut; 0]
+        );
+    }
+    assert!(
+        reopened
+            .claim_delivery(Timestamp(11), &board_store::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    reopened.close().await?;
     Ok(())
 }
 

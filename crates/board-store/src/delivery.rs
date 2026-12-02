@@ -1,5 +1,5 @@
 //! Backend-neutral durable delivery leases and hook fetches.
-use board_core::{AgentRef, DeliveryChannel, DeliveryPayload, Message, Seq, Timestamp};
+use board_core::{AgentRef, DeliveryChannel, DeliveryPayload, Message, MessageId, Seq, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// A batch is dead once it has spent this long failing. Intervals that ended
@@ -57,6 +57,34 @@ pub enum DeliveryOutcome {
     },
     /// Permanently refused or exhausted.
     Dead,
+    /// Part of the payload went out, then the attempt stopped (a delete
+    /// committed while a process payload went to stdin): the receiver can act
+    /// on the part it got. The store records the batch as `Dead` (health,
+    /// counts, `delivery_failed`) and writes one [`DeliveryCut`] for each
+    /// unread message of the batch, so no automatic delivery on that channel
+    /// sends them again while they stay unread. The cuts go by the frozen
+    /// message ids, so they hold also when the attempt no longer owns its
+    /// rows (a repoint cancelled them, a re-arm cleared their batch, or a
+    /// later attempt claimed them): then it writes the cuts and
+    /// `delivery_failed`, marks dead the rows a retry or a later attempt
+    /// holds, and leaves the health as it is. In the same write it stops
+    /// each live copy of a cut message on the channel: a pending copy is
+    /// cancelled, and so is another batch that holds one (its other
+    /// messages go back to the channel). A write that records a cut raises
+    /// [`crate::Store::redaction_generation`], so a later attempt stops at
+    /// its last send check.
+    Cut,
+}
+/// The record that an attempt on `channel_id` was cut while it sent
+/// `message_id`. Ids and a time only: it never holds message text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryCut {
+    /// The channel the cut attempt used.
+    pub channel_id: String,
+    /// The unread message the attempt was sending.
+    pub message_id: MessageId,
+    /// When the store recorded the cut.
+    pub cut_at: Timestamp,
 }
 /// A degraded channel the worker leased for one probe: a test delivery that
 /// writes nothing to the inbox.

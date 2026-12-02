@@ -384,11 +384,6 @@ async fn run_owned(
     );
     board.initialize_presence().await?;
     let presence_sweeper = board.start_presence_sweeper();
-    let delivery = board.start_delivery(board_daemon::delivery::DeliveryConfig {
-        home: owner.home().to_path_buf(),
-        allow_remote_https,
-        fleet_bin,
-    })?;
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -402,6 +397,15 @@ async fn run_owned(
     // The normal handler's streams exist (above), so a signal from here on is
     // queued for it; the startup watcher can go.
     startup_signals.abort();
+    // `abort` only asks the watcher to stop: wait until it has stopped (a
+    // cancellation error is the normal end). A SIGTERM before this point ends
+    // the process at once, with no drain, so no delivery may be in flight then.
+    let _ = startup_signals.await;
+    let delivery = board.start_delivery(board_daemon::delivery::DeliveryConfig {
+        home: owner.home().to_path_buf(),
+        allow_remote_https,
+        fleet_bin,
+    })?;
     // Serialize discovery off the runtime, retaining the run-dir owner here.
     let publish_owner = Arc::clone(owner);
     let info_for_publish = info.clone();
