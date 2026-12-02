@@ -2471,7 +2471,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     for (const [label, text] of [["blanks", blanks], ["hard break", hard]] as const) {
       expect.soft([leaks(redactText(text)), leaks(withheldTail(capped(text), "text")), leaks(withheldTail(capped(text), "markdown"))], `a preview cut, ${label}: whole, text, Markdown`).toEqual([false, false, false]);
     }
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("redacts the whole search value before it is cut to its length limit", () => {
     const value = `${"x".repeat(240)} ${PREFIX}${BODY}`;
@@ -2498,7 +2498,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     expect(read.endsWith(`${amp}#${code.charAt(0)}`), "the read ends inside the reference").toBe(true);
     expect([leaks(redactText(text)), leaks(withheldTail(read, "text")), leaks(withheldTail(read, "markdown"))], "an unfinished revealed reference: whole, text, Markdown").toEqual([false, false, false]);
     expect(withheldTail(read, "text"), "an unfinished revealed reference: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}`);
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("cuts a capped preview before a construct that a later decode step builds on an unfinished one", () => {
     const head = `${PREFIX}${BODY.slice(0, 26)}${GAP.repeat(1000)}`;
@@ -2520,7 +2520,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
       expect.soft(leaks(redactText(text)), `${label}: whole`).toBe(false);
       expect.soft(withheldTail(read, "text"), `${label}: the exact safe prefix`).toBe(`${"x".repeat(fill)} ${PREFIX}`);
     }
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("cuts a capped preview before a token whose body a long run of inline marks splits", () => {
     const head = `${PREFIX}${BODY.slice(0, 26)}`;
@@ -2577,7 +2577,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     const page = (shown: string): string => redactTracked(shown, true).text;
     expect.soft(leaks(page(page(text))), "a token alone after a redaction: whole").toBe(false);
     expect.soft(page(withheldTail(capped(text), "text")), "a token alone after a redaction: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${escaped}${PREFIX.slice(1)}`);
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("redacts a capped Markdown preview in the shared reading of a literal CR and an escaped LF", () => {
     // A literal CR and an escaped LF read as one line break, so the token is whole.
