@@ -15,8 +15,8 @@ use board_core::BoardRef;
 use board_core::limits::{IDEMPOTENCY_KEY_RETENTION_MS, MAX_REQUEST_TIMEOUT_MS};
 use board_core::{AgentName, IdempotencyKey, ItemRef};
 use board_mcp::{
-    Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, StdioEnd, TaskCondition,
-    TaskWaitEnd, TaskWaitTarget, Toolsets,
+    Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, MissedFlag, StdioEnd,
+    TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
 };
 use board_protocol::inbox::ListInboxParams;
 use board_protocol::rpc::{
@@ -538,9 +538,19 @@ impl Backend for StdioBackend {
         .await
     }
 
-    async fn task_wait(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+    async fn task_wait(
+        &self,
+        target: TaskWaitTarget,
+        missed: MissedFlag,
+    ) -> Result<TaskWaitEnd, ApiError> {
+        // A watch round after an earlier one (a credential retry, or a
+        // resume after the task left a deleted board) takes a new snapshot
+        // and skips the events in between, so a timeout says so.
+        let watching = std::sync::atomic::AtomicBool::new(false);
+        let watching = &watching;
         self.while_daemon_runs(Box::pin(self.with_retry(|client| {
             let target = target.clone();
+            let missed = missed.clone();
             async move {
                 let condition = match target.condition {
                     TaskCondition::Status(status) => wait::Condition::Status(status),
@@ -554,10 +564,13 @@ impl Backend for StdioBackend {
                     .item
                     .card
                     .id;
-                let (client, condition) = (&client, &condition);
+                let (client, condition, missed) = (&client, &condition, &missed);
                 let end = follow_task(
                     move || async move {
-                        wait::watch(client, ItemRef::Id(id), condition).await?;
+                        if watching.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            missed.set();
+                        }
+                        wait::watch(client, ItemRef::Id(id), condition, missed).await?;
                         Ok(client
                             .call::<GetItemMethod>(GetItemParams {
                                 item: ItemRef::Id(id),

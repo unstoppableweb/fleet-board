@@ -5357,6 +5357,39 @@ async fn mcp_a_revoked_token_cannot_cancel_during_a_slow_upload() -> TestResult 
         .await
 }
 
+/// A task wait whose budgeted page read finds that its cursor left the
+/// retained log (`snapshot_required`, here from a test hook) takes a new
+/// snapshot; when it then times out, the result says so with
+/// `may_have_missed: true` (#217 review run 5, R5-D02).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_task_wait_timeout_after_snapshot_required_says_so() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    let item = create_item(&h, "resnap").await?;
+    board_store_sqlite::test_support::fail_next_events_after_budgeted(
+        &h.sqlite,
+        board_store::StoreError::SnapshotRequired,
+    );
+    let ended = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(
+                1,
+                "board_task_wait",
+                &json!({ "item": item, "status": "Done", "timeout_secs": 1 }),
+            ),
+        )
+        .await?;
+    let result = ended.tool_ok();
+    assert_eq!(result["matched"], false, "the wait matched");
+    assert_eq!(result["reason"], "timeout", "the wait did not time out");
+    assert_eq!(
+        result["may_have_missed"], true,
+        "a timeout after snapshot_required does not say so"
+    );
+    h.finish().await
+}
+
 /// The HTTP MCP task wait reads the log in budgeted pages
 /// (the store's query probe counts each one) and holds no hub subscription
 /// (the daemon status shows 0 subscribers while it waits), so no catch-up

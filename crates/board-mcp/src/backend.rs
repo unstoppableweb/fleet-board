@@ -109,9 +109,14 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Waits, without a deadline, until a task meets `target`'s condition, or
     /// is deleted. The MCP layer bounds it and cancels it by dropping it.
+    /// The wait sets `missed` when it skips events and takes a new snapshot
+    /// (a `reset`, `snapshot_required`, or a new watch round after a retry),
+    /// so a timeout can say that the task may have passed the status in that
+    /// gap.
     fn task_wait(
         &self,
         target: TaskWaitTarget,
+        missed: MissedFlag,
     ) -> impl Future<Output = Result<TaskWaitEnd, ApiError>> + Send;
 
     /// Waits, without a deadline, until `watch`'s log has an entry after
@@ -222,6 +227,26 @@ pub struct TaskWaitTarget {
     /// that waits before it reads again keeps that wait short enough that
     /// the read still comes before this deadline.
     pub deadline: tokio::time::Instant,
+}
+
+/// Set by a task wait that skipped events and took a new snapshot (a
+/// `reset` of its event stream, `snapshot_required`, or on stdio a new watch
+/// round after a credential retry or a resume): the task may have entered
+/// and left the awaited status in that gap. A timeout then carries
+/// `may_have_missed: true`. A clone shares the one flag.
+#[derive(Debug, Clone, Default)]
+pub struct MissedFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl MissedFlag {
+    /// Notes that the wait skipped events.
+    pub fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the wait skipped events.
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// How a task wait ended, short of its deadline.
