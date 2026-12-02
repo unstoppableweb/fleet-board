@@ -609,7 +609,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// A change of `last_error` emits `agent_updated` in the same transaction.
     /// A `Dead` outcome with an `unauthorized_caller` failure degrades the
     /// channel at once (only the operator can fix it), so a later recovery
-    /// re-arms the refused batch's unread messages.
+    /// re-arms the refused batch's unread messages. A `Retry` or `Dead`
+    /// outcome with a `maybe_started` failure also emits the private inbox
+    /// event `delivery_maybe_started` with the attempt.
     async fn finish_delivery_with_failure(
         &self,
         batch: &DeliveryBatch,

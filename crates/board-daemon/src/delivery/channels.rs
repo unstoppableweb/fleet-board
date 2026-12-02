@@ -83,6 +83,7 @@ fn exit_failure(output: &process::ProcessOutput) -> DeliveryFailure {
 fn run_failure(error: process::RunError) -> DeliveryFailure {
     failure(match error {
         process::RunError::Spawn => DeliveryFailureReason::SpawnFailed,
+        process::RunError::MaybeStarted => DeliveryFailureReason::MaybeStarted,
         process::RunError::Timeout => DeliveryFailureReason::Timeout,
         // A stale run sent nothing; the checked callers never get here.
         process::RunError::Stale => DeliveryFailureReason::Network,

@@ -3148,7 +3148,21 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         session: "session-123".to_owned(),
         through: Seq(1),
     };
-    let private_events = json!({"delivery_failed":round_trip(&failed),"hook_acknowledged":round_trip(&acknowledged)});
+    let maybe_started = board_core::InboxEventBody::DeliveryMaybeStarted {
+        channel: "chn-test".to_owned(),
+        batch: "batch-test".to_owned(),
+        attempt: 2,
+        message_ids: vec![message_id()],
+    };
+    let private_events = json!({
+        "delivery_failed":round_trip(&failed),
+        "delivery_maybe_started":round_trip(&maybe_started),
+        "hook_acknowledged":round_trip(&acknowledged),
+        "maybe_started_failure":round_trip(&board_core::DeliveryFailure::new(
+            board_core::DeliveryFailureReason::MaybeStarted,
+            timestamp(),
+        )),
+    });
     let handoff_reasons = [
         HandOffReason::Assigned,
         HandOffReason::Claimed,
@@ -3954,6 +3968,23 @@ fn token_fields_are_redacted_from_debug() {
     assert!(!format!("{response:?}").contains("test-secret-token"));
 }
 
+/// The delivery failure reasons of a client from before `maybe_started`,
+/// with its `serde(other)`.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OldReason {
+    UnauthorizedCaller,
+    ExitStatus,
+    Timeout,
+    SpawnFailed,
+    FleetNotFound,
+    HttpStatus,
+    Network,
+    Refused,
+    #[serde(other)]
+    Unknown,
+}
+
 #[test]
 fn unknown_event_kinds_and_error_codes_are_forward_compatible() {
     let envelope = EventEnvelope {
@@ -3979,6 +4010,20 @@ fn unknown_event_kinds_and_error_codes_are_forward_compatible() {
     .unwrap();
     assert_eq!(error.code, ErrorCode::Unknown);
     assert_eq!(ErrorCode::Unknown.http_status(), 500);
+
+    // A client from before `maybe_started` reads it as
+    // `Unknown`.
+    let wire = serde_json::to_value(board_core::DeliveryFailureReason::MaybeStarted).unwrap();
+    assert_eq!(wire, "maybe_started");
+    assert_eq!(
+        serde_json::from_value::<OldReason>(wire).unwrap(),
+        OldReason::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<board_core::DeliveryFailureReason>(json!("future_reason"))
+            .unwrap(),
+        board_core::DeliveryFailureReason::Unknown
+    );
 }
 
 #[test]

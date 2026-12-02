@@ -65,8 +65,33 @@ struct StreamingCli {
     readers: Vec<JoinHandle<std::io::Result<()>>>,
 }
 
+/// Installs a SIGCHLD handler once for this test process, before its first
+/// child. An inherited ignored SIGCHLD makes the kernel
+/// reap exited children by itself, so a kill after `try_wait` could reach a
+/// reused pid. With a handler, the kernel keeps each exited child until its
+/// own handle reaps it. tokio's handler stays after its runtime drops.
+fn keep_children_until_reaped() -> Result<()> {
+    static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+                            .map(drop)
+                    })
+                })
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(|error| anyhow::anyhow!("install the SIGCHLD handler: {error}"))
+}
+
 impl Board {
     fn new() -> Result<Self> {
+        keep_children_until_reaped()?;
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_board"));
         let mut candidates = Vec::new();
         if let Some(bin) = std::env::var_os("BOARDD_BIN") {
@@ -5159,7 +5184,7 @@ fn inbox_hook_closed_stdout_does_not_ack_and_held_stdin_has_a_deadline() -> Resu
             break;
         }
         if Instant::now() >= until {
-            child.kill()?;
+            kill_and_reap(&mut child, LINE_WAIT)?;
             bail!("hook waited indefinitely for stdin");
         }
         thread::sleep(POLL_INTERVAL);
@@ -5479,7 +5504,7 @@ fn inbox_hook_blocked_stdout_exits_on_deadline_without_acknowledging() -> Result
             break;
         }
         if Instant::now() >= until {
-            child.kill()?;
+            kill_and_reap(&mut child, LINE_WAIT)?;
             bail!("blocked stdout prevented hook deadline/shutdown");
         }
         thread::sleep(POLL_INTERVAL);

@@ -1057,6 +1057,24 @@ pub(crate) fn finish(
             |r| r.get(0),
         )
         .map_err(db::error)?;
+    // The process may have run: tell the agent in this transaction that a
+    // later attempt can deliver the same messages again.
+    if !matches!(outcome, DeliveryOutcome::Delivered)
+        && failure.as_ref().is_some_and(|failure| {
+            failure.reason == board_core::DeliveryFailureReason::MaybeStarted
+        })
+    {
+        crate::inbox::emit(
+            m,
+            batch.agent.id,
+            InboxEventBody::DeliveryMaybeStarted {
+                channel: batch.channel.id.clone(),
+                batch: batch.key.clone(),
+                attempt: batch.attempt,
+                message_ids: batch.payload.message_ids.clone(),
+            },
+        )?;
+    }
     let error = failure.map_or(LastError::Keep, LastError::Set);
     match outcome {
         DeliveryOutcome::Delivered => {

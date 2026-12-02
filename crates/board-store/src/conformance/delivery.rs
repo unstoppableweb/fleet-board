@@ -1757,13 +1757,63 @@ pub async fn delivery_last_error_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(stored.last_error, Some(other));
     assert_eq!(agent_updates(store.as_ref(), &before, owner_id).await?, 1);
 
-    // A retry without a failure keeps it; a delivery clears it.
+    // A retry after a process that may have started writes
+    // `last_error` = `maybe_started` and `delivery_maybe_started` with the
+    // attempt in one write, and the batch is retrying.
     let batch = store
         .claim_delivery(Timestamp(40), &crate::ChannelExclusion::new())
         .await?
+        .ok_or_else(|| crate::StoreError::Internal("maybe-started batch missing".into()))?;
+    let maybe = board_core::DeliveryFailure::new(
+        board_core::DeliveryFailureReason::MaybeStarted,
+        Timestamp(41),
+    );
+    store
+        .finish_delivery_with_failure(
+            &batch,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(50),
+            },
+            Some(maybe.clone()),
+            Timestamp(41),
+        )
+        .await?;
+    let stored = channel_for(store.as_ref(), owner_id).await?;
+    assert_eq!(stored.state, DeliveryChannelState::Retrying);
+    assert_eq!(stored.last_error, Some(maybe));
+    assert_eq!(store.delivery_counts().await?.get("retrying"), Some(&1));
+    let events = store
+        .inbox_after(owner_id, &board_core::Cursor::start(store.store_id()), 500)
+        .await?;
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::InboxEventBody::DeliveryMaybeStarted {
+                channel: id,
+                batch: key,
+                attempt,
+                message_ids,
+            } => Some((id, key, *attempt, message_ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        [(
+            &channel.id,
+            &batch.key,
+            batch.attempt,
+            &batch.payload.message_ids
+        )]
+    );
+
+    // A retry without a failure keeps it; a delivery clears it.
+    let batch = store
+        .claim_delivery(Timestamp(50), &crate::ChannelExclusion::new())
+        .await?
         .ok_or_else(|| crate::StoreError::Internal("third retry batch missing".into()))?;
     store
-        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(41))
+        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(51))
         .await?;
     let stored = channel_for(store.as_ref(), owner_id).await?;
     assert_eq!(stored.state, DeliveryChannelState::Ok);
@@ -1882,6 +1932,77 @@ pub async fn delivery_last_error_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .ok_or_else(|| crate::StoreError::Internal("refused notice was not re-armed".into()))?;
     assert_eq!(rearmed.payload.message_ids, notice);
+
+    // A batch that goes dead after a process that may have started writes
+    // `delivery_maybe_started` (with the attempt) and `delivery_failed`
+    // together, and `last_error` = `maybe_started`.
+    let dead_owner = context_as(store.as_ref(), "maybe-dead-owner", 1).await?;
+    let dead_id = dead_owner
+        .actor
+        .id()
+        .ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .update_agent(
+            &admin(2),
+            dead_id,
+            AgentPatch {
+                delivery_channels: Some(vec![self::channel()]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    send(store.as_ref(), &at(&dead_owner, 3_000)).await?;
+    let batch = store
+        .claim_delivery(Timestamp(3_000), &crate::ChannelExclusion::new())
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("dead maybe-started batch missing".into()))?;
+    let maybe = board_core::DeliveryFailure::new(
+        board_core::DeliveryFailureReason::MaybeStarted,
+        Timestamp(3_001),
+    );
+    store
+        .finish_delivery_with_failure(
+            &batch,
+            DeliveryOutcome::Dead,
+            Some(maybe.clone()),
+            Timestamp(3_001),
+        )
+        .await?;
+    assert_eq!(
+        channel_for(store.as_ref(), dead_id).await?.last_error,
+        Some(maybe)
+    );
+    let events = store
+        .inbox_after(dead_id, &board_core::Cursor::start(store.store_id()), 500)
+        .await?;
+    let of_batch: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::InboxEventBody::DeliveryMaybeStarted {
+                batch: key,
+                attempt,
+                message_ids,
+                ..
+            } if *key == batch.key => Some(("maybe_started", Some(*attempt), message_ids)),
+            board_core::InboxEventBody::DeliveryFailed {
+                batch: key,
+                message_ids,
+                ..
+            } if *key == batch.key => Some(("failed", None, message_ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        of_batch,
+        [
+            (
+                "maybe_started",
+                Some(batch.attempt),
+                &batch.payload.message_ids
+            ),
+            ("failed", None, &batch.payload.message_ids)
+        ]
+    );
 
     // An unknown channel is not found.
     assert!(matches!(

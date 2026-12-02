@@ -338,6 +338,19 @@ pub enum InboxEventBody {
         /// Original frozen member ids.
         message_ids: Vec<MessageId>,
     },
+    /// An attempt failed after its process may have started; boardd stopped
+    /// and reaped it, and a later attempt may deliver the same messages
+    /// again.
+    DeliveryMaybeStarted {
+        /// Channel id.
+        channel: String,
+        /// Stable batch key.
+        batch: String,
+        /// The attempt that may have started.
+        attempt: u32,
+        /// Original frozen member ids.
+        message_ids: Vec<MessageId>,
+    },
     /// Hook output was successfully written through a session position.
     HookAcknowledged {
         /// Harness session.
@@ -370,11 +383,12 @@ pub enum InboxEventBody {
 }
 
 /// The kinds that this build decodes; any other is `Unknown`.
-const INBOX_KINDS: [&str; 5] = [
+const INBOX_KINDS: [&str; 6] = [
     "message_received",
     "messages_read",
     "messages_removed",
     "delivery_failed",
+    "delivery_maybe_started",
     "hook_acknowledged",
 ];
 
@@ -405,6 +419,7 @@ impl InboxEventBody {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::DeliveryFailed { .. } => "delivery_failed",
+            Self::DeliveryMaybeStarted { .. } => "delivery_maybe_started",
             Self::HookAcknowledged { .. } => "hook_acknowledged",
             Self::MessageReceived { .. } => "message_received",
             Self::MessagesRead { .. } => "messages_read",

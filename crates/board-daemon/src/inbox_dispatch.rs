@@ -167,7 +167,7 @@ impl Board {
                     .map_err(|_| {
                         ApiError::unavailable("delivery probe did not finish in time", true)
                     })?
-                    .map_err(|_| ApiError::unavailable("delivery worker stopped", true))?;
+                    .map_err(|_| ApiError::unavailable("delivery worker stopped", true))??;
                 encode(&result)?
             }
             RequestBody::DeliveryReport(params) => {

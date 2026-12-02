@@ -96,8 +96,10 @@ hold a secret or echoed message text. The one exception is fleet's caller
 refusal, for which boardd writes `fleet refused the caller: session ses_…,
 target mode M, caller floor F` only when fleet's stderr is exactly its refusal line for this channel's session. `agent show` prints the same line under the channel, with
 `since <age>`, until a delivery or a successful probe clears it. Reasons are
-`unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed`,
-`fleet_not_found`, `http_status`, `network` and `refused`.
+`unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
+program did not start), `maybe_started` (it may have started and may have
+delivered; boardd stopped it before the retry), `fleet_not_found`,
+`http_status`, `network` and `refused`.
 `unauthorized_caller` means that fleetd refused boardd as an unverified
 caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: Unauthorized: Refused to act on session …`) for this channel's session. Any other failure, one that quotes that text included, is `exit_status`. It is
 `dead` at once, not retried, and the channel degrades at once. Its notices
