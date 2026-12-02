@@ -919,24 +919,8 @@ async fn last_check(
             Some(generation)
         }
         LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
-        LastCheck::Mcp {
-            generation,
-            pending,
-            ..
-        } => {
-            let auth =
-                identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-            // No wait at the credential lock: a pending or unknown change is
-            // the retryable pending-change answer at once. A confirmed
-            // revocation or an expiry comes first (401).
-            if let Some(refusal) = mcp::credential_refusal(auth) {
-                return Err(refusal);
-            }
-            // The reply's own check met a pending change that has ended
-            // since: the answer stays the retryable 503.
-            if pending {
-                return Err(board_daemon::board::credential_change_pending());
-            }
+        LastCheck::Mcp { generation, .. } => {
+            identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
             generation
         }
         LastCheck::Committed { expected, method } => {
@@ -952,25 +936,62 @@ async fn last_check(
             return Err(board_daemon::board::first_run_reply_withheld());
         }
     };
-    if let Some(refusal) = identity.and_then(Authenticated::refusal) {
+    // One answer order (ARCHITECTURE §5): a confirmed revocation (and on
+    // `/mcp` an expiry) (401); then the read-first answer of a keyed replay whose
+    // stored result a delete removed; then a pending or unknown credential
+    // change (the retryable 503); then a reply that a delete overtook. No
+    // `/mcp` check waits at the credential lock.
+    let (refused, pending) = credential_answers(&check, identity);
+    if let Some(refusal) = refused {
         return Err(refusal);
     }
     // A reply that holds no stored data needs no redaction compare.
-    if generation.is_none_or(|generation| store.redaction_generation().started == generation) {
-        return Ok(());
+    let overtaken =
+        generation.is_some_and(|generation| store.redaction_generation().started != generation);
+    let replay = matches!(
+        check,
+        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
+    );
+    if overtaken && replay {
+        return Err(board_daemon::board::stored_result_gone());
     }
-    Err(match check {
-        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. } => {
-            board_daemon::board::stored_result_gone()
-        }
-        LastCheck::Reply(_)
-        | LastCheck::Download { .. }
-        | LastCheck::Mcp { .. }
-        | LastCheck::Committed { .. } => ApiError::unavailable(
+    if let Some(pending) = pending {
+        return Err(pending);
+    }
+    if overtaken {
+        return Err(ApiError::unavailable(
             "a delete committed while the reply was prepared; send the request again",
             true,
+        ));
+    }
+    Ok(())
+}
+
+/// The credential answers of a last check, final first: a confirmed
+/// revocation (and on `/mcp` an expiry) as `unauthorized`, and the
+/// retryable pending-change answer for a pending or unknown change (on
+/// `/mcp` also when one of the request's own checks met a pending change
+/// that has ended since).
+fn credential_answers(
+    check: &LastCheck,
+    identity: Option<&Authenticated>,
+) -> (Option<ApiError>, Option<ApiError>) {
+    let Some(auth) = identity else {
+        return (None, None);
+    };
+    match check {
+        LastCheck::Mcp { pending, .. } => (
+            mcp::final_refusal(auth),
+            mcp::pending_refusal(auth)
+                .or_else(|| pending.then(board_daemon::board::credential_change_pending)),
         ),
-    })
+        _ => match auth.refusal() {
+            Some(refusal) if refusal.code == board_protocol::ErrorCode::Unauthorized => {
+                (Some(refusal), None)
+            }
+            other => (None, other),
+        },
+    }
 }
 
 /// How many times an RPC read runs when a delete or purge begins during

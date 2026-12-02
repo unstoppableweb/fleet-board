@@ -2219,6 +2219,12 @@ generation right before they send:
   (an RPC mutation or an upload), it is the read-first `unavailable`,
   because the delete can have removed what the key replays, and a resend
   would then create it again.
+  The last check answers in one order: a confirmed revocation
+  (`unauthorized`, HTTP 401) first; then the read-first `unavailable` of a
+  keyed replay whose stored result a delete removed, also while a
+  credential change is pending; then a credential change that is still
+  pending (the retryable pending-change `unavailable`); then the retryable
+  `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
 - **First-run mutation replies.** The reply of an RPC mutation or an
@@ -2280,7 +2286,14 @@ generation right before they send:
   keeps its token and sends the request again after a short backoff. A confirmed revocation or an expiry is `unauthorized` (HTTP 401
   with the `WWW-Authenticate` challenge). A changed generation is the
   retryable `unavailable` for a read and the read-first `unavailable` for a
-  keyed replay. A `/mcp` read does not run again: the client sends it
+  keyed replay. The answers come in the order of the RPC reply's last
+  check, with the expiry next to the confirmed revocation: a confirmed
+  revocation or an expiry first, also when a change is pending or became
+  unknown at the same time; then the read-first `unavailable` of a keyed
+  replay whose stored result a delete removed; then the retryable
+  pending-change answer; then the retryable `unavailable` of a read that a
+  delete overtook. A cancel's checks use the same order for its
+  credential answers. A `/mcp` read does not run again: the client sends it
   again. A wait that its tool deadline or a cancel drops leaves no read of
   the reply's data: its timeout or cancel answer is not compared with
   `started`. A reply whose own credential check met a pending change stays
@@ -4465,7 +4478,9 @@ its 250 ms budget is left out of that reply).
   401 at the transport for a token that fails when the request arrives,
   and for a token revoked during a read, a keyed replay, a wait or a poll,
   at the reply's last check; a change still pending at that check is HTTP
-  503, retryable; a first-run write has no last check, so its
+  503, retryable, after an expiry or a confirmed revocation (401) and
+  after the read-first answer of a keyed replay whose stored result a
+  delete removed (§5); a first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
   error at HTTP 200, an open path of §5), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was

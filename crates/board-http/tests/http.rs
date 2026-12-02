@@ -11576,6 +11576,263 @@ async fn mcp_a_cancel_past_the_decision_bound_answers_503_and_takes_no_effect() 
     finish_shared(h).await
 }
 
+/// Sets the harness agent's credential to expire `after_ms` from now (the
+/// store's column and its JSON copy): a request that authenticates after
+/// this carries the expiry. Returns the expiry in milliseconds.
+async fn expire_test_agent_in(h: &Harness, after_ms: i64) -> TestResult<i64> {
+    let expires_at = board_core::Timestamp::now().millis() + after_ms;
+    let db = h.temp.path().join("board.db");
+    tokio::task::spawn_blocking(move || -> TestResult {
+        let connection = board_store_sqlite::test_support::Connection::open(db)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let changed = connection.execute(
+            "UPDATE agents SET expires_at=?1, data=json_set(data,'$.expires_at',?1) WHERE name='test-agent'",
+            [expires_at],
+        )?;
+        assert_eq!(changed, 1, "the test agent row");
+        Ok(())
+    })
+    .await??;
+    Ok(expires_at)
+}
+
+/// Returns once the clock has passed `expires_at` (milliseconds).
+async fn until_past(expires_at: i64) {
+    while board_core::Timestamp::now().millis() <= expires_at {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether an answer is the read-first `unavailable` at HTTP 503
+/// (`retryable: false`, `details.read_first`).
+fn is_read_first(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && body["error"]["code"] == "unavailable"
+        && body["error"]["retryable"] == false
+        && body["error"]["details"]["read_first"] == true
+}
+
+/// The number of tasks on board `slug`.
+async fn task_count(h: &Harness, slug: &str) -> TestResult<usize> {
+    let (status, listed) = h
+        .rpc(json!({"method":"list_items","params":{"board":slug,"kind":"task"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "list_items failed");
+    Ok(listed["result"]["items"]
+        .as_array()
+        .ok_or("missing items")?
+        .len())
+}
+
+/// A keyed `create_item` replay whose stored result a delete removed while
+/// the request guard holds it, with a credential change of the caller
+/// pending at the reply's last check: the answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not run
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"replay-pending","kind":"task","title":"keyed","key":"pending"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = {
+        let h = Arc::clone(&h);
+        let keyed = keyed.clone();
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A keyed `/mcp` `board_item_create` replay whose stored result a delete
+/// removed while the request guard holds it, with a credential change of
+/// the caller pending at the reply's last check: the answer is the
+/// read-first `unavailable` at HTTP 503 (`retryable: false`,
+/// `details.read_first`, no challenge), which comes before the retryable
+/// pending-change answer, and the mutation does not run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"mcp-replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let arguments = json!({
+        "board": "mcp-replay-pending",
+        "kind": "task",
+        "title": "keyed",
+        "key": "pending"
+    });
+    let first = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(1, "board_item_create", &arguments),
+        )
+        .await?;
+    let item = first.tool_ok()["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = spawn_mcp_call(&h, 2, "board_item_create", arguments);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(reply.status, &reply.body) && !reply.headers.contains_key("www-authenticate"),
+        "the replay during the change: {}, retryable {}, read_first {}",
+        reply_shape(&reply),
+        reply.body["error"]["retryable"],
+        reply.body["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "mcp-replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply that waits in the request guard while its credential
+/// expires and a change of it ends with an unknown outcome: its last check
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_reply_with_an_expired_credential_answers_401_during_an_unknown_change() -> TestResult
+{
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    // The change commits and its revocation read fails: the outcome is
+    // unknown.
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    until_past(expires_at).await;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// A cancel whose credential expires while a change of it is pending
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer, and takes no effect: the call that it names goes
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_with_an_expired_credential_answers_401_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 40).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    // The cancel is held before its decision while the change starts.
+    let (held, release) = gate.hold_next_cancel();
+    let cancelling = spawn_cancel(&h, 40);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    until_past(expires_at).await;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the cancel of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    assert!(!live.is_finished(), "the named call ended");
+    refused_change(rotate, release_change).await?;
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
+/// A cancel whose credential's change ends with an unknown outcome after the
+/// cancel was accepted (the change sets no flag, so only the unknown count
+/// tells) answers the retryable pending-change answer at HTTP 503 and takes
+/// no effect: the call that it names goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_during_an_unknown_change_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 41).await?;
+    // The cancel is held before its decision while the change runs.
+    let (held, release) = gate.hold_next_cancel();
+    let cancelling = spawn_cancel(&h, 41);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    board_daemon::test_support::skip_precommit_revocation(&h.board);
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
+    assert!(
+        is_pending_change(&reply),
+        "the cancel during the unknown change: {}",
+        reply_shape(&reply)
+    );
+    assert!(!live.is_finished(), "the named call ended");
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
 /// The answer of a first-run reply that a delete overtook: the read-first
 /// `unavailable` (`retryable: false`, `details.read_first`) that says the
 /// change committed, with none of the removed text, and the row's own
