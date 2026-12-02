@@ -3377,8 +3377,9 @@ One database file `$BOARD_HOME/board.db`.
 
   **How to run a downgrade step.** Run each SQL step below only as a file,
   one step per file (one SQL block below is one step), with
-  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < <step file>`,
-  and check that `sqlite3` exits with status 0; never paste a step into an
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-step.sql`,
+  where `downgrade-step.sql` is the file that holds the one step, and check
+  that `sqlite3` exits with status 0; never paste a step into an
   interactive `sqlite3` prompt. A step that exits with another status
   changed nothing.
 
