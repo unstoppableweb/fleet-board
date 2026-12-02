@@ -223,6 +223,10 @@ pub struct TaskWaitTarget {
     pub item: ItemRef,
     /// The condition.
     pub condition: TaskCondition,
+    /// When the MCP layer ends the wait with a `timeout` result. A backend
+    /// that waits before it reads again keeps that wait short enough that
+    /// the read still comes before this deadline.
+    pub deadline: tokio::time::Instant,
 }
 
 /// Set by a task wait that skipped events and took a new snapshot (a

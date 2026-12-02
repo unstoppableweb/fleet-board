@@ -311,7 +311,8 @@ impl<B: Backend> McpServer<B> {
         };
         let _permit = self.wait_permit()?;
         let backend = Arc::clone(&self.backend);
-        bounded(&*self.backend, timeout, context, async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        bounded(&*self.backend, deadline, context, async move {
             let found = backend.inbox_wait(filter).await?;
             Ok(json!({ "matched": true, "message": found.message, "cursor": found.cursor }))
         })
@@ -334,15 +335,19 @@ impl<B: Backend> McpServer<B> {
                 ));
             }
         };
+        // One deadline for the backend and for `bounded`, so a retry that
+        // the backend times by it comes before the outer timeout.
+        let deadline = tokio::time::Instant::now() + timeout;
         let target = TaskWaitTarget {
             item: args.item,
             condition,
+            deadline,
         };
         let _permit = self.wait_permit()?;
         let backend = Arc::clone(&self.backend);
         let missed = MissedFlag::default();
         let flag = missed.clone();
-        let outcome = bounded(&*self.backend, timeout, context, async move {
+        let outcome = bounded(&*self.backend, deadline, context, async move {
             Ok(match backend.task_wait(target, flag).await? {
                 TaskWaitEnd::Matched { item, cursor } => {
                     json!({ "matched": true, "item": item, "cursor": cursor })
@@ -480,11 +485,10 @@ const UNREAD_REFRESH_LIMIT: Duration = Duration::from_secs(2);
 /// timeout or a cancellation returns at once with the cached count.
 async fn bounded<B: Backend>(
     backend: &B,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     context: &RequestContext<RoleServer>,
     wait: impl Future<Output = Result<Value, ApiError>>,
 ) -> Result<Outcome, ApiError> {
-    let deadline = tokio::time::Instant::now() + timeout;
     let result = tokio::select! {
         result = wait => result,
         () = tokio::time::sleep_until(deadline) => {

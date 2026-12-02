@@ -229,7 +229,7 @@ impl Subscription {
                         return self.reset_to_head("head_after_replay_reset").await;
                     }
                     Err(error) => {
-                        self.fail("events_after", error);
+                        self.fail("events_after", &error);
                         return None;
                     }
                 }
@@ -272,7 +272,7 @@ impl Subscription {
                             return self.reset_to_head("head_after_lag_reset").await;
                         }
                         Err(error) => {
-                            self.fail("check_cursor_after_lag", error);
+                            self.fail("check_cursor_after_lag", &error);
                             return None;
                         }
                     }
@@ -283,7 +283,7 @@ impl Subscription {
                             }
                         }
                         Err(error) => {
-                            self.fail("head_after_lag", error);
+                            self.fail("head_after_lag", &error);
                             return None;
                         }
                     }
@@ -315,7 +315,7 @@ impl Subscription {
                 None
             }
             Err(error) => {
-                self.fail("head_after_redaction", error);
+                self.fail("head_after_redaction", &error);
                 None
             }
         }
@@ -329,7 +329,7 @@ impl Subscription {
                     return self.reset_to_head("head_after_invalid_cursor").await;
                 }
                 Err(error) => {
-                    self.fail("check_cursor", error);
+                    self.fail("check_cursor", &error);
                     return None;
                 }
             }
@@ -350,7 +350,7 @@ impl Subscription {
                 None
             }
             Err(error) => {
-                self.fail("head", error);
+                self.fail("head", &error);
                 None
             }
         }
@@ -363,14 +363,18 @@ impl Subscription {
                 Some(HubItem::Reset(head))
             }
             Err(error) => {
-                self.fail(operation, error);
+                self.fail(operation, &error);
                 None
             }
         }
     }
 
-    fn fail(&mut self, operation: &'static str, error: impl std::fmt::Display) {
-        tracing::error!(operation, error = %error, "event hub store read failed");
+    fn fail(&mut self, operation: &'static str, error: &StoreError) {
+        tracing::error!(
+            operation,
+            error_class = crate::store_error_class(error),
+            "event hub store read failed"
+        );
         self.done = true;
     }
 }

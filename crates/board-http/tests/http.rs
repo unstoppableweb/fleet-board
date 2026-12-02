@@ -4859,8 +4859,90 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(error["details"]["field"] == "body", "{context}: field");
     assert!(error["retryable"] == false, "{context}: retryable");
     assert_no_echo(&refused.body.to_string(), context);
+    // A task wait whose page read meets a stored event that does not decode
+    // logs a fixed error class, never the store error's text. The first
+    // page read waits for a query
+    // permit while an event after the wait's cursor is added and spoiled.
+    let stored_text = "stored-text-that-must-never-be-logged";
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"wait-log"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board wait-log");
+    let (status, _) = h
+        .rpc(json!({"method":"create_item","params":{"board":"wait-log","kind":"task","title":"Wait target"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_item wait-log");
+    let held = board_store_sqlite::test_support::hold_query_permits(&h.sqlite).await?;
+    let waited = mcp_call(
+        6,
+        "board_task_wait",
+        &json!({ "item": "wait-log#1", "status": "Done", "timeout_secs": 30 }),
+    );
+    let spoil = async {
+        until("the wait's read waited for a query permit", || {
+            std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+                &h.sqlite,
+            ) > 1))
+        })
+        .await?;
+        let head = h.board.store().head().await?;
+        let (status, _) = h
+            .rpc(json!({"method":"add_comment","params":{"item":"wait-log#1","body":"note"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "add_comment wait-log");
+        let db = h.temp.path().join("board.db");
+        let after = i64::try_from(head.seq.0)?;
+        // A JSON string where an event belongs, so the read fails to decode.
+        let spoil_sql = format!("UPDATE events SET data = '\"{stored_text}\"' WHERE seq > ?1");
+        tokio::task::spawn_blocking(move || -> TestResult {
+            let connection = board_store_sqlite::test_support::Connection::open(db)?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            let changed = connection.execute(&spoil_sql, [after])?;
+            assert!(changed >= 1, "no event to spoil");
+            Ok(())
+        })
+        .await??;
+        drop(held);
+        TestResult::Ok(head)
+    };
+    let (ended, spoiled) = tokio::join!(h.mcp(true, Some(&h.token), &waited), spoil);
+    let head = spoiled?.to_string();
+    assert_eq!(
+        ended?.tool_error_code(),
+        "unavailable",
+        "the failed read did not end the wait as unavailable"
+    );
+    // The same spoiled row through an `events_after` read (the store's
+    // internal error) and through the event stream's replay (the hub).
+    let (status, _) = h
+        .rpc(json!({"method":"events_after","params":{"after":head}}))
+        .await?;
+    assert_ne!(status, StatusCode::OK, "events_after read the spoiled row");
+    let request = Request::builder()
+        .uri("/api/v1/events")
+        .header("Last-Event-ID", head.as_str())
+        .body(Full::new(Bytes::new()))?;
+    let response = h.uds(request).await?;
+    // The replay meets the row and ends the stream; the body is not checked.
+    let _ = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect()).await;
     h.finish().await?;
     let text = String::from_utf8(log.0.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(
+        text.contains("budgeted page read failed"),
+        "the subscriber did not see the failed page read"
+    );
+    assert!(
+        text.contains("daemon.store.failed"),
+        "the subscriber did not see the internal store error"
+    );
+    assert!(
+        text.contains("event hub store read failed"),
+        "the subscriber did not see the failed replay"
+    );
+    assert!(
+        !text.contains(stored_text),
+        "the log carried stored text from a store error"
+    );
     let refusals: Vec<&str> = text
         .lines()
         .filter(|line| line.contains("write.token_refused"))
@@ -5386,12 +5468,18 @@ async fn mcp_task_wait_reads_only_budgeted_pages() -> TestResult {
 /// already applied costs no read. The store commits a batch before it
 /// publishes its events, so a page read can apply an event whose feed copy
 /// comes later, at or behind the cursor. The test holds the publication of
-/// a title change of the task (a relevant event that does not match) in the
-/// commit probe until the wait has read its page and caught up.
+/// a claim of the task by a subscribed agent (three relevant events in one
+/// batch that do not match: copies strictly behind the cursor and at it)
+/// in the commit probe until the wait has read its page and caught up. The
+/// read count is taken after the final match, so a late extra read fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
     let h = Arc::new(Harness::start_with_mcp().await?);
     let item = create_item(&h, "dup").await?;
+    let (code, _) = h
+        .rpc(json!({"method":"add_subscribers","params":{"item":item,"agents":["test-agent"]}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "add_subscribers failed");
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let probe: board_store_sqlite::test_support::Probe = Arc::new(move |step, _| {
@@ -5421,14 +5509,17 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
     let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let in_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let commit_probe: board_store_sqlite::CommitProbe = {
         let gate = Arc::clone(&gate);
         let armed = Arc::clone(&armed);
         let in_probe = Arc::clone(&in_probe);
+        let held_events = Arc::clone(&held_events);
         Arc::new(move |_, events| {
             if events.is_empty() || !armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
+            held_events.store(events.len(), std::sync::atomic::Ordering::SeqCst);
             in_probe.store(true, std::sync::atomic::Ordering::SeqCst);
             let (lock, ready) = &*gate;
             let mut open = lock
@@ -5442,18 +5533,24 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
         })
     };
     board_store_sqlite::test_support::set_commit_probe(&h.sqlite, Some(commit_probe));
-    let renamed = {
+    let claimed = {
         let h = Arc::clone(&h);
         let item = item.clone();
         tokio::spawn(async move {
-            h.rpc(json!({"method":"update_item","params":{"item":item,"title":"renamed"}}))
+            h.rpc(json!({"method":"claim_item","params":{"item":item,"steal":false,"owner":"test-agent"}}))
                 .await
         })
     };
-    until("the title change committed", || {
+    until("the claim committed", || {
         std::future::ready(Ok(in_probe.load(std::sync::atomic::Ordering::SeqCst)))
     })
     .await?;
+    // Precondition: the held batch has a copy behind the last one.
+    let batch = held_events.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        batch >= 2,
+        "the held batch has {batch} event(s), not 2 or more"
+    );
     let before = reads.load(std::sync::atomic::Ordering::SeqCst);
     drop(held);
     // The page read applies the committed change; the next read finds
@@ -5464,7 +5561,8 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
         ))
     })
     .await?;
-    // Now the change is published: its feed copy is at the wait's cursor.
+    // Now the claim is published: its feed copies are behind the wait's
+    // cursor and at it.
     {
         let (lock, ready) = &*gate;
         *lock
@@ -5472,21 +5570,22 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         ready.notify_all();
     }
-    let (code, _) = renamed.await??;
-    assert_eq!(code, StatusCode::OK, "update_item failed");
+    let (code, _) = claimed.await??;
+    assert_eq!(code, StatusCode::OK, "claim_item failed");
     board_store_sqlite::test_support::set_commit_probe(&h.sqlite, None);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let after = reads.load(std::sync::atomic::Ordering::SeqCst) - before;
-    assert_eq!(
-        after, 2,
-        "{after} budgeted reads after the permits came back (expected 2)"
-    );
+    // The move comes after the claim's feed copies, so the wait's match
+    // proves that it took them: the read count after the match is final.
     let (code, _) = h
         .rpc(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
         .await?;
     assert_eq!(code, StatusCode::OK, "move_item failed");
     let matched = tokio::time::timeout(Duration::from_secs(10), waiting).await???;
     assert_eq!(matched.tool_ok()["matched"], true, "the wait did not match");
+    let after = reads.load(std::sync::atomic::Ordering::SeqCst) - before;
+    assert_eq!(
+        after, 2,
+        "{after} budgeted reads after the permits came back (expected 2)"
+    );
     board_store_sqlite::test_support::set_query_probe(&h.sqlite, None);
     Arc::try_unwrap(h)
         .map_err(|_| "harness still shared")?
@@ -5617,6 +5716,113 @@ async fn mcp_task_wait_reads_again_after_a_budget_stop() -> TestResult {
         pages, 2,
         "{pages} budgeted page reads after the permits came back (expected 2)"
     );
+    board_store_sqlite::test_support::set_query_probe(&h.sqlite, None);
+    Arc::try_unwrap(h)
+        .map_err(|_| "harness still shared")?
+        .finish()
+        .await
+}
+
+/// A short task wait whose first budgeted read stopped still reads again
+/// before its deadline: the backoff after a stopped read is cut to the time
+/// left. The wait has 1 s; its first read waits 500 ms for a query permit
+/// and stops. The task meets the condition in the meantime, and the
+/// permits come back at once, so the next read finds the match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_task_wait_reads_again_before_a_short_deadline() -> TestResult {
+    let h = Arc::new(Harness::start_with_mcp().await?);
+    let item = create_item(&h, "short").await?;
+    let held = board_store_sqlite::test_support::hold_query_permits(&h.sqlite).await?;
+    let message = mcp_call(
+        1,
+        "board_task_wait",
+        &json!({ "item": item, "status": "Done", "timeout_secs": 1 }),
+    );
+    let waiting = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.mcp(true, Some(&h.token), &message).await })
+    };
+    until("the wait's read waited for a query permit", || {
+        std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+            &h.sqlite,
+        ) > 1))
+    })
+    .await?;
+    let (code, _) = h
+        .rpc(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "move_item failed");
+    until("the wait's read stopped without a permit", || {
+        std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+            &h.sqlite,
+        ) == 1))
+    })
+    .await?;
+    drop(held);
+    let ended = tokio::time::timeout(Duration::from_secs(10), waiting).await???;
+    assert_eq!(
+        ended.tool_ok()["matched"],
+        true,
+        "the wait timed out in its backoff"
+    );
+    Arc::try_unwrap(h)
+        .map_err(|_| "harness still shared")?
+        .finish()
+        .await
+}
+
+/// A gap in the store feed starts a page read, whatever event comes after
+/// it. The feed copy of the task's move is left out (a test hook), and the
+/// next feed event is a comment on another board, which cannot change the
+/// task: the wait reads a page from its cursor and finds the move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_task_wait_reads_a_page_after_a_feed_gap() -> TestResult {
+    let h = Arc::new(Harness::start_with_mcp().await?);
+    let item = create_item(&h, "gap").await?;
+    let other = create_item(&h, "elsewhere").await?;
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let probe: board_store_sqlite::test_support::Probe = Arc::new(move |step, _| {
+        if matches!(step, board_store_sqlite::test_support::Step::End) {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    board_store_sqlite::test_support::set_query_probe(&h.sqlite, Some(probe));
+    let message = mcp_call(
+        1,
+        "board_task_wait",
+        &json!({ "item": item, "status": "Done", "timeout_secs": 5 }),
+    );
+    let waiting = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.mcp(true, Some(&h.token), &message).await })
+    };
+    until("the wait read a budgeted page", || {
+        std::future::ready(Ok(reads.load(std::sync::atomic::Ordering::SeqCst) > 0))
+    })
+    .await?;
+    // The wait is caught up and waits on the feed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before_gap = reads.load(std::sync::atomic::Ordering::SeqCst);
+    board_store_sqlite::test_support::drop_next_feed_batch(&h.sqlite);
+    let (code, _) = h
+        .rpc(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "move_item failed");
+    let (code, _) = h
+        .rpc(json!({"method":"add_comment","params":{"item":other,"body":"after the gap"}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "add_comment failed");
+    let ended = tokio::time::timeout(Duration::from_secs(10), waiting).await???;
+    assert_eq!(
+        ended.tool_ok()["matched"],
+        true,
+        "the wait missed the move behind a feed gap"
+    );
+    // The match came from a page read after the gap, not from a feed copy
+    // of the move (#234 review run 1, R1-D02).
+    let after_gap = reads.load(std::sync::atomic::Ordering::SeqCst) - before_gap;
+    assert!(after_gap >= 1, "no page read after the gap");
     board_store_sqlite::test_support::set_query_probe(&h.sqlite, None);
     Arc::try_unwrap(h)
         .map_err(|_| "harness still shared")?
@@ -10617,4 +10823,22 @@ async fn first_run_reply_after_an_unread_count_failure_is_sent() -> TestResult {
         .len();
     assert_eq!(count, 1, "U2: the comment count");
     h.finish().await
+}
+
+/// The backoff after a stopped task-wait read never reaches the wait's
+/// deadline, also with less than the 50 ms floor left, so one more read
+/// always starts before the timeout (#234 review run 1, R1-D01).
+#[test]
+fn a_task_wait_backoff_never_reaches_its_deadline() {
+    use board_http::test_support::{TASK_WAIT_BACKOFF, task_wait_backoff};
+    let now = tokio::time::Instant::now();
+    for left_ms in [1_u64, 20, 49, 60, 99, 400, 1_000, 3_000] {
+        let left = Duration::from_millis(left_ms);
+        let backoff = task_wait_backoff(now + left);
+        assert!(
+            backoff < left,
+            "{left_ms} ms left: a {backoff:?} backoff reaches the deadline"
+        );
+        assert!(backoff <= TASK_WAIT_BACKOFF, "{left_ms} ms left");
+    }
 }

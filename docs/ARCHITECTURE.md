@@ -4445,8 +4445,9 @@ its 250 ms budget is left out of that reply).
   normal `{matched: false}` result; they end on cancellation, revocation and
   shutdown and store nothing. On HTTP the task wait reads the log in
   budgeted pages, woken by the store feed, with no hub subscription (a
-  feed event right after its cursor is applied from memory, so a live
-  change costs no page read);
+  feed event right after its cursor is applied from memory, so most live
+  changes cost no page read; a gap, a lag, a status list to refresh or a
+  deletion to confirm still reads a page);
   on stdio it follows the SSE stream, whose hub replay has no budget yet. A
   task wait that skipped events and took a new snapshot (a `reset`,
   `snapshot_required`, or on stdio a new watch round after a credential
