@@ -502,7 +502,10 @@ impl AttachmentService {
                 && let Err(error) = store.record_blob_erasure(key).await
             {
                 // The collector still removes an unused file later.
-                tracing::warn!(error = %error, "attachment.erase.record_failed");
+                tracing::warn!(
+                    error_class = crate::store_error_class(&error),
+                    "attachment.erase.record_failed"
+                );
             }
             // The erase below takes the exclusive lock: release it first.
             drop(blob_guard);
@@ -516,7 +519,9 @@ impl AttachmentService {
                 match service.erase_pending_blobs().await {
                     Ok(report) if report.failed == 0 => {}
                     Ok(_) => tracing::warn!("attachment.erase.incomplete"),
-                    Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+                    Err(error) => {
+                        tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                    }
                 }
             }
             (result, note)
@@ -678,7 +683,7 @@ impl AttachmentService {
                 tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+            Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
         }
         if self
             .collector_running

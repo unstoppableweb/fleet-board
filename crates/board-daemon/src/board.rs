@@ -475,7 +475,7 @@ impl Board {
                     tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
                 }
                 Ok(_) => {}
-                Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+                Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
             }
             let mut interval = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_mins(10),
@@ -5024,15 +5024,36 @@ fn only_board(scope: &board_store::ScopeCatalog) -> Option<board_core::BoardRef>
 
 /// A store error of `events_after` (each event stream page, and the stdio
 /// stream's wake): `Unavailable` keeps a fixed text and stays retryable,
-/// and the server logs its detail; the other errors map as every store read
+/// and the server logs its class; the other errors map as every store read
 /// (#174 gate, Table S, S3).
 fn events_read_error(error: StoreError) -> ApiError {
     match error {
-        StoreError::Unavailable(detail) => {
-            tracing::warn!(error = %detail, "daemon.events_after.unavailable");
+        StoreError::Unavailable(_) => {
+            tracing::warn!(
+                error_class = "unavailable",
+                "daemon.events_after.unavailable"
+            );
             ApiError::unavailable("the board store is unavailable; retry", true)
         }
         other => map_store_error(other),
+    }
+}
+
+/// The fixed class of a store error, for a log line. A log line names this
+/// class, never the error's own text.
+pub fn store_error_class(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Unauthorized => "unauthorized",
+        StoreError::NotFound { .. } => "not_found",
+        StoreError::Conflict(_) => "conflict",
+        StoreError::Forbidden(_) => "forbidden",
+        StoreError::LocalAdminRequired => "local_admin_required",
+        StoreError::Invalid(_) => "invalid",
+        StoreError::SnapshotRequired => "snapshot_required",
+        StoreError::Unavailable(_) => "unavailable",
+        StoreError::QueryBudget(_) => "query_budget",
+        StoreError::QueryBusy(_) => "query_busy",
+        StoreError::Internal(_) => "internal",
     }
 }
 
@@ -5056,8 +5077,8 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
         StoreError::QueryBusy(message) => ApiError::query_busy(message),
-        StoreError::Internal(message) => {
-            tracing::error!(error = %message, "daemon.store.failed");
+        StoreError::Internal(_) => {
+            tracing::error!(error_class = "internal", "daemon.store.failed");
             ApiError::internal("internal store error")
         }
     }
@@ -5440,8 +5461,8 @@ fn known_reaction(name: board_core::ReactionName) -> Result<board_core::Reaction
 }
 
 fn restored<T: serde::de::DeserializeOwned>(stored: StoredResult) -> Result<Written<T>, ApiError> {
-    let decoded = serde_json::from_value(stored.value).map_err(|error| {
-        tracing::error!(%error, "daemon.replay.decode_failed");
+    let decoded = serde_json::from_value(stored.value).map_err(|_| {
+        tracing::error!(error_class = "decode", "daemon.replay.decode_failed");
         ApiError::internal("stored result could not be decoded")
     })?;
     Ok(Written {
@@ -5472,7 +5493,7 @@ async fn collect_or_shutdown(
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow_and_update(),
         result = attachments.collect_garbage() => {
             if let Err(error) = result {
-                tracing::warn!(error = %error, "attachment.collector.failed");
+                tracing::warn!(error_class = ?error.code, "attachment.collector.failed");
             }
             false
         }
@@ -5532,7 +5553,7 @@ async fn erase_for_delete(
             tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
         }
         Ok(_) => {}
-        Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+        Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
     }
     let own = match source {
         Some(source) => store.delete_blob_erasures(source).await,
@@ -5549,7 +5570,10 @@ async fn erase_for_delete(
             retry,
         )),
         Err(error) => {
-            tracing::warn!(error = %error, "attachment.erase.check_failed");
+            tracing::warn!(
+                error_class = store_error_class(&error),
+                "attachment.erase.check_failed"
+            );
             Err(ApiError::unavailable(
                 format!("the {what} is deleted, but its file erase could not be checked; {next}"),
                 retry,
