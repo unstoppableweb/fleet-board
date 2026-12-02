@@ -198,8 +198,9 @@ lists these methods:
 
 `board_inbox_wait` and `board_task_wait`:
 
-- hold one subscription: board-client's resumable stream on stdio; the
-  daemon's `EventHub` or inbox stream on HTTP;
+- hold one subscription: board-client's resumable stream on stdio; on
+  HTTP, the agent's inbox stream for the inbox wait, and for the task wait
+  budgeted pages of the log woken by the store feed (no hub subscription);
 - take `timeout_secs`, default 50, maximum 300;
 - return `{matched: true, message | item, cursor}`, or
   `{matched: false, reason: "timeout"}` as a **normal result**, never an
@@ -312,8 +313,9 @@ of every `token` field in `details`, with `<redacted>`.
 - **One server per request.** Each `/mcp` request gets its own MCP server,
   bound to the agent that `guard` authenticated. The call and wait caps are
   per agent and shared by both listeners. The inline waits run in the
-  daemon: they follow the event hub (by the task's stable id) and the
-  agent's inbox stream, and they read state through `Board::dispatch` as
+  daemon: the task wait reads the log in budgeted pages woken by the store
+  feed (by the task's stable id), the inbox wait follows the agent's inbox
+  stream, and they read state through `Board::dispatch` as
   the agent, so the daemon's access checks decide what they see.
 - **With the flag off**, `/mcp` is 404 on both listeners and the manifest has
   no `mcp.http`. A body over the cap is 413. A 401 carries
@@ -605,9 +607,12 @@ comments, so no hand-rolled JSON-RPC layer is needed.
       it holds no hub subscription. A feed event right after its cursor is
       applied from memory (only ids, the board, the kind and status names,
       never message text); a gap, a lag, a status list or a deletion to
-      read falls back to a budgeted page read. A budget stop is logged and the wait
-      reads again within its deadline; a cursor that left the retained
-      range takes a new snapshot.
+      read falls back to a budgeted page read. A gap is checked before
+      the event's relevance. A budget stop is logged and the wait reads
+      again after a backoff cut to the time left, so a short wait still
+      reads again before its deadline; a cursor that left the retained
+      range takes a new snapshot. A failed page read logs a fixed error
+      class, never the store's text.
     - The hub replay that SSE `/api/v1/events` uses is not budgeted, so the
       stdio task wait (`board mcp`) and `board task wait`, which follow that
       stream, catch up outside the query budget; a follow-up budgets that

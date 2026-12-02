@@ -61,10 +61,11 @@ struct Job {
 #[doc(hidden)]
 pub type CommitProbe = Arc<dyn Fn(&[serde_json::Value], &[Arc<board_core::Event>]) + Send + Sync>;
 
-/// Where the writer finds the test's commit probe (`test-support` only).
+/// Where the writer finds the test's commit probe, and whether it drops
+/// the feed copies of the next batch (`test-support` only).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
-struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>);
+struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>, Arc<AtomicBool>);
 
 #[cfg(feature = "test-support")]
 impl CommitProbeSlot {
@@ -82,6 +83,13 @@ impl CommitProbeSlot {
             probe(&values, &events);
         }
     }
+
+    /// Whether the writer leaves the feed copies of this batch out
+    /// (`test_support::drop_next_feed_batch`): the events are in the log,
+    /// and a feed reader sees a gap.
+    fn drops_feed_batch(&self) -> bool {
+        self.1.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// Without `test-support` the writer has no commit probe: nothing to look
@@ -95,6 +103,11 @@ impl CommitProbeSlot {
     fn observe<'a>(&self, outcomes: impl Iterator<Item = &'a Outcome> + Clone) {
         let _ = self;
         drop(outcomes);
+    }
+
+    fn drops_feed_batch(&self) -> bool {
+        let _ = self;
+        false
     }
 }
 
@@ -683,6 +696,11 @@ fn writer_loop(
                         .iter()
                         .filter_map(|(_, result)| result.as_ref().ok()),
                 );
+                let drop_feed = replies.iter().any(|(_, result)| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|outcome| !outcome.events.is_empty())
+                }) && commit_probe.drops_feed_batch();
                 // Exact for each job of the batch: only this thread raises
                 // `started`, and a redacting job runs alone in its batch.
                 let generation = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
@@ -692,7 +710,7 @@ fn writer_loop(
                         for event in &outcome.inbox_events {
                             let _ = inbox_feed.send(Arc::clone(event));
                         }
-                        for event in &outcome.events {
+                        for event in outcome.events.iter().filter(|_| !drop_feed) {
                             let _ = feed.send(Arc::clone(event));
                         }
                     }
@@ -1194,6 +1212,16 @@ pub mod test_support {
         if let Ok(mut slot) = store.commit_probe.0.lock() {
             *slot = probe;
         }
+    }
+
+    /// Leaves the feed copies of the next committed batch with events out
+    /// of the store feed. The events are in the log, and the next batch is
+    /// published again, so a feed reader sees a gap.
+    pub fn drop_next_feed_batch(store: &crate::SqliteStore) {
+        store
+            .commit_probe
+            .1
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Moves the compaction's clock forward by `offset` from the real time,
