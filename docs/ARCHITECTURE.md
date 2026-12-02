@@ -3275,9 +3275,10 @@ One database file `$BOARD_HOME/board.db`.
     starts at version 35. A downgrade drops the column; an untouched item
     keeps its estimate in its card JSON (a version-35 binary rewrites a card
     without it), and a later upgrade backfills the column from it. Downgrade
-    to 35: stop, then `BEGIN IMMEDIATE; DROP INDEX items_kind_estimate; DROP
+    to 35: stop, then run `BEGIN IMMEDIATE; DROP INDEX items_kind_estimate; DROP
     INDEX items_board_kind_estimate; ALTER TABLE items DROP COLUMN estimate;
-    PRAGMA user_version=35; COMMIT;`, then install the old binary and start
+    PRAGMA user_version=35; COMMIT;` as a file (see "How to run a downgrade
+    step" below), then install the old binary and start
     (the v35 upgrade test runs the same statements). A version-35 binary
     ignores the `estimate` keys left in the card JSON. A downgrade also
     loses the board scale settings: a version-35 binary ignores a board's
@@ -3374,6 +3375,12 @@ One database file `$BOARD_HOME/board.db`.
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
 
+  **How to run a downgrade step.** Run each SQL step below only as a file,
+  with `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < <step file>`,
+  and check that `sqlite3` exits with status 0; never paste a step into an
+  interactive `sqlite3` prompt. A step that exits with another status
+  changed nothing.
+
   **32 → 31 rollback.** After any thread data or thread event exists,
   restore `board.db.pre-32.bak`, the pre-upgrade database backup, or fix forward.
   Restoring that backup loses **every write after the backup**, on every board.
@@ -3412,15 +3419,16 @@ One database file `$BOARD_HOME/board.db`.
 
   A lossless SQL downgrade is possible only at schema 32, before **any**
   thread data exists in comments, events or idempotency results. Stop the
-  daemon as above. Use SQLite 3.35 or later and `sqlite3 -bail
-  "$BOARD_HOME/board.db"` with the following single transaction. The guard
-  refuses databases with thread data. A refusal closes the connection and
-  rolls back the transaction. Then install the previous binary and restart
+  daemon as above. Use SQLite 3.35 or later and run the following single
+  transaction as a file, as described above. The guard refuses databases
+  with thread data; a refused step changes nothing, and `sqlite3` exits
+  with a non-zero status. Then install the previous binary and restart
   the launch agent. Attachment bytes and all other writes remain intact.
 
   ```sql
   -- 32 → 31, only before thread data exists.
   PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_guard (safe INTEGER NOT NULL CHECK(safe=1));
   INSERT INTO downgrade_guard SELECT
@@ -3524,9 +3532,9 @@ One database file `$BOARD_HOME/board.db`.
   possible only at schema 38 **before any comment-history data exists**: no event
   of those kinds and no rewritten event, no idempotency row of those
   methods, no edited or deleted comment, no reaction and no pending blob
-  erasure. The guard below refuses every other database; a refusal ends
-  the shell at the failed `INSERT`, which rolls back the transaction and
-  leaves the database at schema 38. After comment-history data exists, the only
+  erasure. The guard below refuses every other database; a refused step
+  changes nothing and leaves the database at schema 38. After
+  comment-history data exists, the only
   ways back are to fix forward or to restore the `board.db.pre-<N>.bak`
   that the upgrade to 38 wrote (`N` is one more than the version it
   started from: `pre-38.bak` from version 37, `pre-37.bak` from version
@@ -3543,12 +3551,14 @@ One database file `$BOARD_HOME/board.db`.
   Stop the daemon and every agent that can start it, in the launchd order
   above. To return to the schema-37 binary, run 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
-  (the `0036` estimate note above) and the older steps, newest first. Use SQLite 3.35 or later and
-  `sqlite3 -bail "$BOARD_HOME/board.db"`, and rehearse on a copy first:
+  (the `0036` estimate note above) and the older steps, newest first. Use
+  SQLite 3.35 or later, run each step as a file as described above, and
+  rehearse on a copy first:
 
   ```sql
   -- 38 → 37, only before any LVP-08 data exists.
   PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_guard (safe INTEGER NOT NULL CHECK(safe=1));
   INSERT INTO downgrade_guard SELECT
@@ -3596,8 +3606,8 @@ One database file `$BOARD_HOME/board.db`.
   the daemon and every agent that can start it, in the launchd order above.
   To return to the schema-34 binary, run only 35 → 34.
   Keep the remaining steps for a return to older binaries.
-  Run the steps newest first, each in one transaction, with SQLite 3.35 or
-  later and `sqlite3 -bail "$BOARD_HOME/board.db"`:
+  Run the steps newest first, each in one transaction and as a file as
+  described above, with SQLite 3.35 or later:
 
   ```sql
   -- 37 → 36: remove the grouping and one-board priority indexes.
@@ -3647,8 +3657,9 @@ One database file `$BOARD_HOME/board.db`.
     takes, and it ignores the `surface` keys in `events.data` and
     `comments.data` (no `deny_unknown_fields`). A later upgrade skips the
     ALTER, because the column is there, and sets version 34 again.
-  - **Removing the column:** `.bail on`, then `BEGIN IMMEDIATE; ALTER TABLE
-    events DROP COLUMN surface; PRAGMA user_version=33; COMMIT;`. This
+  - **Removing the column:** `BEGIN IMMEDIATE; ALTER TABLE events DROP
+    COLUMN surface; PRAGMA user_version=33; COMMIT;`, run as a file as
+    described above. This
     rewrites `events`, so its time grows with the row count. The v33 upgrade
     test runs the same statement.
 
@@ -3661,17 +3672,16 @@ One database file `$BOARD_HOME/board.db`.
   this order:
 
   1. Stop the launchd agent (or stop the daemon if launchd does not manage it).
-  2. Run the required steps in the `sqlite3` shell on `$BOARD_HOME/board.db`.
+  2. Run the required steps on `$BOARD_HOME/board.db`, each as a file as
+     described above.
   3. Install the previous binary.
   4. Start the launchd agent (or the daemon).
 
   If launchd starts the newer binary before step 3, that binary applies the
   dropped migrations again and the downgrade is lost.
 
-  Each step is one transaction. The first line, `.bail on` (or
-  `sqlite3 -bail`), makes the shell stop at the first error, so a step that
-  stops changes nothing. Without it, the shell continues after an error, and
-  the `COMMIT` keeps the rest of the step. The 28 → 27 step also drops the
+  Each step is one transaction, and a step that stops changes nothing. The
+  28 → 27 step also drops the
   `0029` triggers if they are still there, so a skipped 29 → 28 step cannot
   leave triggers that make the next upgrade fail:
 
