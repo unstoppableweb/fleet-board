@@ -2360,7 +2360,10 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         if matches!(at, DeleteAt::BeforeTheExecCheck) {
             // The pre-start check refused the stale attempt: only the
             // reloaded attempt started the command.
-            assert_eq!(starts, 1, "the stale attempt reached the runner");
+            assert_eq!(
+                starts, 1,
+                "the pre-start check keeps a stale attempt from the runner"
+            );
             assert_eq!(inputs.len(), 1, "only the reloaded attempt ran");
             assert!(inputs[0].contains("summary"), "the summary payload");
             return Ok(());

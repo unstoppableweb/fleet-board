@@ -2052,8 +2052,8 @@ of every deleted item (below, "What an item or board delete clears").
   same transaction. A write that records one is on disk before the store
   answers it (the SQLite writer syncs the WAL file after that commit and
   before the reply; a failed sync answers `unavailable` and the record
-  stays), so no crash can bring back a row whose file the erase already
-  unlinked. Only such a write can lead to an unlink, so other writes keep
+  stays), so the row removal is on disk before the erase unlinks its
+  file. Only such a write can lead to an unlink, so other writes keep
   `synchronous=NORMAL`. The store does no file I/O: the daemon's attachment
   service, which owns the blob files and the collector, erases those files
   before the delete answers (under the exclusive blob lock, with the
@@ -2114,12 +2114,7 @@ of every deleted item (below, "What an item or board delete clears").
   cursor. The ledger's `rowid` is not the identity: the table has no
   `INTEGER PRIMARY KEY`, so the idle compaction's `VACUUM` can renumber
   its rowids (often during the erase wait), and SQLite can give a pruned
-  newest row's rowid to the next insert. Two windows stay: a replacement
-  row with the same cursor and the same `created_at` needs a clock that
-  went back by the full key retention onto the same millisecond; and the
-  first-run lookup after a writer replay can read a replacement only when
-  the original expires between that write and that lookup (the row at
-  its exact expiry boundary). A row that is gone or another answers
+  newest row's rowid to the next insert. A row that is gone or another answers
   `unavailable` with no result (retryable only for a delete by id); a
   row with another method or fingerprint answers the read-first
   `unavailable` (`retryable: false`, `details.read_first: true`). Never

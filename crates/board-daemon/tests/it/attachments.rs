@@ -1901,11 +1901,12 @@ async fn a_parent_delete_during_the_erase_wait_redacts_the_attachment_answer() -
             .await
         })
     };
-    let leaks = |answer: &Value, file: &board_daemon::attachments::AttachmentUploaded| {
-        let text = answer.to_string();
-        text.contains(file.attachment.name.as_str())
-            || text.contains(&file.attachment.sha256.to_string())
-    };
+    let shows_removed_metadata =
+        |answer: &Value, file: &board_daemon::attachments::AttachmentUploaded| {
+            let text = answer.to_string();
+            text.contains(file.attachment.name.as_str())
+                || text.contains(&file.attachment.sha256.to_string())
+        };
 
     // The first delete: the item delete commits while the attachment
     // delete waits after its own commit, before its erase.
@@ -1926,10 +1927,16 @@ async fn a_parent_delete_during_the_erase_wait_redacts_the_attachment_answer() -
     timeout(Duration::from_secs(10), delete_item(first_item)).await???;
     hook_gate.release.notify_one();
     let answer = timeout(Duration::from_secs(10), pending).await???;
-    assert!(!leaks(&answer, &first), "first delete: {answer}");
+    assert!(
+        !shows_removed_metadata(&answer, &first),
+        "first delete: {answer}"
+    );
     let replayed = dispatch(&board, &actor, request).await?;
     assert_eq!(replayed["replayed"], true, "{replayed}");
-    assert!(!leaks(&replayed, &first), "keyed replay: {replayed}");
+    assert!(
+        !shows_removed_metadata(&replayed, &first),
+        "keyed replay: {replayed}"
+    );
 
     // The keyed replay: its erase runs again (the first erase failed), and
     // the item delete commits while the blob gate holds that erase.
@@ -1969,7 +1976,10 @@ async fn a_parent_delete_during_the_erase_wait_redacts_the_attachment_answer() -
     blob_gate.release.notify_one();
     let replayed = timeout(Duration::from_secs(10), pending).await???;
     assert_eq!(replayed["replayed"], true, "{replayed}");
-    assert!(!leaks(&replayed, &file), "keyed replay: {replayed}");
+    assert!(
+        !shows_removed_metadata(&replayed, &file),
+        "keyed replay: {replayed}"
+    );
     timeout(Duration::from_secs(10), parent).await???;
     assert!(!holds_file(&local, REPLAY).await?);
     Ok(())
