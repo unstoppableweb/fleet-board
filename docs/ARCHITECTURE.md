@@ -3466,18 +3466,26 @@ One database file `$BOARD_HOME/board.db`.
 
   **41 → 40 downgrade (the waiting order index).** It is lossless: `0041`
   adds only an index. Stop the daemon and every agent that can start it, in
-  the launchd order above, keep the backup from before the upgrade, and run:
+  the launchd order above, keep the backup from before the upgrade, and run
+  this block with `sqlite3 -bail` (the shell then stops at the first error
+  and commits nothing):
 
   ```sql
   -- 41 → 40: drop the 0041 waiting order index.
   BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_guard (v INTEGER CONSTRAINT "this step needs user_version 41: run the steps above it first" CHECK (v = 41));
+  INSERT INTO downgrade_guard SELECT user_version FROM pragma_user_version;
   DROP INDEX items_waiting_since;
   PRAGMA user_version=40;
   COMMIT;
   ```
 
-  The v40 upgrade test runs this block from this file. To go further back,
-  run it first, then the 40 → 39 step above.
+  The step refuses a store that is not at version 41 (`CHECK constraint
+  failed: this step needs user_version 41: run the steps above it first`)
+  and changes nothing. The v40 upgrade test runs this block from this file,
+  at 41 and on a copy at 42 (refused). To go further back, run it first,
+  then the 40 → 39 step above. The older steps have no such guard; each
+  step added from now on has one for its own version.
 
   **39 → 38 downgrade (due dates).** Stop the daemon and every agent that
   can start it, in the launchd order above, keep the backup from before the

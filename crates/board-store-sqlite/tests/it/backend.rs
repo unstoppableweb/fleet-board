@@ -11941,11 +11941,35 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
-    // Back to version 40: the documented 41 → 40 downgrade, read from
-    // ARCHITECTURE.
-    Connection::open(&path)?.execute_batch(&runbook_step(
-        "  -- 41 → 40: drop the 0041 waiting order index.",
-    )?)?;
+    // The documented 41 → 40 downgrade, read from ARCHITECTURE. The step
+    // refuses unless the store is at exactly 41: a store above 41 must run
+    // the steps above it first. `execute_batch` stops at the first error,
+    // as `sqlite3 -bail` (the runbook's shell) does.
+    let step = runbook_step("  -- 41 → 40: drop the 0041 waiting order index.")?;
+    let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
+    };
+    let above = dir.path().join("above-41.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [above.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    Connection::open(&above)?.pragma_update(None, "user_version", 42)?;
+    let refused = Connection::open(&above)?
+        .execute_batch(&step)
+        .err()
+        .ok_or("the 41 → 40 step ran on a store at 42")?;
+    assert!(
+        refused
+            .to_string()
+            .contains("this step needs user_version 41"),
+        "{refused}"
+    );
+    assert_eq!(user_version(&above)?, 42);
+    assert_eq!(index_count(&above)?, 1);
+    // Back to version 40 from exactly 41.
+    assert_eq!(user_version(&path)?, 41, "run the steps above 41 first");
+    Connection::open(&path)?.execute_batch(&step)?;
     assert_eq!(
         Connection::open(&path)?
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
