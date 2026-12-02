@@ -11971,6 +11971,20 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     );
     assert_eq!(user_version(&above)?, 42);
     assert_eq!(index_count(&above)?, 1);
+    // The step refuses a store at 42 that has an extra schema object.
+    let extra = dir.path().join("extra-42.db");
+    Connection::open(&above)?.execute(
+        "VACUUM INTO ?1",
+        [extra.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    Connection::open(&extra)?
+        .execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
+    Connection::open(&extra)?
+        .execute_batch(&step)
+        .err()
+        .ok_or("The step refuses a store at 42 that has an extra schema object.")?;
+    assert_eq!(user_version(&extra)?, 42);
+    assert_eq!(index_count(&extra)?, 1);
     // Back to version 40 from exactly 41. The step leaves no temporary
     // table, so the next step can run on the same connection.
     assert_eq!(user_version(&path)?, 41, "run the steps above 41 first");

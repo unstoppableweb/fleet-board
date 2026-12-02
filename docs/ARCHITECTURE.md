@@ -3475,8 +3475,8 @@ One database file `$BOARD_HOME/board.db`.
   -- 41 → 40: drop the 0041 waiting order index.
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
-  CREATE TEMP TABLE downgrade_guard (v INTEGER CONSTRAINT "this step needs user_version 41: run the steps above it first" CHECK (v = 41));
-  INSERT INTO downgrade_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_guard (v INTEGER NOT NULL CONSTRAINT "this step needs user_version 41: run the steps above it first" CHECK (v = 41));
+  INSERT INTO downgrade_guard SELECT (SELECT user_version FROM pragma_user_version);
   DROP INDEX items_waiting_since;
   PRAGMA user_version=40;
   DROP TABLE downgrade_guard;
@@ -3485,7 +3485,8 @@ One database file `$BOARD_HOME/board.db`.
 
   The step refuses a store that is not at version 41 (`CHECK constraint
   failed: this step needs user_version 41: run the steps above it first`)
-  and changes nothing. It drops its guard table before `COMMIT`, so the
+  and changes nothing. The guard reads the version once and refuses any
+  value other than 41. It drops its guard table before `COMMIT`, so the
   next step can run in the same session. The v40 upgrade test runs this block from this file,
   at 41 and on a copy at 42 (refused). To go further back, run it first,
   then the 40 → 39 step above. Each downgrade step added from now on
