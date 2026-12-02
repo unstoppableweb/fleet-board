@@ -496,50 +496,26 @@ async fn warm_up_fake_fleet(fleet: &Path, dir: &Path) -> TestResult {
     Ok(())
 }
 
-async fn repoint_worker_case(
-    current_worktree: &str,
-    pending_worktree: &str,
-    current_project: &str,
-    pending_project: &str,
-    wait_then_retry: bool,
-) -> TestResult<(Vec<String>, board_core::DeliveryChannel)> {
+/// A fleet channel on `ses_current` with a pending repoint to `ses_pending`
+/// and one claimed batch, in a store under `dir`. Returns the store, the
+/// agent, the channel id and the batch.
+async fn repoint_fixture(
+    dir: &Path,
+    now: Timestamp,
+) -> TestResult<(Arc<dyn Store>, board_core::AgentId, String, DeliveryBatch)> {
     use board_core::{ActorRef, AgentKind, MessageBody, NewAgent, TokenDigest};
-    use board_store::{SendMessage, Store, WriteCtx};
+    use board_store::{SendMessage, WriteCtx};
 
-    let dir = tempfile::tempdir()?;
-    let scopes = dir.path().join("scopes");
-    tokio::fs::create_dir_all(&scopes).await?;
-    tokio::fs::write(
-        dir.path().join("state"),
-        if wait_then_retry { "stopped" } else { "idle" },
-    )
-    .await?;
-    tokio::fs::write(
-        scopes.join("ses_current"),
-        serde_json::to_vec(&serde_json::json!({
-            "session":{"worktree_id":current_worktree,"project_id":current_project}
-        }))?,
-    )
-    .await?;
-    tokio::fs::write(
-        scopes.join("ses_pending"),
-        serde_json::to_vec(&serde_json::json!({
-            "session":{"worktree_id":pending_worktree,"project_id":pending_project}
-        }))?,
-    )
-    .await?;
-
-    let db_path = dir.path().join("repoint.db");
+    let db_path = dir.join("repoint.db");
     let store: Arc<dyn Store> = Arc::new(
         tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&db_path))
             .await??,
     );
-    let now = Timestamp::now();
     let digest = TokenDigest::new([92; 32]);
     let channel_registration = registration(serde_json::json!({
         "kind":"fleet",
         "session":"ses_current",
-        "fleet_home":dir.path(),
+        "fleet_home":dir,
         "wake":["idle"]
     }));
     let agent = store
@@ -606,6 +582,41 @@ async fn repoint_worker_case(
         )
         .await?
         .ok_or("repoint batch missing")?;
+    Ok((store, agent.id, channel_id, batch))
+}
+
+async fn repoint_worker_case(
+    current_worktree: &str,
+    pending_worktree: &str,
+    current_project: &str,
+    pending_project: &str,
+    wait_then_retry: bool,
+) -> TestResult<(Vec<String>, board_core::DeliveryChannel)> {
+    let dir = tempfile::tempdir()?;
+    let scopes = dir.path().join("scopes");
+    tokio::fs::create_dir_all(&scopes).await?;
+    tokio::fs::write(
+        dir.path().join("state"),
+        if wait_then_retry { "stopped" } else { "idle" },
+    )
+    .await?;
+    tokio::fs::write(
+        scopes.join("ses_current"),
+        serde_json::to_vec(&serde_json::json!({
+            "session":{"worktree_id":current_worktree,"project_id":current_project}
+        }))?,
+    )
+    .await?;
+    tokio::fs::write(
+        scopes.join("ses_pending"),
+        serde_json::to_vec(&serde_json::json!({
+            "session":{"worktree_id":pending_worktree,"project_id":pending_project}
+        }))?,
+    )
+    .await?;
+
+    let now = Timestamp::now();
+    let (store, agent_id, channel_id, batch) = repoint_fixture(dir.path(), now).await?;
     let fleet = Arc::new(fake_fleet(dir.path()).await?);
     deliver_batch(
         Arc::clone(&store),
@@ -642,7 +653,7 @@ async fn repoint_worker_case(
         .await;
     }
     let updated = store
-        .get_agent(&board_core::AgentLookup::Id(agent.id))
+        .get_agent(&board_core::AgentLookup::Id(agent_id))
         .await?
         .delivery_channels
         .into_iter()
@@ -3450,6 +3461,7 @@ async fn busy_probes_count_toward_the_per_pass_probe_drain() -> TestResult {
         &transports(dir.path()),
         &mut reservations,
         &mut queue,
+        &mut VecDeque::new(),
         &mut tasks,
         &stop,
     );
@@ -3505,6 +3517,51 @@ async fn a_recovery_probe_of_a_held_channel_is_deferred() -> TestResult {
     Ok(())
 }
 
+/// With both probe slots taken, a probe of a held channel is answered busy at
+/// once (the retryable `unavailable`), and a probe of a free channel waits
+/// for a slot without a reservation.
+#[tokio::test]
+async fn a_busy_probe_is_answered_without_a_probe_slot() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = empty_store(dir.path()).await?;
+    let mut reservations = Reservations::new();
+    let mut probe_tasks = Jobs::new();
+    for channel in ["slot-one", "slot-two"] {
+        reservations.start(&mut probe_tasks, channel.to_owned(), running_job());
+    }
+    assert_eq!(probe_tasks.len(), PROBE_SLOTS);
+    let mut held = Jobs::new();
+    let (_release, hold) = tokio::sync::watch::channel(false);
+    reservations.start(
+        &mut held,
+        "held".to_owned(),
+        std::future::ready(Some(held_job(hold))),
+    );
+    let ended = held.join_next_with_id().await.ok_or("no job")?;
+    reservations.job_ended(ended);
+    let (busy_probe, mut busy_answer) = manual_probe(exec_channel("held"));
+    let (free_probe, mut free_answer) = manual_probe(exec_channel("free"));
+    let mut waiting = VecDeque::from([free_probe, busy_probe]);
+    start_probes(
+        &store,
+        &transports(dir.path()),
+        &mut reservations,
+        &mut waiting,
+        &mut probe_tasks,
+    );
+    let error = busy_answer
+        .try_recv()?
+        .err()
+        .ok_or("the held channel's probe never runs")?;
+    assert!(error.retryable, "{error:?}");
+    assert_eq!(error.code, board_protocol::ErrorCode::Unavailable);
+    assert!(free_answer.try_recv().is_err(), "the free probe waits");
+    assert_eq!(waiting.len(), 1);
+    assert!(!reservations.channels.contains_key("free"));
+    probe_tasks.shutdown().await;
+    Ok(())
+}
+
 /// The reservation cap counts `Running` and `Held` together. At the cap (2
 /// here) no new reservation is made: a manual probe answers busy and a
 /// recovery probe is deferred. A `Running` job that goes `Held` keeps the
@@ -3527,8 +3584,15 @@ async fn the_reservation_cap_counts_running_and_held() -> TestResult {
     });
     let refused = |reservations: &mut Reservations| -> TestResult {
         let (probe, mut answer) = manual_probe(exec_channel("new"));
+        let mut waiting = VecDeque::from([probe]);
         let mut probe_tasks = Jobs::new();
-        start_probe(&store, &transports, reservations, probe, &mut probe_tasks);
+        start_probes(
+            &store,
+            &transports,
+            reservations,
+            &mut waiting,
+            &mut probe_tasks,
+        );
         assert!(answer.try_recv()?.is_err(), "a probe at the cap ran");
         let mut queue = VecDeque::from([ChannelProbe {
             agent: agent(),
@@ -3566,6 +3630,184 @@ async fn the_reservation_cap_counts_running_and_held() -> TestResult {
     assert_eq!(reservations.channels.len(), 1);
     assert!(!reservations.busy("new"), "admission reopens");
     jobs.shutdown().await;
+    Ok(())
+}
+
+/// Manual-probe admission reserves the attempt's backstop and the reap bound
+/// (timeout + 2 s + `REAP_BOUND`): a deadline just short of it answers
+/// `retrying` and runs nothing; one just past it runs the transport. The
+/// relay exits by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (store, agent, _batch, pid_file) = backstop_case(dir.path()).await?;
+    script(
+        &dir.path().join("relay.sh"),
+        "#!/bin/sh\necho $$ > \"$1\"\n",
+    )
+    .await?;
+    let stored = store.get_agent(&board_core::AgentLookup::Id(agent)).await?;
+    let channel = stored.delivery_channels[0].clone();
+    let limit = attempt_timeout(&channel.registration) + process::REAP_BOUND;
+    assert_eq!(limit, Duration::from_secs(5 + 2 + 10));
+    let probe_with = |slack: Duration, late: bool| {
+        let (mut probe, answer) = manual_probe(channel.clone());
+        probe.agent = AgentRef::from(&stored);
+        let now = tokio::time::Instant::now();
+        probe.deadline = if late {
+            now + limit - slack
+        } else {
+            now + limit + slack
+        };
+        (probe, answer)
+    };
+    let deliver = |probe| {
+        deliver_probe(
+            Arc::clone(&store),
+            WebhookChannel {
+                home: dir.path().to_path_buf(),
+                allow_remote_https: false,
+            },
+            Arc::new(FleetChannel::default()),
+            probe,
+        )
+    };
+    let (late, answer) = probe_with(Duration::from_secs(1), true);
+    assert!(deliver(late).await.is_none());
+    let result = answer.await??;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
+    assert_eq!(result.failure, None);
+    assert!(!pid_file.exists(), "no probe runs past its admission");
+    let (in_time, answer) = probe_with(Duration::from_secs(5), false);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), deliver(in_time))
+            .await?
+            .is_none()
+    );
+    let result = answer.await??;
+    assert!(pid_file.exists(), "an admitted probe ran its transport");
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    Ok(())
+}
+
+/// While a fleet repoint lookup's child is not reaped (its reap is held past
+/// the bound), the batch records nothing: no second lookup, no send, no
+/// settlement, and the repoint stays pending (never an unknown session).
+/// The batch stays in flight (the store's reclaim decides its outcome).
+/// After the reap, the channel's next settlement continues the repoint. The
+/// code under test kills only its own unreaped child, through its own
+/// handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let scopes = dir.path().join("scopes");
+    tokio::fs::create_dir_all(&scopes).await?;
+    tokio::fs::write(dir.path().join("state"), "idle").await?;
+    for session in ["ses_current", "ses_pending"] {
+        tokio::fs::write(
+            scopes.join(session),
+            serde_json::to_vec(&serde_json::json!({
+                "session":{"worktree_id":"worktree-one","project_id":"project-one"}
+            }))?,
+        )
+        .await?;
+    }
+    let fleet_path = dir.path().join("fleet");
+    script(
+        &fleet_path,
+        &FAKE_FLEET.replacen(
+            "state=$(",
+            "if [ -f \"$FLEET_HOME/hang\" ]; then exec /bin/sleep 30; fi\nstate=$(",
+            1,
+        ),
+    )
+    .await?;
+    warm_up_fake_fleet(&fleet_path, dir.path()).await?;
+    let now = Timestamp::now();
+    let (store, agent, channel_id, batch) = repoint_fixture(dir.path(), now).await?;
+    let fleet = || Arc::new(FleetChannel::with_path(dir.path().as_os_str().to_owned()));
+    let webhook = WebhookChannel {
+        home: dir.path().to_path_buf(),
+        allow_remote_https: false,
+    };
+    let channel = || async {
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            store
+                .get_agent(&board_core::AgentLookup::Id(agent))
+                .await?
+                .delivery_channels
+                .into_iter()
+                .find(|channel| channel.id == channel_id)
+                .ok_or("repoint channel missing")?,
+        )
+    };
+    let argv = || async {
+        Ok::<Vec<String>, Box<dyn std::error::Error + Send + Sync>>(
+            tokio::fs::read_to_string(dir.path().join("argv"))
+                .await?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        )
+    };
+    tokio::fs::write(dir.path().join("hang"), "").await?;
+    let (mut seams, release, held) = overdue_reap_seams();
+    seams.lookup_timeout = Some(Duration::from_secs(1));
+    let overdue = tokio::time::timeout(
+        Duration::from_secs(30),
+        process::SEAMS.scope(
+            seams,
+            deliver_batch(
+                Arc::clone(&store),
+                webhook,
+                fleet(),
+                batch,
+                store.redaction_generation().finished,
+                None,
+            ),
+        ),
+    )
+    .await?
+    .ok_or("the batch hands over its overdue reap")?;
+    assert_eq!(held.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        argv().await?,
+        ["--json session show ses_current"],
+        "no second lookup or send starts before the reap"
+    );
+    let pending: board_core::DeliveryChannel = channel().await?;
+    assert_eq!(pending.pending_session.as_deref(), Some("ses_pending"));
+    assert!(
+        pending.repoint_refused.is_none(),
+        "an overdue lookup is never settled as a refusal"
+    );
+    let wait = tokio::spawn(overdue.wait());
+    tokio::fs::remove_file(dir.path().join("hang")).await?;
+    release.send(true)?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), wait).await??);
+    // After the reap the repoint continues: the channel's next settlement
+    // runs both lookups and accepts it, with no send.
+    let mut pending_channel = channel().await?;
+    let settled =
+        settle_pending_repoint(store.as_ref(), &fleet(), agent, &mut pending_channel).await;
+    assert!(matches!(
+        settled,
+        RepointSettlement::Ready(Some(ref session)) if session == "ses_pending"
+    ));
+    let accepted: board_core::DeliveryChannel = channel().await?;
+    assert!(accepted.pending_session.is_none());
+    assert!(matches!(
+        accepted.registration,
+        DeliveryChannelRegistration::Fleet { ref session, .. } if session == "ses_pending"
+    ));
+    assert_eq!(
+        argv().await?,
+        [
+            "--json session show ses_current",
+            "--json session show ses_current",
+            "--json session show ses_pending"
+        ]
+    );
     Ok(())
 }
 
@@ -3668,6 +3910,58 @@ impl HeldCase {
         })
     }
 
+    /// Registers `name` with an exec channel (timeout 30 s) whose relay
+    /// writes `<dir>/<name>-started`, then runs until `<dir>/<name>-go`
+    /// exists (or about 20 s pass). Its relay runs once first.
+    async fn slow(&self, dir: &Path, name: &str, digest: u8) -> TestResult<board_core::Agent> {
+        use board_core::{ActorRef, AgentKind, NewAgent, TokenDigest};
+        let relay = dir.join(format!("{name}.sh"));
+        script(
+            &relay,
+            &format!(
+                "#!/bin/sh\n/bin/cat > /dev/null\n: > \"$1/{name}-started\"\nn=0\nwhile [ ! -f \"$1/{name}-go\" ] && [ $n -lt 400 ]; do /bin/sleep 0.05; n=$((n+1)); done\n"
+            ),
+        )
+        .await?;
+        let warm = dir.join("warm-up");
+        tokio::fs::create_dir_all(&warm).await?;
+        tokio::fs::write(warm.join(format!("{name}-go")), "").await?;
+        let status = tokio::time::timeout(
+            Duration::from_secs(180),
+            tokio::process::Command::new(&relay)
+                .arg(&warm)
+                .stdin(std::process::Stdio::null())
+                .status(),
+        )
+        .await??;
+        if !status.success() {
+            return Err(format!("relay warm-up exited with {status}").into());
+        }
+        let ctx = board_store::WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp::now(),
+            idempotency: None,
+            surface: None,
+        };
+        let new = NewAgent {
+            name: AgentName::parse(name)?,
+            parent: None,
+            ttl_secs: None,
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: vec![registration(serde_json::json!({
+                "kind":"exec","argv":[relay, dir],"timeout_secs":30
+            }))],
+        };
+        Ok(self
+            .store
+            .register_agent(&ctx, new, TokenDigest::new([digest; 32]))
+            .await?
+            .value)
+    }
+
     /// Sends one message to `agent` as itself.
     async fn send(&self, agent: &board_core::Agent, ctx: &board_store::WriteCtx) -> TestResult {
         let mut ctx = ctx.clone();
@@ -3710,7 +4004,7 @@ impl HeldCase {
         mpsc::Sender<Probe>,
         watch::Sender<bool>,
     ) {
-        let (probes, receiver) = mpsc::channel(32);
+        let (probes, receiver) = mpsc::channel(PROBE_QUEUE);
         let (_nudges, nudge_receiver) = mpsc::channel(16);
         let (shutdown, stop) = watch::channel(false);
         let task = tokio::spawn(process::SEAMS.scope(
@@ -3884,6 +4178,132 @@ async fn a_held_channel_never_holds_a_slot_and_shutdown_ends() -> TestResult {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    Ok(())
+}
+
+/// With both probe slots taken and the waiting queue full, a probe of a held
+/// channel sent through the request queue gets the busy answer at once
+/// (the retryable `unavailable`), and a probe of a free channel is refused
+/// at once (retryable): the waiting queue stays bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_probe_is_answered_busy_when_the_waiting_queue_is_full() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow = ["slow-one", "slow-two"];
+    let mut slow_agents = Vec::new();
+    for (name, digest) in slow.into_iter().zip([83, 84]) {
+        slow_agents.push(case.slow(dir.path(), name, digest).await?);
+    }
+    let (seams, release, _held) = overdue_reap_seams();
+    let (task, probes, shutdown) = case.worker(dir.path(), seams);
+    case.hold(dir.path(), &probes).await?;
+    let mut answers = Vec::new();
+    for (agent, name) in slow_agents.iter().zip(slow) {
+        let (probe, answer) = HeldCase::probe(agent);
+        probes.send(probe).await?;
+        answers.push(answer);
+        wait_for_file(&dir.path().join(format!("{name}-started"))).await?;
+    }
+    for _ in 0..PROBE_QUEUE {
+        let (probe, answer) = HeldCase::probe(&case.other);
+        probes.send(probe).await?;
+        answers.push(answer);
+    }
+    // The worker took every request: `PROBE_QUEUE` probes wait for a slot.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while probes.capacity() < PROBE_QUEUE {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the worker takes every queued probe".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (held_probe, held_answer) = HeldCase::probe(&case.held);
+    probes.send(held_probe).await?;
+    let error = tokio::time::timeout(Duration::from_secs(5), held_answer)
+        .await
+        .map_err(|_| "a held channel's probe gets the busy answer at once")??
+        .err()
+        .ok_or("a held channel's probe never runs")?;
+    assert!(error.retryable, "{error:?}");
+    assert_eq!(error.code, board_protocol::ErrorCode::Unavailable);
+    assert_eq!(error.message, busy().message);
+    let (extra, extra_answer) = HeldCase::probe(&case.other);
+    probes.send(extra).await?;
+    let error = tokio::time::timeout(Duration::from_secs(5), extra_answer)
+        .await
+        .map_err(|_| "a probe past the waiting queue is refused at once")??
+        .err()
+        .ok_or("a probe past the waiting queue never runs")?;
+    assert!(error.retryable, "{error:?}");
+    assert_eq!(error.code, board_protocol::ErrorCode::Unavailable);
+    shutdown.send_replace(true);
+    for name in slow {
+        tokio::fs::write(dir.path().join(format!("{name}-go")), "").await?;
+    }
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .map_err(|_| "the worker ends at shutdown")??;
+    release.send(true)?;
+    Ok(())
+}
+
+/// A manual probe that waits for a slot does not start after shutdown is
+/// requested (its relay never runs and its reply sender is dropped), and
+/// the worker ends. A seam pauses the worker once in its maintenance step;
+/// the test requests shutdown during the pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_probe_does_not_start_after_shutdown() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow = ["slow-one", "slow-two"];
+    let mut slow_agents = Vec::new();
+    for (name, digest) in slow.into_iter().zip([83, 84]) {
+        slow_agents.push(case.slow(dir.path(), name, digest).await?);
+    }
+    let gap = process::Gap::default();
+    let seams = process::Seams {
+        maintenance: Some(Arc::clone(&gap)),
+        ..process::Seams::default()
+    };
+    let (task, probes, shutdown) = case.worker(dir.path(), seams);
+    let mut answers = Vec::new();
+    for (agent, name) in slow_agents.iter().zip(slow) {
+        let (probe, answer) = HeldCase::probe(agent);
+        probes.send(probe).await?;
+        answers.push(answer);
+        wait_for_file(&dir.path().join(format!("{name}-started"))).await?;
+    }
+    let (paused, at_pause) = oneshot::channel();
+    let (go, resume) = oneshot::channel();
+    *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+    let (waiting_probe, waiting_answer) = HeldCase::probe(&case.other);
+    probes.send(waiting_probe).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while probes.capacity() < PROBE_QUEUE {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the worker takes the queued probe".into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A freed slot: the next pass pauses in its maintenance await first.
+    tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
+    tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
+    shutdown.send_replace(true);
+    go.send(()).map_err(|()| "the worker waits in the pause")?;
+    tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .map_err(|_| "the worker ends at shutdown")??;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), waiting_answer)
+            .await?
+            .is_err(),
+        "no waiting probe starts after shutdown"
+    );
+    assert!(
+        !dir.path().join("o-delivered").exists(),
+        "no waiting probe's relay runs after shutdown"
+    );
     Ok(())
 }
 

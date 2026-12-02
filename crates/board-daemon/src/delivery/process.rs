@@ -51,9 +51,9 @@ struct ScopeState {
 }
 
 tokio::task_local! {
-    /// The running attempt's reap scope. Unset outside the worker's attempt
-    /// (a `fleet session show` while a repoint settles, or a test): a
-    /// dropped child's reap then runs on its own.
+    /// The running attempt's or repoint lookup's reap scope. Unset outside
+    /// the worker's jobs (a test): a dropped child's reap then runs on its
+    /// own.
     pub(super) static REAP_SCOPE: std::sync::Arc<ReapScope>;
 }
 
@@ -179,13 +179,18 @@ pub(super) struct Seams {
     pub(super) reap_errors: usize,
     /// The worker's reservation cap, in place of `MAX_RESERVATIONS`.
     pub(super) cap: Option<usize>,
+    /// The fleet repoint lookup's timeout, in place of its 30 s.
+    pub(super) lookup_timeout: Option<Duration>,
     /// When set, the worker pauses once between its due query and its wait.
     pub(super) gap: Option<Gap>,
+    /// When set, the worker pauses once in its maintenance await, at a pass
+    /// where a waiting manual probe can start.
+    pub(super) maintenance: Option<Gap>,
 }
 
-/// The worker's pause between its due query and its wait (tests): the
-/// worker takes the pair at a quiet pass, sends on the sender when it
-/// pauses, and goes on when the receiver ends.
+/// A pause of the worker (tests): the worker takes the pair at the pass the
+/// seam names, sends on the sender when it pauses, and goes on when the
+/// receiver ends.
 #[cfg(test)]
 pub(super) type Gap = std::sync::Arc<
     std::sync::Mutex<

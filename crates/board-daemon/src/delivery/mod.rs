@@ -420,6 +420,7 @@ async fn deliver_batch(
     .await
     {
         RepointSettlement::Stale => return None,
+        RepointSettlement::Unreaped(overdue) => return Some(overdue),
         RepointSettlement::Ready(Some(session)) => batch.payload.session = session,
         RepointSettlement::Ready(None) => {}
     }
@@ -534,6 +535,31 @@ enum RepointSettlement {
     Ready(Option<String>),
     /// The channel changed again or the store could not confirm settlement.
     Stale,
+    /// A lookup's child is not reaped within the bound: nothing is settled
+    /// or sent, the repoint stays pending, and the channel goes `Held`.
+    Unreaped(process::Overdue),
+}
+
+/// One fleet repoint lookup in a reap scope of its own, under a backstop
+/// (its timeout, the drain grace and a margin, as an attempt's), followed by
+/// the barrier: the caller's next lookup or send starts only after the
+/// lookup's child is reaped. `Err`: it is not reaped within the bound, which
+/// is never read as an unknown session.
+async fn lookup(
+    fleet: &FleetChannel,
+    registration: &DeliveryChannelRegistration,
+    session: &str,
+) -> Result<Option<(String, String)>, process::Overdue> {
+    let backstop = FleetChannel::lookup_timeout() + process::DRAIN_GRACE + Duration::from_secs(1);
+    let scope = Arc::new(process::ReapScope::default());
+    let found = process::REAP_SCOPE
+        .scope(
+            Arc::clone(&scope),
+            tokio::time::timeout(backstop, fleet.show_session_scope(registration, session)),
+        )
+        .await;
+    scope.settle().await?;
+    Ok(found.ok().flatten())
 }
 
 async fn latest_delivery_channel(
@@ -603,12 +629,19 @@ async fn settle_pending_repoint(
         return RepointSettlement::Stale;
     };
     let current = current.clone();
-    let current_scope = fleet
-        .show_session_scope(&channel.registration, &current)
-        .await;
-    let pending_scope = fleet
-        .show_session_scope(&channel.registration, &pending)
-        .await;
+    let lookups = async {
+        Ok::<_, process::Overdue>((
+            lookup(fleet, &channel.registration, &current).await?,
+            lookup(fleet, &channel.registration, &pending).await?,
+        ))
+    };
+    let (current_scope, pending_scope) = match lookups.await {
+        Ok(found) => found,
+        Err(overdue) => {
+            tracing::error!(channel = channel.id, "delivery.reap_overdue");
+            return RepointSettlement::Unreaped(overdue);
+        }
+    };
     let refusal = match (current_scope, pending_scope) {
         (Some(current), Some(next)) if current == next => None,
         (Some(_), Some(_)) => Some(board_core::RepointRefusedReason::OtherWorktree),
@@ -692,9 +725,10 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
 
 /// Whether a manual probe can no longer run in time: its caller stopped
 /// waiting, or the whole attempt (its backstop, not just the channel's
-/// timeout) cannot end before the caller's deadline.
+/// timeout) and a reap past it ([`process::REAP_BOUND`]) cannot end before
+/// the caller's deadline.
 fn too_late(probe: &Probe) -> bool {
-    let limit = attempt_timeout(&probe.channel.registration);
+    let limit = attempt_timeout(&probe.channel.registration) + process::REAP_BOUND;
     probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
 }
 
@@ -745,6 +779,13 @@ async fn deliver_probe(
                             && channel.registration == probe.channel.registration
                     })
             });
+    // Check the remaining time and the caller again right before the transport.
+    if current && too_late(&probe) {
+        if let Ok(cursor) = store.head().await {
+            let _ = probe.reply.send(retrying(cursor));
+        }
+        return None;
+    }
     let mut overdue = None;
     let transport = if current {
         match attempt(
@@ -832,14 +873,14 @@ async fn deliver_channel_probe(
                     && channel.registration == probe.channel.registration
             })
         })?;
-    if channel.pending_session.is_some()
-        && matches!(
-            settle_pending_repoint(store.as_ref(), fleet.as_ref(), probe.agent.id, &mut channel)
-                .await,
-            RepointSettlement::Stale
-        )
-    {
-        return None;
+    if channel.pending_session.is_some() {
+        match settle_pending_repoint(store.as_ref(), fleet.as_ref(), probe.agent.id, &mut channel)
+            .await
+        {
+            RepointSettlement::Ready(_) => {}
+            RepointSettlement::Stale => return None,
+            RepointSettlement::Unreaped(overdue) => return Some(overdue),
+        }
     }
     let still_current = store
         .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
@@ -962,54 +1003,95 @@ fn start_channel_probes(
     }
 }
 
-/// Starts a `test_delivery` probe taken in a free probe slot. A probe of a
-/// busy channel is answered at once ([`busy`]): it never waits for its
-/// channel.
-fn start_probe(
+/// Starts waiting `test_delivery` probes in the free probe slots, in order.
+/// A probe of a busy channel is answered at once ([`busy`]): it never waits
+/// for a slot or for its channel.
+fn start_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
     reservations: &mut Reservations,
-    probe: Probe,
+    waiting: &mut VecDeque<Probe>,
     tasks: &mut Jobs,
 ) {
-    if reservations.busy(&probe.channel.id) {
-        let _ = probe.reply.send(Err(busy()));
-        return;
+    for probe in std::mem::take(waiting) {
+        if reservations.busy(&probe.channel.id) {
+            let _ = probe.reply.send(Err(busy()));
+        } else if tasks.len() < PROBE_SLOTS {
+            let channel = probe.channel.id.clone();
+            reservations.start(
+                tasks,
+                channel,
+                deliver_probe(
+                    Arc::clone(store),
+                    transports.webhook.clone(),
+                    Arc::clone(&transports.fleet),
+                    probe,
+                ),
+            );
+        } else {
+            waiting.push_back(probe);
+        }
     }
-    let channel = probe.channel.id.clone();
-    reservations.start(
-        tasks,
-        channel,
-        deliver_probe(
-            Arc::clone(store),
-            transports.webhook.clone(),
-            Arc::clone(&transports.fleet),
-            probe,
-        ),
-    );
 }
 
-/// Takes queued `test_delivery` probes while a probe slot is free, at most
-/// [`PROBE_SLOTS`] in one scheduler pass. A busy answer takes no slot, but it
-/// counts toward that bound, so the pass always goes on to its claims and
-/// completions.
+/// Takes one `test_delivery` request off the request queue. A probe of a
+/// busy channel is answered at once ([`busy`]), also when the waiting queue
+/// is full; past [`PROBE_QUEUE`] waiting probes another probe is refused at
+/// once (retryable), as a full request queue refuses it.
+fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: Probe) {
+    if reservations.busy(&probe.channel.id) {
+        let _ = probe.reply.send(Err(busy()));
+    } else if waiting.len() < PROBE_QUEUE {
+        waiting.push_back(probe);
+    } else {
+        let refused = ApiError::unavailable("delivery worker is busy", true);
+        let _ = probe.reply.send(Err(refused));
+    }
+}
+
+/// Takes queued `test_delivery` requests ([`admit`]), at most [`PROBE_SLOTS`]
+/// in one scheduler pass, then starts waiting probes ([`start_probes`]). A
+/// busy answer takes no slot, but it counts toward that bound, so the pass
+/// always goes on to its claims and completions. After shutdown no probe
+/// starts: the waiting ones are dropped with their reply senders.
 fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
     reservations: &mut Reservations,
     probes: &mut mpsc::Receiver<Probe>,
+    waiting: &mut VecDeque<Probe>,
     tasks: &mut Jobs,
     shutdown: &watch::Receiver<bool>,
 ) {
+    // No probe starts after shutdown is requested.
+    if *shutdown.borrow() {
+        waiting.clear();
+        return;
+    }
     for _ in 0..PROBE_SLOTS {
-        if tasks.len() >= PROBE_SLOTS || *shutdown.borrow() {
-            break;
-        }
         let Ok(probe) = probes.try_recv() else {
             break;
         };
-        start_probe(store, transports, reservations, probe, tasks);
+        admit(reservations, waiting, probe);
     }
+    start_probes(store, transports, reservations, waiting, tasks);
+}
+
+/// The test pause in the maintenance await: taken once, at a pass where a
+/// waiting manual probe can start; that pass runs its maintenance.
+#[cfg(test)]
+fn maintenance_pause(
+    waiting: &VecDeque<Probe>,
+    tasks: &Jobs,
+) -> Option<(oneshot::Sender<()>, oneshot::Receiver<()>)> {
+    if waiting.is_empty() || tasks.len() >= PROBE_SLOTS {
+        return None;
+    }
+    process::seams()
+        .maintenance?
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 /// Concurrent outbox deliveries.
@@ -1022,6 +1104,11 @@ const PROBE_SLOTS: usize = 2;
 /// claimed again as soon as the queue drains, not only once a minute, so
 /// the 15-minute interval holds as long as probes finish within it.
 const RECOVERY_SLOTS: usize = 4;
+/// `test_delivery` probes that wait in the worker for a probe slot. The
+/// worker reads its request queue (as many again) at all times: past this, a
+/// probe of a free channel is refused, and a probe of a busy one gets its
+/// busy answer at once.
+const PROBE_QUEUE: usize = 32;
 
 /// The most outstanding reservations, `Running` and `Held` together. The
 /// slots allow at most 14 `Running` ones, so the cap is reached only with
@@ -1205,6 +1292,7 @@ pub(crate) async fn run(
     let mut probe_tasks = Jobs::new();
     let mut recovery_tasks = Jobs::new();
     let mut recovery_queue = VecDeque::new();
+    let mut waiting = VecDeque::new();
     let mut nudges_open = true;
     // Whether due probes may be waiting: set by each maintenance tick, and
     // kept while scheduled claims come back full.
@@ -1212,10 +1300,20 @@ pub(crate) async fn run(
     let mut maintenance = Timestamp(0);
     while !*shutdown.borrow() {
         let now = Timestamp::now();
+        #[cfg(test)]
+        let pause = maintenance_pause(&waiting, &probe_tasks);
+        #[cfg(test)]
+        let maintenance_due = now >= maintenance || pause.is_some();
+        #[cfg(not(test))]
         let maintenance_due = now >= maintenance;
         if maintenance_due {
             if store.maintain_deliveries(now).await.is_err() {
                 tracing::error!("delivery.maintenance.failed");
+            }
+            #[cfg(test)]
+            if let Some((paused, go)) = pause {
+                let _ = paused.send(());
+                let _ = go.await;
             }
             maintenance = Timestamp(now.0.saturating_add(60_000));
         }
@@ -1224,6 +1322,7 @@ pub(crate) async fn run(
             &transports,
             &mut reservations,
             &mut probes,
+            &mut waiting,
             &mut probe_tasks,
             &shutdown,
         );
@@ -1336,9 +1435,9 @@ pub(crate) async fn run(
             Some(ended) = probe_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = recovery_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = reservations.reaps.join_next_with_id() => reservations.reap_ended(ended),
-            probe = probes.recv(), if probe_tasks.len() < PROBE_SLOTS => {
+            probe = probes.recv() => {
                 if let Some(probe) = probe {
-                    start_probe(&store, &transports, &mut reservations, probe, &mut probe_tasks);
+                    admit(&mut reservations, &mut waiting, probe);
                 } else {
                     break;
                 }
@@ -1369,7 +1468,7 @@ impl crate::Board {
         &self,
         config: DeliveryConfig,
     ) -> Result<tokio::task::JoinHandle<()>, ApiError> {
-        let (sender, receiver) = mpsc::channel(32);
+        let (sender, receiver) = mpsc::channel(PROBE_QUEUE);
         let (nudge_sender, nudges) = mpsc::channel(64);
         self.delivery
             .set(sender)

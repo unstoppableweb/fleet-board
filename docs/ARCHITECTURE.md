@@ -4750,7 +4750,7 @@ pending | retrying → cancelled
   or nudged recovery; a channel that is `Running` or `Held` is not
   admitted, and no job ever waits for another job of its channel inside a
   slot. A batch of such a channel is not claimed, a `test_delivery`
-  probe answers busy (the retryable `unavailable` error, "the
+  probe answers busy at once (the retryable `unavailable` error, "the
   channel is busy; retry later"; no new wire value), and a recovery probe
   waits for its next interval. One cap, 64, bounds all outstanding
   reservations (`Running` and `Held` together); at the cap no new one is
@@ -4774,9 +4774,13 @@ pending | retrying → cancelled
 - **Probes.** `test_delivery` runs in its own two worker slots, never in the
   delivery slots, and waits at most 140 s; a probe that could not finish
   before its requester stops waiting does not run (its whole attempt,
-  timeout + 2 s, must fit), and a queued probe re-checks its requester's
-  credential when it starts. A probe of a busy channel answers busy as soon
-  as it takes a probe slot, and never waits for its channel.
+  timeout + 2 s, and `REAP_BOUND` after it must fit), and a queued probe
+  re-checks its requester's credential when it starts, then checks the
+  remaining time and whether its caller still waits right before the
+  transport. A probe of a busy channel answers busy at once and never waits
+  for a probe slot, also when the 32 probes that can wait for a slot are
+  queued; past those, a probe of a free channel is refused (retryable).
+  After shutdown is requested no queued probe starts.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
@@ -4842,8 +4846,14 @@ pending | retrying → cancelled
   that channel starts while a child of an earlier attempt is not reaped;
   the channel is admitted again only after the reap.
   The children in a channel's reap scope are the delivery child (exec and
-  fleet) and the probe transports; the process-group pin has its own
-  clean-up (below).
+  fleet), the two fleet repoint lookups (`fleet session show` of the
+  current and of the pending session) and the probe transports; the
+  process-group pin has its own clean-up (below). Each repoint lookup runs
+  in a reap scope of its own under a backstop (its 30 s timeout, the drain
+  grace and a margin), and the next lookup or the send starts only after
+  its child is reaped. A lookup whose reap passes the bound is not an
+  unknown session: nothing is settled or sent, the repoint stays pending,
+  and the channel goes `Held`.
   The barrier is process-local: at startup, boardd decides the outcome of
   each batch in flight by the reclaim rule. A
   graceful stop stops claiming and joins only the active jobs, which are
