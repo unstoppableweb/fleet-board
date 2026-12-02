@@ -4860,8 +4860,8 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(error["retryable"] == false, "{context}: retryable");
     assert_no_echo(&refused.body.to_string(), context);
     // A task wait whose page read meets a stored event that does not decode
-    // logs a fixed error class, never the store error's text: a decode
-    // error quotes the stored value. The first page read waits for a query
+    // logs a fixed error class, never the store error's text. The first
+    // page read waits for a query
     // permit while an event after the wait's cursor is added and spoiled.
     let stored_text = "stored-text-that-must-never-be-logged";
     let (status, _) = h
@@ -4892,7 +4892,7 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
         assert_eq!(status, StatusCode::OK, "add_comment wait-log");
         let db = h.temp.path().join("board.db");
         let after = i64::try_from(head.seq.0)?;
-        // A JSON string where an event belongs: the decoder's error quotes it.
+        // A JSON string where an event belongs, so the read fails to decode.
         let spoil_sql = format!("UPDATE events SET data = '\"{stored_text}\"' WHERE seq > ?1");
         tokio::task::spawn_blocking(move || -> TestResult {
             let connection = board_store_sqlite::test_support::Connection::open(db)?;

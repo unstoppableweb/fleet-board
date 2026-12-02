@@ -1112,8 +1112,8 @@ impl HttpBackend {
                 }
                 // Any other store error ends the wait as the hub path did:
                 // unavailable and retryable. Neither the reply nor the log
-                // carries the store's own text: it can quote stored data.
-                // The log names a fixed class only.
+                // carries the store's own text; the log names a fixed class
+                // only.
                 Err(error) => {
                     tracing::warn!(
                         operation = "task_wait",

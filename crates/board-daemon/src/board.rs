@@ -4884,7 +4884,7 @@ fn events_read_error(error: StoreError) -> ApiError {
 }
 
 /// The fixed class of a store error, for a log line. A log line names this
-/// class, never the error's own text, which can carry stored data.
+/// class, never the error's own text.
 pub fn store_error_class(error: &StoreError) -> &'static str {
     match error {
         StoreError::Unauthorized => "unauthorized",
