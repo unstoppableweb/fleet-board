@@ -5416,7 +5416,7 @@ fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> R
     assert!(human.contains(" ok "));
 
     // There is no short retry horizon knob: verify deterministic retrying state.
-    fs::write(&script, "#!/bin/sh\nexit 1\n")?;
+    write_script(&script, "#!/bin/sh\nexit 1\n")?;
     board.json(&["comment", "add", item_id, "Retry this notification"])?;
     let until = Instant::now() + Duration::from_secs(20);
     loop {
