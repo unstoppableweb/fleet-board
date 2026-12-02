@@ -2496,7 +2496,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         let body = tokio::time::timeout(Duration::from_secs(60), quiet).await???;
         assert_eq!(
             body, 0,
-            "body bytes went to the disabled receiver after the restart"
+            "the disabled receiver gets zero body bytes after the restart"
         );
         return Ok(());
     }
@@ -2549,11 +2549,11 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 let ended = tokio::time::timeout(Duration::from_secs(10), &mut worker).await;
                 assert!(
                     ended.is_ok(),
-                    "the stale retry waited for the disable's post-commit reads"
+                    "the stale retry ends while the disable's post-commit reads are held"
                 );
                 assert!(
                     ended.is_ok_and(|joined| joined.is_ok()),
-                    "the worker task panicked"
+                    "the worker task ends without a panic"
                 );
                 let _ = release.send(());
                 tokio::time::timeout(Duration::from_secs(30), caller).await???;
@@ -2562,7 +2562,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     .lock()
                     .map_err(|_| "the scripted runner is poisoned")?
                     .len();
-                assert_eq!(sent, 0, "the cancelled batch was sent");
+                assert_eq!(sent, 0, "a cancelled batch sends nothing");
                 return Ok(());
             }
             DeleteAt::SweepThenClockStepBack => {
@@ -2619,14 +2619,14 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
             assert!(
                 reached.is_ok(),
-                "the first attempt went on: no stale retry after the refused disable"
+                "a refused disable makes the first attempt stale, and the retry starts"
             );
             let before = scripted
                 .sent
                 .lock()
                 .map_err(|_| "the scripted runner is poisoned")?
                 .len();
-            assert_eq!(before, 0, "a payload went out before the retry");
+            assert_eq!(before, 0, "no payload goes out before the retry");
         } else {
             // The retry renewed its lease and looked its channel up: the
             // receiver reads its inbox there, which cancels the batch.
@@ -2674,7 +2674,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             return Ok(());
         }
         if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
-            assert_eq!(sent.len(), 1, "the retry did not deliver the batch once");
+            assert_eq!(sent.len(), 1, "the retry delivers the batch once");
             return Ok(());
         }
         if at.stops()
@@ -2703,7 +2703,10 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         // connection to its end.
         let _ = quiet_stop.send(());
         let body = tokio::time::timeout(Duration::from_secs(60), quiet).await???;
-        assert_eq!(body, 0, "body bytes went out after the disable or expiry");
+        assert_eq!(
+            body, 0,
+            "zero body bytes go out after the disable or expiry"
+        );
         return Ok(());
     }
     let sent = String::from_utf8(tokio::time::timeout(Duration::from_secs(30), received).await??)?;

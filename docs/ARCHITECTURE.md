@@ -2317,26 +2317,14 @@ generation right before they send:
   attempt that passed its store checks before the sweep commit does not
   read the store again. The clock check stops such a hand-off without the
   sweep. The sweep also raises the epoch of each agent that it expired,
-  right after its store call returns, so an attempt in progress stays
-  stale when the clock then steps back before `expires_at`. Known limit:
-  a backward clock step inside the microsecond window between the
-  sweep's commit and its epoch raise can let the send check of an
-  attempt in progress pass. The sweep cannot raise before its commit,
-  because the store picks the expired agents in the sweep's own
-  transaction; the raise comes right after the store call returns, with
-  no other await between them. This is inside the accepted clock-step
-  limit (the clock checks use the daemon's wall clock). A disable has no
-  such window: `disable_agent` raises its epoch before its store commit.
-  A restart loses the epochs, and a disable committed before it is
+  right after its store call returns, with no other await between them;
+  from then on, the send check of an attempt in progress fails also when
+  the clock steps back before `expires_at`. A restart loses the epochs, and a disable committed before it is
   in the stored agent state, which the worker reads first.
-  The check and the transport's acceptance of the bytes are not one atomic
-  step: a disable never waits on outbound network I/O, so no lock holds
-  it off. The window is between the last epoch check and the moment the
-  transport accepts the first bytes of a write, and it is at most one
-  stdin write (`process::write_checked` checks right before each
-  `poll_write`) or one webhook body frame (the body checks in the same
-  `poll_frame` that hands the frame to hyper). A disable that commits in
-  that window does not stop that write or frame; it stops the next one.
+  The epoch is checked with no await and no lock right before each
+  write: `process::write_checked` checks right before each `poll_write`,
+  and the webhook body checks in the same `poll_frame` that hands the
+  frame to hyper. A disable never waits on outbound network I/O.
 
 So, except for the known open paths below, nothing that boardd hands to a
 socket, a pipe or a relay after a delete commits holds the removed text,
@@ -4801,9 +4789,8 @@ pending | retrying → cancelled
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
   agent is disabled. A disable that commits during an attempt stops it at
-  its next check (at most one stdin write or one webhook body frame that
-  was already checked goes out after the commit), and an expired agent
-  gets nothing from its expiry time on (§5 "Buffered copies").
+  its next check, and an expired agent gets nothing from its expiry time
+  on (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. All of them go back to
   `retrying`, whatever their age. While running, a delivery whose attempt
