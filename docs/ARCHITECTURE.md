@@ -3376,7 +3376,8 @@ One database file `$BOARD_HOME/board.db`.
     branches that each add the next number cannot both land unrenumbered.
 
   **How to run a downgrade step.** Run each SQL step below only as a file,
-  with `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < <step file>`,
+  one step per file (one SQL block below is one step), with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < <step file>`,
   and check that `sqlite3` exits with status 0; never paste a step into an
   interactive `sqlite3` prompt. A step that exits with another status
   changed nothing.
@@ -3533,7 +3534,7 @@ One database file `$BOARD_HOME/board.db`.
   of those kinds and no rewritten event, no idempotency row of those
   methods, no edited or deleted comment, no reaction and no pending blob
   erasure. The guard below refuses every other database; a refused step
-  changes nothing and leaves the database at schema 38. After
+  changes nothing, and `sqlite3` exits with a non-zero status. After
   comment-history data exists, the only
   ways back are to fix forward or to restore the `board.db.pre-<N>.bak`
   that the upgrade to 38 wrote (`N` is one more than the version it
@@ -3616,7 +3617,9 @@ One database file `$BOARD_HOME/board.db`.
   DROP INDEX items_status_priority_owner;
   PRAGMA user_version=36;
   COMMIT;
+  ```
 
+  ```sql
   -- 35 → 34: remove the derived thread participant rows.
   BEGIN IMMEDIATE;
   DROP TABLE comment_thread_participants;
@@ -3686,8 +3689,6 @@ One database file `$BOARD_HOME/board.db`.
   leave triggers that make the next upgrade fail:
 
   ```sql
-  .bail on
-
   -- 31 → 30: remove the query_items order indexes.
   BEGIN IMMEDIATE;
   DROP INDEX items_kind_title;
@@ -3698,7 +3699,9 @@ One database file `$BOARD_HOME/board.db`.
   DROP INDEX items_board_kind_completed;
   PRAGMA user_version=30;
   COMMIT;
+  ```
 
+  ```sql
   -- 30 → 29: remove the query_items indexes.
   BEGIN IMMEDIATE;
   DROP INDEX items_kind_updated;
@@ -3709,14 +3712,18 @@ One database file `$BOARD_HOME/board.db`.
   DROP INDEX items_created_by;
   PRAGMA user_version=29;
   COMMIT;
+  ```
 
+  ```sql
   -- 29 → 28: remove the alias-table guards.
   BEGIN IMMEDIATE;
   DROP TRIGGER item_key_aliases_live_key_insert;
   DROP TRIGGER item_key_aliases_live_key_update;
   PRAGMA user_version=28;
   COMMIT;
+  ```
 
+  ```sql
   -- 28 → 27: remove the live-item guards.
   BEGIN IMMEDIATE;
   DROP TRIGGER IF EXISTS item_key_aliases_live_key_insert;
