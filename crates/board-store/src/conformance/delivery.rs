@@ -822,7 +822,8 @@ pub async fn delivery_recovery_rearm_contract(store: Arc<dyn Store>) -> CaseResu
     Ok(())
 }
 
-/// Repoint requests cancel frozen batches and re-arm unread work exactly once.
+/// Repoint requests cancel frozen batches and re-arm unread work exactly once;
+/// the messages of a batch in flight are re-armed by the finish of its attempt.
 pub async fn delivery_repoint_contract(store: Arc<dyn Store>) -> CaseResult {
     let target = context_as(store.as_ref(), "repoint-escalation", 1).await?;
     let target_name = agent_name(store.as_ref(), &target).await?;
@@ -884,10 +885,22 @@ pub async fn delivery_repoint_contract(store: Arc<dyn Store>) -> CaseResult {
         DeliveryChannelRegistration::Fleet { ref session, .. } if session == "ses_current"
     ));
 
+    // The batch in flight is cancelled, and the finish of its attempt (not
+    // the repoint) re-arms its messages.
+    assert!(!store.delivery_is_current(&frozen).await?);
+    assert!(!store.delivery_counts().await?.contains_key("pending"));
+    store
+        .finish_delivery(
+            &frozen,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(1_000),
+            },
+            Timestamp(11),
+        )
+        .await?;
     let counts = store.delivery_counts().await?;
     assert_eq!(counts.get("pending"), Some(&1));
     assert!(!counts.contains_key("in_flight"));
-    assert!(!store.delivery_is_current(&frozen).await?);
     let repeated = store
         .repoint_fleet_channel(
             &at(&owner, 12),
@@ -1000,6 +1013,16 @@ pub async fn delivery_repoint_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?;
     assert!(!store.delivery_is_current(&second_batch).await?);
+    assert_eq!(store.delivery_counts().await?.get("pending"), Some(&1));
+    store
+        .finish_delivery(
+            &second_batch,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(1_000),
+            },
+            Timestamp(24),
+        )
+        .await?;
     assert_eq!(store.delivery_counts().await?.get("pending"), Some(&2));
     let refused = store
         .refuse_fleet_repoint(
@@ -1357,8 +1380,10 @@ pub async fn delivery_hook_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(store.inbox_hook(id, "session", 21).await.is_err());
     Ok(())
 }
-/// Expired attempts are reclaimed without changing frozen keys; disabling an
-/// agent cancels all remaining work even when a worker holds an old lease.
+/// An expired attempt is cut, never claimed again: it may have sent part of
+/// its payload (ARCHITECTURE §8.5, "Cut attempts"). Its messages stay unread,
+/// and its late finish changes nothing. Disabling an agent cancels all
+/// remaining work even when a worker holds a lease.
 pub async fn delivery_reclaim_disable_contract(store: Arc<dyn Store>) -> CaseResult {
     let ctx = context_as(store.as_ref(), "lease-owner", 1).await?;
     let id = ctx.actor.id().ok_or(crate::StoreError::Unauthorized)?;
@@ -1372,25 +1397,44 @@ pub async fn delivery_reclaim_disable_contract(store: Arc<dyn Store>) -> CaseRes
             },
         )
         .await?;
-    send(store.as_ref(), &ctx).await?;
+    let expired = send_ids(store.as_ref(), &ctx).await?;
     let first = store
         .claim_delivery(Timestamp(3), &crate::ChannelExclusion::new())
         .await?
         .ok_or_else(|| crate::StoreError::Internal("no lease".into()))?;
     store.maintain_deliveries(Timestamp(90_004)).await?;
-    let retry = store
-        .claim_delivery(Timestamp(90_005), &crate::ChannelExclusion::new())
-        .await?
-        .ok_or_else(|| crate::StoreError::Internal("lease not reclaimed".into()))?;
-    assert_eq!(retry.key, first.key);
-    assert_eq!(retry.payload, first.payload);
-    assert_eq!(retry.attempt, 2);
+    assert!(
+        store
+            .claim_delivery(Timestamp(90_005), &crate::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "an expired attempt was claimed again"
+    );
+    assert!(!store.delivery_is_current(&first).await?);
+    for &message in &expired {
+        assert_eq!(
+            store.delivery_cuts(message).await?,
+            [cut(&first.channel.id, message, 90_004)]
+        );
+    }
     store
         .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(90_006))
         .await?;
-    assert!(store.delivery_is_current(&retry).await?);
-    store.disable_agent(&admin(90_007), id).await?;
-    assert!(!store.delivery_is_current(&retry).await?);
+    assert_eq!(store.delivery_counts().await?.get("dead"), Some(&1));
+    assert!(
+        store
+            .claim_delivery(Timestamp(90_006), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    send(store.as_ref(), &ctx).await?;
+    let held = store
+        .claim_delivery(Timestamp(90_007), &crate::ChannelExclusion::new())
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("no lease".into()))?;
+    assert!(store.delivery_is_current(&held).await?);
+    store.disable_agent(&admin(90_008), id).await?;
+    assert!(!store.delivery_is_current(&held).await?);
     assert_eq!(store.delivery_counts().await?.get("cancelled"), Some(&1));
     Ok(())
 }
@@ -1469,7 +1513,8 @@ pub async fn delivery_batch_cap_contract(store: Arc<dyn Store>) -> CaseResult {
 }
 
 /// Renewing a lease restarts its clock, so a batch that waited for its
-/// channel is not reclaimed mid-attempt; a reclaimed lease cannot be renewed.
+/// channel is not reclaimed mid-attempt; an expired lease is cut, cannot be
+/// renewed, and is never claimed again.
 pub async fn delivery_lease_renewal_contract(store: Arc<dyn Store>) -> CaseResult {
     let ctx = context_as(store.as_ref(), "renew-owner", 1).await?;
     let id = ctx.actor.id().ok_or(crate::StoreError::Unauthorized)?;
@@ -1501,12 +1546,13 @@ pub async fn delivery_lease_renewal_contract(store: Arc<dyn Store>) -> CaseResul
         !store.renew_delivery(&batch, Timestamp(150_002)).await?,
         "a reclaimed lease was renewed"
     );
-    let retry = store
-        .claim_delivery(Timestamp(150_003), &crate::ChannelExclusion::new())
-        .await?
-        .ok_or_else(|| crate::StoreError::Internal("not reclaimed".into()))?;
-    assert_eq!(retry.key, batch.key);
-    assert!(store.renew_delivery(&retry, Timestamp(150_004)).await?);
+    assert!(
+        store
+            .claim_delivery(Timestamp(150_003), &crate::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "an expired lease was claimed again"
+    );
     Ok(())
 }
 
@@ -2268,9 +2314,770 @@ pub async fn delivery_last_delivery_contract(store: Arc<dyn Store>) -> CaseResul
     Ok(())
 }
 
+/// A new agent `name` with one channel, its id and the channel id.
+async fn cut_owner(
+    store: &dyn Store,
+    name: &str,
+    registration: DeliveryChannelRegistration,
+) -> CaseResult<(WriteCtx, board_core::AgentId, String)> {
+    let owner = context_as(store, name, 1).await?;
+    let id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .update_agent(
+            &admin(2),
+            id,
+            AgentPatch {
+                delivery_channels: Some(vec![registration]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    Ok((owner, id, channel_for(store, id).await?.id))
+}
+
+fn fleet_channel(session: &str) -> CaseResult<DeliveryChannelRegistration> {
+    serde_json::from_value(serde_json::json!({ "kind": "fleet", "session": session }))
+        .map_err(|error| crate::StoreError::Internal(error.to_string()))
+}
+
+async fn claim_at(store: &dyn Store, now: i64) -> CaseResult<crate::DeliveryBatch> {
+    store
+        .claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("no delivery batch was due".into()))
+}
+
+async fn repoint(
+    store: &dyn Store,
+    owner: &WriteCtx,
+    channel: &str,
+    session: &str,
+    now: i64,
+) -> CaseResult {
+    let id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .repoint_fleet_channel(&at(owner, now), id, channel.to_owned(), session.to_owned())
+        .await?;
+    Ok(())
+}
+
+fn cut(channel: &str, message: MessageId, now: i64) -> crate::DeliveryCut {
+    crate::DeliveryCut {
+        channel_id: channel.to_owned(),
+        message_id: message,
+        cut_at: Timestamp(now),
+    }
+}
+
+/// The `delivery_failed` events on `agent`'s inbox stream after `cursor`.
+async fn failed_after(
+    store: &dyn Store,
+    agent: board_core::AgentId,
+    cursor: &board_core::Cursor,
+) -> CaseResult<Vec<(String, Vec<MessageId>)>> {
+    Ok(store
+        .inbox_after(agent, cursor, 100)
+        .await?
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::InboxEventBody::DeliveryFailed {
+                batch, message_ids, ..
+            } => Some((batch.clone(), message_ids.clone())),
+            _ => None,
+        })
+        .collect())
+}
+
+/// A cut attempt records one cut for each message of its batch, with the
+/// batch dead and its `delivery_failed` event, and nothing sends them again.
+/// An attempt whose lease runs out is cut the same way by the maintenance
+/// pass, which raises the redaction generation, so a worker that still runs
+/// it stops at its next send check; that attempt's late Cut finish then
+/// changes nothing.
+pub async fn delivery_cut_records_every_message_of_the_batch(store: Arc<dyn Store>) -> CaseResult {
+    let store = store.as_ref();
+    let (owner, owner_id, channel) = cut_owner(store, "cut-every-message", channel()).await?;
+    let mut ids = Vec::new();
+    for now in 10..13 {
+        ids.extend(send_ids(store, &at(&owner, now)).await?);
+    }
+    let batch = claim_at(store, 13).await?;
+    assert_eq!(batch.payload.message_ids, ids);
+    let start = store.inbox_head(owner_id).await?;
+    let generation = store.redaction_generation();
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Cut, Timestamp(14))
+        .await?;
+    let raised = store.redaction_generation();
+    assert!(raised.started > generation.started && raised.settled());
+    for &id in &ids {
+        assert_eq!(store.delivery_cuts(id).await?, [cut(&channel, id, 14)]);
+    }
+    assert_eq!(store.delivery_counts().await?.get("dead"), Some(&3));
+    let failed = [(batch.key.clone(), ids.clone())];
+    assert_eq!(failed_after(store, owner_id, &start).await?, failed);
+    // A replay of the finish changes nothing, so it emits nothing and leaves
+    // the redaction generation as it was.
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Cut, Timestamp(15))
+        .await?;
+    assert_eq!(failed_after(store, owner_id, &start).await?, failed);
+    assert_eq!(store.redaction_generation().started, raised.started);
+    for &id in &ids {
+        assert_eq!(store.delivery_cuts(id).await?, [cut(&channel, id, 14)]);
+    }
+    assert!(
+        store
+            .claim_delivery(Timestamp(100), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+
+    let more = send_ids(store, &at(&owner, 200)).await?;
+    let earlier = claim_at(store, 201).await?;
+    let reclaimed = store.inbox_head(owner_id).await?;
+    let generation = store.redaction_generation();
+    store.maintain_deliveries(Timestamp(1_000_000)).await?;
+    let raised = store.redaction_generation();
+    assert!(raised.started > generation.started && raised.settled());
+    assert!(
+        store
+            .claim_delivery(Timestamp(1_000_000), &crate::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "an expired attempt was claimed again"
+    );
+    assert!(!store.delivery_is_current(&earlier).await?);
+    assert!(!store.renew_delivery(&earlier, Timestamp(1_000_002)).await?);
+    for &id in &more {
+        assert_eq!(
+            store.delivery_cuts(id).await?,
+            [cut(&channel, id, 1_000_000)]
+        );
+    }
+    assert_eq!(
+        failed_after(store, owner_id, &reclaimed).await?,
+        [(earlier.key.clone(), more.clone())]
+    );
+    let late = store.inbox_head(owner_id).await?;
+    store
+        .finish_delivery(&earlier, DeliveryOutcome::Cut, Timestamp(1_000_003))
+        .await?;
+    assert_eq!(failed_after(store, owner_id, &late).await?, []);
+    assert_eq!(store.redaction_generation().started, raised.started);
+    for &id in &more {
+        assert_eq!(
+            store.delivery_cuts(id).await?,
+            [cut(&channel, id, 1_000_000)]
+        );
+    }
+    store.maintain_deliveries(Timestamp(3_000_000)).await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(3_000_000), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+/// A cut holds ids and a time only, so a comment delete and an item delete
+/// (which rewrite the message and the frozen batch) leave it as it was.
+pub async fn delivery_cut_holds_no_text_and_survives_a_redaction(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    const MARKER: &str = "cutmarkerq7z";
+    let writer = super::context(store.as_ref(), 3).await?;
+    let board = super::make_board(&store, "cut-redaction", 3).await?;
+    let item = super::make_item(&store, board.board.id, None, "cut redaction", 4)
+        .await?
+        .item;
+    let owner = context_as(store.as_ref(), "cut-redaction-owner", 5).await?;
+    let owner_id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .set_owner(
+            &at(&writer, 6),
+            item.id,
+            board_core::SetOwner {
+                owner: Some(owner_id),
+                ..board_core::SetOwner::default()
+            },
+            board_core::Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&at(&owner, 7), None).await?;
+    store
+        .update_agent(
+            &admin(8),
+            owner_id,
+            AgentPatch {
+                delivery_channels: Some(vec![channel()]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    let channel_id = channel_for(store.as_ref(), owner_id).await?.id;
+    let comment = store
+        .add_comment(
+            &at(&writer, 10),
+            item.id,
+            board_core::CommentBody::parse(&format!("the secret is {MARKER}"))?,
+            board_core::CommentKind::Comment,
+            None,
+            board_core::Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let batch = claim_at(store.as_ref(), 11).await?;
+    let [message] = batch.payload.message_ids[..] else {
+        return Err(crate::StoreError::Internal(
+            "the comment notice is not the only message of the batch".into(),
+        ));
+    };
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Cut, Timestamp(12))
+        .await?;
+    let before = store.delivery_cuts(message).await?;
+    assert_eq!(before, [cut(&channel_id, message, 12)]);
+    assert!(!format!("{before:?}").contains(MARKER));
+    store.delete_comment(&at(&writer, 13), comment.id).await?;
+    assert_eq!(store.delivery_cuts(message).await?, before);
+    store
+        .delete_item(
+            &at(&writer, 14),
+            item.id,
+            false,
+            false,
+            board_core::Precondition::default(),
+        )
+        .await?;
+    assert_eq!(store.delivery_cuts(message).await?, before);
+    Ok(())
+}
+
+/// The read of a message (`mark_read` and `read_messages`) deletes its cuts.
+pub async fn reading_a_message_removes_its_delivery_cut(store: Arc<dyn Store>) -> CaseResult {
+    let store = store.as_ref();
+    let (owner, _, channel) = cut_owner(store, "cut-read", channel()).await?;
+    let first = send_ids(store, &at(&owner, 10)).await?;
+    let second = send_ids(store, &at(&owner, 11)).await?;
+    let batch = claim_at(store, 12).await?;
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Cut, Timestamp(13))
+        .await?;
+    let (&first, &second) = first
+        .first()
+        .zip(second.first())
+        .ok_or_else(|| crate::StoreError::Internal("a send returned no message id".into()))?;
+    assert_eq!(
+        store.delivery_cuts(first).await?,
+        [cut(&channel, first, 13)]
+    );
+    store.mark_read(&at(&owner, 14), Some(vec![first])).await?;
+    assert_eq!(store.delivery_cuts(first).await?, []);
+    assert_eq!(
+        store.delivery_cuts(second).await?,
+        [cut(&channel, second, 13)]
+    );
+    store.read_messages(&at(&owner, 15), vec![second]).await?;
+    assert_eq!(store.delivery_cuts(second).await?, []);
+    Ok(())
+}
+
+/// A repoint cancels a batch in flight but does not re-arm its messages: the
+/// attempt's finish does, and a cut finish records the cuts instead (with
+/// `delivery_failed`). The order is forced: the repoint commits first.
+pub async fn a_repoint_does_not_rearm_an_in_flight_batch(store: Arc<dyn Store>) -> CaseResult {
+    let store = store.as_ref();
+    let (owner, owner_id, channel) =
+        cut_owner(store, "cut-repoint", fleet_channel("ses_cut_a")?).await?;
+    let first = send_ids(store, &at(&owner, 10)).await?;
+    let in_flight = claim_at(store, 11).await?;
+    assert_eq!(in_flight.payload.message_ids, first);
+    repoint(store, &owner, &channel, "ses_cut_b", 12).await?;
+    assert!(!store.delivery_is_current(&in_flight).await?);
+    assert!(
+        store
+            .claim_delivery(Timestamp(13), &crate::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "a repoint re-armed the messages of a batch in flight"
+    );
+    store
+        .finish_delivery(
+            &in_flight,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(1_000),
+            },
+            Timestamp(14),
+        )
+        .await?;
+    let rearmed = claim_at(store, 15).await?;
+    assert_eq!(rearmed.payload.message_ids, first);
+    store
+        .finish_delivery(&rearmed, DeliveryOutcome::Delivered, Timestamp(16))
+        .await?;
+
+    let second = send_ids(store, &at(&owner, 20)).await?;
+    let cut_batch = claim_at(store, 21).await?;
+    assert_eq!(cut_batch.payload.message_ids, second);
+    repoint(store, &owner, &channel, "ses_cut_c", 22).await?;
+    let start = store.inbox_head(owner_id).await?;
+    store
+        .finish_delivery(&cut_batch, DeliveryOutcome::Cut, Timestamp(23))
+        .await?;
+    let second_id = *second
+        .first()
+        .ok_or_else(|| crate::StoreError::Internal("a send returned no message id".into()))?;
+    assert_eq!(
+        store.delivery_cuts(second_id).await?,
+        [cut(&channel, second_id, 23)]
+    );
+    assert_eq!(
+        failed_after(store, owner_id, &start).await?,
+        [(cut_batch.key.clone(), second)]
+    );
+    // The repoint re-armed the delivered, still unread first message only.
+    let after_cut = claim_at(store, 24).await?;
+    assert_eq!(after_cut.payload.message_ids, first);
+    store
+        .finish_delivery(&after_cut, DeliveryOutcome::Delivered, Timestamp(25))
+        .await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(26), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+
+    // A renewal that fails after a repoint (the worker then sends nothing)
+    // re-arms the batch at once.
+    let third = send_ids(store, &at(&owner, 30)).await?;
+    let unsent = claim_at(store, 31).await?;
+    assert_eq!(unsent.payload.message_ids, third);
+    repoint(store, &owner, &channel, "ses_cut_d", 32).await?;
+    assert!(!store.renew_delivery(&unsent, Timestamp(33)).await?);
+    let resent = claim_at(store, 34).await?;
+    assert_eq!(resent.payload.message_ids, [first, third].concat());
+    store
+        .finish_delivery(&resent, DeliveryOutcome::Delivered, Timestamp(35))
+        .await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(36), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    the_backstop_cuts_a_detached_attempt(store).await
+}
+
+/// A repoint detaches a running attempt, and the attempt never ends: past
+/// the attempt timeout the maintenance backstop cuts its messages (they may
+/// have gone out in part) instead of re-arming them, and nothing claims them
+/// again. The attempt's late Cut finish then changes nothing.
+async fn the_backstop_cuts_a_detached_attempt(store: &dyn Store) -> CaseResult {
+    let (owner, owner_id, channel) =
+        cut_owner(store, "cut-backstop", fleet_channel("ses_backstop_a")?).await?;
+    let pending = send_ids(store, &at(&owner, 100)).await?;
+    let late = claim_at(store, 101).await?;
+    repoint(store, &owner, &channel, "ses_backstop_b", 102).await?;
+    let start = store.inbox_head(owner_id).await?;
+    // Past the attempt timeout (fleet: 60 s, plus 60 s).
+    store.maintain_deliveries(Timestamp(200_000)).await?;
+    let id = *pending
+        .first()
+        .ok_or_else(|| crate::StoreError::Internal("a send returned no message id".into()))?;
+    assert_eq!(
+        store.delivery_cuts(id).await?,
+        [cut(&channel, id, 200_000)],
+        "the backstop recorded no cut"
+    );
+    assert_eq!(
+        failed_after(store, owner_id, &start).await?,
+        [(late.key.clone(), pending)]
+    );
+    assert!(
+        store
+            .claim_delivery(Timestamp(200_001), &crate::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "the backstop re-armed a detached attempt"
+    );
+    let after = store.inbox_head(owner_id).await?;
+    store
+        .finish_delivery(&late, DeliveryOutcome::Cut, Timestamp(200_002))
+        .await?;
+    assert_eq!(failed_after(store, owner_id, &after).await?, []);
+    assert_eq!(store.delivery_cuts(id).await?, [cut(&channel, id, 200_000)]);
+    assert!(
+        store
+            .claim_delivery(Timestamp(200_003), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    a_repoint_keeps_the_channel_order(store).await
+}
+
+/// While a repoint holds a batch's attempt detached, the channel claims
+/// nothing newer: the end of that attempt re-arms its messages, and they go
+/// out first. A cut end or a read lets the newer message go at once, and an
+/// attempt that never ends lets it go after the maintenance backstop, which
+/// cuts the attempt's own messages.
+async fn a_repoint_keeps_the_channel_order(store: &dyn Store) -> CaseResult {
+    let (owner, _, channel) = cut_owner(store, "cut-order", fleet_channel("ses_order_a")?).await?;
+    let older = send_ids(store, &at(&owner, 600_000)).await?;
+    let in_flight = claim_at(store, 600_001).await?;
+    let newer = send_ids(store, &at(&owner, 600_002)).await?;
+    repoint(store, &owner, &channel, "ses_order_b", 600_003).await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(600_004), &crate::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "a newer message was claimed while an older batch was detached"
+    );
+    assert_eq!(
+        store
+            .next_delivery_due(&crate::ChannelExclusion::new())
+            .await?,
+        None
+    );
+    store
+        .finish_delivery(
+            &in_flight,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(700_000),
+            },
+            Timestamp(600_005),
+        )
+        .await?;
+    let batch = claim_at(store, 600_006).await?;
+    assert_eq!(batch.payload.message_ids, [older, newer].concat());
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(600_007))
+        .await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(600_008), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+
+    // A cut end: the cut message stays out, and the newer one goes.
+    let (owner, _, channel) =
+        cut_owner(store, "cut-order-cut", fleet_channel("ses_order_c")?).await?;
+    send_ids(store, &at(&owner, 610_000)).await?;
+    let in_flight = claim_at(store, 610_001).await?;
+    let newer = send_ids(store, &at(&owner, 610_002)).await?;
+    repoint(store, &owner, &channel, "ses_order_d", 610_003).await?;
+    store
+        .finish_delivery(&in_flight, DeliveryOutcome::Cut, Timestamp(610_004))
+        .await?;
+    let batch = claim_at(store, 610_005).await?;
+    assert_eq!(batch.payload.message_ids, newer);
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(610_006))
+        .await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(610_007), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+
+    // A read: the read message never goes out again, so it holds nothing.
+    let (owner, _, channel) =
+        cut_owner(store, "cut-order-read", fleet_channel("ses_order_e")?).await?;
+    let older = send_ids(store, &at(&owner, 620_000)).await?;
+    let in_flight = claim_at(store, 620_001).await?;
+    let newer = send_ids(store, &at(&owner, 620_002)).await?;
+    repoint(store, &owner, &channel, "ses_order_f", 620_003).await?;
+    store.mark_read(&at(&owner, 620_004), Some(older)).await?;
+    let batch = claim_at(store, 620_005).await?;
+    assert_eq!(batch.payload.message_ids, newer);
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(620_006))
+        .await?;
+    store
+        .finish_delivery(&in_flight, DeliveryOutcome::Delivered, Timestamp(620_007))
+        .await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(620_008), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+
+    // An attempt that never ends: past its timeout (fleet: 60 s, plus 60 s)
+    // the maintenance backstop cuts its messages (they may have gone out in
+    // part), and the channel goes on with the newer one.
+    let (owner, _, channel) =
+        cut_owner(store, "cut-order-live", fleet_channel("ses_order_g")?).await?;
+    let older = send_ids(store, &at(&owner, 630_000)).await?;
+    claim_at(store, 630_001).await?;
+    let newer = send_ids(store, &at(&owner, 630_002)).await?;
+    repoint(store, &owner, &channel, "ses_order_h", 630_003).await?;
+    assert_eq!(
+        store
+            .next_delivery_due(&crate::ChannelExclusion::new())
+            .await?,
+        None
+    );
+    store.maintain_deliveries(Timestamp(760_000)).await?;
+    assert!(
+        store
+            .next_delivery_due(&crate::ChannelExclusion::new())
+            .await?
+            .is_some()
+    );
+    let batch = claim_at(store, 760_001).await?;
+    assert_eq!(batch.payload.message_ids, newer);
+    for &id in &older {
+        assert_eq!(store.delivery_cuts(id).await?, [cut(&channel, id, 760_000)]);
+    }
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(760_002))
+        .await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(760_003), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+/// The control: a repoint still re-arms the unread messages of a finished
+/// batch that was not cut (dead or delivered).
+pub async fn a_repoint_still_rearms_a_finished_batch_that_was_not_cut(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    let store = store.as_ref();
+    let (owner, _, channel) =
+        cut_owner(store, "cut-repoint-control", fleet_channel("ses_ctl_a")?).await?;
+    let dead = send_ids(store, &at(&owner, 10)).await?;
+    let batch = claim_at(store, 11).await?;
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Dead, Timestamp(12))
+        .await?;
+    let delivered = send_ids(store, &at(&owner, 13)).await?;
+    let batch = claim_at(store, 14).await?;
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(15))
+        .await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(16), &crate::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
+    repoint(store, &owner, &channel, "ses_ctl_b", 17).await?;
+    let rearmed = claim_at(store, 18).await?;
+    assert_eq!(rearmed.payload.message_ids, [dead, delivered].concat());
+    Ok(())
+}
+
+/// A channel recovery re-arms every unread message without a live row,
+/// except one with a cut on that channel.
+pub async fn recovery_skips_a_cut_message(store: Arc<dyn Store>) -> CaseResult {
+    let store = store.as_ref();
+    let (owner, owner_id, channel) = cut_owner(store, "cut-recovery", channel()).await?;
+    let mut sent = Vec::new();
+    for (now, outcome) in [
+        (10, DeliveryOutcome::Cut),
+        (20, DeliveryOutcome::Dead),
+        (30, DeliveryOutcome::Dead),
+    ] {
+        sent.push(send_ids(store, &at(&owner, now)).await?);
+        let batch = claim_at(store, now + 1).await?;
+        store
+            .finish_delivery(&batch, outcome, Timestamp(now + 2))
+            .await?;
+    }
+    assert_eq!(
+        channel_for(store, owner_id).await?.state,
+        DeliveryChannelState::Degraded,
+        "a cut counts as a dead batch for the channel's health"
+    );
+    store
+        .test_delivery_succeeded(owner_id, &channel, Timestamp(50))
+        .await?;
+    let recovered = claim_at(store, 51).await?;
+    assert_eq!(
+        recovered.payload.message_ids,
+        [sent[1].clone(), sent[2].clone()].concat()
+    );
+    let cut_id = *sent[0]
+        .first()
+        .ok_or_else(|| crate::StoreError::Internal("a send returned no message id".into()))?;
+    assert_eq!(
+        store.delivery_cuts(cut_id).await?,
+        [cut(&channel, cut_id, 12)]
+    );
+    Ok(())
+}
+
+/// The seven-day prune of dead `deliveries` rows keeps the cut of a message
+/// that is still unread, so a later repoint still skips it.
+pub async fn the_dead_row_prune_keeps_the_cut_of_an_unread_message(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    let store = store.as_ref();
+    let (owner, _, channel) = cut_owner(store, "cut-prune", fleet_channel("ses_prune_a")?).await?;
+    let ids = send_ids(store, &at(&owner, 10)).await?;
+    let batch = claim_at(store, 11).await?;
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Cut, Timestamp(12))
+        .await?;
+    let later = 12 + 8 * 86_400_000;
+    store.maintain_deliveries(Timestamp(later)).await?;
+    assert!(
+        !store.delivery_counts().await?.contains_key("dead"),
+        "the dead row was pruned"
+    );
+    let id = *ids
+        .first()
+        .ok_or_else(|| crate::StoreError::Internal("a send returned no message id".into()))?;
+    assert_eq!(store.delivery_cuts(id).await?, [cut(&channel, id, 12)]);
+    repoint(store, &owner, &channel, "ses_prune_b", later + 1).await?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(later + 2), &crate::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "a repoint after the prune re-armed a cut message"
+    );
+    Ok(())
+}
+
+/// A message delete removes its cuts. The one delete of an unread message is
+/// an overflow digest that a newer digest supersedes.
+pub async fn deleting_a_message_removes_its_delivery_cut(store: Arc<dyn Store>) -> CaseResult {
+    let writer = super::context(store.as_ref(), 3).await?;
+    let board = super::make_board(&store, "cut-delete", 3).await?;
+    let item = super::make_item(&store, board.board.id, None, "cut delete", 4)
+        .await?
+        .item;
+    let owner = context_as(store.as_ref(), "cut-delete-owner", 5).await?;
+    let owner_id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .set_owner(
+            &at(&writer, 6),
+            item.id,
+            board_core::SetOwner {
+                owner: Some(owner_id),
+                ..board_core::SetOwner::default()
+            },
+            board_core::Precondition::default(),
+        )
+        .await?;
+    // Fill the inbox (no channel yet, so no delivery rows).
+    'fill: loop {
+        let mut jobs = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let store = Arc::clone(&store);
+            let writer = at(&writer, 7);
+            jobs.spawn(async move {
+                store
+                    .send_message(
+                        &writer,
+                        SendMessage {
+                            recipients: vec![owner_id],
+                            subject: None,
+                            body: MessageBody::parse("fill")?,
+                            reference: None,
+                            urgent: false,
+                        },
+                    )
+                    .await
+            });
+        }
+        let mut full = false;
+        while let Some(result) = jobs.join_next().await {
+            match result.map_err(|error| crate::StoreError::Internal(error.to_string()))? {
+                Ok(_) => {}
+                Err(crate::StoreError::Conflict(board_core::ConflictReason::InboxFull {
+                    ..
+                })) => full = true,
+                Err(error) => return Err(error),
+            }
+        }
+        if full {
+            break 'fill;
+        }
+    }
+    store
+        .update_agent(
+            &admin(8),
+            owner_id,
+            AgentPatch {
+                delivery_channels: Some(vec![channel()]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    let channel_id = channel_for(store.as_ref(), owner_id).await?.id;
+    let comment = |now| {
+        let store = Arc::clone(&store);
+        let writer = at(&writer, now);
+        async move {
+            store
+                .add_comment(
+                    &writer,
+                    item.id,
+                    board_core::CommentBody::parse("folded")?,
+                    board_core::CommentKind::Comment,
+                    None,
+                    board_core::Precondition::default(),
+                )
+                .await
+        }
+    };
+    let digest = |now| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .list_inbox(
+                    owner_id,
+                    crate::InboxFilter {
+                        topic: Some(Topic::Overflow),
+                        ..crate::InboxFilter::default()
+                    },
+                    board_core::PageRequest::first(),
+                )
+                .await?
+                .items
+                .first()
+                .map(|message| message.id)
+                .ok_or_else(|| crate::StoreError::Internal(format!("no digest at {now}")))
+        }
+    };
+    comment(10).await?;
+    let first = digest(10).await?;
+    let batch = claim_at(store.as_ref(), 11).await?;
+    assert_eq!(batch.payload.message_ids, [first]);
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Cut, Timestamp(12))
+        .await?;
+    assert_eq!(
+        store.delivery_cuts(first).await?,
+        [cut(&channel_id, first, 12)]
+    );
+    comment(13).await?;
+    assert_ne!(
+        digest(13).await?,
+        first,
+        "a newer digest supersedes the first"
+    );
+    assert_eq!(store.delivery_cuts(first).await?, []);
+    Ok(())
+}
+
 /// An excluded channel is skipped by both the claim and the due time, for
-/// fresh, retrying and reclaimed rows; leaving it out again brings its batch
-/// back unchanged.
+/// fresh and retrying rows; leaving it out again brings its batch back
+/// unchanged. An expired lease is cut whatever the snapshot, and never
+/// handed out again.
 pub async fn delivery_exclusion_contract(store: Arc<dyn Store>) -> CaseResult {
     let none = crate::ChannelExclusion::new();
     let mut channels = Vec::new();
@@ -2346,8 +3153,25 @@ pub async fn delivery_exclusion_contract(store: Arc<dyn Store>) -> CaseResult {
         .ok_or_else(|| crate::StoreError::Internal("no retry of A".into()))?;
     assert_eq!((retry.key.as_str(), retry.attempt), (fresh.key.as_str(), 2));
 
-    // Reclaimed: an expired lease of A stays put while B is admitted.
+    // Reclaimed: an expired lease of A is cut, never handed out again (the
+    // attempt may have sent part of its payload; ARCHITECTURE §8.5,
+    // "Restarts"), while B is admitted.
+    let a_id = owners[0]
+        .actor
+        .id()
+        .ok_or(crate::StoreError::Unauthorized)?;
+    let start = store.inbox_head(a_id).await?;
     store.maintain_deliveries(Timestamp(100_000)).await?;
+    for &id in &a_ids {
+        assert_eq!(
+            store.delivery_cuts(id).await?,
+            [cut(&channels[0], id, 100_000)]
+        );
+    }
+    assert_eq!(
+        failed_after(store.as_ref(), a_id, &start).await?,
+        [(retry.key.clone(), a_ids.clone())]
+    );
     send(store.as_ref(), &at(&owners[1], 100_001)).await?;
     let b = store
         .claim_delivery(Timestamp(100_002), &a_only)
@@ -2361,13 +3185,13 @@ pub async fn delivery_exclusion_contract(store: Arc<dyn Store>) -> CaseResult {
             .is_none()
     );
     assert!(store.next_delivery_due(&a_only).await?.is_none());
-    let reclaimed = store
-        .claim_delivery(Timestamp(100_003), &none)
-        .await?
-        .ok_or_else(|| crate::StoreError::Internal("reclaimed A did not come back".into()))?;
-    assert_eq!(reclaimed.key, fresh.key);
-    assert_eq!(reclaimed.attempt, 3);
-    assert_eq!(reclaimed.payload, fresh.payload);
+    assert!(
+        store
+            .claim_delivery(Timestamp(100_003), &none)
+            .await?
+            .is_none(),
+        "an expired lease of A was handed out again"
+    );
     Ok(())
 }
 

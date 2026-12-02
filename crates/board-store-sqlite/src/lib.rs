@@ -130,6 +130,8 @@ struct Outcome {
     replayed: bool,
     /// The writer truncates the WAL after this job's commit.
     checkpoint: bool,
+    /// The job recorded a delivery cut ([`db::Mutation::cut`]).
+    cut: bool,
     /// The redaction generation `started` right after this job's commit
     /// (the writer sets it).
     generation: u64,
@@ -213,7 +215,7 @@ impl SqliteStore {
         db::migrate(&mut connection, path, existing_nonempty)?;
         // After the migration commits and before any reader opens.
         let vacuum = db::finish_pending_vacuum(&mut connection, path, &compaction)?;
-        delivery::recover(&connection)?;
+        delivery::recover(&connection, Timestamp::now())?;
         let store_id = db::store_id(&connection)?;
         let mut readers = Vec::with_capacity(READERS);
         for _ in 0..READERS {
@@ -450,6 +452,7 @@ impl SqliteStore {
                 mention_notices: Vec::new(),
                 replayed: false,
                 checkpoint: false,
+                cut: false,
             };
             let value = f(&mut mutation)?;
             let inbox_cursor = if let Some(agent) = ctx.actor.id() {
@@ -479,6 +482,7 @@ impl SqliteStore {
                 inbox_events: mutation.inbox_events,
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
+                cut: mutation.cut,
                 generation: 0,
             };
             db::remember(conn, &ctx, &outcome)?;
@@ -644,10 +648,13 @@ fn writer_loop(
         }
         // A batch that removes text (a delete or a purge runs alone) raises
         // `started` before its commit and `finished` after, so a buffer that
-        // copied a payload before the commit reloads it.
-        let redacting = replies
-            .iter()
-            .any(|(_, result)| result.as_ref().is_ok_and(|outcome| outcome.checkpoint));
+        // copied a payload before the commit reloads it. A batch that
+        // records a delivery cut does too, so a send of the cut batch stops.
+        let redacting = replies.iter().any(|(_, result)| {
+            result
+                .as_ref()
+                .is_ok_and(|outcome| outcome.checkpoint || outcome.cut)
+        });
         if redacting {
             redaction
                 .started
@@ -684,7 +691,8 @@ fn writer_loop(
                         .filter_map(|(_, result)| result.as_ref().ok()),
                 );
                 // Exact for each job of the batch: only this thread raises
-                // `started`, and a redacting job runs alone in its batch.
+                // `started`, and it does so before the commit of the batch
+                // that redacts (a delete runs alone) or records a cut.
                 let generation = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
                 for (reply, mut result) in replies {
                     if let Ok(outcome) = &mut result {

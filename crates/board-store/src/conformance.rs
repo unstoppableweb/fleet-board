@@ -32,6 +32,14 @@ mod urgency;
 pub use urgency::delivery_urgency_contract;
 mod delivery;
 pub use delivery::{
+    a_repoint_does_not_rearm_an_in_flight_batch,
+    a_repoint_still_rearms_a_finished_batch_that_was_not_cut,
+    deleting_a_message_removes_its_delivery_cut,
+    delivery_cut_holds_no_text_and_survives_a_redaction,
+    delivery_cut_records_every_message_of_the_batch, reading_a_message_removes_its_delivery_cut,
+    recovery_skips_a_cut_message, the_dead_row_prune_keeps_the_cut_of_an_unread_message,
+};
+pub use delivery::{
     delivery_batch_cap_contract, delivery_degrade_escalation_contract,
     delivery_escalate_to_validation_contract, delivery_exclusion_contract,
     delivery_exclusion_lift_contract, delivery_hook_ack_race_contract, delivery_hook_contract,
@@ -2771,6 +2779,54 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::delivery_repoint_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_cut_records_every_message_of_the_batch() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_cut_records_every_message_of_the_batch($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_cut_holds_no_text_and_survives_a_redaction() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_cut_holds_no_text_and_survives_a_redaction($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn reading_a_message_removes_its_delivery_cut() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::reading_a_message_removes_its_delivery_cut($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_repoint_does_not_rearm_an_in_flight_batch() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::a_repoint_does_not_rearm_an_in_flight_batch($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn a_repoint_still_rearms_a_finished_batch_that_was_not_cut() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::a_repoint_still_rearms_a_finished_batch_that_was_not_cut($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn recovery_skips_a_cut_message() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::recovery_skips_a_cut_message($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn the_dead_row_prune_keeps_the_cut_of_an_unread_message() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::the_dead_row_prune_keeps_the_cut_of_an_unread_message($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn deleting_a_message_removes_its_delivery_cut() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::deleting_a_message_removes_its_delivery_cut($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn delivery_probe_claim_race_contract() -> Result<(), $crate::StoreError> {

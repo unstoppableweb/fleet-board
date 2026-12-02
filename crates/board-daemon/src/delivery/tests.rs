@@ -1075,8 +1075,11 @@ fn jitter_stays_within_exponential_cap() {
     }
 }
 
+/// A stop with no drain (a crash or a kill) leaves a batch in flight: the
+/// next start cuts it, never sends it again, and leaves its messages unread.
+/// A probe still runs, and shutdown waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> TestResult {
+async fn a_restart_cuts_the_batch_in_flight_then_completes_probe_and_shutdown() -> TestResult {
     use board_core::{
         ActorRef, AgentKind, Description, ItemKind, ItemTitle, MessageBody, NewAgent, NewBoard,
         NewItem, Priority, TokenDigest, input::Position,
@@ -1227,9 +1230,39 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
     assert_eq!(frozen.payload.message_ids.len(), 5);
     assert!(frozen.payload.message_ids.contains(&mention_message_id));
     let key = frozen.key;
+    let start = store.inbox_head(agent.id).await?;
     store.close().await?;
+    // The daemon stops with the batch in flight and no drain: at the next
+    // start the batch is cut (part of it may have gone out), and its
+    // messages stay unread.
     let reopened: Arc<dyn Store> = Arc::new(
         tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path)).await??,
+    );
+    for message in &frozen.payload.message_ids {
+        assert_eq!(
+            reopened.delivery_cuts(*message).await?.len(),
+            1,
+            "the restart did not cut the batch in flight"
+        );
+    }
+    let failed = reopened
+        .inbox_after(agent.id, &start, 100)
+        .await?
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.body,
+                board_core::InboxEventBody::DeliveryFailed { batch, .. } if *batch == key
+            )
+        })
+        .count();
+    assert_eq!(failed, 1);
+    assert!(
+        reopened
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .is_none(),
+        "the restart handed out a batch that may have gone out in part"
     );
     let (sender, probes) = mpsc::channel(32);
     let (_nudge_sender, nudges) = mpsc::channel(16);
@@ -1245,23 +1278,9 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
         nudges,
         stop,
     ));
-    let request = tokio::time::timeout(Duration::from_secs(30), receiver).await??;
-    let request = String::from_utf8(request)?;
-    assert!(
-        request
-            .to_lowercase()
-            .contains(&format!("idempotency-key: {key}"))
-    );
-    assert!(!request.contains("untrusted text"));
-    let end = request.find("\r\n\r\n").ok_or("no body")?;
-    let payload: serde_json::Value = serde_json::from_str(&request[end + 4..])?;
-    assert_eq!(payload["message_ids"].as_array().ok_or("ids")?.len(), 5);
-    assert!(payload["message_ids"].as_array().is_some_and(|ids| {
-        ids.contains(&serde_json::Value::String(mention_message_id.to_string()))
-    }));
-    // Queue a probe after receiving the first request. The per-channel lock
-    // orders it after the batch outcome transaction, so it is also a barrier
-    // proving shutdown does not abandon an accepted probe.
+    // A probe still runs on the channel, and shutdown does not abandon an
+    // accepted probe. It is the one request the server gets: the cut batch
+    // is never sent.
     let channel = reopened
         .get_agent(&board_core::AgentLookup::Id(agent.id))
         .await?
@@ -1279,9 +1298,18 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
             reply,
         })
         .await?;
-    // The one-request server is now closed: the probe deterministically retries.
     let result = tokio::time::timeout(Duration::from_secs(30), receive).await??;
-    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    let request = tokio::time::timeout(Duration::from_secs(30), receiver).await??;
+    let request = String::from_utf8(request)?;
+    assert!(
+        !request
+            .to_lowercase()
+            .contains(&format!("idempotency-key: {key}")),
+        "the cut batch was sent after the restart"
+    );
+    assert!(!request.contains("untrusted text"));
+    assert!(!request.contains(&mention_message_id.to_string()));
     assert!(
         reopened
             .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
@@ -1290,6 +1318,164 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
     );
     shutdown.send_replace(true);
     tokio::time::timeout(Duration::from_secs(30), task).await??;
+    Ok(())
+}
+
+/// A graceful stop (the shutdown watch that SIGTERM and `board daemon stop`
+/// set) drains first: the worker claims nothing more and waits for the
+/// attempt in flight, which finishes as delivered, so the next start has
+/// nothing to cut. The receiver is a local webhook that holds its response;
+/// the test spawns no process and sends no signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_graceful_stop_drains_the_attempt_in_flight() -> TestResult {
+    use board_core::{ActorRef, AgentKind, MessageBody, NewAgent, TokenDigest};
+    use board_store::{SendMessage, WriteCtx};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drain.db");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://localhost:{}/drain", listener.local_addr()?.port());
+    let (got, request_in) = oneshot::channel::<()>();
+    let (respond, release) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let n = socket.read(&mut buffer).await?;
+            if n == 0 {
+                return Err("the request ended early".into());
+            }
+            request.extend_from_slice(&buffer[..n]);
+            if let Some(end) = request.windows(4).position(|value| value == b"\r\n\r\n") {
+                let length = String::from_utf8_lossy(&request[..end])
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let _ = got.send(());
+        let _ = release.await;
+        socket
+            .write_all(b"HTTP/1.1 204 Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        TestResult::Ok(())
+    });
+    let db_path = path.clone();
+    let concrete = Arc::new(
+        tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&db_path))
+            .await??,
+    );
+    let store: Arc<dyn Store> = Arc::clone(&concrete) as Arc<dyn Store>;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+    };
+    let digest = TokenDigest::new([93; 32]);
+    let agent = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("drain-recipient")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: vec![registration(
+                    serde_json::json!({"kind":"webhook","url":url,"timeout_secs":20}),
+                )],
+            },
+            digest,
+        )
+        .await?
+        .value;
+    let ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&agent),
+            token_digest: digest,
+        },
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+    };
+    let sent = store
+        .send_message(
+            &ctx,
+            SendMessage {
+                recipients: vec![agent.id],
+                subject: None,
+                body: MessageBody::parse("drain fixture")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?
+        .value
+        .ids;
+    let (_probe_sender, probes) = mpsc::channel(4);
+    let (_nudge_sender, nudges) = mpsc::channel(4);
+    let (shutdown, stop) = watch::channel(false);
+    let mut task = tokio::spawn(run(
+        Arc::clone(&store),
+        DeliveryConfig {
+            home: dir.path().to_path_buf(),
+            allow_remote_https: false,
+            fleet_bin: None,
+        },
+        probes,
+        nudges,
+        stop,
+    ));
+    // The attempt is in flight: the receiver has the request and holds its
+    // response. The stop comes now.
+    tokio::time::timeout(Duration::from_secs(30), request_in).await??;
+    assert_eq!(store.delivery_counts().await?.get("in_flight"), Some(&1));
+    shutdown.send_replace(true);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut task)
+            .await
+            .is_err(),
+        "the worker stopped before the attempt in flight finished"
+    );
+    let _ = respond.send(());
+    tokio::time::timeout(Duration::from_secs(30), task).await??;
+    tokio::time::timeout(Duration::from_secs(30), server).await???;
+    let counts = store.delivery_counts().await?;
+    assert_eq!(counts.get("delivered"), Some(&1));
+    assert!(!counts.contains_key("in_flight"));
+    let start = store.inbox_head(agent.id).await?;
+    drop(store);
+    Arc::try_unwrap(concrete)
+        .map_err(|_| "the store is still in use")?
+        .close()
+        .await?;
+    // The next start finds nothing in flight, so it cuts nothing.
+    let reopened =
+        tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path)).await??;
+    for &message in &sent {
+        assert_eq!(
+            reopened.delivery_cuts(message).await?,
+            [] as [board_store::DeliveryCut; 0]
+        );
+    }
+    let events = reopened.inbox_after(agent.id, &start, 100).await?.len();
+    assert_eq!(events, 0, "the next start wrote an inbox event");
+    assert!(
+        reopened
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1770,12 +1956,13 @@ async fn a_delete_during_the_webhook_set_up_is_reloaded_before_the_send() -> Tes
 /// Security boundary: on an older fleet CLI the channel runs
 /// `session show` before its `send`, after the worker's check. A delete
 /// that commits during `show` must not see its text sent after it: the
-/// channel checks the generation again right before each `send`, sends
-/// nothing, and the worker reloads the rewritten payload. A scripted
-/// runner replaces the `fleet` commands, so the test spawns no process and
-/// sends no signal: it holds `show` while the delete commits.
+/// channel checks the generation again right before the `send` and sends
+/// nothing. The refused guarded send before `show` already took the whole
+/// payload, so the stop is a cut, not a reload that sends it again. A
+/// scripted runner replaces the `fleet` commands, so the test spawns no
+/// process and sends no signal: it holds `show` while the delete commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delete_during_the_older_fleet_show_is_reloaded_before_the_send() -> TestResult {
+async fn a_delete_during_the_older_fleet_show_is_a_cut() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::DuringTheFleetShow).await
 }
 
@@ -1827,11 +2014,12 @@ async fn process_stdin_stops_when_a_delete_commits_mid_payload() -> TestResult {
 
 /// A cut payload on an older fleet: the guarded send takes part of the
 /// prompt, the delete commits, and the child then refuses the guarded-send
-/// flags. The attempt keeps that child's own outcome (an ordinary failure):
-/// it never goes on to `session show` and a stale fallback send, so the
-/// worker does not retry the cut prompt at once.
+/// flags (an ordinary failure, which a normal retry would send again). The
+/// attempt is cut whatever the child did: it never goes on to `session
+/// show` and a fallback send, the store records a cut for each message on
+/// the channel, and the batch is dead, so no later claim sends it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_payload_refused_by_an_older_fleet_is_not_retried_as_stale() -> TestResult {
+async fn a_cut_payload_is_recorded_and_never_sent_again() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::MidStdinWriteOnAnOlderFleet).await
 }
 
@@ -1850,6 +2038,224 @@ async fn a_stale_retry_of_a_cancelled_batch_sends_nothing() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_retry_cancelled_during_its_channel_lookup_sends_nothing() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::AfterTheFleetStartThenMarkRead).await
+}
+
+/// The first attempt is stale (no byte went), and the receiver repoints its
+/// fleet channel during the retry's channel lookup, which cancels the batch
+/// in flight and leaves its rows to the attempt's finish. The worker stops
+/// before the send, and its early return finishes the attempt: the message
+/// goes back to the channel at once, not after the maintenance backstop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repoint_during_an_attempt_rearms_at_once_on_the_early_return() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::AfterTheFleetStartThenRepoint).await
+}
+
+/// The lease of an attempt runs out while the attempt is past its check,
+/// before it writes the payload: the maintenance pass cuts the batch (it
+/// may have gone out in part), which stops the attempt at its last check
+/// before the send. It sends nothing, and no later claim sends the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reclaim_cut_stops_the_attempt_before_its_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::AReclaimCutAfterTheFleetStart).await
+}
+
+/// A cut on another agent's channel raises the store-wide redaction
+/// generation while this batch's payload goes to stdin, so its write stops
+/// part way. Part of the payload went out, so the attempt is cut whatever
+/// raised the generation: a cut is recorded for its messages, and the
+/// payload is never sent again on the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unrelated_rise_mid_payload_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MidStdinWriteDuringAnUnrelatedCut).await
+}
+
+/// A cut attempt whose Cut finish fails (the database is locked) is not
+/// left to the lease: the worker tries the finish again. While that finish
+/// is still not durable, the maintenance pass reclaims the lease and cuts
+/// the batch, so the store hands nothing out, and the late finish changes
+/// nothing. The payload goes out once, in part, and never again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_cut_finish_is_retried_and_the_batch_is_never_handed_out() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MidStdinWriteThenTheCutFinishFails).await
+}
+
+/// The batch is cut (its lease reclaimed) between the worker's first claim
+/// check and its first payload reload: the reload checks the claim again,
+/// and the worker sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_after_the_claim_check_stops_the_first_reload() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::AReclaimCutAfterTheClaimCheck).await
+}
+
+/// Each payload reload checks the claim again: a delete makes the worker
+/// reload (its claim is still current), and the batch is cut before the
+/// next reload, which then finds the claim gone and sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_payload_reload_checks_the_claim_again() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::AReclaimCutAfterTheFirstReload).await
+}
+
+/// The guarded send takes the whole payload and its harness refuses to
+/// steer (exit 5), and a delete commits before the send without steering:
+/// the first send already took the payload, so the stop is a cut, never a
+/// stale reload that sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_after_a_refused_steering_send_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::NoSteeringRefusalThenADelete).await
+}
+
+/// The guarded send takes part of the payload, then its reader closes and
+/// it exits as an older fleet (exit 2): the exit status does not show that
+/// the payload went in full, so the attempt is a cut, not an older-fleet
+/// fallback that sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_stdin_before_an_older_fleet_refusal_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::PartialStdinThenAnOlderFleet).await
+}
+
+/// The payload's first bytes go out, a delete stops the rest (a known cut),
+/// and the attempt then runs into its timeout while the child is still
+/// there: the cut stays a cut, never a retry that sends the payload again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_known_cut_stays_a_cut_when_the_attempt_times_out() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MidStdinWriteThenTheAttemptTimesOut).await
+}
+
+/// The send without steering (after a steering refusal) takes part of the
+/// payload, its stdin closes early, and it exits 5: as for the guarded
+/// send, the exit status does not show what it got, so the attempt is a
+/// cut, not a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_stdin_before_a_fallback_refusal_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::NoSteeringThenAPartialFallback).await
+}
+
+/// A store error before the first byte (the database is locked when the
+/// worker renews its lease): nothing went out, so the attempt ends as
+/// unsent and the batch goes back for a later attempt, which delivers it
+/// once. It is not left to the maintenance pass, which would cut it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_error_before_the_first_byte_sends_the_batch_later() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::AStoreErrorBeforeTheFirstByte).await
+}
+
+/// The guarded send takes part of the payload, its reader closes, and it
+/// exits 0: the exit status does not show that fleet got the whole payload,
+/// so the attempt is a cut, never a delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_guarded_send_that_exits_zero_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::PartialStdinThenExitZero).await
+}
+
+/// The guarded send takes part of the payload, its reader closes, and it
+/// exits 1 (a failure that is not a refusal): part of the payload went out,
+/// so the attempt is a cut, never a retry that sends it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_guarded_send_that_fails_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::PartialStdinThenAFailureExit).await
+}
+
+/// As above, for the send without steering after a steering refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_send_without_steering_that_exits_zero_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::NoSteeringThenAPartialFallbackExitsZero).await
+}
+
+/// As above, for an older fleet's plain send after `session show`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_older_fleet_send_that_exits_zero_is_a_cut() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::PartialStdinOnTheOlderFallbackExitsZero).await
+}
+
+/// A send took the whole payload and was refused (no steering); a delete
+/// then stops the send without steering before its first byte, and that
+/// command does not end: the attempt timeout ends the run. The payload went
+/// out once, so the stop is a cut also when the timeout ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_after_an_earlier_send_stays_a_cut_at_the_attempt_timeout() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::NoSteeringThenAStaleFallbackTimesOut).await
+}
+
+/// The worker renews its lease after the repoint check, which can take two
+/// `fleet session show` calls: the maintenance pass then does not cut a batch
+/// that sent nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lease_is_renewed_after_the_repoint_check() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ASlowRepointCheck).await
+}
+
+/// The worker returns before its send while its claim is still current, and
+/// a repoint commits while that unsent finish runs (a test hold between the
+/// start of the finish and its store write). The repoint is honored: the
+/// message goes back to the channel at once, and only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repoint_during_an_unsent_finish_rearms_at_once() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RepointDuringAnUnsentFinish).await
+}
+
+/// An exec relay, with the stdin driver that every process run uses: a child
+/// that takes part of its input is a cut whatever its exit status (0 or a
+/// failure), and one that takes none of it and exits 0 is no delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_stdin_write_is_a_cut_whatever_the_exit_status() -> TestResult {
+    use std::os::unix::process::ExitStatusExt as _;
+    let bytes = [b'x'; 4 * PIPE_BYTES];
+    for (takes, code) in [(PIPE_BYTES, 0), (0, 0), (PIPE_BYTES, 1)] {
+        let (stdin, mut child) = tokio::io::duplex(PIPE_BYTES);
+        let mut reader = Some(tokio::spawn(async move {
+            let mut part = vec![0; takes];
+            child.read_exact(&mut part).await?;
+            // The child closes its stdin: the rest of the write fails.
+            drop(child);
+            std::io::Result::Ok(())
+        }));
+        if takes == 0
+            && let Some(reader) = reader.take()
+        {
+            // The child takes nothing: its stdin is closed before the write.
+            reader.await??;
+        }
+        let progress = process::Progress::new();
+        let current = || true;
+        let exit = std::future::ready(Ok(std::process::ExitStatus::from_raw(code << 8)));
+        let deadline = std::pin::pin!(std::future::pending::<()>());
+        let (exited, feed) = process::drive(
+            stdin,
+            process::Input::checked(&bytes, &current, &progress),
+            exit,
+            deadline,
+        )
+        .await;
+        if let Some(reader) = reader {
+            reader.await??;
+        }
+        let ran = process::settle(
+            feed,
+            match exited {
+                Some(Ok(status)) => Ok(process::ProcessOutput {
+                    code: status.code(),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    input_complete: true,
+                    short: false,
+                }),
+                _ => Err(process::RunError::Spawn),
+            },
+        );
+        let attempt = super::channels::exec_outcome(ran);
+        assert!(
+            !matches!(attempt, Ok(Attempt::Delivered)),
+            "a child that took {takes} of {} bytes and exited {code} was a delivery",
+            bytes.len()
+        );
+        if takes > 0 {
+            assert!(
+                matches!(attempt, Ok(Attempt::Cut)),
+                "a short write that exited {code} was not a cut"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Where the delete commits in a claimed batch's delivery.
@@ -1876,6 +2282,61 @@ enum DeleteAt {
     /// As `AfterTheFleetStart`, and the receiver marks the message read
     /// during the retry's channel lookup.
     AfterTheFleetStartThenMarkRead,
+    /// As `AfterTheFleetStart`, and the receiver repoints its channel during
+    /// the retry's channel lookup.
+    AfterTheFleetStartThenRepoint,
+    /// No delete: the maintenance pass reclaims the lease after the fleet
+    /// channel's check, before the write.
+    AReclaimCutAfterTheFleetStart,
+    /// No delete: as `MidStdinWrite`, and a batch of another agent's channel
+    /// finishes cut while the write waits.
+    MidStdinWriteDuringAnUnrelatedCut,
+    /// No send: the worker's unsent finish runs on a current claim, and a
+    /// repoint commits during it.
+    RepointDuringAnUnsentFinish,
+    /// As `MidStdinWrite`, with the database locked while the attempt
+    /// finishes as Cut, so that first finish fails.
+    MidStdinWriteThenTheCutFinishFails,
+    /// No delete: the maintenance pass reclaims the lease right after the
+    /// worker's first claim check.
+    AReclaimCutAfterTheClaimCheck,
+    /// A delete right after the first claim check, then the reclaim right
+    /// after the first reload.
+    AReclaimCutAfterTheFirstReload,
+    /// The guarded send takes the payload and its harness refuses to steer;
+    /// the delete commits before the send without steering.
+    NoSteeringRefusalThenADelete,
+    /// No delete: the guarded send takes part of the payload, its reader
+    /// closes, and it exits as an older fleet.
+    PartialStdinThenAnOlderFleet,
+    /// As `MidStdinWrite`, and that `send` then never ends: the attempt's
+    /// timeout ends it.
+    MidStdinWriteThenTheAttemptTimesOut,
+    /// No delete: the guarded send is refused as a harness that cannot steer,
+    /// and the send without steering takes part of the payload, its reader
+    /// closes, and it exits 5.
+    NoSteeringThenAPartialFallback,
+    /// No delete: the database is locked when the worker starts, so its
+    /// first store write fails before any byte goes out.
+    AStoreErrorBeforeTheFirstByte,
+    /// No delete: the guarded send takes part of the payload, its reader
+    /// closes, and it exits 0.
+    PartialStdinThenExitZero,
+    /// As `PartialStdinThenExitZero`, and it exits 1.
+    PartialStdinThenAFailureExit,
+    /// No delete: as `NoSteeringThenAPartialFallback`, and the send without
+    /// steering exits 0.
+    NoSteeringThenAPartialFallbackExitsZero,
+    /// No delete: an older fleet refuses the guarded send, and its plain send
+    /// after `session show` takes part of the payload, its reader closes, and
+    /// it exits 0.
+    PartialStdinOnTheOlderFallbackExitsZero,
+    /// The guarded send takes the payload and its harness refuses to steer;
+    /// the delete commits after the send without steering starts, before its
+    /// first byte, and that send never ends.
+    NoSteeringThenAStaleFallbackTimesOut,
+    /// No delete: the worker holds after its repoint check, then goes on.
+    ASlowRepointCheck,
 }
 
 impl DeleteAt {
@@ -1889,13 +2350,91 @@ impl DeleteAt {
                 | Self::MidStdinWriteOnAnOlderFleet
                 | Self::AfterTheFleetStartThenCancel
                 | Self::AfterTheFleetStartThenMarkRead
+                | Self::AfterTheFleetStartThenRepoint
+                | Self::AReclaimCutAfterTheFleetStart
+                | Self::MidStdinWriteDuringAnUnrelatedCut
+                | Self::RepointDuringAnUnsentFinish
+                | Self::MidStdinWriteThenTheCutFinishFails
+                | Self::AReclaimCutAfterTheClaimCheck
+                | Self::AReclaimCutAfterTheFirstReload
+                | Self::NoSteeringRefusalThenADelete
+                | Self::PartialStdinThenAnOlderFleet
+                | Self::MidStdinWriteThenTheAttemptTimesOut
+                | Self::NoSteeringThenAPartialFallback
+                | Self::AStoreErrorBeforeTheFirstByte
+                | Self::PartialStdinThenExitZero
+                | Self::PartialStdinThenAFailureExit
+                | Self::NoSteeringThenAPartialFallbackExitsZero
+                | Self::PartialStdinOnTheOlderFallbackExitsZero
+                | Self::NoSteeringThenAStaleFallbackTimesOut
+                | Self::ASlowRepointCheck
         )
     }
 
     const fn mid_stdin(self) -> bool {
         matches!(
             self,
-            Self::MidStdinWrite | Self::MidStdinWriteOnAnOlderFleet
+            Self::MidStdinWrite
+                | Self::MidStdinWriteOnAnOlderFleet
+                | Self::MidStdinWriteDuringAnUnrelatedCut
+                | Self::MidStdinWriteThenTheCutFinishFails
+                | Self::PartialStdinThenAnOlderFleet
+                | Self::MidStdinWriteThenTheAttemptTimesOut
+                | Self::NoSteeringThenAPartialFallback
+                | Self::PartialStdinThenExitZero
+                | Self::PartialStdinThenAFailureExit
+                | Self::NoSteeringThenAPartialFallbackExitsZero
+                | Self::PartialStdinOnTheOlderFallbackExitsZero
+        )
+    }
+
+    /// The reader of the given pipe closes after the first bytes (a broken
+    /// pipe for the writer), with no delete.
+    const fn reader_closes(self) -> bool {
+        matches!(
+            self,
+            Self::PartialStdinThenAnOlderFleet
+                | Self::NoSteeringThenAPartialFallback
+                | Self::PartialStdinThenExitZero
+                | Self::PartialStdinThenAFailureExit
+                | Self::NoSteeringThenAPartialFallbackExitsZero
+                | Self::PartialStdinOnTheOlderFallbackExitsZero
+        )
+    }
+
+    /// The guarded send takes the whole payload and its harness refuses to
+    /// steer.
+    const fn refuse_steering(self) -> bool {
+        matches!(
+            self,
+            Self::NoSteeringRefusalThenADelete
+                | Self::NoSteeringThenAPartialFallback
+                | Self::NoSteeringThenAPartialFallbackExitsZero
+                | Self::NoSteeringThenAStaleFallbackTimesOut
+        )
+    }
+
+    /// The attempt ends as a cut: nothing is sent after the part that went,
+    /// each message has a cut on the channel, and no later claim takes it.
+    const fn cut(self) -> bool {
+        matches!(
+            self,
+            Self::DuringTheFleetShow
+                | Self::MidStdinWrite
+                | Self::MidStdinWriteOnAnOlderFleet
+                | Self::MidStdinWriteThenTheCutFinishFails
+                | Self::AReclaimCutAfterTheFleetStart
+                | Self::AReclaimCutAfterTheClaimCheck
+                | Self::AReclaimCutAfterTheFirstReload
+                | Self::NoSteeringRefusalThenADelete
+                | Self::PartialStdinThenAnOlderFleet
+                | Self::MidStdinWriteThenTheAttemptTimesOut
+                | Self::NoSteeringThenAPartialFallback
+                | Self::PartialStdinThenExitZero
+                | Self::PartialStdinThenAFailureExit
+                | Self::NoSteeringThenAPartialFallbackExitsZero
+                | Self::PartialStdinOnTheOlderFallbackExitsZero
+                | Self::NoSteeringThenAStaleFallbackTimesOut
         )
     }
 }
@@ -1921,8 +2460,28 @@ struct ScriptedFleet {
     /// When set, the first command's child never exits, and its deadline
     /// comes at once (a timeout, with no process).
     hang: std::sync::atomic::AtomicBool,
+    /// When set, the command that takes the given pipe never exits and its
+    /// own deadline never comes.
+    stall: std::sync::atomic::AtomicBool,
     inside_show: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     leave_show: Mutex<Option<oneshot::Receiver<()>>>,
+    /// When set, a `send --steer` takes its whole input, waits until the
+    /// test lets it go, and exits 5 as a harness that cannot steer.
+    refuse_steering: bool,
+    inside_send: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    leave_send: Mutex<Option<oneshot::Receiver<()>>>,
+    /// When set, the command that takes the given pipe exits with this code,
+    /// also on an older fleet or after a steering refusal.
+    exit: Option<i32>,
+    /// When set (on an older fleet), the given pipe goes to the plain `send`
+    /// after `session show`, not to the guarded send.
+    pipe_to_the_fallback: bool,
+    /// When set, the command that takes the given pipe reports here and
+    /// waits until the test lets it go, before its first write.
+    before_write: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    leave_write: Mutex<Option<oneshot::Receiver<()>>>,
+    /// The arguments of each command, in order.
+    commands: std::sync::Mutex<Vec<Vec<String>>>,
     sent: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
@@ -1936,12 +2495,48 @@ impl super::channels::FleetRunner for ScriptedFleet {
     ) -> Result<super::process::ProcessOutput, super::process::RunError> {
         use super::process::{ProcessOutput, RunError};
         use std::os::unix::process::ExitStatusExt as _;
-        let given = self.pipe.lock().ok().and_then(|mut pipe| pipe.take());
-        let status = if self.old && given.is_some() {
-            2 << 8
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        if let Ok(mut commands) = self.commands.lock() {
+            commands.push(args.clone());
+        }
+        // A refused steering send takes its input from its own pipe, so the
+        // given pipe goes to the send after it; so do an older fleet's guarded
+        // send and its `session show` when the pipe is for the fallback.
+        let has = |flag: &str| args.iter().any(|arg| arg == flag);
+        let given = if (self.refuse_steering && has("--steer"))
+            || (self.pipe_to_the_fallback && (has("--if-state") || has("show")))
+        {
+            None
         } else {
-            0
+            self.pipe.lock().ok().and_then(|mut pipe| pipe.take())
         };
+        let status = match (given.is_some(), self.exit, self.old, self.refuse_steering) {
+            (true, Some(code), _, _) => code << 8,
+            (true, None, true, _) => 2 << 8,
+            (true, None, false, true) => 5 << 8,
+            _ => 0,
+        };
+        let inside = given
+            .is_some()
+            .then(|| {
+                self.before_write
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+            })
+            .flatten();
+        if let Some(inside) = inside {
+            let _ = inside.send(());
+            let leave = self.leave_write.lock().await.take();
+            if let Some(leave) = leave {
+                let _ = leave.await;
+            }
+        }
+        let stall = given.is_some() && self.stall.load(std::sync::atomic::Ordering::SeqCst);
         let (stdin, own) = if let Some(pipe) = given {
             (pipe, None)
         } else {
@@ -1950,6 +2545,12 @@ impl super::channels::FleetRunner for ScriptedFleet {
         };
         let exited = if self.hang.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let deadline = std::pin::pin!(std::future::ready(()));
+            let exit = std::future::pending::<std::io::Result<std::process::ExitStatus>>();
+            super::process::drive(stdin, input, exit, deadline).await
+        } else if stall {
+            // The child never exits and its own deadline never comes: only
+            // the attempt's timeout ends the run.
+            let deadline = std::pin::pin!(std::future::pending::<()>());
             let exit = std::future::pending::<std::io::Result<std::process::ExitStatus>>();
             super::process::drive(stdin, input, exit, deadline).await
         } else {
@@ -1965,7 +2566,8 @@ impl super::channels::FleetRunner for ScriptedFleet {
                     code: status.code(),
                     stdout: Vec::new(),
                     stderr: Vec::new(),
-                    cut: false,
+                    input_complete: true,
+                    short: false,
                 }),
                 Some(Err(_)) => Err(RunError::Spawn),
                 None => Err(RunError::Timeout),
@@ -1980,17 +2582,31 @@ impl super::channels::FleetRunner for ScriptedFleet {
         tokio::io::AsyncReadExt::read_to_end(&mut own, &mut input)
             .await
             .map_err(|_| RunError::Spawn)?;
-        let args = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
         let output = |code: i32, stdout: &[u8]| ProcessOutput {
             code: Some(code),
             stdout: stdout.to_vec(),
             stderr: Vec::new(),
-            cut: false,
+            input_complete: true,
+            short: false,
         };
+        if self.refuse_steering && args.iter().any(|arg| arg == "--steer") {
+            let inside = self
+                .inside_send
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(inside) = inside {
+                let _ = inside.send(());
+            }
+            let leave = self.leave_send.lock().await.take();
+            if let Some(leave) = leave {
+                let _ = leave.await;
+            }
+            return Ok(ProcessOutput {
+                stderr: b"harness cannot steer a running turn".to_vec(),
+                ..output(5, b"")
+            });
+        }
         if args.iter().any(|arg| arg == "show") {
             let inside = self
                 .inside_show
@@ -2024,6 +2640,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     let dir = tempfile::tempdir()?;
     let (url, received) = server(204).await?;
     let db_path = dir.path().join("claimed.db");
+    let db_file = db_path.clone();
     let store: Arc<dyn Store> = Arc::new(
         tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&db_path))
             .await??,
@@ -2065,7 +2682,13 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             })
         }
     };
-    let channel = if at.fleet() {
+    let channel = if at.refuse_steering() {
+        // `running` in the wake list makes the guarded send steer.
+        serde_json::json!({
+            "kind":"fleet","session":"ses_claimed","fleet_home":dir.path(),
+            "wake":["idle","running"],"content":"summary"
+        })
+    } else if at.fleet() {
         serde_json::json!({
             "kind":"fleet","session":"ses_claimed","fleet_home":dir.path(),
             "wake":["idle"],"content":"summary"
@@ -2133,6 +2756,29 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             board_core::input::Precondition::default(),
         )
         .await?;
+    let unrelated = matches!(at, DeleteAt::MidStdinWriteDuringAnUnrelatedCut);
+    if unrelated {
+        // Another agent with its own fleet channel gets the same notice.
+        let other = register(
+            "claimed-other",
+            63,
+            vec![registration(serde_json::json!({
+                "kind":"fleet","session":"ses_other","fleet_home":dir.path(),
+                "wake":["idle"],"content":"summary"
+            }))],
+        )
+        .await?;
+        store.join_board(&other, board.id).await?;
+        store
+            .add_subscribers(
+                &other,
+                item.id,
+                vec![other.actor.id().ok_or("other id")?],
+                Some(board_core::SubscriptionLevel::All),
+                board_core::input::Precondition::default(),
+            )
+            .await?;
+    }
     let comment = store
         .add_comment(
             &author,
@@ -2154,12 +2800,68 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .await?
         .ok_or("no batch was claimed")?;
     assert!(serde_json::to_string(&batch.payload)?.contains(SECRET));
-    let (pause, due, resume) = match at {
+    let receiver_id = receiver.actor.id().ok_or("receiver id")?;
+    let (other_batch, batch) = if unrelated {
+        // The worker runs the receiver's batch; the other one is cut.
+        let second = store
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("no second batch was claimed")?;
+        if batch.agent.id == receiver_id {
+            (Some(second), batch)
+        } else {
+            (Some(batch), second)
+        }
+    } else {
+        (None, batch)
+    };
+    let (message_ids, channel_id) = (batch.payload.message_ids.clone(), batch.channel.id.clone());
+    let batch_key = batch.key.clone();
+    if matches!(at, DeleteAt::RepointDuringAnUnsentFinish) {
+        // The worker returns before its send with the claim still current,
+        // and a repoint commits while its unsent finish runs.
+        let (pause, _, _) = SendPause::new();
+        let (due, resume) = pause.hold_the_unsent();
+        let finish = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { finish_unsent(store.as_ref(), &batch, Some(&pause)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), due).await??;
+        store
+            .repoint_fleet_channel(
+                &receiver,
+                receiver_id,
+                channel_id.clone(),
+                "ses_repointed".to_owned(),
+            )
+            .await?;
+        let _ = resume.send(());
+        tokio::time::timeout(Duration::from_secs(30), finish).await??;
+        let rearmed = store
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("the repoint's rows were not re-armed")?;
+        assert_eq!(rearmed.payload.message_ids, message_ids);
+        assert!(
+            store
+                .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+                .await?
+                .is_none(),
+            "the repoint's rows were re-armed twice"
+        );
+        return Ok(());
+    }
+    // Past the lease of any attempt claimed now (fleet: 60 s, plus 60 s).
+    let later = Timestamp(Timestamp::now().0.saturating_add(600_000));
+    let start = store.inbox_head(receiver_id).await?;
+    let (mut pause, due, resume) = match at {
         DeleteAt::AtTheWebhookBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
-        | DeleteAt::AfterTheFleetStartThenMarkRead => SendPause::after_the_check(),
+        | DeleteAt::AfterTheFleetStartThenMarkRead
+        | DeleteAt::AfterTheFleetStartThenRepoint
+        | DeleteAt::AReclaimCutAfterTheFleetStart => SendPause::after_the_check(),
         _ => SendPause::new(),
     };
     let paused = matches!(
@@ -2170,25 +2872,87 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
             | DeleteAt::AfterTheFleetStartThenMarkRead
+            | DeleteAt::AfterTheFleetStartThenRepoint
+            | DeleteAt::AReclaimCutAfterTheFleetStart
     );
-    let retry_hold =
-        matches!(at, DeleteAt::AfterTheFleetStartThenMarkRead).then(|| pause.hold_the_retry());
-    let pause = paused.then(|| Arc::new(pause));
+    let retry_hold = matches!(
+        at,
+        DeleteAt::AfterTheFleetStartThenMarkRead | DeleteAt::AfterTheFleetStartThenRepoint
+    )
+    .then(|| pause.hold_the_retry());
+    let claim_hold = matches!(
+        at,
+        DeleteAt::AReclaimCutAfterTheClaimCheck
+            | DeleteAt::AReclaimCutAfterTheFirstReload
+            | DeleteAt::ASlowRepointCheck
+    )
+    .then(|| pause.hold_the_claim());
+    let repoint_hold = matches!(at, DeleteAt::ASlowRepointCheck).then(|| pause.hold_the_repoint());
+    let reload_hold =
+        matches!(at, DeleteAt::AReclaimCutAfterTheFirstReload).then(|| pause.hold_the_reload());
+    let cut_retry_hold = matches!(at, DeleteAt::MidStdinWriteThenTheCutFinishFails)
+        .then(|| pause.hold_the_cut_retry());
+    let unsent_hold =
+        matches!(at, DeleteAt::AStoreErrorBeforeTheFirstByte).then(|| pause.hold_the_unsent());
+    if matches!(
+        at,
+        DeleteAt::MidStdinWriteThenTheAttemptTimesOut
+            | DeleteAt::NoSteeringThenAStaleFallbackTimesOut
+    ) {
+        // The fleet attempt timeout is a minute; the test needs a short one.
+        pause.attempt_timeout = Some(Duration::from_secs(2));
+    }
+    // Without a hold at the send, the pause lets the attempt go there at
+    // once: only its armed holds stop it.
+    let resume = paused.then_some(resume);
+    let pause = (paused
+        || claim_hold.is_some()
+        || cut_retry_hold.is_some()
+        || unsent_hold.is_some()
+        || pause.attempt_timeout.is_some())
+    .then(|| Arc::new(pause));
     let (inside_show, show_entered) = oneshot::channel();
     let (leave_show, show_released) = oneshot::channel();
+    let (inside_send, send_entered) = oneshot::channel();
+    let (leave_send, send_released) = oneshot::channel();
+    let (inside_write, write_entered) = oneshot::channel();
+    let (leave_write, write_released) = oneshot::channel();
     let (pipe, mut piped) = tokio::io::duplex(PIPE_BYTES);
+    let stale_fallback = matches!(at, DeleteAt::NoSteeringThenAStaleFallbackTimesOut);
     let scripted = Arc::new(ScriptedFleet {
         old: matches!(
             at,
-            DeleteAt::DuringTheFleetShow | DeleteAt::MidStdinWriteOnAnOlderFleet
+            DeleteAt::DuringTheFleetShow
+                | DeleteAt::MidStdinWriteOnAnOlderFleet
+                | DeleteAt::PartialStdinThenAnOlderFleet
+                | DeleteAt::PartialStdinOnTheOlderFallbackExitsZero
         ),
-        pipe: std::sync::Mutex::new(at.mid_stdin().then_some(pipe)),
+        pipe: std::sync::Mutex::new((at.mid_stdin() || stale_fallback).then_some(pipe)),
         hang: std::sync::atomic::AtomicBool::new(matches!(
             at,
             DeleteAt::AfterTheFleetStartThenTimeout
         )),
         inside_show: std::sync::Mutex::new(Some(inside_show)),
         leave_show: Mutex::new(Some(show_released)),
+        refuse_steering: at.refuse_steering(),
+        inside_send: std::sync::Mutex::new(Some(inside_send)),
+        leave_send: Mutex::new(Some(send_released)),
+        stall: std::sync::atomic::AtomicBool::new(matches!(
+            at,
+            DeleteAt::MidStdinWriteThenTheAttemptTimesOut
+                | DeleteAt::NoSteeringThenAStaleFallbackTimesOut
+        )),
+        exit: match at {
+            DeleteAt::PartialStdinThenExitZero
+            | DeleteAt::NoSteeringThenAPartialFallbackExitsZero
+            | DeleteAt::PartialStdinOnTheOlderFallbackExitsZero => Some(0),
+            DeleteAt::PartialStdinThenAFailureExit => Some(1),
+            _ => None,
+        },
+        pipe_to_the_fallback: matches!(at, DeleteAt::PartialStdinOnTheOlderFallbackExitsZero),
+        before_write: std::sync::Mutex::new(stale_fallback.then_some(inside_write)),
+        leave_write: Mutex::new(Some(write_released)),
+        commands: std::sync::Mutex::new(Vec::new()),
         sent: std::sync::Mutex::new(Vec::new()),
     });
     let fleet = if at.fleet() {
@@ -2202,25 +2966,93 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     if matches!(at, DeleteAt::BeforeTheWorker) {
         store.delete_comment(&author, comment.id).await?;
     }
+    // Lock the database before the worker starts: its first store write (the
+    // lease renewal) then fails, before any byte goes out.
+    let db_lock = unsent_hold
+        .is_some()
+        .then(
+            || -> TestResult<board_store_sqlite::test_support::Connection> {
+                let lock = board_store_sqlite::test_support::Connection::open(&db_file)?;
+                lock.execute_batch("BEGIN EXCLUSIVE")?;
+                Ok(lock)
+            },
+        )
+        .transpose()?;
     let worker = tokio::spawn(deliver_batch(
         Arc::clone(&store),
         WebhookChannel {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
         },
-        fleet,
+        Arc::clone(&fleet),
         Arc::new(Mutex::new(())),
         batch,
         generation,
         pause,
     ));
-    if paused {
+    if let (Some(lock), Some((due, resume))) = (db_lock, unsent_hold) {
+        // The renewal waited for the busy timeout and failed: the worker ends
+        // the attempt as unsent, and the database is free for that write.
+        tokio::time::timeout(Duration::from_secs(20), due)
+            .await
+            .map_err(|_| "an attempt stopped before its first byte was not finished as unsent")?
+            .map_err(|_| "an attempt stopped before its first byte was not finished as unsent")?;
+        lock.execute_batch("COMMIT")?;
+        drop(lock);
+        let _ = resume.send(());
+        tokio::time::timeout(Duration::from_secs(30), worker).await??;
+        for message in &message_ids {
+            assert_eq!(
+                store.delivery_cuts(*message).await?,
+                [] as [board_store::DeliveryCut; 0],
+                "an attempt that sent nothing was cut"
+            );
+        }
+        // A later attempt takes the batch again and delivers it once.
+        let again = store
+            .claim_delivery(later, &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("the unsent batch did not go back for a later attempt")?;
+        assert_eq!(again.payload.message_ids, message_ids);
+        deliver_batch(
+            Arc::clone(&store),
+            WebhookChannel {
+                home: dir.path().to_path_buf(),
+                allow_remote_https: false,
+            },
+            Arc::clone(&fleet),
+            Arc::new(Mutex::new(())),
+            again,
+            store.redaction_generation().finished,
+            None,
+        )
+        .await;
+        let sent = scripted
+            .sent
+            .lock()
+            .map_err(|_| "the scripted runner is poisoned")?
+            .len();
+        assert_eq!(sent, 1, "the batch was not delivered once");
+        assert!(
+            store
+                .claim_delivery(later, &board_store::ChannelExclusion::new())
+                .await?
+                .is_none()
+        );
+        return Ok(());
+    }
+    if let Some(resume) = resume {
         // The worker checked the payload (no delete yet), set up the client
         // and stopped right before the send (or after the channel's check,
         // where the process start runs, or in the webhook body's first poll,
         // after the connect): the delete commits there.
         tokio::time::timeout(Duration::from_secs(30), due).await??;
-        store.delete_comment(&author, comment.id).await?;
+        if matches!(at, DeleteAt::AReclaimCutAfterTheFleetStart) {
+            // The lease runs out here: the maintenance pass reclaims it.
+            store.maintain_deliveries(later).await?;
+        } else {
+            store.delete_comment(&author, comment.id).await?;
+        }
         if matches!(at, DeleteAt::AfterTheFleetStartThenCancel) {
             // Removing the channel cancels its batch.
             store
@@ -2238,24 +3070,80 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     }
     if let Some((due, resume)) = retry_hold {
         // The retry renewed its lease and looked its channel up: the
-        // receiver reads its inbox there, which cancels the batch.
+        // receiver reads its inbox there, or repoints the channel, which
+        // cancels the batch.
         tokio::time::timeout(Duration::from_secs(30), due).await??;
-        store.mark_read(&receiver, None).await?;
+        if matches!(at, DeleteAt::AfterTheFleetStartThenRepoint) {
+            store
+                .repoint_fleet_channel(
+                    &receiver,
+                    receiver.actor.id().ok_or("receiver id")?,
+                    channel_id.clone(),
+                    "ses_repointed".to_owned(),
+                )
+                .await?;
+        } else {
+            store.mark_read(&receiver, None).await?;
+        }
         let _ = resume.send(());
     }
-    if at.mid_stdin() {
-        // The first bytes fill the pipe and the write waits for the rest:
-        // the delete commits there, then the test reads what follows.
-        use tokio::io::AsyncReadExt;
-        let mut written = vec![0; PIPE_BYTES];
-        tokio::time::timeout(Duration::from_secs(30), piped.read_exact(&mut written)).await??;
+    let lease = || -> TestResult<i64> {
+        Ok(
+            board_store_sqlite::test_support::Connection::open(&db_file)?.query_row(
+                "SELECT MAX(started_at) FROM deliveries WHERE batch_key=?",
+                [&batch_key],
+                |row| row.get(0),
+            )?,
+        )
+    };
+    let mut renewed_before = None;
+    if let Some((due, resume)) = repoint_hold {
+        // The repoint check is done; it took a while.
+        tokio::time::timeout(Duration::from_secs(30), due).await??;
+        renewed_before = Some(lease()?);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = resume.send(());
+    }
+    if let Some((due, resume)) = claim_hold {
+        // The worker passed its first claim check: the reclaim cuts the
+        // batch here, or a delete makes the worker reload.
+        tokio::time::timeout(Duration::from_secs(30), due).await??;
+        if let Some(before) = renewed_before {
+            assert!(
+                lease()? > before,
+                "the lease was not renewed after the repoint check"
+            );
+        } else if matches!(at, DeleteAt::AReclaimCutAfterTheClaimCheck) {
+            store.maintain_deliveries(later).await?;
+        } else {
+            store.delete_comment(&author, comment.id).await?;
+        }
+        let _ = resume.send(());
+    }
+    if let Some((due, resume)) = reload_hold {
+        // The first reload is done and its claim was still current: the
+        // reclaim cuts the batch before the next reload.
+        tokio::time::timeout(Duration::from_secs(30), due).await??;
+        store.maintain_deliveries(later).await?;
+        let _ = resume.send(());
+    }
+    if matches!(at, DeleteAt::NoSteeringRefusalThenADelete) {
+        // The guarded send took the whole payload: the delete commits before
+        // it exits 5 (no steering).
+        tokio::time::timeout(Duration::from_secs(30), send_entered).await??;
         store.delete_comment(&author, comment.id).await?;
-        tokio::time::timeout(Duration::from_secs(30), piped.read_to_end(&mut written)).await??;
-        let written = String::from_utf8_lossy(&written);
-        assert!(
-            !written.contains(SECRET),
-            "the payload went on after the delete"
-        );
+        let _ = leave_send.send(());
+    } else {
+        // No other case holds the guarded send.
+        drop(leave_send);
+    }
+    if stale_fallback {
+        // The send without steering started, before its first write.
+        tokio::time::timeout(Duration::from_secs(30), write_entered).await??;
+        store.delete_comment(&author, comment.id).await?;
+        let _ = leave_write.send(());
+    } else {
+        drop(leave_write);
     }
     if matches!(at, DeleteAt::DuringTheFleetShow) {
         // The worker checked the payload, the guarded send found an older
@@ -2267,6 +3155,64 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         // No other case holds `session show`.
         drop(leave_show);
     }
+    if at.mid_stdin() {
+        // The first bytes fill the pipe and the write waits for the rest:
+        // the delete commits there, then the test reads what follows.
+        use tokio::io::AsyncReadExt;
+        let mut written = vec![0; PIPE_BYTES];
+        tokio::time::timeout(Duration::from_secs(30), piped.read_exact(&mut written)).await??;
+        if at.reader_closes() {
+            // The reader closes: the rest of the write fails.
+            drop(piped);
+        } else {
+            if let Some(other) = &other_batch {
+                store
+                    .finish_delivery(other, DeliveryOutcome::Cut, Timestamp::now())
+                    .await?;
+            } else {
+                store.delete_comment(&author, comment.id).await?;
+            }
+            // Lock the database: the attempt's Cut finish then fails.
+            let lock = cut_retry_hold
+                .is_some()
+                .then(
+                    || -> TestResult<board_store_sqlite::test_support::Connection> {
+                        let lock = board_store_sqlite::test_support::Connection::open(&db_file)?;
+                        lock.execute_batch("BEGIN EXCLUSIVE")?;
+                        Ok(lock)
+                    },
+                )
+                .transpose()?;
+            tokio::time::timeout(Duration::from_secs(30), piped.read_to_end(&mut written))
+                .await??;
+            let written = String::from_utf8_lossy(&written);
+            assert!(
+                !written.contains(SECRET),
+                "the payload went on after the delete"
+            );
+            if let (Some(lock), Some((due, resume))) = (lock, cut_retry_hold) {
+                // The first Cut finish waits for the busy timeout and fails;
+                // the worker holds before it tries again.
+                tokio::time::timeout(Duration::from_secs(20), due)
+                    .await
+                    .map_err(|_| "the failed Cut finish was not tried again")?
+                    .map_err(|_| "the failed Cut finish was not tried again")?;
+                lock.execute_batch("COMMIT")?;
+                drop(lock);
+                // The Cut is not durable yet: the lease runs out, and the
+                // reclaim hands nothing out.
+                store.maintain_deliveries(later).await?;
+                assert!(
+                    store
+                        .claim_delivery(later, &board_store::ChannelExclusion::new())
+                        .await?
+                        .is_none(),
+                    "a reclaim handed out a batch that started to go out"
+                );
+                let _ = resume.send(());
+            }
+        }
+    }
     if at.fleet() {
         tokio::time::timeout(Duration::from_secs(30), worker).await??;
         let sent = scripted
@@ -2276,9 +3222,146 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             .iter()
             .map(|input| String::from_utf8_lossy(input).into_owned())
             .collect::<Vec<_>>();
-        if at.mid_stdin() {
-            // The cut prompt is the child's outcome: no retry as stale.
+        if let Some(other) = &other_batch {
+            assert!(
+                sent.is_empty(),
+                "a payload that went out in part was sent again"
+            );
+            for message in &message_ids {
+                assert_eq!(
+                    store
+                        .delivery_cuts(*message)
+                        .await?
+                        .iter()
+                        .map(|cut| cut.channel_id.as_str())
+                        .collect::<Vec<_>>(),
+                    [channel_id.as_str()],
+                    "a stop part way was not recorded as cut"
+                );
+            }
+            for message in &other.payload.message_ids {
+                assert_eq!(store.delivery_cuts(*message).await?.len(), 1);
+            }
+            return Ok(());
+        }
+        if at.cut() {
             assert!(sent.is_empty(), "a cut prompt was sent again");
+            // One `delivery_failed` for the cut, whatever recorded it first.
+            let failed = store
+                .inbox_after(receiver_id, &start, 100)
+                .await?
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.body,
+                        board_core::InboxEventBody::DeliveryFailed { .. }
+                    )
+                })
+                .count();
+            assert_eq!(failed, 1, "one delivery_failed for the cut batch");
+            // Each message has a cut on the channel, and the batch is dead.
+            for message in &message_ids {
+                let cuts = store.delivery_cuts(*message).await?;
+                assert_eq!(
+                    cuts.iter()
+                        .map(|cut| cut.channel_id.as_str())
+                        .collect::<Vec<_>>(),
+                    [channel_id.as_str()],
+                    "the cut was not recorded"
+                );
+            }
+            let after = Timestamp(later.0.saturating_add(600_000));
+            store.maintain_deliveries(after).await?;
+            assert!(
+                store
+                    .claim_delivery(after, &board_store::ChannelExclusion::new())
+                    .await?
+                    .is_none(),
+                "a later claim took the cut batch"
+            );
+            if matches!(at, DeleteAt::PartialStdinThenAnOlderFleet) {
+                // The refusal of the cut payload still marked the CLI old: the
+                // next payload goes through `session show` and a plain send,
+                // with no guarded send first.
+                store
+                    .add_comment(
+                        &author,
+                        item.id,
+                        board_core::CommentBody::parse("a second payload")?,
+                        board_core::CommentKind::Comment,
+                        None,
+                        board_core::input::Precondition::default(),
+                    )
+                    .await?;
+                let next = store
+                    .claim_delivery(after, &board_store::ChannelExclusion::new())
+                    .await?
+                    .ok_or("the second payload was not due")?;
+                scripted
+                    .commands
+                    .lock()
+                    .map_err(|_| "the scripted runner is poisoned")?
+                    .clear();
+                deliver_batch(
+                    Arc::clone(&store),
+                    WebhookChannel {
+                        home: dir.path().to_path_buf(),
+                        allow_remote_https: false,
+                    },
+                    Arc::clone(&fleet),
+                    Arc::new(Mutex::new(())),
+                    next,
+                    store.redaction_generation().finished,
+                    None,
+                )
+                .await;
+                let commands = scripted
+                    .commands
+                    .lock()
+                    .map_err(|_| "the scripted runner is poisoned")?
+                    .clone();
+                assert!(
+                    commands
+                        .iter()
+                        .all(|args| !args.iter().any(|arg| arg == "--if-state")),
+                    "the next payload tried the guarded send again: {commands:?}"
+                );
+                assert!(
+                    commands
+                        .iter()
+                        .any(|args| args.iter().any(|arg| arg == "show")),
+                    "the next payload did not take the older-fleet path"
+                );
+                assert_eq!(
+                    scripted
+                        .sent
+                        .lock()
+                        .map_err(|_| "the scripted runner is poisoned")?
+                        .len(),
+                    1,
+                    "the next payload was not sent once"
+                );
+            }
+            return Ok(());
+        }
+        if matches!(at, DeleteAt::ASlowRepointCheck) {
+            assert_eq!(sent.len(), 1, "the batch was not sent once");
+            for message in &message_ids {
+                assert_eq!(
+                    store.delivery_cuts(*message).await?,
+                    [] as [board_store::DeliveryCut; 0]
+                );
+            }
+            return Ok(());
+        }
+        if matches!(at, DeleteAt::AfterTheFleetStartThenRepoint) {
+            assert!(sent.is_empty(), "the cancelled batch was sent");
+            // The finish re-armed the message at once: a claim now takes it.
+            let rearmed = store
+                .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+                .await?
+                .ok_or("the repoint's rows were not re-armed")?;
+            assert_eq!(rearmed.payload.message_ids, message_ids);
             return Ok(());
         }
         if matches!(

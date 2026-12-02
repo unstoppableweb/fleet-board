@@ -583,16 +583,21 @@ pub enum FeedError {
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Atomically freezes and leases the oldest due batch of an eligible channel.
-    /// A channel in `excluded` is skipped whatever its state (fresh, retrying
-    /// or a reclaimed lease): none of its rows is returned or leased.
+    /// A channel in `excluded` is skipped whatever its state (fresh or
+    /// retrying): none of its rows is returned or leased. (An expired lease
+    /// is never handed out again: the maintenance pass cuts it.)
     async fn claim_delivery(
         &self,
         now: Timestamp,
         excluded: &ChannelExclusion,
     ) -> Result<Option<DeliveryBatch>, StoreError>;
-    /// Ignores stale lease generations and cancelled/replaced batches. The
-    /// same as [`Store::finish_delivery_with_failure`] with no failure, which
-    /// keeps the channel's `last_error` unless the batch was delivered.
+    /// Ignores stale lease generations and cancelled/replaced batches, with
+    /// two exceptions for an attempt whose rows a repoint (or another
+    /// cancellation) took while it was in flight: it re-arms their unread
+    /// messages on an active channel, and a `Cut` outcome records their cuts
+    /// instead. The same as [`Store::finish_delivery_with_failure`] with no
+    /// failure, which keeps the channel's `last_error` unless the batch was
+    /// delivered.
     async fn finish_delivery(
         &self,
         batch: &DeliveryBatch,
@@ -627,6 +632,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         batch: &DeliveryBatch,
         now: Timestamp,
     ) -> Result<bool, StoreError>;
+    /// The delivery cuts recorded for one message, one per channel, by
+    /// channel id. Read-only; ids and a time only.
+    async fn delivery_cuts(
+        &self,
+        message: board_core::MessageId,
+    ) -> Result<Vec<DeliveryCut>, StoreError> {
+        let _ = message;
+        Err(StoreError::Internal(
+            "this store has no delivery cuts".into(),
+        ))
+    }
     /// Diagnostic counts by lifecycle state (including retained terminal rows).
     async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>, StoreError>;
     /// Earliest retry or pending batch eligible to run, excluding blocked/degraded
@@ -804,6 +820,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Reads the next indexed active-agent expiry, whether it is due or future.
     async fn next_agent_expiry(&self) -> Result<Option<Timestamp>, StoreError>;
     /// Records a pending fleet-session change, cancels its frozen batch and re-arms unread work.
+    /// The messages of a batch in flight are not re-armed here: the finish of
+    /// that attempt re-arms them, unless it was cut. A message with a delivery
+    /// cut on the channel is never re-armed.
     async fn repoint_fleet_channel(
         &self,
         ctx: &WriteCtx,
@@ -2302,5 +2321,5 @@ impl From<CoreError> for StoreError {
 mod delivery;
 pub use delivery::{
     BATCH_FAILING_LIMIT_MS, CHANNEL_PROBE_INTERVAL_MS, ChannelExclusion, ChannelProbe,
-    DeliveryBatch, DeliveryOutcome, HookMessages, WAIT_BACKOFF_CAP_MS,
+    DeliveryBatch, DeliveryCut, DeliveryOutcome, HookMessages, WAIT_BACKOFF_CAP_MS,
 };

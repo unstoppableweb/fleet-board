@@ -474,6 +474,14 @@ pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<
                 params![m.ctx.now.0, db::encode(&message)?, message.id.to_string()],
             )
             .map_err(db::error)?;
+        // A read message is never re-armed, so its delivery cuts go with the
+        // read and its `messages_read` event.
+        m.conn
+            .execute(
+                "DELETE FROM delivery_cuts WHERE message_id=?",
+                [message.id.to_string()],
+            )
+            .map_err(db::error)?;
         if message.topic == Some(Topic::Overflow) {
             clear_overflow(m.conn, agent)?;
         }
@@ -667,6 +675,7 @@ pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEv
         mention_notices: Vec::new(),
         replayed: false,
         checkpoint: false,
+        cut: false,
     };
     loop {
         let mut statement = conn

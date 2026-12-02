@@ -108,7 +108,7 @@ async fn attempt(
         agent,
         payload,
         key,
-        &SendCheck::ALWAYS,
+        &SendCheck::always(),
     )
     .await
     .unwrap_or_else(|Stale| Attempt::retry(channels::failure(DeliveryFailureReason::Network)))
@@ -134,7 +134,10 @@ async fn attempt_checked(
     if registration.validate().is_err() {
         return Ok(Attempt::refused());
     }
-    let timeout = attempt_timeout(registration);
+    let timeout = check
+        .pause
+        .and_then(|pause| pause.attempt_timeout)
+        .unwrap_or_else(|| attempt_timeout(registration));
     let run = async {
         match registration {
             DeliveryChannelRegistration::Unknown => Ok(Attempt::refused()),
@@ -163,9 +166,13 @@ async fn attempt_checked(
     tokio::time::timeout(timeout, run)
         .await
         .unwrap_or_else(|_| {
-            Ok(Attempt::retry(channels::failure(
-                DeliveryFailureReason::Timeout,
-            )))
+            // A known cut stays a cut when the timeout ends the run during the
+            // child's clean-up: part of the payload went out.
+            Ok(if check.progress.is_cut() {
+                Attempt::Cut
+            } else {
+                Attempt::retry(channels::failure(DeliveryFailureReason::Timeout))
+            })
         })
 }
 
@@ -182,14 +189,21 @@ pub(crate) struct SendCheck<'a> {
     store: Option<Arc<dyn Store>>,
     generation: u64,
     pause: Option<&'a SendPause>,
+    /// What the attempt's process runs did to the payload: a known cut stays
+    /// a cut whatever ends the attempt.
+    progress: process::Progress,
 }
 
 impl SendCheck<'_> {
-    pub(crate) const ALWAYS: SendCheck<'static> = SendCheck {
-        store: None,
-        generation: 0,
-        pause: None,
-    };
+    /// A check that always passes: the payload holds no comment text.
+    pub(crate) const fn always() -> SendCheck<'static> {
+        SendCheck {
+            store: None,
+            generation: 0,
+            pause: None,
+            progress: process::Progress::new(),
+        }
+    }
 
     pub(crate) async fn current(&self) -> Result<(), Stale> {
         self.hold(PauseAt::BeforeTheCheck).await;
@@ -259,6 +273,18 @@ pub(crate) struct SendPause {
     /// A second hold, used once: in a stale retry's gate, after the channel
     /// lookup and before the claim check.
     retry: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// A third hold, used once: in [`finish_unsent`], before its store write.
+    unsent: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Used once: right after the repoint check, before the lease renewal.
+    repointed: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Used once: right after the worker's first claim check.
+    claimed: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Used once: after a payload reload and its claim check.
+    reloaded: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Used once: after a Cut finish that failed, before it is tried again.
+    cut_retry: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// A shorter attempt timeout for a test (the fleet one is a minute).
+    attempt_timeout: Option<Duration>,
 }
 
 impl SendPause {
@@ -292,10 +318,70 @@ impl SendPause {
                 slot: std::sync::Mutex::new(Some((due, resume_receiver))),
                 at,
                 retry: std::sync::Mutex::new(None),
+                unsent: std::sync::Mutex::new(None),
+                repointed: std::sync::Mutex::new(None),
+                claimed: std::sync::Mutex::new(None),
+                reloaded: std::sync::Mutex::new(None),
+                cut_retry: std::sync::Mutex::new(None),
+                attempt_timeout: None,
             },
             due_receiver,
             resume,
         )
+    }
+
+    /// Arms one of the holds below: the receiver hears when the worker is
+    /// there, and the sender lets it go.
+    #[cfg(test)]
+    fn arm(
+        slot: &std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (due, due_receiver) = oneshot::channel();
+        let (resume, resume_receiver) = oneshot::channel();
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some((due, resume_receiver));
+        }
+        (due_receiver, resume)
+    }
+
+    /// Arms the hold right after the repoint check.
+    #[cfg(test)]
+    pub(crate) fn hold_the_repoint(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::arm(&self.repointed)
+    }
+
+    /// Arms the hold right after the worker's first claim check.
+    #[cfg(test)]
+    pub(crate) fn hold_the_claim(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::arm(&self.claimed)
+    }
+
+    /// Arms the hold after a payload reload.
+    #[cfg(test)]
+    pub(crate) fn hold_the_reload(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::arm(&self.reloaded)
+    }
+
+    /// Arms the hold after a failed Cut finish, before it is tried again.
+    #[cfg(test)]
+    pub(crate) fn hold_the_cut_retry(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::arm(&self.cut_retry)
+    }
+
+    async fn hold_repointed(&self) {
+        Self::take_and_hold(&self.repointed).await;
+    }
+
+    async fn hold_claimed(&self) {
+        Self::take_and_hold(&self.claimed).await;
+    }
+
+    async fn hold_reloaded(&self) {
+        Self::take_and_hold(&self.reloaded).await;
+    }
+
+    async fn hold_cut_retry(&self) {
+        Self::take_and_hold(&self.cut_retry).await;
     }
 
     /// Arms the hold in a stale retry's gate: the receiver hears when the
@@ -310,8 +396,24 @@ impl SendPause {
         (due_receiver, resume)
     }
 
+    /// Arms the hold in [`finish_unsent`]: the receiver hears when the
+    /// finish is due, and the sender lets it go.
+    #[cfg(test)]
+    pub(crate) fn hold_the_unsent(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (due, due_receiver) = oneshot::channel();
+        let (resume, resume_receiver) = oneshot::channel();
+        if let Ok(mut slot) = self.unsent.lock() {
+            *slot = Some((due, resume_receiver));
+        }
+        (due_receiver, resume)
+    }
+
     async fn hold(&self) {
         Self::take_and_hold(&self.slot).await;
+    }
+
+    async fn hold_unsent(&self) {
+        Self::take_and_hold(&self.unsent).await;
     }
 
     async fn hold_retry(&self) {
@@ -353,11 +455,15 @@ async fn deliver_batch(
     // The claim may have waited for the channel (a probe holds it for at most
     // one attempt): restart the lease clock now, or stop if the batch was
     // reclaimed, finished or cancelled meanwhile, so it is never sent twice.
-    if !store
-        .renew_delivery(&batch, Timestamp::now())
-        .await
-        .unwrap_or(false)
-    {
+    // A failed renewal needs no finish: in its own transaction it re-arms
+    // the rows that a repoint took from this attempt. A store error sent
+    // nothing either, so the attempt ends as unsent, not left to the
+    // maintenance pass (which cuts a lease that runs out).
+    let renewed = store.renew_delivery(&batch, Timestamp::now()).await;
+    if renewed.is_err() {
+        return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await;
+    }
+    if !renewed.unwrap_or(false) {
         return;
     }
     if batch.failing_ms >= u64::try_from(BATCH_FAILING_LIMIT_MS).unwrap_or(u64::MAX) {
@@ -374,12 +480,26 @@ async fn deliver_batch(
     )
     .await
     {
-        RepointSettlement::Stale => return,
+        RepointSettlement::Stale => {
+            return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await;
+        }
         RepointSettlement::Ready(Some(session)) => batch.payload.session = session,
         RepointSettlement::Ready(None) => {}
     }
-    if !store.delivery_is_current(&batch).await.unwrap_or(false) {
-        return;
+    if let Some(pause) = &pause {
+        pause.hold_repointed().await;
+    }
+    // Renew again: the repoint check can take two `fleet session show`
+    // calls. The renewal also checks that the claim is still current; a
+    // failed one re-arms, in its own transaction, the rows that a repoint
+    // took from this attempt.
+    match store.renew_delivery(&batch, Timestamp::now()).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await,
+    }
+    if let Some(pause) = &pause {
+        pause.hold_claimed().await;
     }
     // A comment delete or purge that began to commit after the claim may
     // have rewritten this frozen payload: never hand off the copy
@@ -389,6 +509,7 @@ async fn deliver_batch(
     // stale attempt sent nothing, and the worker reloads and tries again.
     let mut retry = false;
     let result = loop {
+        let mut reloaded = false;
         while store.redaction_generation().started != generation {
             generation = crate::hub::settled_generation(store.as_ref()).await;
             match store.delivery_batch(&batch.key).await {
@@ -397,41 +518,39 @@ async fn deliver_batch(
                     batch.payload = stored.payload;
                     batch.payload.session = session;
                 }
-                Ok(None) | Err(_) => return,
+                Ok(None) | Err(_) => {
+                    return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await;
+                }
+            }
+            // The reload reads the batch by key whatever its state: a cut
+            // or a cancel can have ended this claim, so check it after each
+            // reload.
+            if !still_claimed(store.as_ref(), &batch, pause.as_deref()).await {
+                return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await;
+            }
+            reloaded = true;
+            if let Some(pause) = &pause {
+                pause.hold_reloaded().await;
             }
         }
-        // A stale attempt and the settle wait can outlast the claim: before
-        // each retry, renew the lease (the renewal also checks that the
-        // batch is still in flight on an active channel of an active agent)
-        // and check that the channel was not repointed meanwhile. A
-        // mark-read can cancel the batch during the channel lookup, so the
-        // claim check runs after it, and no other await follows that check
-        // before the attempt starts. Otherwise send nothing more: a
-        // cancelled batch is never sent, and a reclaimed one is sent only by
-        // its new claim.
-        if std::mem::replace(&mut retry, true) {
-            let unchanged = store
-                .renew_delivery(&batch, Timestamp::now())
-                .await
-                .unwrap_or(false)
-                && latest_delivery_channel(store.as_ref(), batch.agent.id, &batch.channel.id)
-                    .await
-                    .is_some_and(|latest| {
-                        latest.registration == batch.channel.registration
-                            && latest.pending_session.is_none()
-                    });
-            if let Some(pause) = &pause {
-                pause.hold_retry().await;
-            }
-            if !unchanged || !store.delivery_is_current(&batch).await.unwrap_or(false) {
-                return;
-            }
+        // A stale attempt can outlast the claim: a retry with no reload
+        // checks it too. Otherwise send nothing more: a cancelled or cut
+        // batch is never sent.
+        if std::mem::replace(&mut retry, true)
+            && !reloaded
+            && !still_claimed(store.as_ref(), &batch, pause.as_deref()).await
+        {
+            return finish_unsent(store.as_ref(), &batch, pause.as_deref()).await;
         }
         let check = SendCheck {
             store: Some(Arc::clone(&store)),
             generation,
             pause: pause.as_deref(),
+            progress: process::Progress::new(),
         };
+        // A stop after the first byte is a cut whatever raised the
+        // generation: the receiver can act on the part it got. A stop before
+        // the first byte (`Stale`) sent nothing: reload and retry.
         if let Ok(result) = attempt_checked(
             &webhook,
             &fleet,
@@ -452,6 +571,7 @@ async fn deliver_batch(
     let outcome = match result {
         Attempt::Delivered => DeliveryOutcome::Delivered,
         Attempt::Dead(_) => DeliveryOutcome::Dead,
+        Attempt::Cut => DeliveryOutcome::Cut,
         Attempt::Retry { retry_after, .. } => {
             let delay = retry_delay(batch.attempt).max(retry_after.unwrap_or_default());
             let delay = i64::try_from(delay.as_millis()).unwrap_or(300_000);
@@ -468,14 +588,100 @@ async fn deliver_batch(
             }
         }
     };
-    if store
-        .finish_delivery_with_failure(&batch, outcome, failure, now)
-        .await
-        .is_err()
-    {
-        // The durable in-flight lease is reclaimed later or on restart. Do not
-        // log store error text, which can contain registration parameters.
+    // A Cut finish is tried again a few times while the worker still holds
+    // the channel: it is idempotent. If it never commits, the in-flight
+    // lease stays, so no claim takes the batch, and the maintenance pass cuts
+    // it after the attempt timeout (or the next start does).
+    let mut delay = Duration::from_millis(100);
+    for tries_left in (0..=FINISH_RETRIES).rev() {
+        if store
+            .finish_delivery_with_failure(&batch, outcome, failure.clone(), now)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        // Do not log store error text, which can contain registration
+        // parameters.
         tracing::error!(channel = batch.channel.id, "delivery.record.failed");
+        if outcome != DeliveryOutcome::Cut || tries_left == 0 {
+            return;
+        }
+        if let Some(pause) = &pause {
+            pause.hold_cut_retry().await;
+        }
+        tokio::time::sleep(delay).await;
+        delay = delay.saturating_mul(4);
+    }
+}
+
+/// How many times a failed Cut finish or unsent finish is tried again (with
+/// waits of 0.1 s, 0.4 s and 1.6 s, plus the store's own busy wait each
+/// time).
+const FINISH_RETRIES: u32 = 3;
+
+/// Whether the batch is still this attempt's to send, checked before a
+/// send after a reload or a stale attempt: the lease renews (which also
+/// checks that the batch is in flight on an active channel of an active
+/// agent), the channel was not repointed meanwhile, and the claim is still
+/// current. A mark-read can cancel the batch during the channel lookup, so
+/// the claim check runs after it, and no other await follows that check
+/// before the attempt starts.
+async fn still_claimed(
+    store: &dyn Store,
+    batch: &DeliveryBatch,
+    pause: Option<&SendPause>,
+) -> bool {
+    let unchanged = store
+        .renew_delivery(batch, Timestamp::now())
+        .await
+        .unwrap_or(false)
+        && latest_delivery_channel(store, batch.agent.id, &batch.channel.id)
+            .await
+            .is_some_and(|latest| {
+                latest.registration == batch.channel.registration
+                    && latest.pending_session.is_none()
+            });
+    if let Some(pause) = pause {
+        pause.hold_retry().await;
+    }
+    unchanged && store.delivery_is_current(batch).await.unwrap_or(false)
+}
+
+/// Ends an attempt that returns before it sends anything, with one store
+/// write that checks the claim and acts on it, tried again a few times: a
+/// finish as a wait. When the batch is no longer this claim's (a repoint, a
+/// read or a channel change cancelled it while it was in flight), that write
+/// re-arms at once the rows that the cancel took from the attempt (§8.5). A
+/// repoint that commits before that write is honored there, so no
+/// check-then-act window is left in the worker. A batch that is still
+/// current goes back for a later attempt, with no failure counted: nothing
+/// went out, so it must not be left to the maintenance pass, which cuts a
+/// lease that runs out.
+async fn finish_unsent(store: &dyn Store, batch: &DeliveryBatch, pause: Option<&SendPause>) {
+    if let Some(pause) = pause {
+        pause.hold_unsent().await;
+    }
+    let cap = Duration::from_millis(u64::try_from(WAIT_BACKOFF_CAP_MS).unwrap_or(u64::MAX));
+    let later = i64::try_from(retry_delay(batch.attempt).min(cap).as_millis())
+        .unwrap_or(WAIT_BACKOFF_CAP_MS);
+    let mut delay = Duration::from_millis(100);
+    for tries_left in (0..=FINISH_RETRIES).rev() {
+        let now = Timestamp::now();
+        let next_at = Timestamp(now.0.saturating_add(later));
+        if store
+            .finish_delivery(batch, DeliveryOutcome::Wait { next_at }, now)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tracing::error!(channel = batch.channel.id, "delivery.record.failed");
+        if tries_left == 0 {
+            return;
+        }
+        tokio::time::sleep(delay).await;
+        delay = delay.saturating_mul(4);
     }
 }
 
@@ -707,8 +913,9 @@ async fn deliver_probe(
     let mut outcome = match &transport {
         Some(Attempt::Delivered) => TestDeliveryOutcome::Delivered,
         Some(Attempt::Retry { .. } | Attempt::Wait) => TestDeliveryOutcome::Retrying,
-        // A stale requester or channel runs nothing: dead, with no failure to record.
-        Some(Attempt::Dead(_)) | None => TestDeliveryOutcome::Dead,
+        // A stale requester or channel runs nothing: dead, with no failure to
+        // record. A probe holds no stored text, so it is never cut.
+        Some(Attempt::Dead(_) | Attempt::Cut) | None => TestDeliveryOutcome::Dead,
     };
     let failure = transport.as_ref().and_then(Attempt::failure).cloned();
     if let Some(failure) = &failure
@@ -1044,7 +1251,8 @@ pub(crate) async fn run(
         }
     }
     // Stop claiming, finish bounded attempts and their outcome transactions.
-    // If the process itself is killed, startup recovery requeues all leases.
+    // If the process itself is killed, the next start cuts each attempt that
+    // was in flight (fail closed).
     while tasks.join_next().await.is_some() {}
     while probe_tasks.join_next().await.is_some() {}
     while recovery_tasks.join_next().await.is_some() {}
