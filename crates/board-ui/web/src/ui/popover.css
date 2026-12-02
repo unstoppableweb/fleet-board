@@ -1,0 +1,36 @@
+/* Popover: the menu surface every overlay sits on (docs/design/overlays.md,
+   "Surfaces"): --bg-popover, --shadow-surface-md, --radius-lg, on the
+   dropdown layer. Placement is computed (Popover.tsx); until it is, the
+   layer is transparent, so it never flashes at the corner. */
+.ui-popover {
+  box-sizing: border-box;
+  position: fixed;
+  z-index: var(--z-index-dropdown);
+  min-width: 180px;
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+  overflow: auto;
+  padding: var(--space-tight);
+  background: var(--bg-popover);
+  color: var(--fg-primary);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-surface-md);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+/* Transparent, not hidden: its first row can take focus at once (a key
+   pressed right after opening lands in the menu). */
+.ui-popover:not([data-placed]) {
+  opacity: 0;
+}
+
+.ui-popover[role="dialog"] {
+  padding: var(--space-item);
+}
+
+.ui-icon {
+  flex: none;
+  display: block;
+}

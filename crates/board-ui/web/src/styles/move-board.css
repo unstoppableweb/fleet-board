@@ -1,0 +1,56 @@
+/* "Move to board…" (`MoveBoardDialog.tsx`; lazy, loaded with the dialog):
+   the kit's dialog surface, placed wider and centred for a form (it scrolls
+   when taller than the viewport), its fields in a column, Status and
+   Project side by side, and the preview of what the move does. */
+.ui-dialog.move-board-dialog {
+  top: 50%;
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  transform: translate(-50%, -50%);
+}
+
+/* The task's ref in the dialog's title: an identifier, so mono. */
+.move-board-ref {
+  font-family: var(--font-mono);
+}
+
+.move-board-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-item);
+  margin-top: var(--space-item);
+}
+
+.move-board-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-item);
+}
+
+.move-board-row > .ui-field {
+  flex: 1 1 160px;
+}
+
+.move-board-note {
+  margin: 0;
+  color: var(--fg-tertiary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.move-board-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  margin: 0;
+  padding: 0 0 0 var(--space-group);
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  overflow-wrap: anywhere;
+}
+
+.move-board-refusal {
+  color: var(--fg-destructive);
+}

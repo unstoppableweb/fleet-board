@@ -1,0 +1,54 @@
+/* ConfirmDialog: --bg-popover with --shadow-surface-xl above the
+   --overlay-scrim, on the modal layer (docs/design/overlays.md). */
+.ui-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-index-modal);
+  background: var(--overlay-scrim);
+}
+
+.ui-dialog {
+  box-sizing: border-box;
+  position: fixed;
+  top: 20vh;
+  left: 50%;
+  z-index: var(--z-index-modal);
+  width: min(420px, calc(100vw - 32px));
+  padding: var(--space-block);
+  transform: translateX(-50%);
+  border-radius: var(--radius-xl);
+  background: var(--bg-popover);
+  color: var(--fg-primary);
+  box-shadow: var(--shadow-surface-xl);
+  font-family: var(--font-sans);
+}
+
+/* The surface takes focus on a press (so focus never leaves the dialog);
+   the ring belongs to its buttons. */
+.ui-dialog:focus {
+  outline: none;
+}
+
+.ui-dialog-title {
+  margin: 0;
+  /* A long @handle or slug wraps instead of overflowing a phone-width dialog. */
+  overflow-wrap: anywhere;
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+  font-weight: var(--font-weight-bold);
+}
+
+.ui-dialog-body {
+  margin-top: var(--space-inline);
+  overflow-wrap: anywhere;
+  color: var(--fg-secondary);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+.ui-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-inline);
+  margin-top: var(--space-block);
+}

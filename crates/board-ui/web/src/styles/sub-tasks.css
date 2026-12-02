@@ -1,0 +1,112 @@
+/* ---- The Sub-tasks block ------------------------
+   A lazy chunk of the item panel (views/SubTasks.tsx): a header with a
+   progress ring and done/total, rows of child tasks with their pickers, and
+   the inline add field. Token roles only. */
+
+.sub-tasks-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sub-tasks-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+  border-radius: var(--radius-sm);
+}
+
+.sub-tasks-ring-track {
+  stroke: var(--line-primary);
+}
+
+.sub-tasks-ring-done {
+  stroke: var(--status-completed);
+}
+
+.sub-tasks-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.sub-task {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.sub-task-link {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-primary);
+  text-decoration: none;
+}
+
+.sub-task-link:hover {
+  text-decoration: underline;
+}
+
+.sub-task-ref {
+  font-family: var(--font-mono);
+  color: var(--fg-secondary);
+}
+
+.sub-task-prop {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-height: 24px;
+  padding: 0 var(--space-tight);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.sub-task-prop:hover {
+  background: var(--bg-secondary);
+}
+
+.sub-task-prop:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+.sub-task-owner {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sub-task-labels {
+  max-width: 40%;
+  overflow: hidden;
+}
+
+.sub-tasks-add {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  margin-top: var(--space-inline);
+}
+
+.sub-tasks-add .ui-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}

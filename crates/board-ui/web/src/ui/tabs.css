@@ -1,0 +1,46 @@
+/* Tabs: a segmented control; the selected tab takes the segment fill
+   (docs/design/interaction.md, colors.md "Segment"). */
+.ui-tabs {
+  display: inline-flex;
+  gap: 0;
+  padding: var(--space-tight);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.ui-tab {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  height: 24px;
+  padding: 0 var(--space-inline);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--segment-fg);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+}
+
+.ui-tab:hover {
+  background: var(--segment-bg-hover);
+}
+
+.ui-tab[aria-selected="true"] {
+  background: var(--segment-bg);
+  color: var(--segment-fg-value);
+  box-shadow: var(--shadow-surface-xs);
+}
+
+.ui-tab:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+.ui-tab-count {
+  color: var(--fg-quaternary);
+}

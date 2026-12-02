@@ -1,0 +1,205 @@
+/* ---- Activity feed (item panel) and board activity ------------------------ */
+
+.history-line {
+  flex-wrap: wrap;
+}
+
+.history-text {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-tight);
+  min-width: 0;
+}
+
+.history-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-tight);
+  margin: 0 0 0 var(--space-item);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.status-chip {
+  --cat: var(--status-backlog);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  color: var(--fg-primary);
+  /* Linear's status chip: neutral, the status color in its dot. */
+  background: var(--chip-bg);
+}
+
+.status-chip::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cat);
+}
+
+.status-chip[data-category="backlog"] { --cat: var(--status-backlog); }
+.status-chip[data-category="queued"] { --cat: var(--status-unstarted); }
+.status-chip[data-category="active"] { --cat: var(--status-started); }
+.status-chip[data-category="review"] { --cat: var(--status-started); }
+.status-chip[data-category="blocked"] { --cat: var(--status-blocked); }
+.status-chip[data-category="done"] { --cat: var(--status-completed); }
+
+.agent-chip {
+  font-weight: var(--font-weight-bold);
+  color: var(--fg-primary);
+}
+
+.act-label {
+  max-width: 140px;
+}
+
+.sign {
+  font-weight: var(--font-weight-bold);
+  margin-right: 0;
+}
+
+[data-sign="-"] {
+  text-decoration: line-through;
+  opacity: 0.75;
+}
+
+[data-sign="-"] .sign {
+  text-decoration: none;
+}
+
+.act-pr {
+  display: inline-flex;
+  align-items: center;
+}
+
+.link-button {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-accent);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.revision-diff {
+  margin: var(--space-tight) 0 0 var(--space-item);
+  padding: var(--space-tight) var(--space-inline);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  font-size: var(--text-xs);
+}
+
+.revision-head,
+.revision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-tight);
+}
+
+.revision-actions {
+  margin-top: var(--space-tight);
+}
+
+.diff {
+  margin: var(--space-tight) 0 0;
+  max-height: 40vh;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  line-height: var(--text-s--line-height);
+}
+
+.diff-line,
+.diff-skip {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 0 var(--space-tight);
+}
+
+.diff-line[data-op="add"] {
+  background: var(--bg-success-subtle);
+}
+
+.diff-line[data-op="del"] {
+  background: var(--bg-destructive-subtle);
+}
+
+.diff-skip {
+  color: var(--fg-quaternary);
+}
+
+.primary.danger {
+  background: var(--fg-destructive);
+  border-color: var(--fg-destructive);
+}
+
+.activity-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-tight);
+  padding: var(--space-inline) var(--space-group);
+  border-bottom: 1px solid var(--line-primary);
+}
+
+.filter-chip {
+  font: inherit;
+  font-size: var(--text-xs);
+  padding: 0 var(--space-inline);
+  border-radius: var(--radius-full);
+  border: 1px solid var(--line-primary);
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+  cursor: pointer;
+}
+
+.filter-chip[aria-pressed="true"] {
+  background: var(--bg-accent-subtle);
+  border-color: var(--line-focus);
+}
+
+.activity-entry {
+  padding-bottom: var(--space-inline);
+  border-bottom: 1px solid var(--line-primary);
+}
+
+.activity-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  font-size: var(--text-xs);
+  margin-bottom: 0;
+  min-width: 0;
+}
+
+.activity-item a {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.activity-item time {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--fg-quaternary);
+}
+
+.activity-comment {
+  margin: var(--space-tight) 0 0 var(--space-item);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+  overflow-wrap: anywhere;
+}
+
+.comment-form {
+  margin-top: var(--space-inline);
+}
+

@@ -1,0 +1,128 @@
+/* ---- Markdown (built as DOM; see views/Markdown.tsx) ------------------- */
+
+.md {
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
+  line-height: var(--text-s--line-height);
+}
+
+.md > :first-child {
+  margin-top: 0;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+/* Agents write line-oriented text: a single newline stays a line break. */
+.md p,
+.md li,
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  white-space: pre-line;
+}
+
+.md p,
+.md ul,
+.md ol,
+.md pre,
+.md blockquote {
+  margin: 0 0 var(--space-inline);
+}
+
+.md h3,
+.md h4,
+.md h5,
+.md h6 {
+  margin: var(--space-item) 0 var(--space-tight);
+  line-height: var(--text-xs--line-height);
+}
+
+.md h3 { font-size: var(--text-m);}
+.md h4 { font-size: var(--text-s);}
+.md h5,
+.md h6 { font-size: var(--text-xs);}
+
+.md ul,
+.md ol {
+  padding-left: var(--space-section);
+}
+
+.md li > p,
+.md li > ul,
+.md li > ol {
+  margin: 0 0;
+}
+
+.md pre {
+  padding: var(--space-inline) var(--space-inline);
+  border-radius: var(--radius-sm);
+  background: var(--chip-bg);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.md pre code {
+  padding: 0;
+  background: none;
+  font-size: var(--text-xs);
+}
+
+.md blockquote {
+  padding-left: var(--space-inline);
+  border-left: 3px solid var(--line-primary);
+  color: var(--fg-secondary);
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--line-primary);
+  margin: var(--space-item) 0;
+}
+
+.instructions-text.md {
+  white-space: normal;
+}
+
+
+/* Tables (GitHub style; markdown.ts), on the roles. A wide table scrolls
+   sideways inside its own box. */
+.md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 var(--space-item);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.md th,
+.md td {
+  padding: var(--space-tight) var(--space-inline);
+  border: 1px solid var(--line-primary);
+  text-align: left;
+  vertical-align: top;
+}
+
+.md th {
+  background: var(--bg-subtle);
+  font-weight: var(--font-weight-medium);
+}
+
+.md [data-align="center"] {
+  text-align: center;
+}
+
+.md [data-align="right"] {
+  text-align: right;
+}
+
+/* An access link to this daemon, shown unlinked with its token removed
+   (`span.unlinked`, markdownDom.ts; item link chips). */
+.unlinked {
+  color: var(--fg-tertiary);
+  cursor: help;
+}

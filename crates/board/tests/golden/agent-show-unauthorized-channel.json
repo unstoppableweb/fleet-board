@@ -1,0 +1,16 @@
+{
+  "content": "notice",
+  "id": "<channel>",
+  "kind": "fleet",
+  "last_error": {
+    "at": 0,
+    "detail": "fleet refused the caller: session ses_0abcdefghijklmnopqrstuv999, target mode full_access, caller floor plan",
+    "exit_code": 1,
+    "reason": "unauthorized_caller"
+  },
+  "session": "ses_0",
+  "state": "ok",
+  "wake": [
+    "idle"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "cursor": "<cursor>",
+  "revisions": [
+    {
+      "at": 0,
+      "author": {
+        "id": "agt_0",
+        "name": "test"
+      },
+      "body": "First text",
+      "comment_id": "cmt_1",
+      "revision": 1
+    }
+  ]
+}

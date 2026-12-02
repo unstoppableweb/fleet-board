@@ -1,0 +1,447 @@
+//! Parent counters follow the same non-done rule as project counters.
+use super::{CaseResult, context, item_input, make_board, make_item, task_id};
+use crate::{Store, StoreError};
+use board_core::{
+    Event, EventBody, ItemId, StatusCategory,
+    input::{
+        ClaimItem, ClaimNext, ItemPatch, MarkDuplicate, MoveTo, NewItem, Position, Precondition,
+        ReleaseItem, StatusPatch,
+    },
+};
+use std::sync::Arc;
+
+async fn counters(store: &dyn Store, parent: ItemId, total: u64, open: u64) -> CaseResult {
+    let card = store.get_item(parent).await?.value.card;
+    assert_eq!(card.child_count, Some(total));
+    assert_eq!(
+        serde_json::to_value(&card).map_err(|e| StoreError::Internal(e.to_string()))?["open_child_count"],
+        open
+    );
+    Ok(())
+}
+
+fn counter_event(events: &[Arc<Event>], parent: ItemId, total: u64, open: u64) -> CaseResult {
+    let event = events
+        .iter()
+        .find(|event| {
+            matches!(
+                event.body, EventBody::ItemCounters { item_id, .. } if item_id == parent
+            )
+        })
+        .ok_or_else(|| StoreError::Internal("missing parent counter event".into()))?;
+    let value =
+        serde_json::to_value(&event.body).map_err(|e| StoreError::Internal(e.to_string()))?;
+    assert_eq!(value["data"]["child_count"], total);
+    assert_eq!(value["data"]["open_child_count"], open);
+    Ok(())
+}
+
+/// Checks all paths that change child membership or whether a child is open.
+pub async fn open_child_count_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "child-counters", 1).await?;
+    let ctx = context(store.as_ref(), 2).await?;
+    let done = board
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Done && s.role.is_none())
+        .ok_or_else(|| StoreError::Internal("missing done status".into()))?
+        .id;
+    let queued = board
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Queued)
+        .ok_or_else(|| StoreError::Internal("missing queued status".into()))?
+        .id;
+    let p = make_item(&store, board.board.id, None, "parent", 2)
+        .await?
+        .item;
+    let q = make_item(&store, board.board.id, None, "other parent", 2)
+        .await?
+        .item;
+    counters(store.as_ref(), p.id, 0, 0).await?;
+    let input = item_input(
+        board.board.id,
+        None,
+        "child",
+        Position::Bottom,
+        Some(task_id(p.id)?),
+        None,
+    )?;
+    let created = store.create_item(&ctx, input.clone(), None).await?;
+    let child = created.value.item.id;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    counter_event(&created.events, p.id, 1, 1)?;
+    let moved = store
+        .move_item(
+            &ctx,
+            child,
+            MoveTo {
+                status: done,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    counter_event(&moved.events, p.id, 1, 0)?;
+    let claimed = store
+        .claim_item(
+            &ctx,
+            child,
+            ClaimItem {
+                owner: ctx
+                    .actor
+                    .id()
+                    .ok_or_else(|| StoreError::Internal("missing actor".into()))?,
+                to_status: None,
+                message: None,
+                steal: false,
+                reopen: true,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    counter_event(&claimed.events, p.id, 1, 1)?;
+    let released = store
+        .release_item(
+            &ctx,
+            child,
+            ReleaseItem {
+                to_status: Some(done),
+                ..ReleaseItem::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    counter_event(&released.events, p.id, 1, 0)?;
+    let next = store
+        .claim_next_task(
+            &ctx,
+            ClaimNext {
+                board: board.board.id,
+                owner: ctx.actor.id().ok_or(StoreError::Unauthorized)?,
+                from: vec![done],
+                to_status: None,
+                project: None,
+                labels: Vec::new(),
+                min_priority: None,
+                message: None,
+                reopen: true,
+            },
+        )
+        .await?;
+    assert_eq!(
+        next.value.as_ref().map(|transition| transition.item.id),
+        Some(child)
+    );
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    counter_event(&next.events, p.id, 1, 1)?;
+    store
+        .release_item(
+            &ctx,
+            child,
+            ReleaseItem {
+                to_status: Some(done),
+                ..ReleaseItem::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    assert_eq!(store.get_item(p.id).await?.value.card.version, p.version);
+    // Reparenting a done child changes only total counts.
+    store
+        .update_item(
+            &ctx,
+            child,
+            ItemPatch {
+                parent: Some(Some(task_id(q.id)?)),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 0, 0).await?;
+    counters(store.as_ref(), q.id, 1, 0).await?;
+    store
+        .update_item(
+            &ctx,
+            child,
+            ItemPatch {
+                parent: Some(None),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), q.id, 0, 0).await?;
+    store
+        .update_item(
+            &ctx,
+            child,
+            ItemPatch {
+                parent: Some(Some(task_id(p.id)?)),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .move_item(
+            &ctx,
+            child,
+            MoveTo {
+                status: queued,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    // Reparent an open child, then clear and restore its parent.
+    for parent in [Some(task_id(q.id)?), None, Some(task_id(p.id)?)] {
+        store
+            .update_item(
+                &ctx,
+                child,
+                ItemPatch {
+                    parent: Some(parent),
+                    ..ItemPatch::default()
+                },
+                Precondition::default(),
+            )
+            .await?;
+        counters(
+            store.as_ref(),
+            p.id,
+            u64::from(parent == Some(task_id(p.id)?)),
+            u64::from(parent == Some(task_id(p.id)?)),
+        )
+        .await?;
+        counters(
+            store.as_ref(),
+            q.id,
+            u64::from(parent == Some(task_id(q.id)?)),
+            u64::from(parent == Some(task_id(q.id)?)),
+        )
+        .await?;
+    }
+    let duplicate = store
+        .mark_duplicate(
+            &ctx,
+            child,
+            q.id,
+            MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    counter_event(&duplicate.events, p.id, 1, 0)?;
+    store
+        .move_item(
+            &ctx,
+            child,
+            MoveTo {
+                status: queued,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    // A category edit changes the open state of every child in that status.
+    store
+        .update_status(
+            &ctx,
+            queued,
+            StatusPatch {
+                category: Some(StatusCategory::Done),
+                ..StatusPatch::default()
+            },
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    store
+        .update_status(
+            &ctx,
+            queued,
+            StatusPatch {
+                category: Some(StatusCategory::Queued),
+                ..StatusPatch::default()
+            },
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    store
+        .move_item(
+            &ctx,
+            p.id,
+            MoveTo {
+                status: queued,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    // Put the child before its parent so deletion must not save a stale parent card.
+    store
+        .move_item(
+            &ctx,
+            child,
+            MoveTo {
+                status: queued,
+                position: Position::Top,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    // Status deletion relocates children through the same counter contract.
+    store.delete_status(&ctx, queued, Some(done)).await?;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    let target = make_board(&store, "child-counter-target", 3).await?;
+    let moved = store
+        .move_item_board(
+            &ctx,
+            child,
+            target.board.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 0, 0).await?;
+    counter_event(&moved.events, p.id, 0, 0)?;
+    // Create in done and delete in done, then create and delete an open child.
+    let mut input = input;
+    input.status = Some(done);
+    let done_child = store
+        .create_item(&ctx, input.clone(), None)
+        .await?
+        .value
+        .item;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    store
+        .delete_item(&ctx, done_child.id, false, false, Precondition::default())
+        .await?;
+    counters(store.as_ref(), p.id, 0, 0).await?;
+    input.status = board
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Active)
+        .map(|s| s.id);
+    let open_child = store.create_item(&ctx, input, None).await?.value.item;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    // Moving an open child off the board removes its open contribution too.
+    let moved = store
+        .move_item_board(
+            &ctx,
+            open_child.id,
+            target.board.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 0, 0).await?;
+    counter_event(&moved.events, p.id, 0, 0)?;
+    let open_child = store
+        .create_item(
+            &ctx,
+            NewItem {
+                status: board
+                    .task_statuses
+                    .iter()
+                    .find(|s| s.category == StatusCategory::Active)
+                    .map(|s| s.id),
+                ..item_input(
+                    board.board.id,
+                    None,
+                    "delete open",
+                    Position::Bottom,
+                    Some(task_id(p.id)?),
+                    None,
+                )?
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                Some(open_child.status_id),
+                "grandchild",
+                Position::Bottom,
+                Some(task_id(open_child.id)?),
+                None,
+            )?,
+            None,
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    counters(store.as_ref(), open_child.id, 1, 1).await?;
+    let deleted = store
+        .delete_item(&ctx, open_child.id, true, false, Precondition::default())
+        .await?;
+    counters(store.as_ref(), p.id, 0, 0).await?;
+    counter_event(&deleted.events, p.id, 0, 0)?;
+    // Marking a child duplicate of its parent can also transfer its owner as a subscriber.
+    let owned_child = store
+        .create_item(
+            &ctx,
+            NewItem {
+                owner: ctx.actor.id(),
+                ..item_input(
+                    board.board.id,
+                    Some(open_child.status_id),
+                    "duplicate of parent",
+                    Position::Bottom,
+                    Some(task_id(p.id)?),
+                    None,
+                )?
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    counters(store.as_ref(), p.id, 1, 1).await?;
+    let marked = store
+        .mark_duplicate(
+            &ctx,
+            owned_child.id,
+            p.id,
+            MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    counters(store.as_ref(), p.id, 1, 0).await?;
+    counter_event(&marked.events, p.id, 1, 0)?;
+    assert_eq!(
+        serde_json::to_value(&marked.value.canonical)
+            .map_err(|e| StoreError::Internal(e.to_string()))?["open_child_count"],
+        0
+    );
+    Ok(())
+}

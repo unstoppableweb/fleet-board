@@ -1,0 +1,43 @@
+/* ---- Notices ------------------------------------------------------------ */
+
+.notice {
+  margin: 12px 16px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.notice.error {
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--border));
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--text);
+  color: var(--bg);
+  box-shadow: var(--shadow-lift);
+  z-index: var(--z-index-toast);
+}
+
+/* App's questions (the switch question, unsaved changes; a lazy chunk). The
+   dialogs portal out of this box, so it is empty but for a failed load's
+   Retry; the brief "Loading…" while the chunk arrives isn't shown. */
+.prompt-host {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: var(--z-index-toast);
+}
+
+.prompt-host .lazy-loading {
+  display: none;
+}
+

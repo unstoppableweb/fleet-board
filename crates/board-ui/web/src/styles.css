@@ -1,0 +1,24 @@
+/* fleet-board UI styles (DESIGN.md): the tokens, the legacy layer, the base
+   rules and one file per surface, in cascade order. Split from the single
+   stylesheet by scripts/split-styles.mjs; edit the files under styles/.
+   The lazy panels' own stylesheets load with their chunks instead
+   (`views/panelStyles.ts`). */
+@import "./styles/tokens.css";
+@import "./styles/legacy.css";
+@import "./styles/base.css";
+@import "./styles/shell.css";
+@import "./styles/notices.css";
+@import "./styles/picker.css";
+@import "./styles/board.css";
+@import "./styles/card.css";
+@import "./styles/toolbar.css";
+@import "./styles/inbox.css";
+@import "./styles/markdown.css";
+@import "./styles/item-panel.css";
+@import "./styles/settings.css";
+@import "./styles/pull-requests.css";
+@import "./styles/presence.css";
+@import "./styles/mentions.css";
+@import "./styles/rich-input.css";
+@import "./styles/relations.css";
+@import "./styles/board-settings.css";

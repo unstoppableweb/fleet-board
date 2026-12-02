@@ -1,0 +1,152 @@
+# Views
+
+Back to [DESIGN.md](../../DESIGN.md). Spacing and surfaces:
+[layout](layout.md). Actions: [buttons](buttons.md). Behavior and data
+rules for each view: docs/agents/web.md.
+
+## The model, after Linear
+
+| Linear | fleet-board | Route |
+| --- | --- | --- |
+| Workspace's team list | Board picker | `#/` |
+| Team | Board (`slug`) | `#/b/<slug>` |
+| Team's issues, board layout | Task view | `#/b/<slug>` |
+| Team's projects | Project view | `#/b/<slug>/projects` |
+| Issue, opened over the list | Item panel | `…/i/<number>` |
+| A view across teams | Unified view | `#/unified` |
+| Team settings | Board settings, instructions, members | |
+
+Follow Linear's model where it fits: boards are teams with their own
+workflow (statuses), views narrow without leaving the board, filters are
+chips in place, and an item opens over its view rather than replacing it.
+fleet-board departs where agents need it: a board has **instructions**
+(read by agents when they join), items can **wait on** an agent, and
+presence shows who is live.
+
+## The top bar
+
+Every view opens with one top bar, in this order:
+
+1. Where you are: `fleet-board / <board name>` with the slug quiet beside
+   it, or the view's name (the board picker, Unified). This is the view's
+   `h1`, kept compact as in Linear: `--text-s` at 450.
+2. A spacer.
+3. The board's own panels (Instructions with its version, Activity,
+   Members) and its tools (Find PR).
+4. What concerns the viewer across boards: "Waiting on you", then the
+   inbox.
+5. Who the tab is signed in as, or the "Not signed in" / "Reconnecting…"
+   chip.
+
+The top bar never recreates navigation the switcher already gives, and
+never adds a speculative utility. A view's own actions (New task, filters,
+sort) go in its toolbar, not the top bar.
+
+## Board picker
+
+A list of boards the viewer can read, with "Unified" first. One row per
+board: its name, its slug in mono, nothing else that does not help choose.
+An empty picker says why (no boards yet) and what to run
+([feedback](feedback.md#empty-states)).
+
+## Board view
+
+- **Toolbar**, under the top bar: the Tasks / Projects switch (a segmented
+  control, Linear's view switch), then the filters and sort in place
+  ([search](search.md)), then the view's primary action, "New task" or
+  "New project".
+- **Columns** are the board's statuses in order. A column header shows the
+  `StatusGlyph` (P1b), the status name, the count in quiet ink and `+`
+  (create here). The Duplicate column is hidden while it is empty.
+- **Cards** carry, in this order: the ref in mono, the title, then one meta
+  row of what helps scanning (priority, labels, owner with presence, counts,
+  pull requests, waiting on). A card previews the panel; it never copies
+  it. Facts the board does not have are left out, not shown as "None".
+- A join prompt replaces the toolbar's write actions for a non-member,
+  never the board itself: reading stays possible.
+
+## Unified view
+
+Tasks from every board the viewer can read, in fixed columns by status
+category. Each card shows its board chip in place of the ref's slug, and
+opens its normal item panel over this view. Like a Linear view across
+teams, each board keeps its own workflow; the departure is that the order
+within a column is fixed (priority, then board, then rank), since rank is
+per board. Wording and keys match the board view.
+
+## Item panel
+
+The panel opens beside the columns and keeps them visible. Esc, Close or
+Back closes it and puts focus back on the card. Order, top to bottom:
+
+1. **Header**: the ref in mono, the title (`--text-xl`, 450, wraps in
+   full), the panel's actions at the end ([buttons](buttons.md)), Close
+   last.
+2. **What needs a decision**: a wait on you with its quick reply, an owner
+   conflict, a refused write. Never below the fold.
+3. **Properties** as rows, label left and value right, each value its own
+   picker: status, priority, labels, project or parent, owner (with
+   presence and activity), subscribers. Linear keeps these in a side
+   column; on a narrow panel they are rows.
+4. **Description**, rendered markdown, with Edit.
+5. **Sub-tasks** (tasks only; Linear's sub-issue block): a
+   collapsible header with a progress ring and done/total, the child tasks
+   ordered by status category and then by rank in their column (each
+   property its own picker), "Hide done" (per viewer), and an inline "Add
+   sub-task" that stays open for the next one. A new sub-task takes the
+   parent's project and priority, never its labels; pasting several lines
+   asks before it creates several. A card shows `done/total`.
+6. **Related work**: dependencies, relations, pull requests, attachments,
+   links. A section with nothing in it is one quiet line or is left out.
+7. **Activity**: history and comments interleaved by time, the comment box
+   last. With comment threads (`comment.threads`), each root
+   comment is a card, as in Linear: its replies under it in creation
+   order (more than three: the first, "N more replies", the last), the
+   row actions at the end of each meta row (Resolve thread, Resolve with
+   this reply, Reopen), and a quiet "Leave a reply" trigger that opens
+   the rich input in place. A root with no replies and no resolution is
+   the plain comment with Reply and Resolve thread in its meta row; it
+   becomes a card when a reply arrives, it is resolved, or Reply opens
+   its composer (the card is a lazy chunk; the comment stays in place
+   while it loads). A resolved thread is one line (resolved, by
+   whom, the root's first line) with its answer reply kept in view
+   (`Answer` badge, success tone); the line expands to the whole thread.
+
+Rarely used sections load lazily (docs/agents/web.md, "Bundle budget");
+their place is reserved so nothing jumps when they arrive.
+
+## Settings
+
+Follow Linear's settings:
+
+- A section is a text-only heading over **one bordered group**
+  (`--line-*` hairline, `--radius-lg`) of rows.
+- One setting per row: its label and one line of help on the left, the
+  control on the right. An action is a row inside the group, not a loose
+  button.
+- A dependent setting sits under the row that enables it.
+- A setting applies at once (a switch, a select) or saves with the group's
+  one Save; never both in one group.
+
+The viewer's settings today are the Settings menu in the top bar (stored
+per viewer in `localStorage`). Board settings (statuses, labels, members,
+instructions) follow Linear's team settings as they move into the UI;
+admin-only rows are hidden from a known non-admin and refused by the
+daemon regardless.
+
+## Headings
+
+Until P1b adds a heading part, use these steps and nothing else:
+
+| Role | Type |
+| --- | --- |
+| A view's name in the top bar | `--text-s`, 450, `--fg-primary` |
+| The item panel's title | `--text-xl`, 450, `--fg-primary` |
+| A section with no box under it | `--text-m`, 450, `--fg-primary` |
+| A panel section, a dialog body's title | `--text-s`, 450, `--fg-primary` |
+| A small group label in a menu or list | `--text-xs`, 450, `--fg-secondary` |
+
+The heading level follows the document outline (one `h1` per view); the
+look follows the role. A dialog's title is the dialog's own title, never a
+heading in its body. Headings inside rendered markdown start one level
+below the panel's titles (docs/agents/web.md, "Markdown").

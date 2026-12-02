@@ -1,0 +1,3575 @@
+//! Backend-neutral storage semantics shared by every store implementation.
+//!
+//! The exported [`crate::conformance_tests!`] macro creates a separate
+//! multi-thread Tokio test per case. Its factory is a zero-argument async
+//! expression returning a fresh `Arc<dyn Store>`. The `with_guard` arm accepts
+//! `(Arc<dyn Store>, G)` and keeps `G` alive until that case finishes.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use board_core::{
+    AgentId, BoardId, BoardRef, BoardSlug, Color, CommentBody, CommentKind, ConflictReason, Cursor,
+    Event, EventBody, EventKind, EventTag, Fingerprint, IdempotencyKey, ItemId, ItemKey, ItemRef,
+    MoveReason, OwnerFilter, PageRequest, Priority, Seq, StatusCategory, StatusId, StatusName,
+    StatusRef, StoreId, TaskId, Timestamp,
+    input::{
+        BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, NewBoard, NewItem,
+        NewStatus, Position, Precondition, ReleaseItem, SetOwner,
+    },
+};
+
+use crate::{
+    BoardWithStatuses, DeletedKind, EVENT_FEED_CAPACITY, ErasureSource, EventFeed, EventFilter,
+    FeedError, Idempotency, ItemCreated, Store, StoreError, WriteCtx,
+};
+
+mod urgency;
+pub use urgency::delivery_urgency_contract;
+mod delivery;
+pub use delivery::{
+    delivery_batch_cap_contract, delivery_degrade_escalation_contract,
+    delivery_escalate_to_validation_contract, delivery_exclusion_contract,
+    delivery_exclusion_lift_contract, delivery_hook_ack_race_contract, delivery_hook_contract,
+    delivery_last_delivery_contract, delivery_last_error_contract, delivery_lease_renewal_contract,
+    delivery_outbox_contract, delivery_probe_claim_race_contract, delivery_probe_schedule_contract,
+    delivery_quiet_window_contract, delivery_reclaim_disable_contract,
+    delivery_recovery_drain_contract, delivery_recovery_rearm_contract, delivery_repoint_contract,
+    delivery_wait_accounting_contract,
+};
+mod activity;
+pub use activity::{
+    disable_agent_releases_owned_items_contract, heartbeat_idempotency_contract,
+    heartbeat_steal_race_contract, owner_activity_queries_contract,
+    owner_activity_refresh_contract, write_surface_contract,
+};
+mod attachments;
+pub use attachments::{
+    attachment_comment_limit_contract, attachment_crud_contract, attachment_idempotency_contract,
+    attachment_owner_activity_contract, attachment_permissions_contract, attachment_quota_contract,
+    attachment_quota_race_and_backup_contract, attachment_storage_full_contract,
+    attachment_total_usage_contract, attachment_usage_contract, idempotency_method_contract,
+};
+mod comment_edits;
+pub use comment_edits::{
+    comment_delete_contract, comment_edit_contract, comment_edit_participants_contract,
+    comment_reactions_contract, commit_generation_contract,
+};
+mod item_redaction;
+pub use item_redaction::{
+    board_delete_redaction_contract, delete_blob_erasure_contract,
+    item_delete_former_canonical_contract, item_delete_purged_summary_contract,
+    item_delete_quote_contract, item_delete_quote_subject_contract, item_delete_redaction_contract,
+};
+mod inbox;
+pub use inbox::{
+    comment_threads_contract, inbox_direct_contract,
+    inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
+    inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
+    structured_wait_answer_race_contract, structured_wait_contract, waiting_on_contract,
+};
+mod history;
+pub use history::{
+    activity_paging_filters_and_scope_contract, description_revisions_contract,
+    history_keyed_replay_race_contract, item_change_values_contract,
+    item_history_since_cursor_contract, optional_history_fields_compatibility_contract,
+    owner_and_subscriber_history_contract, project_activity_history_contract,
+};
+mod due;
+pub use due::{due_move_board_contract, due_write_contract};
+mod estimates;
+pub use estimates::{
+    estimate_move_board_contract, estimate_scale_contract, estimate_scale_race_contract,
+    estimate_write_contract,
+};
+mod boards_items;
+pub use boards_items::{
+    atomic_key_replay_contract, board_aliases_contract, board_move_policy_contract,
+    board_roles_admin_operations_contract, board_roles_last_admin_contract, bounds_contract,
+    claim_next_filters_contract, label_membership_counter_races_contract, labels_contract,
+    membership_ownership_contract, projects_messages_instructions_contract,
+    status_category_completion_contract,
+};
+mod board_watches;
+pub use board_watches::{
+    admin_on_behalf_of_event_and_self_notice_contract, board_watch_create_race_contract,
+    board_watch_deduplication_contract, board_watch_levels_and_membership_contract,
+    board_watch_membership_cleanup_contract,
+};
+mod agents;
+pub use agents::{
+    agents_contract, agents_sharing_a_board_contract, delegate_expiry_contract,
+    identity_attribution_contract, list_boards_member_filter_contract,
+    stale_credential_writes_contract,
+};
+mod unified;
+pub use unified::unified_column_contract;
+mod query;
+pub use query::{
+    filter_catalog_contract, query_items_filter_contract, query_items_order_contract,
+    query_items_small_set_contract,
+};
+mod group;
+pub use group::{
+    facet_counts_contract, grouped_paging_change_contract, grouped_scope_snapshot_contract,
+    query_groups_contract,
+};
+mod title_search;
+pub use title_search::title_search_contract;
+mod regressions;
+pub use regressions::{item_page_status_anchor_contract, move_rerank_old_rank_contract};
+mod child_counters;
+pub use child_counters::open_child_count_contract;
+mod races;
+pub use races::{
+    comment_edit_races_contract, comment_thread_races_contract, move_board_races_contract,
+    open_child_count_races_contract, precondition_and_retry_races_contract,
+    query_items_paging_race_contract, query_items_scope_snapshot_contract,
+    snapshot_read_race_contract, wait_identity_contract,
+};
+mod move_board;
+pub use move_board::{
+    move_board_dependencies_and_quota_contract, move_board_duplicate_cards_contract,
+    move_board_identity_aliases_history_contract, move_board_member_limit_contract,
+    move_board_people_notifications_contract, move_board_permissions_contract,
+    move_board_status_associations_contract,
+};
+mod pull_requests;
+pub use pull_requests::{
+    pull_request_add_race_contract, pull_request_mutations_contract, pull_request_search_contract,
+    waiting_on_search_contract,
+};
+mod updates;
+pub use updates::item_patch_and_timestamps_contract;
+mod dependencies;
+pub use dependencies::{
+    claim_next_dependencies_contract, cross_board_dependency_contract, dependencies_contract,
+    dependency_counter_maintenance_contract, dependency_cycle_race_contract,
+    dependency_notifications_contract,
+};
+mod ownership;
+pub use ownership::{
+    done_claim_reopen_contract, if_owner_handoff_race_contract, owner_preconditions_contract,
+    owner_transitions_and_release_contract, set_owner_to_self_race_contract,
+};
+mod mentions;
+pub use mentions::{
+    creator_subscription_contract, mentions_caps_changes_and_mentioners_contract,
+    mentions_concurrent_subscriber_limit_contract, mentions_notice_routing_and_hourly_cap_contract,
+    mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
+    mentions_side_effects_and_current_search_contract,
+};
+mod relations;
+pub use relations::{
+    duplicate_dependency_repoint_contract, duplicate_mark_and_reopen_contract,
+    duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
+    duplicate_status_role_contract, related_items_contract,
+};
+
+type CaseResult<T = ()> = Result<T, StoreError>;
+
+async fn owner(store: &dyn Store, name: &str) -> CaseResult<AgentId> {
+    context_as(store, name, 1)
+        .await?
+        .actor
+        .id()
+        .ok_or(StoreError::Unauthorized)
+}
+
+fn task_id(id: ItemId) -> CaseResult<TaskId> {
+    match id {
+        ItemId::Task(id) => Ok(id),
+        ItemId::Project(_) => Err(StoreError::Invalid("task fixture expected".into())),
+    }
+}
+
+async fn context(store: &dyn Store, now: i64) -> CaseResult<WriteCtx> {
+    context_as(store, "board-store-conformance", now).await
+}
+
+async fn context_as(store: &dyn Store, name: &str, now: i64) -> CaseResult<WriteCtx> {
+    use board_core::{
+        ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, NewAgent, TokenDigest,
+    };
+    let name = AgentName::parse(&name.replace(':', "-"))?;
+    let token_digest = TokenDigest::new({
+        let mut bytes = [0; 32];
+        for (i, b) in name.as_str().bytes().enumerate() {
+            bytes[i % 32] ^= b;
+        }
+        bytes
+    });
+    let reference = AgentLookup::Name(name.clone());
+    let agent = match store.get_agent(&reference).await {
+        Ok(a) => a,
+        Err(StoreError::NotFound { .. }) => {
+            let admin = WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(now),
+                idempotency: None,
+                surface: None,
+            };
+            match store
+                .register_agent(
+                    &admin,
+                    NewAgent {
+                        name: name.clone(),
+                        parent: None,
+                        ttl_secs: None,
+                        kind: AgentKind::Agent,
+                        display_name: None,
+                        harness: None,
+                        harness_ref: None,
+                        delivery_channels: Vec::new(),
+                    },
+                    token_digest,
+                )
+                .await
+            {
+                Ok(w) => w.value,
+                Err(StoreError::Conflict(ConflictReason::NameTaken)) => {
+                    store.get_agent(&reference).await?
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef {
+                id: agent.id,
+                name: agent.name,
+                presence: None,
+            },
+            token_digest,
+        },
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    })
+}
+
+async fn context_with_idempotency(
+    store: &dyn Store,
+    now: i64,
+    key: &str,
+    method: &str,
+    fingerprint: Fingerprint,
+) -> CaseResult<WriteCtx> {
+    let mut ctx = context(store, now).await?;
+    ctx.idempotency = Some(Idempotency {
+        key: IdempotencyKey::parse(key)?,
+        method: method.to_owned(),
+        fingerprint,
+    });
+    Ok(ctx)
+}
+
+fn status_input(name: &str, category: StatusCategory) -> CaseResult<NewStatus> {
+    Ok(NewStatus {
+        name: StatusName::parse(name)?,
+        category,
+        color: None,
+    })
+}
+
+fn board_input(slug: &str, statuses: Option<Vec<NewStatus>>) -> CaseResult<NewBoard> {
+    Ok(NewBoard {
+        slug: BoardSlug::parse(slug)?,
+        name: slug.to_owned(),
+        description: String::new(),
+        task_statuses: statuses,
+        project_statuses: None,
+        instructions: board_core::Instructions::empty(),
+    })
+}
+
+fn item_input(
+    board: BoardId,
+    status: Option<StatusId>,
+    title: &str,
+    position: Position,
+    parent: Option<TaskId>,
+    key: Option<&str>,
+) -> CaseResult<NewItem> {
+    Ok(NewItem {
+        estimate: None,
+        due: None,
+        // The cases predate creator subscriptions and count subscribers and
+        // notices exactly; `creator_subscription_contract` covers the default.
+        creator_level: Some(board_core::CreatorLevel::None),
+        pull_requests: Vec::new(),
+        board,
+        kind: board_core::ItemKind::Task,
+        project: None,
+        subscribers: vec![],
+        create_missing: true,
+        title: board_core::ItemTitle::parse(title)?,
+        description: board_core::Description::empty(),
+        status,
+        position,
+        owner: None,
+        priority: Priority::None,
+        labels: Vec::new(),
+        links: Vec::new(),
+        fields: BTreeMap::new(),
+        parent,
+        key: key.map(ItemKey::parse).transpose()?,
+        dependencies: Vec::new(),
+    })
+}
+
+async fn make_board(store: &Arc<dyn Store>, slug: &str, now: i64) -> CaseResult<BoardWithStatuses> {
+    Ok(store
+        .create_board(
+            &context(store.as_ref(), now).await?,
+            board_input(slug, None)?,
+        )
+        .await?
+        .value)
+}
+
+async fn make_item(
+    store: &Arc<dyn Store>,
+    board: BoardId,
+    status: Option<StatusId>,
+    title: &str,
+    now: i64,
+) -> CaseResult<ItemCreated> {
+    store
+        .create_item(
+            &context(store.as_ref(), now).await?,
+            item_input(board, status, title, Position::default(), None, None)?,
+            None,
+        )
+        .await
+        .map(|written| written.value)
+}
+
+fn item_query(board: BoardId, status: Option<StatusId>) -> ItemQuery {
+    ItemQuery {
+        pull_request: None,
+        repo: None,
+        board,
+        kind: board_core::ItemKind::Task,
+        project: None,
+        subscriber: None,
+        status,
+        owner: OwnerFilter::Any,
+        label: None,
+        parent: None,
+        active_before: None,
+        owner_state: None,
+        sort: board_core::ItemSort::Rank,
+        blocked: None,
+        fields: Vec::new(),
+    }
+}
+
+/// Checks board creation, default statuses, board/status updates, ordering,
+/// name and slug conflicts, status bounds, and last-status protection.
+#[doc(hidden)]
+pub async fn board_status_contract(store: Arc<dyn Store>) -> CaseResult {
+    let created = store
+        .create_board(
+            &context(store.as_ref(), 100).await?,
+            board_input("conformance", None)?,
+        )
+        .await?;
+    let board = created.value;
+    let expected = [
+        ("Backlog", StatusCategory::Backlog),
+        ("Queued", StatusCategory::Queued),
+        ("In Progress", StatusCategory::Active),
+        ("In Review", StatusCategory::Review),
+        ("Blocked", StatusCategory::Blocked),
+        ("Done", StatusCategory::Done),
+    ];
+    assert_eq!(board.task_statuses.len(), expected.len());
+    for (index, (name, category)) in expected.into_iter().enumerate() {
+        let status = &board.task_statuses[index];
+        assert_eq!(status.name.as_str(), name);
+        assert_eq!(status.category, category);
+        assert_eq!(status.position, u32::try_from(index).unwrap_or(u32::MAX));
+    }
+    assert!(matches!(
+        store
+            .create_board(
+                &context(store.as_ref(), 101).await?,
+                board_input("conformance", None)?
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::SlugTaken))
+    ));
+
+    let board_snapshot = store.get_board(board.board.id).await?;
+    assert_eq!(board_snapshot.value, board);
+    store.check_cursor(&board_snapshot.cursor).await?;
+    let renamed = store
+        .update_board(
+            &context(store.as_ref(), 102).await?,
+            board.board.id,
+            BoardPatch {
+                name: Some("Conformance Board".to_owned()),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(renamed.value.board.name, "Conformance Board");
+    assert_eq!(renamed.value.board.version, board.board.version + 1);
+    assert_eq!(renamed.value.board.updated_at, Timestamp(102));
+    let no_op = store
+        .update_board(
+            &context(store.as_ref(), 103).await?,
+            board.board.id,
+            BoardPatch::default(),
+        )
+        .await?;
+    assert_eq!(no_op.events.len(), 0);
+    assert_eq!(no_op.value.board.version, renamed.value.board.version);
+    assert_eq!(no_op.cursor, store.head().await?);
+
+    assert_eq!(renamed.value.task_statuses, board.task_statuses);
+    assert_eq!(no_op.value.task_statuses, board.task_statuses);
+
+    let backlog = board.task_statuses[0].id;
+    let inserted = store
+        .create_status(
+            &context(store.as_ref(), 104).await?,
+            board.board.id,
+            board_core::ItemKind::Task,
+            status_input("Planning", StatusCategory::Queued)?,
+            Some(backlog),
+        )
+        .await?;
+    assert_eq!(inserted.value.position, 1);
+    assert!(matches!(
+        store
+            .create_status(
+                &context(store.as_ref(), 105).await?,
+                board.board.id,
+                board_core::ItemKind::Task,
+                status_input("planning", StatusCategory::Review)?,
+                None
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::NameTaken))
+    ));
+    let updated = store
+        .update_status(
+            &context(store.as_ref(), 106).await?,
+            inserted.value.id,
+            board_core::input::StatusPatch {
+                name: Some(StatusName::parse("Ready for Planning")?),
+                category: Some(StatusCategory::Backlog),
+                color: Some(Some(Color::parse("#abc")?)),
+            },
+        )
+        .await?;
+    assert_eq!(updated.value.name.as_str(), "Ready for Planning");
+    assert_eq!(updated.value.category, StatusCategory::Backlog);
+    assert_eq!(
+        updated.value.color.as_ref().map(Color::as_str),
+        Some("#abc")
+    );
+    let status_snapshot = store
+        .list_statuses(board.board.id, board_core::ItemKind::Task)
+        .await?;
+    store.check_cursor(&status_snapshot.cursor).await?;
+    assert_eq!(status_snapshot.value[1], updated.value);
+
+    let mut reordered_ids: Vec<_> = status_snapshot.value.iter().map(|s| s.id).collect();
+    reordered_ids.reverse();
+    let reordered = store
+        .reorder_statuses(
+            &context(store.as_ref(), 107).await?,
+            board.board.id,
+            board_core::ItemKind::Task,
+            reordered_ids.clone(),
+        )
+        .await?;
+    assert_eq!(
+        reordered.value.iter().map(|s| s.id).collect::<Vec<_>>(),
+        reordered_ids
+    );
+    assert!(matches!(
+        reordered.events.last().map(|event| event.body.kind()),
+        Some(EventKind::StatusesReordered)
+    ));
+    let reorder_noop = store
+        .reorder_statuses(
+            &context(store.as_ref(), 108).await?,
+            board.board.id,
+            board_core::ItemKind::Task,
+            reordered_ids,
+        )
+        .await?;
+    assert_eq!(reorder_noop.events.len(), 0);
+
+    let one_status = store
+        .create_board(
+            &context(store.as_ref(), 109).await?,
+            board_input(
+                "one-status",
+                Some(vec![status_input("Only", StatusCategory::Done)?]),
+            )?,
+        )
+        .await?
+        .value;
+    assert!(matches!(
+        store
+            .delete_status(
+                &context(store.as_ref(), 110).await?,
+                one_status.task_statuses[0].id,
+                None
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::LastStatus))
+    ));
+
+    let maximum = (0..32)
+        .map(|index| status_input(&format!("column-{index}"), StatusCategory::Queued))
+        .collect::<CaseResult<Vec<_>>>()?;
+    let full = store
+        .create_board(
+            &context(store.as_ref(), 111).await?,
+            board_input("thirty-two", Some(maximum))?,
+        )
+        .await?
+        .value;
+    assert_eq!(full.task_statuses.len(), 32);
+    assert!(matches!(
+        store
+            .create_status(
+                &context(store.as_ref(), 112).await?,
+                full.board.id,
+                board_core::ItemKind::Task,
+                status_input("column-33", StatusCategory::Queued)?,
+                None
+            )
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    Ok(())
+}
+
+/// Checks item creation, item-key idempotency, reference resolution,
+/// optimistic preconditions, claims, releases, and effective/no-op updates.
+#[doc(hidden)]
+pub async fn item_key_precondition_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "item-contract", 300).await?;
+    let backlog = board.task_statuses[0].id;
+    let queued = board.task_statuses[1].id;
+    let active = board.task_statuses[2].id;
+    let key_fingerprint = Fingerprint::from_bytes([7; 32]);
+    let request = item_input(
+        board.board.id,
+        None,
+        "Original keyed title",
+        Position::default(),
+        None,
+        Some("fanout/one"),
+    )?;
+    let created = store
+        .create_item(
+            &context(store.as_ref(), 301).await?,
+            request.clone(),
+            Some(key_fingerprint.clone()),
+        )
+        .await?;
+    assert!(created.value.created);
+    assert_eq!(created.value.item.status_id, backlog);
+    assert_eq!(created.value.item.version, 1);
+    assert!(matches!(
+        created.events.last().map(|event| event.body.kind()),
+        Some(EventKind::ItemCreated)
+    ));
+
+    let by_id = store
+        .resolve_item(&ItemRef::Id(created.value.item.id))
+        .await?;
+    assert_eq!(by_id, created.value.item.id);
+    let board_ref = BoardRef::Slug(BoardSlug::parse("item-contract")?);
+    assert_eq!(store.resolve_board(&board_ref).await?, board.board.id);
+    assert_eq!(
+        store.resolve_board(&BoardRef::Id(board.board.id)).await?,
+        board.board.id
+    );
+    assert_eq!(
+        store
+            .resolve_status(
+                board.board.id,
+                board_core::ItemKind::Task,
+                &StatusRef::Name(StatusName::parse("backlog")?)
+            )
+            .await?,
+        backlog
+    );
+    assert_eq!(
+        store
+            .resolve_item(&ItemRef::Number(
+                board_ref.clone(),
+                created.value.item.number,
+            ))
+            .await?,
+        created.value.item.id
+    );
+    assert_eq!(
+        store
+            .resolve_item(&ItemRef::Key(board_ref, ItemKey::parse("fanout/one")?,))
+            .await?,
+        created.value.item.id
+    );
+    let detail = store.get_item(created.value.item.id).await?;
+    store.check_cursor(&detail.cursor).await?;
+    assert_eq!(detail.value.card, created.value.item);
+
+    let status_mismatch = store
+        .move_item(
+            &context(store.as_ref(), 302).await?,
+            created.value.item.id,
+            MoveTo {
+                status: queued,
+                position: Position::default(),
+            },
+            None,
+            Precondition {
+                if_version: Some(1),
+                if_status: Some(queued),
+                ..Precondition::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        status_mismatch,
+        Err(StoreError::Conflict(ConflictReason::StatusMismatch {
+            current_status
+        })) if current_status == backlog
+    ));
+    let moved = store
+        .move_item(
+            &context(store.as_ref(), 303).await?,
+            created.value.item.id,
+            MoveTo {
+                status: queued,
+                position: Position::default(),
+            },
+            None,
+            Precondition {
+                if_version: Some(1),
+                if_status: Some(backlog),
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(moved.value.status_id, queued);
+    assert_eq!(moved.value.version, 2);
+    assert!(matches!(
+        store
+            .move_item(
+                &context(store.as_ref(), 304).await?,
+                created.value.item.id,
+                MoveTo {
+                    status: backlog,
+                    position: Position::default(),
+                },
+                None,
+                Precondition {
+                    if_version: Some(1),
+                    if_status: None,
+                    ..Precondition::default()
+                }
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::VersionMismatch {
+            current_version: 2
+        }))
+    ));
+
+    let claimed_by = owner(store.as_ref(), "agent:conformance-claimant").await?;
+    let claimed = store
+        .claim_item(
+            &context(store.as_ref(), 305).await?,
+            created.value.item.id,
+            ClaimItem {
+                message: None,
+                owner: claimed_by,
+                to_status: None,
+                steal: false,
+                reopen: false,
+            },
+            Precondition {
+                if_version: Some(2),
+                if_status: Some(queued),
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(claimed.value.owner.as_ref().map(|a| a.id), Some(claimed_by));
+    assert_eq!(claimed.value.status_id, active);
+    assert_eq!(claimed.value.version, 3);
+    assert!(
+        claimed
+            .events
+            .iter()
+            .any(|event| event.body.kind() == EventKind::ItemClaimed)
+    );
+    assert!(matches!(
+        store
+            .claim_item(
+                &context(store.as_ref(), 306).await?,
+                created.value.item.id,
+                ClaimItem {
+                    message: None,
+                    owner: owner(store.as_ref(), "agent:other").await?,
+                    to_status: None,
+                    steal: false,
+                    reopen: false,
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::AlreadyOwned { .. }))
+    ));
+    let own_claim = store
+        .claim_item(
+            &context(store.as_ref(), 307).await?,
+            created.value.item.id,
+            ClaimItem {
+                message: None,
+                owner: claimed_by,
+                to_status: None,
+                steal: false,
+                reopen: false,
+            },
+            Precondition {
+                if_version: Some(3),
+                if_status: Some(active),
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(own_claim.events.len(), 0);
+    assert_eq!(own_claim.value.version, 3);
+
+    let released = store
+        .release_item(
+            &context(store.as_ref(), 308).await?,
+            created.value.item.id,
+            ReleaseItem {
+                message: None,
+                to_status: Some(queued),
+                steal: true,
+            },
+            Precondition {
+                if_version: Some(3),
+                if_status: Some(active),
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(released.value.owner, None);
+    assert_eq!(released.value.status_id, queued);
+    assert_eq!(released.value.version, 4);
+    assert_eq!(released.events.len(), 1);
+    assert!(matches!(
+        released.events.first().map(|event| event.body.kind()),
+        Some(EventKind::ItemReleased)
+    ));
+
+    let updated = store
+        .update_item(
+            &context(store.as_ref(), 309).await?,
+            created.value.item.id,
+            ItemPatch {
+                title: Some(board_core::ItemTitle::parse("Updated keyed title")?),
+                ..ItemPatch::default()
+            },
+            Precondition {
+                if_version: Some(4),
+                if_status: None,
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(updated.value.item.version, 5);
+    assert_eq!(updated.value.item.title.as_str(), "Updated keyed title");
+    let no_op = store
+        .update_item(
+            &context(store.as_ref(), 310).await?,
+            created.value.item.id,
+            ItemPatch {
+                title: Some(board_core::ItemTitle::parse("Updated keyed title")?),
+                ..ItemPatch::default()
+            },
+            Precondition {
+                if_version: Some(5),
+                if_status: None,
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(no_op.events.len(), 0);
+    assert_eq!(no_op.value.item.version, 5);
+    assert_eq!(no_op.cursor, store.head().await?);
+
+    let duplicate = store
+        .create_item(
+            &context(store.as_ref(), 311).await?,
+            request.clone(),
+            Some(key_fingerprint.clone()),
+        )
+        .await?;
+    assert!(!duplicate.value.created);
+    assert_eq!(duplicate.events.len(), 0);
+    assert_eq!(duplicate.value.item.id, created.value.item.id);
+    assert_eq!(duplicate.value.item.title.as_str(), "Updated keyed title");
+    let different_key_request = item_input(
+        board.board.id,
+        None,
+        "Different title under same key",
+        Position::default(),
+        None,
+        Some("fanout/one"),
+    )?;
+    assert!(matches!(
+        store
+            .create_item(
+                &context(store.as_ref(), 312).await?,
+                different_key_request,
+                Some(Fingerprint::from_bytes([8; 32])),
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::KeyExists { item }))
+            if item == created.value.item.id
+    ));
+    let deleted = store
+        .delete_item(
+            &context(store.as_ref(), 313).await?,
+            created.value.item.id,
+            false,
+            false,
+            Precondition {
+                if_version: Some(5),
+                if_status: None,
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(deleted.value, 1);
+    let recreated = store
+        .create_item(
+            &context(store.as_ref(), 314).await?,
+            request,
+            Some(key_fingerprint),
+        )
+        .await?;
+    assert!(recreated.value.created);
+    assert_ne!(recreated.value.item.id, created.value.item.id);
+    assert_eq!(recreated.value.item.number, created.value.item.number + 1);
+    Ok(())
+}
+
+/// Checks pre-resolution replay after deletion, conflict detection and expiry.
+#[doc(hidden)]
+pub async fn idempotency_lookup_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "lookup-contract", 100).await?;
+    let fingerprint = Fingerprint::from_bytes([91; 32]);
+    let key = IdempotencyKey::parse("delete-lookup")?;
+    let ctx = context_with_idempotency(
+        store.as_ref(),
+        101,
+        key.as_str(),
+        "delete_board",
+        fingerprint.clone(),
+    )
+    .await?;
+    let deleted = store.delete_board(&ctx, board.board.id).await?;
+    // Advance the head so returning the current cursor would fail this test.
+    make_board(&store, "after-lookup-delete", 102).await?;
+    let replay = store
+        .lookup_idempotency(
+            context(store.as_ref(), 0)
+                .await?
+                .actor
+                .id()
+                .ok_or_else(|| StoreError::Internal("agent missing".into()))?,
+            &key,
+            "delete_board",
+            &fingerprint,
+            Timestamp(103),
+        )
+        .await?
+        .ok_or_else(|| StoreError::Internal("missing stored delete result".into()))?;
+    assert_eq!(replay.value, serde_json::json!(deleted.value));
+    assert_eq!(replay.cursor, deleted.cursor);
+    assert_ne!(replay.cursor, store.head().await?);
+    for (method, fingerprint) in [
+        ("delete_board", Fingerprint::from_bytes([92; 32])),
+        ("delete_item", fingerprint.clone()),
+    ] {
+        assert!(matches!(
+            store
+                .lookup_idempotency(
+                    context(store.as_ref(), 0)
+                        .await?
+                        .actor
+                        .id()
+                        .ok_or_else(|| StoreError::Internal("agent missing".into()))?,
+                    &key,
+                    method,
+                    &fingerprint,
+                    Timestamp(103)
+                )
+                .await,
+            Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+        ));
+    }
+    assert!(
+        store
+            .lookup_idempotency(
+                context(store.as_ref(), 0)
+                    .await?
+                    .actor
+                    .id()
+                    .ok_or_else(|| StoreError::Internal("agent missing".into()))?,
+                &IdempotencyKey::parse("unknown-lookup")?,
+                "delete_board",
+                &fingerprint,
+                Timestamp(103)
+            )
+            .await?
+            .is_none()
+    );
+    assert!(
+        store
+            .lookup_idempotency(
+                context(store.as_ref(), 0)
+                    .await?
+                    .actor
+                    .id()
+                    .ok_or_else(|| StoreError::Internal("agent missing".into()))?,
+                &key,
+                "delete_board",
+                &fingerprint,
+                Timestamp(101 + 604_800_001)
+            )
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+/// Checks idempotency-key replay and rejects a reused key with another fingerprint.
+#[doc(hidden)]
+pub async fn idempotency_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "idempotency-contract", 400).await?;
+    let fingerprint = Fingerprint::from_bytes([21; 32]);
+    let request = item_input(
+        board.board.id,
+        None,
+        "Retry-safe create",
+        Position::default(),
+        None,
+        None,
+    )?;
+    let first = store
+        .create_item(
+            &context_with_idempotency(
+                store.as_ref(),
+                401,
+                "retry-create-1",
+                "item.create",
+                fingerprint.clone(),
+            )
+            .await?,
+            request.clone(),
+            None,
+        )
+        .await?;
+    assert!(!first.replayed);
+    assert_ne!(first.events.len(), 0);
+    let changed = store
+        .update_item(
+            &context(store.as_ref(), 402).await?,
+            first.value.item.id,
+            ItemPatch {
+                title: Some(board_core::ItemTitle::parse("Changed after create")?),
+                ..ItemPatch::default()
+            },
+            Precondition {
+                if_version: Some(1),
+                if_status: None,
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(changed.value.item.version, 2);
+    let current_head = store.head().await?;
+    let replay = store
+        .create_item(
+            &context_with_idempotency(
+                store.as_ref(),
+                403,
+                "retry-create-1",
+                "item.create",
+                fingerprint,
+            )
+            .await?,
+            request.clone(),
+            None,
+        )
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.events.len(), 0);
+    assert_eq!(replay.value.item, first.value.item);
+    assert_eq!(replay.cursor, first.cursor);
+    assert_ne!(replay.cursor, current_head);
+    assert_eq!(store.head().await?, current_head);
+    assert!(matches!(
+        store
+            .create_item(
+                &context_with_idempotency(
+                    store.as_ref(),
+                    404,
+                    "retry-create-1",
+                    "item.create",
+                    Fingerprint::from_bytes([22; 32]),
+                )
+                .await?,
+                request,
+                None,
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+    Ok(())
+}
+
+/// Checks status deletion semantics, self-position validation, and 450
+/// repeated same-gap inserts that must trigger rank re-spacing before 64 bytes.
+#[doc(hidden)]
+pub async fn status_delete_rank_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "rank-contract", 500).await?;
+    let backlog = board.task_statuses[0].id;
+    let queued = board.task_statuses[1].id;
+    let item = make_item(&store, board.board.id, Some(backlog), "self-position", 501).await?;
+    let same_column_self = store
+        .move_item(
+            &context(store.as_ref(), 502).await?,
+            item.item.id,
+            MoveTo {
+                status: backlog,
+                position: Position::Before(item.item.id),
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(same_column_self.events.len(), 0);
+    assert_eq!(same_column_self.value.version, item.item.version);
+    assert!(matches!(
+        store
+            .move_item(
+                &context(store.as_ref(), 503).await?,
+                item.item.id,
+                MoveTo {
+                    status: queued,
+                    position: Position::Before(item.item.id),
+                },
+                None,
+                Precondition::default()
+            )
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    let temporary = store
+        .create_status(
+            &context(store.as_ref(), 504).await?,
+            board.board.id,
+            board_core::ItemKind::Task,
+            status_input("Temporary", StatusCategory::Blocked)?,
+            Some(backlog),
+        )
+        .await?
+        .value;
+    let first = make_item(
+        &store,
+        board.board.id,
+        Some(temporary.id),
+        "temporary-1",
+        505,
+    )
+    .await?;
+    let second = make_item(
+        &store,
+        board.board.id,
+        Some(temporary.id),
+        "temporary-2",
+        506,
+    )
+    .await?;
+    assert!(matches!(
+        store
+            .delete_status(&context(store.as_ref(), 507).await?, temporary.id, None)
+            .await,
+        Err(StoreError::Conflict(ConflictReason::NotEmpty { count: 2 }))
+    ));
+    let deleted = store
+        .delete_status(
+            &context(store.as_ref(), 508).await?,
+            temporary.id,
+            Some(queued),
+        )
+        .await?;
+    assert_eq!(deleted.value, 2);
+    assert_eq!(deleted.events.len(), 3);
+    let moves: Vec<_> = deleted
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemMoved {
+                item,
+                from_status,
+                reason,
+                ..
+            } => Some((item, from_status, reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moves.len(), 2);
+    for (moved, from_status, reason) in moves {
+        assert_eq!(*from_status, temporary.id);
+        assert_eq!(moved.status_id, queued);
+        assert_eq!(*reason, MoveReason::StatusDeleted);
+    }
+    assert!(matches!(
+        deleted.events.last().map(|event| &event.body),
+        Some(EventBody::StatusDeleted { moved: 2, .. })
+    ));
+    for item_id in [first.item.id, second.item.id] {
+        assert_eq!(store.get_item(item_id).await?.value.card.status_id, queued);
+    }
+
+    let before_column = store
+        .create_status(
+            &context(store.as_ref(), 509).await?,
+            board.board.id,
+            board_core::ItemKind::Task,
+            status_input("Before Target", StatusCategory::Blocked)?,
+            None,
+        )
+        .await?
+        .value;
+    let before_reference = make_item(
+        &store,
+        board.board.id,
+        Some(before_column.id),
+        "before-reference",
+        510,
+    )
+    .await?;
+    let before_candidate = make_item(
+        &store,
+        board.board.id,
+        Some(before_column.id),
+        "before-candidate",
+        511,
+    )
+    .await?;
+    let placed_before = store
+        .move_item(
+            &context(store.as_ref(), 512).await?,
+            before_candidate.item.id,
+            MoveTo {
+                status: before_column.id,
+                position: Position::Before(before_reference.item.id),
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert!(placed_before.value.rank < before_reference.item.rank);
+    assert!(matches!(
+        placed_before.events.last().map(|event| event.body.kind()),
+        Some(EventKind::ItemMoved)
+    ));
+
+    let lower = make_item(&store, board.board.id, Some(backlog), "lower-bound", 513).await?;
+    let upper = make_item(&store, board.board.id, Some(backlog), "upper-bound", 514).await?;
+    let mut reranked = false;
+    let mut gap_ids = Vec::with_capacity(450);
+    for index in 0..450 {
+        let request = item_input(
+            board.board.id,
+            Some(backlog),
+            &format!("gap-{index}"),
+            Position::After(lower.item.id),
+            None,
+            None,
+        )?;
+        let written = store
+            .create_item(
+                &context(store.as_ref(), 515 + i64::from(index)).await?,
+                request,
+                None,
+            )
+            .await?;
+        reranked |= written
+            .events
+            .iter()
+            .any(|event| event.body.kind() == EventKind::ColumnReranked);
+        assert!(written.value.item.rank.len() <= board_core::limits::MAX_RANK_LEN);
+        gap_ids.push(written.value.item.id);
+    }
+    assert!(
+        reranked,
+        "450 insertions into one gap should force a column rerank"
+    );
+    assert!(lower.item.rank < upper.item.rank);
+    let page = store
+        .list_items(
+            item_query(board.board.id, Some(backlog)),
+            PageRequest {
+                limit: 500,
+                after: None,
+            },
+        )
+        .await?;
+    assert_eq!(page.items.len(), 453);
+    assert!(
+        page.items
+            .iter()
+            .all(|item| item.rank.len() <= board_core::limits::MAX_RANK_LEN)
+    );
+    assert!(
+        page.items
+            .windows(2)
+            .all(|items| items[0].rank < items[1].rank)
+    );
+    let mut expected_order = vec![item.item.id, lower.item.id];
+    expected_order.extend(gap_ids.into_iter().rev());
+    expected_order.push(upper.item.id);
+    assert_eq!(
+        page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+        expected_order
+    );
+    Ok(())
+}
+
+/// Checks keyset pagination, item filters, list ordering, and board column pages.
+#[doc(hidden)]
+pub async fn pagination_board_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "page-board", 600).await?;
+    let _alpha = make_board(&store, "alpha-board", 601).await?;
+    let backlog = board.task_statuses[0].id;
+    let selected_label = board_core::LabelRef::parse("needs-review")?;
+    let assigned = owner(store.as_ref(), "agent:assigned").await?;
+    let mut created_ids = Vec::new();
+    for index in 0..5 {
+        let mut request = item_input(
+            board.board.id,
+            Some(backlog),
+            &format!("page-item-{index}"),
+            Position::default(),
+            None,
+            None,
+        )?;
+        if index < 3 {
+            request.labels = vec![selected_label.clone()];
+        }
+        if index == 0 {
+            request.owner = Some(assigned);
+        }
+        if index == 4 {
+            request.priority = Priority::Urgent;
+        }
+        let item = store
+            .create_item(
+                &context(store.as_ref(), 602 + i64::from(index)).await?,
+                request,
+                None,
+            )
+            .await?
+            .value
+            .item;
+        created_ids.push(item.id);
+    }
+
+    let first = store
+        .list_items(
+            item_query(board.board.id, Some(backlog)),
+            PageRequest {
+                limit: 2,
+                after: None,
+            },
+        )
+        .await?;
+    assert_eq!(first.items.len(), 2);
+    let selected_label_id = store.resolve_label(board.board.id, &selected_label).await?;
+    assert!(first.next.is_some());
+    let second = store
+        .list_items(
+            item_query(board.board.id, Some(backlog)),
+            PageRequest {
+                limit: 2,
+                after: first.next.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(second.items.len(), 2);
+    assert!(second.next.is_some());
+    let third = store
+        .list_items(
+            item_query(board.board.id, Some(backlog)),
+            PageRequest {
+                limit: 2,
+                after: second.next.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(third.items.len(), 1);
+    assert_eq!(third.next, None);
+    let ordered_ids: Vec<_> = first
+        .items
+        .iter()
+        .chain(&second.items)
+        .chain(&third.items)
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(ordered_ids, created_ids);
+    assert_eq!(first.cursor, second.cursor);
+    assert_eq!(second.cursor, third.cursor);
+
+    let selected = store
+        .list_items(
+            ItemQuery {
+                pull_request: None,
+                repo: None,
+                board: board.board.id,
+                kind: board_core::ItemKind::Task,
+                project: None,
+                subscriber: None,
+                status: Some(backlog),
+                owner: OwnerFilter::Unowned,
+                label: Some(selected_label),
+                parent: None,
+                active_before: None,
+                owner_state: None,
+                sort: board_core::ItemSort::Rank,
+                blocked: None,
+                fields: Vec::new(),
+            },
+            PageRequest {
+                limit: 10,
+                after: None,
+            },
+        )
+        .await?;
+    assert_eq!(selected.items.len(), 2);
+    assert!(selected.items.iter().all(|item| item.owner.is_none()));
+    assert!(
+        selected
+            .items
+            .iter()
+            .all(|item| { item.labels.contains(&selected_label_id) })
+    );
+    let assigned_page = store
+        .list_items(
+            ItemQuery {
+                pull_request: None,
+                repo: None,
+                board: board.board.id,
+                kind: board_core::ItemKind::Task,
+                project: None,
+                subscriber: None,
+                status: Some(backlog),
+                owner: OwnerFilter::Is(assigned),
+                label: None,
+                parent: None,
+                active_before: None,
+                owner_state: None,
+                sort: board_core::ItemSort::Rank,
+                blocked: None,
+                fields: Vec::new(),
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(assigned_page.items.len(), 1);
+
+    let board = store
+        .get_board_view(board.board.id, board_core::ItemKind::Task, 2)
+        .await?;
+    store.check_cursor(&board.cursor).await?;
+    let backlog_column = board
+        .columns
+        .iter()
+        .find(|column| column.status.id == backlog)
+        .ok_or_else(|| StoreError::Internal("board omitted its backlog column".into()))?;
+    assert_eq!(backlog_column.total, 5);
+    assert_eq!(backlog_column.items.len(), 2);
+    let column_next = backlog_column
+        .next
+        .clone()
+        .ok_or_else(|| StoreError::Internal("board omitted its next page token".into()))?;
+    let after_board = store
+        .list_items(
+            item_query(board.board.id, Some(backlog)),
+            PageRequest {
+                limit: 2,
+                after: Some(column_next),
+            },
+        )
+        .await?;
+    assert_eq!(after_board.items[0].id, second.items[0].id);
+    assert_eq!(after_board.cursor, board.cursor);
+    assert!(matches!(
+        store
+            .get_board_view(board.board.id, board_core::ItemKind::Task, 0)
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    let boards_first = store
+        .list_boards(
+            PageRequest {
+                limit: 1,
+                after: None,
+            },
+            None,
+        )
+        .await?;
+    assert_eq!(boards_first.items[0].slug.as_str(), "alpha-board");
+    let boards_second = store
+        .list_boards(
+            PageRequest {
+                limit: 1,
+                after: boards_first.next.clone(),
+            },
+            None,
+        )
+        .await?;
+    assert_eq!(boards_second.items[0].slug.as_str(), "page-board");
+    assert_eq!(boards_second.next, None);
+    assert_eq!(boards_first.cursor, boards_second.cursor);
+    Ok(())
+}
+
+/// Checks immutable comments, parent reparent/delete counters, and board
+/// deletion counts.
+#[doc(hidden)]
+pub async fn comments_counters_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "counter-contract", 700).await?;
+    let parent_one = make_item(&store, board.board.id, None, "parent-one", 701).await?;
+    let parent_two = make_item(&store, board.board.id, None, "parent-two", 702).await?;
+    let child_one = store
+        .create_item(
+            &context(store.as_ref(), 703).await?,
+            item_input(
+                board.board.id,
+                None,
+                "child-one",
+                Position::default(),
+                Some(task_id(parent_one.item.id)?),
+                None,
+            )?,
+            None,
+        )
+        .await?;
+    let child_two = store
+        .create_item(
+            &context(store.as_ref(), 704).await?,
+            item_input(
+                board.board.id,
+                None,
+                "child-two",
+                Position::default(),
+                Some(task_id(parent_one.item.id)?),
+                None,
+            )?,
+            None,
+        )
+        .await?;
+    let counter_event = child_one
+        .events
+        .iter()
+        .find(|event| matches!(&event.body, EventBody::ItemCounters { .. }))
+        .ok_or_else(|| StoreError::Internal("child creation omitted ItemCounters".into()))?;
+    assert_eq!(counter_event.board, Some(board.board.id));
+    assert_eq!(counter_event.item, Some(parent_one.item.id));
+    assert!(matches!(
+        &counter_event.body,
+        EventBody::ItemCounters { item_id, .. } if *item_id == parent_one.item.id
+    ));
+    let before_reparent = store.get_item(parent_one.item.id).await?.value.card;
+    assert_eq!(before_reparent.child_count, Some(2));
+    assert_eq!(before_reparent.version, 1);
+    assert!(child_one.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCounters {
+            child_count: Some(1),
+            ..
+        }
+    )));
+
+    let reparented = store
+        .update_item(
+            &context(store.as_ref(), 705).await?,
+            child_one.value.item.id,
+            ItemPatch {
+                parent: Some(Some(task_id(parent_two.item.id)?)),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        reparented.value.item.parent_id,
+        Some(task_id(parent_two.item.id)?)
+    );
+    assert!(reparented.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCounters { item_id, child_count: Some(1), .. }
+            if *item_id == parent_two.item.id
+    )));
+    let parent_one_after_reparent = store.get_item(parent_one.item.id).await?.value.card;
+    let parent_two_after_reparent = store.get_item(parent_two.item.id).await?.value.card;
+    assert_eq!(parent_one_after_reparent.child_count, Some(1));
+    assert_eq!(parent_two_after_reparent.child_count, Some(1));
+    assert_eq!(parent_one_after_reparent.version, 1);
+    assert_eq!(parent_two_after_reparent.version, 1);
+
+    let comment = store
+        .add_comment(
+            &context(store.as_ref(), 706).await?,
+            parent_one.item.id,
+            CommentBody::parse("A durable comment")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(comment.value.comment_count, 1);
+    assert_eq!(comment.value.comment.item_id, parent_one.item.id);
+    assert!(matches!(
+        comment.events.last().map(|event| event.body.kind()),
+        Some(EventKind::CommentAdded)
+    ));
+    let progress = store
+        .add_comment(
+            &context(store.as_ref(), 707).await?,
+            parent_one.item.id,
+            CommentBody::parse("Progress update")?,
+            CommentKind::Progress,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(progress.value.comment_count, 2);
+    let parent_after_comments = store.get_item(parent_one.item.id).await?.value.card;
+    assert_eq!(parent_after_comments.comment_count, 2);
+    assert_eq!(parent_after_comments.version, 1);
+    let comments_first = store
+        .list_comments(
+            parent_one.item.id,
+            PageRequest {
+                limit: 1,
+                after: None,
+            },
+        )
+        .await?;
+    assert_eq!(comments_first.items.len(), 1);
+    assert_eq!(comments_first.items[0].kind, CommentKind::Comment);
+    assert!(comments_first.next.is_some());
+    let comments_second = store
+        .list_comments(
+            parent_one.item.id,
+            PageRequest {
+                limit: 1,
+                after: comments_first.next.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(comments_second.items.len(), 1);
+    assert_eq!(comments_second.items[0].kind, CommentKind::Progress);
+    assert_eq!(comments_second.next, None);
+    let parent_history = store
+        .item_history(parent_one.item.id, PageRequest::first())
+        .await?;
+    assert!(parent_history.items.iter().any(|event| {
+        event.item == Some(parent_one.item.id)
+            && matches!(
+                &event.body,
+                EventBody::ItemCounters { item_id, .. } if *item_id == parent_one.item.id
+            )
+    }));
+
+    let removed_child = store
+        .delete_item(
+            &context(store.as_ref(), 708).await?,
+            child_two.value.item.id,
+            false,
+            false,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(removed_child.value, 1);
+    let parent_one_after_child_delete = store.get_item(parent_one.item.id).await?.value.card;
+    assert_eq!(parent_one_after_child_delete.child_count, Some(0));
+    assert_eq!(parent_one_after_child_delete.version, 1);
+    assert!(removed_child.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCounters { item_id, child_count: Some(0), .. }
+            if *item_id == parent_one.item.id
+    )));
+    // A keyed replay of a delete by number, key or slug
+    // finds the deleted item from the delete's own event, also when the
+    // write's last event is another item's (the parent's counters here).
+    assert!(matches!(
+        removed_child.events.last().map(|event| event.body.kind()),
+        Some(EventKind::ItemCounters)
+    ));
+    assert_eq!(
+        store
+            .deleted_at(&removed_child.cursor, DeletedKind::Item)
+            .await?,
+        Some(ErasureSource::Item(child_two.value.item.id))
+    );
+    let stale = Cursor {
+        tag: EventTag(removed_child.cursor.tag.0 ^ 1),
+        ..removed_child.cursor
+    };
+    assert_eq!(store.deleted_at(&stale, DeletedKind::Item).await?, None);
+
+    assert!(matches!(
+        store
+            .delete_item(
+                &context(store.as_ref(), 709).await?,
+                parent_two.item.id,
+                false,
+                false,
+                Precondition::default()
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::HasChildren {
+            count: 1
+        }))
+    ));
+    let cascade = store
+        .delete_item(
+            &context(store.as_ref(), 710).await?,
+            parent_two.item.id,
+            true,
+            false,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(cascade.value, 2);
+    assert_eq!(
+        store.deleted_at(&cascade.cursor, DeletedKind::Item).await?,
+        Some(ErasureSource::Item(parent_two.item.id)),
+        "a cascade names the item that the request named"
+    );
+    assert!(matches!(
+        store.get_item(child_one.value.item.id).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert_eq!(
+        store
+            .delete_item(
+                &context(store.as_ref(), 711).await?,
+                parent_one.item.id,
+                false,
+                false,
+                Precondition::default()
+            )
+            .await?
+            .value,
+        1
+    );
+
+    let board_to_delete = make_board(&store, "delete-board", 712).await?;
+    make_item(&store, board_to_delete.board.id, None, "delete-one", 713).await?;
+    make_item(&store, board_to_delete.board.id, None, "delete-two", 714).await?;
+    let deleted_board = store
+        .delete_board(
+            &context(store.as_ref(), 715).await?,
+            board_to_delete.board.id,
+        )
+        .await?;
+    assert_eq!(deleted_board.value, 2);
+    assert!(matches!(
+        deleted_board.events.last().map(|event| event.body.kind()),
+        Some(EventKind::BoardDeleted)
+    ));
+    assert_eq!(
+        store
+            .deleted_at(&deleted_board.cursor, DeletedKind::Board)
+            .await?,
+        Some(ErasureSource::Board(board_to_delete.board.id))
+    );
+    Ok(())
+}
+
+/// Checks item defaults that depend on status categories and missing-category errors.
+#[doc(hidden)]
+pub async fn default_categories_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = store
+        .create_board(
+            &context(store.as_ref(), 800).await?,
+            board_input(
+                "category-fallback",
+                Some(vec![status_input("Finished", StatusCategory::Done)?]),
+            )?,
+        )
+        .await?
+        .value;
+    let item = make_item(&store, board.board.id, None, "fallback-item", 801).await?;
+    assert_eq!(item.item.status_id, board.task_statuses[0].id);
+    assert!(matches!(
+        store
+            .claim_item(
+                &context(store.as_ref(), 802).await?,
+                item.item.id,
+                ClaimItem { message: None,
+                    owner: owner(store.as_ref(),"agent:missing-active").await?,
+                    to_status: None,
+                    steal: false,
+                    reopen: true,
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Invalid(message))
+            if message.contains("active") && message.contains("to_status")
+    ));
+    assert!(matches!(
+        store
+            .claim_next_task(
+                &context(store.as_ref(), 803).await?,
+                ClaimNext { project:None,message:None,
+                    board: board.board.id,
+                    owner: owner(store.as_ref(),"agent:missing-queued").await?,
+                    from: Vec::new(),
+                    to_status: None,
+                    labels: Vec::new(),
+                    min_priority: None,
+                    reopen: false,
+                },
+            )
+            .await,
+        Err(StoreError::Invalid(message))
+            if message.contains("queued") || message.contains("active")
+    ));
+    Ok(())
+}
+
+/// Checks claim-next priority, column-position, rank, label, and minimum-priority ordering.
+#[doc(hidden)]
+pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "claim-ordering", 810).await?;
+    let queued = board.task_statuses[1].id;
+    let active = board.task_statuses[2].id;
+    let later_queued = store
+        .create_status(
+            &context(store.as_ref(), 811).await?,
+            board.board.id,
+            board_core::ItemKind::Task,
+            status_input("Queued Later", StatusCategory::Queued)?,
+            Some(queued),
+        )
+        .await?
+        .value;
+    assert_ne!(later_queued.id, queued);
+
+    let selected_label_refs = vec![
+        board_core::LabelRef::parse("build")?,
+        board_core::LabelRef::parse("ready")?,
+    ];
+    let mut urgent_later_column = item_input(
+        board.board.id,
+        Some(later_queued.id),
+        "urgent-later-column",
+        Position::default(),
+        None,
+        None,
+    )?;
+    urgent_later_column.priority = Priority::Urgent;
+    urgent_later_column.labels = selected_label_refs.clone();
+    let urgent_later_id = store
+        .create_item(
+            &context(store.as_ref(), 812).await?,
+            urgent_later_column,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id;
+
+    let mut high_bottom = item_input(
+        board.board.id,
+        Some(queued),
+        "high-bottom",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    high_bottom.priority = Priority::High;
+    high_bottom.labels = selected_label_refs.clone();
+    let high_bottom_id = store
+        .create_item(&context(store.as_ref(), 813).await?, high_bottom, None)
+        .await?
+        .value
+        .item
+        .id;
+
+    let mut high_top = item_input(
+        board.board.id,
+        Some(queued),
+        "high-top",
+        Position::Top,
+        None,
+        None,
+    )?;
+    high_top.priority = Priority::High;
+    high_top.labels = selected_label_refs.clone();
+    let high_top_id = store
+        .create_item(&context(store.as_ref(), 814).await?, high_top, None)
+        .await?
+        .value
+        .item
+        .id;
+
+    let mut urgent_without_labels = item_input(
+        board.board.id,
+        Some(queued),
+        "urgent-without-labels",
+        Position::Top,
+        None,
+        None,
+    )?;
+    urgent_without_labels.priority = Priority::Urgent;
+    urgent_without_labels.labels = vec![board_core::LabelRef::parse("other")?];
+    let missing_label_id = store
+        .create_item(
+            &context(store.as_ref(), 815).await?,
+            urgent_without_labels,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id;
+
+    let mut medium_first_column = item_input(
+        board.board.id,
+        Some(queued),
+        "medium-first-column",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    medium_first_column.priority = Priority::Medium;
+    medium_first_column.labels = selected_label_refs.clone();
+    let medium_first_id = store
+        .create_item(
+            &context(store.as_ref(), 816).await?,
+            medium_first_column,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id;
+
+    let mut medium_later_column = item_input(
+        board.board.id,
+        Some(later_queued.id),
+        "medium-later-column",
+        Position::Top,
+        None,
+        None,
+    )?;
+    medium_later_column.priority = Priority::Medium;
+    medium_later_column.labels = selected_label_refs.clone();
+    let medium_later_id = store
+        .create_item(
+            &context(store.as_ref(), 817).await?,
+            medium_later_column,
+            None,
+        )
+        .await?
+        .value
+        .item
+        .id;
+
+    let mut selected_labels = Vec::new();
+    for label in &selected_label_refs {
+        selected_labels.push(store.resolve_label(board.board.id, label).await?);
+    }
+    let claim = ClaimNext {
+        project: None,
+        message: None,
+        board: board.board.id,
+        owner: owner(store.as_ref(), "agent:ordering-claimer").await?,
+        from: vec![queued, later_queued.id],
+        to_status: Some(active),
+        labels: selected_labels,
+        min_priority: Some(Priority::High),
+        reopen: false,
+    };
+    for (now, expected) in [
+        (818, urgent_later_id),
+        (819, high_top_id),
+        (820, high_bottom_id),
+    ] {
+        let result = store
+            .claim_next_task(&context(store.as_ref(), now).await?, claim.clone())
+            .await?;
+        assert_eq!(result.value.map(|item| item.id), Some(expected));
+    }
+    let medium_claim = store
+        .claim_next_task(
+            &context(store.as_ref(), 821).await?,
+            ClaimNext {
+                project: None,
+                message: None,
+                min_priority: Some(Priority::Medium),
+                ..claim.clone()
+            },
+        )
+        .await?;
+    assert_eq!(
+        medium_claim.value.map(|item| item.id),
+        Some(medium_first_id)
+    );
+    let next_medium = store
+        .claim_next_task(
+            &context(store.as_ref(), 822).await?,
+            ClaimNext {
+                project: None,
+                message: None,
+                min_priority: Some(Priority::Medium),
+                ..claim.clone()
+            },
+        )
+        .await?;
+    assert_eq!(next_medium.value.map(|item| item.id), Some(medium_later_id));
+    let no_match = store
+        .claim_next_task(&context(store.as_ref(), 823).await?, claim)
+        .await?;
+    assert_eq!(no_match.value, None);
+    assert_eq!(
+        store.get_item(missing_label_id).await?.value.card.owner,
+        None
+    );
+    Ok(())
+}
+
+/// Claims 200 items across 16 concurrent claimers, returning the elapsed time.
+#[doc(hidden)]
+pub async fn claim_next_concurrency_contract(store: Arc<dyn Store>) -> CaseResult<Duration> {
+    let board = make_board(&store, "claim-concurrency", 830).await?;
+    let queued = board.task_statuses[1].id;
+    for index in 0..200 {
+        let request = item_input(
+            board.board.id,
+            Some(queued),
+            &format!("queued-item-{index}"),
+            Position::default(),
+            None,
+            None,
+        )?;
+        store
+            .create_item(
+                &context(store.as_ref(), 831 + i64::from(index)).await?,
+                request,
+                None,
+            )
+            .await?;
+    }
+
+    let started = Instant::now();
+    let barrier = Arc::new(tokio::sync::Barrier::new(16));
+    let mut jobs = tokio::task::JoinSet::new();
+    let board_id = board.board.id;
+    for worker in 0..16 {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        jobs.spawn(async move {
+            let ctx = context_as(
+                store.as_ref(),
+                &format!("claimer-{worker}"),
+                20_000 + i64::from(worker),
+            )
+            .await?;
+            let worker_actor = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            store.join_board(&ctx, board_id).await?;
+            barrier.wait().await;
+            let mut claimed = Vec::new();
+            let mut unique = HashSet::with_capacity(200);
+            loop {
+                let result = store
+                    .claim_next_task(
+                        &ctx,
+                        ClaimNext {
+                            project: None,
+                            message: None,
+                            board: board_id,
+                            owner: worker_actor,
+                            from: Vec::new(),
+                            to_status: None,
+                            labels: Vec::new(),
+                            min_priority: None,
+                            reopen: false,
+                        },
+                    )
+                    .await?;
+                match result.value {
+                    Some(item) => {
+                        if claimed.len() == 200 {
+                            return Err(StoreError::Internal(
+                                "one claimer exceeded the item-count bound".into(),
+                            ));
+                        }
+                        if !unique.insert(item.id) {
+                            return Err(StoreError::Internal(
+                                "one claimer received the same item twice".into(),
+                            ));
+                        }
+                        claimed.push(item.id);
+                    }
+                    None => break,
+                }
+            }
+            Ok::<_, StoreError>(claimed)
+        });
+    }
+
+    let mut claimed_ids = HashSet::with_capacity(200);
+    let mut claimed_count = 0;
+    while let Some(result) = jobs.join_next().await {
+        for item_id in result.map_err(|error| StoreError::Internal(error.to_string()))?? {
+            claimed_count += 1;
+            claimed_ids.insert(item_id);
+        }
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(claimed_count, 200);
+    assert_eq!(claimed_ids.len(), 200);
+    let remaining = store
+        .list_items(
+            item_query(board.board.id, Some(queued)),
+            PageRequest {
+                limit: 500,
+                after: None,
+            },
+        )
+        .await?;
+    assert_eq!(remaining.items.len(), 0);
+    Ok(elapsed)
+}
+
+/// Checks the event feed, cursor validation, ordered event replay, and filters.
+#[doc(hidden)]
+pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
+    assert_eq!(EVENT_FEED_CAPACITY, 4096);
+    let ctx = context(store.as_ref(), 200).await?;
+    let from_start = store.head().await?;
+    let mut feed = store.feed();
+    let written = store
+        .create_board(&ctx, board_input("event-board", None)?)
+        .await?;
+    assert_ne!(written.events.len(), 0);
+    for expected in &written.events {
+        let received = feed.recv().await.map_err(|error| {
+            StoreError::Internal(format!(
+                "event feed failed before all writes arrived: {error}"
+            ))
+        })?;
+        assert_eq!(&received, expected);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), feed.recv())
+            .await
+            .is_err(),
+        "feed contained an event outside the committed board batch"
+    );
+    assert!(
+        written
+            .events
+            .windows(2)
+            .all(|events| events[0].seq.0 + 1 == events[1].seq.0)
+    );
+    assert_eq!(store.head().await?, written.cursor);
+    store.check_cursor(&written.cursor).await?;
+    store.check_cursor(&Cursor::start(store.store_id())).await?;
+    let all = store
+        .events_after(&from_start, &EventFilter::default(), 500)
+        .await?;
+    assert_eq!(all.len(), written.events.len());
+    assert_eq!(
+        all.first().map(|event| event.seq),
+        written.events.first().map(|e| e.seq)
+    );
+    assert!(
+        all.windows(2)
+            .all(|events| events[0].seq.0 + 1 == events[1].seq.0)
+    );
+    let board_id = written.value.board.id;
+    let board_events = store
+        .events_after(
+            &from_start,
+            &EventFilter {
+                boards: vec![board_id],
+                item: None,
+            },
+            500,
+        )
+        .await?;
+    assert_eq!(board_events.len(), written.events.len());
+    let no_item_events = store
+        .events_after(
+            &from_start,
+            &EventFilter {
+                boards: vec![board_id],
+                item: Some(ItemId::Task(board_core::TaskId::new())),
+            },
+            500,
+        )
+        .await?;
+    assert_eq!(no_item_events.len(), 0);
+
+    let item = store
+        .create_item(
+            &context(store.as_ref(), 201).await?,
+            item_input(
+                board_id,
+                None,
+                "filtered-item",
+                Position::default(),
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?;
+    for expected in &item.events {
+        assert_eq!(feed.recv().await, Ok(Arc::clone(expected)));
+    }
+    let item_events = store
+        .events_after(
+            &from_start,
+            &EventFilter {
+                boards: vec![board_id],
+                item: Some(item.value.item.id),
+            },
+            500,
+        )
+        .await?;
+    assert_eq!(item_events.len(), item.events.len());
+    assert!(
+        item_events
+            .iter()
+            .all(|event| event.item == Some(item.value.item.id))
+    );
+    assert!(matches!(
+        store
+            .events_after(&written.cursor, &EventFilter::default(), 0)
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    // The budgeted read (MCP Events polls) returns the same events, with the
+    // same filters and the same cursor checks.
+    for filter in [
+        EventFilter::default(),
+        EventFilter {
+            boards: vec![board_id],
+            item: Some(item.value.item.id),
+        },
+    ] {
+        assert_eq!(
+            store
+                .events_after_budgeted(&from_start, &filter, 500)
+                .await?,
+            store.events_after(&from_start, &filter, 500).await?
+        );
+    }
+    let cut = store
+        .events_after_budgeted(&from_start, &EventFilter::default(), 2)
+        .await?;
+    assert_eq!(cut.len(), 2);
+
+    let wrong_board = Cursor::start(StoreId::new());
+    assert!(matches!(
+        store.check_cursor(&wrong_board).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let wrong_tag = Cursor {
+        store_id: written.cursor.store_id,
+        seq: written.cursor.seq,
+        tag: EventTag(written.cursor.tag.0.wrapping_add(1)),
+    };
+    assert!(matches!(
+        store.check_cursor(&wrong_tag).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert!(matches!(
+        store
+            .events_after(&wrong_tag, &EventFilter::default(), 10)
+            .await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert!(matches!(
+        store
+            .events_after_budgeted(&wrong_tag, &EventFilter::default(), 10)
+            .await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let head = store.head().await?;
+    let missing_seq = Cursor {
+        store_id: head.store_id,
+        seq: Seq(head.seq.0.saturating_add(100)),
+        tag: EventTag(u32::MAX),
+    };
+    assert!(matches!(
+        store.check_cursor(&missing_seq).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert!(matches!(
+        store
+            .events_after(&missing_seq, &EventFilter::default(), 10)
+            .await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    Ok(())
+}
+
+/// Checks the lagged and closed mappings on a feed created from a broadcast receiver.
+#[doc(hidden)]
+pub async fn feed_error_contract(_store: Arc<dyn Store>) -> CaseResult {
+    let (sender, receiver) = tokio::sync::broadcast::channel(1);
+    let mut feed = EventFeed::new(receiver);
+    let first = test_event(1);
+    let second = test_event(2);
+    sender
+        .send(Arc::new(first))
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    sender
+        .send(Arc::new(second))
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    assert_eq!(feed.recv().await, Err(FeedError::Lagged(1)));
+
+    let (sender, receiver) = tokio::sync::broadcast::channel(1);
+    let mut feed = EventFeed::new(receiver);
+    drop(sender);
+    assert_eq!(feed.recv().await, Err(FeedError::Closed));
+    Ok(())
+}
+
+fn test_event(seq: u64) -> Event {
+    Event {
+        seq: Seq(seq),
+        tag: EventTag(u32::try_from(seq).unwrap_or(u32::MAX)),
+        at: Timestamp(i64::try_from(seq).unwrap_or(i64::MAX)),
+        actor: None,
+        actor_name: "local-admin".into(),
+        actor_parent: None,
+        via: None,
+        board: None,
+        item: None,
+        body: EventBody::BoardDeleted {
+            board_id: BoardId::new(),
+        },
+        surface: None,
+        redacted: false,
+    }
+}
+
+/// Runs the cases sequentially, creating a fresh store for each case.
+pub async fn run_all<F, Fut>(factory: F) -> CaseResult
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Arc<dyn Store>>,
+{
+    attachment_crud_contract(factory().await).await?;
+    attachment_permissions_contract(factory().await).await?;
+    attachment_quota_contract(factory().await).await?;
+    attachment_comment_limit_contract(factory().await).await?;
+    attachment_idempotency_contract(factory().await).await?;
+    attachment_total_usage_contract(factory().await).await?;
+    attachment_storage_full_contract(factory().await).await?;
+    idempotency_method_contract(factory().await).await?;
+    attachment_usage_contract(factory().await).await?;
+    attachment_owner_activity_contract(factory().await).await?;
+    attachment_quota_race_and_backup_contract(factory().await).await?;
+    move_board_identity_aliases_history_contract(factory().await).await?;
+    Box::pin(move_board_status_associations_contract(factory().await)).await?;
+    move_board_duplicate_cards_contract(factory().await).await?;
+    move_board_dependencies_and_quota_contract(factory().await).await?;
+    move_board_people_notifications_contract(factory().await).await?;
+    move_board_permissions_contract(factory().await).await?;
+    move_board_member_limit_contract(factory().await).await?;
+    atomic_key_replay_contract(factory().await).await?;
+    status_category_completion_contract(factory().await).await?;
+    label_membership_counter_races_contract(factory().await).await?;
+    bounds_contract(factory().await).await?;
+    claim_next_filters_contract(factory().await).await?;
+    membership_ownership_contract(factory().await).await?;
+    board_aliases_contract(factory().await).await?;
+    board_roles_admin_operations_contract(factory().await).await?;
+    board_move_policy_contract(factory().await).await?;
+    estimate_scale_contract(factory().await).await?;
+    estimate_write_contract(factory().await).await?;
+    estimate_move_board_contract(factory().await).await?;
+    estimate_scale_race_contract(factory().await).await?;
+    due_write_contract(factory().await).await?;
+    due_move_board_contract(factory().await).await?;
+    board_roles_last_admin_contract(factory().await).await?;
+    admin_on_behalf_of_event_and_self_notice_contract(factory().await).await?;
+    projects_messages_instructions_contract(factory().await).await?;
+    labels_contract(factory().await).await?;
+    stale_credential_writes_contract(factory().await).await?;
+    list_boards_member_filter_contract(factory().await).await?;
+    agents_contract(factory().await).await?;
+    delegate_expiry_contract(factory().await).await?;
+    identity_attribution_contract(factory().await).await?;
+    move_rerank_old_rank_contract(factory().await).await?;
+    item_page_status_anchor_contract(factory().await).await?;
+    Box::pin(unified_column_contract(factory().await)).await?;
+    Box::pin(query_items_filter_contract(factory().await)).await?;
+    Box::pin(query_items_order_contract(factory().await)).await?;
+    Box::pin(query_items_small_set_contract(factory().await)).await?;
+    Box::pin(filter_catalog_contract(factory().await)).await?;
+    Box::pin(query_groups_contract(factory().await)).await?;
+    Box::pin(facet_counts_contract(factory().await)).await?;
+    Box::pin(grouped_paging_change_contract(factory().await)).await?;
+    Box::pin(title_search_contract(factory().await)).await?;
+    board_status_contract(factory().await).await?;
+    precondition_and_retry_races_contract(factory().await).await?;
+    Box::pin(wait_identity_contract(factory().await)).await?;
+    snapshot_read_race_contract(factory().await).await?;
+    Box::pin(query_items_paging_race_contract(factory().await)).await?;
+    Box::pin(query_items_scope_snapshot_contract(factory().await)).await?;
+    Box::pin(grouped_scope_snapshot_contract(factory().await)).await?;
+    move_board_races_contract(factory().await).await?;
+    Box::pin(open_child_count_contract(factory().await)).await?;
+    open_child_count_races_contract(factory().await).await?;
+    Box::pin(item_patch_and_timestamps_contract(factory().await)).await?;
+    Box::pin(owner_activity_refresh_contract(factory().await)).await?;
+    write_surface_contract(factory().await).await?;
+    delivery_repoint_contract(factory().await).await?;
+    owner_activity_queries_contract(factory().await).await?;
+    waiting_on_contract(factory().await).await?;
+    Box::pin(structured_wait_contract(factory().await)).await?;
+    structured_wait_answer_race_contract(factory().await).await?;
+    disable_agent_releases_owned_items_contract(factory().await).await?;
+    heartbeat_idempotency_contract(factory().await).await?;
+    heartbeat_steal_race_contract(factory().await).await?;
+    item_change_values_contract(factory().await).await?;
+    owner_and_subscriber_history_contract(factory().await).await?;
+    activity_paging_filters_and_scope_contract(factory().await).await?;
+    project_activity_history_contract(factory().await).await?;
+    item_history_since_cursor_contract(factory().await).await?;
+    description_revisions_contract(factory().await).await?;
+    history_keyed_replay_race_contract(factory().await).await?;
+    optional_history_fields_compatibility_contract(factory().await).await?;
+    pull_request_mutations_contract(factory().await).await?;
+    pull_request_search_contract(factory().await).await?;
+    Box::pin(waiting_on_search_contract(factory().await)).await?;
+    pull_request_add_race_contract(factory().await).await?;
+    Box::pin(dependencies_contract(factory().await)).await?;
+    Box::pin(cross_board_dependency_contract(factory().await)).await?;
+    Box::pin(dependency_counter_maintenance_contract(factory().await)).await?;
+    dependency_notifications_contract(factory().await).await?;
+    claim_next_dependencies_contract(factory().await).await?;
+    dependency_cycle_race_contract(factory().await).await?;
+    status_delete_rank_contract(factory().await).await?;
+    pagination_board_contract(factory().await).await?;
+    comments_counters_contract(factory().await).await?;
+    commit_generation_contract(factory().await).await?;
+    Box::pin(mentions_side_effects_and_current_search_contract(
+        factory().await,
+    ))
+    .await?;
+    mentions_pair_rate_limit_and_replay_contract(factory().await).await?;
+    mentions_notice_routing_and_hourly_cap_contract(factory().await).await?;
+    mentions_resolution_bounds_contract(factory().await).await?;
+    mentions_caps_changes_and_mentioners_contract(factory().await).await?;
+    mentions_concurrent_subscriber_limit_contract(factory().await).await?;
+    Box::pin(creator_subscription_contract(factory().await)).await?;
+    Box::pin(duplicate_mark_and_reopen_contract(factory().await)).await?;
+    Box::pin(duplicate_status_role_contract(factory().await)).await?;
+    related_items_contract(factory().await).await?;
+    Box::pin(duplicate_dependency_repoint_contract(factory().await)).await?;
+    Box::pin(duplicate_permission_and_races_contract(factory().await)).await?;
+    Box::pin(duplicate_replacement_and_deletion_contract(factory().await)).await?;
+    default_categories_contract(factory().await).await?;
+    claim_next_ordering_contract(factory().await).await?;
+    let _elapsed = claim_next_concurrency_contract(factory().await).await?;
+    events_feed_cursor_contract(factory().await).await?;
+    feed_error_contract(factory().await).await?;
+    item_key_precondition_contract(factory().await).await?;
+    idempotency_contract(factory().await).await?;
+    idempotency_lookup_contract(factory().await).await?;
+    Ok(())
+}
+
+/// Expands backend-neutral contract cases into independent multi-thread Tokio tests.
+///
+/// The factory must be a zero-argument async expression returning a fresh
+/// `Arc<dyn Store>`. The `with_guard` arm accepts `(Arc<dyn Store>, G)` and
+/// keeps the guard alive for the duration of each test.
+#[cfg(feature = "conformance")]
+#[macro_export]
+macro_rules! conformance_tests {
+    ($factory:expr) => {
+        $crate::__conformance_tests!($factory, store, store);
+    };
+    ($factory:expr, with_guard) => {
+        $crate::__conformance_tests!($factory, (store, _guard), store);
+    };
+}
+
+/// Implementation detail of [`conformance_tests!`].
+#[cfg(feature = "conformance")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __conformance_tests {
+    ($factory:expr, $pattern:pat, $store:ident) => {
+        mod board_store_conformance {
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_crud_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_crud_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_permissions_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_permissions_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_quota_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_quota_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_comment_limit_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_comment_limit_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_idempotency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_idempotency_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_total_usage_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_total_usage_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_storage_full_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_storage_full_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn idempotency_method_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::idempotency_method_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_quota_race_and_backup_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_quota_race_and_backup_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_usage_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_usage_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_owner_activity_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_owner_activity_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn title_search_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::title_search_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn unified_column_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::unified_column_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn query_items_filter_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::query_items_filter_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn query_items_order_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::query_items_order_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn query_groups_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::query_groups_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn facet_counts_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::facet_counts_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn grouped_paging_change_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::grouped_paging_change_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn query_items_small_set_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::query_items_small_set_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn filter_catalog_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::filter_catalog_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn query_items_paging_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::query_items_paging_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn query_items_scope_snapshot_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::query_items_scope_snapshot_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn grouped_scope_snapshot_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::grouped_scope_snapshot_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pull_request_mutations_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::pull_request_mutations_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pull_request_search_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::pull_request_search_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn waiting_on_search_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::waiting_on_search_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pull_request_add_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::pull_request_add_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn dependencies_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::dependencies_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn cross_board_dependency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::cross_board_dependency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn dependency_counter_maintenance_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::dependency_counter_maintenance_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn dependency_notifications_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::dependency_notifications_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn claim_next_dependencies_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::claim_next_dependencies_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn dependency_cycle_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::dependency_cycle_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_batch_cap_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_batch_cap_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_quiet_window_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_quiet_window_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_lease_renewal_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_lease_renewal_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_hook_ack_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_hook_ack_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_outbox_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_outbox_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_exclusion_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_exclusion_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_exclusion_lift_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_exclusion_lift_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_wait_accounting_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_wait_accounting_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_degrade_escalation_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_degrade_escalation_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_escalate_to_validation_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_escalate_to_validation_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_probe_schedule_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_probe_schedule_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_last_delivery_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_last_delivery_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn agents_sharing_a_board_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::agents_sharing_a_board_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_last_error_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_last_error_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_recovery_drain_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_recovery_drain_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_recovery_rearm_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_recovery_rearm_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_repoint_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_repoint_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_probe_claim_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_probe_claim_race_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_hook_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_hook_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_reclaim_disable_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_reclaim_disable_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_overflow_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_overflow_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_races_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_races_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_keyed_replay_and_settings_patch_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_keyed_replay_and_settings_patch_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_urgency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_urgency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_direct_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_direct_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_notifications_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_notifications_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comment_threads_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comment_threads_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_watch_levels_and_membership_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_watch_levels_and_membership_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_watch_deduplication_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_watch_deduplication_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_watch_membership_cleanup_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_watch_membership_cleanup_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_watch_create_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_watch_create_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn admin_on_behalf_of_event_and_self_notice_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::admin_on_behalf_of_event_and_self_notice_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn waiting_on_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::waiting_on_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn structured_wait_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::structured_wait_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn structured_wait_answer_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::structured_wait_answer_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_retention_horizon_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_retention_horizon_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn atomic_key_replay() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::atomic_key_replay_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn status_category_completion() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::status_category_completion_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn label_membership_counter_races() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::label_membership_counter_races_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn bounds() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::bounds_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn claim_next_filters() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::claim_next_filters_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn membership_ownership() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::membership_ownership_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_aliases() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_aliases_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_roles_admin_operations() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_roles_admin_operations_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_move_policy() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_move_policy_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn estimate_scale() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::estimate_scale_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn estimate_write() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::estimate_write_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn estimate_move_board() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::estimate_move_board_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn estimate_scale_race() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::estimate_scale_race_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn due_write() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::due_write_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn due_move_board() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::due_move_board_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_roles_last_admin() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_roles_last_admin_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn projects_messages_instructions() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::projects_messages_instructions_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn labels() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::labels_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn stale_credential_writes() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::stale_credential_writes_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn list_boards_member_filter_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::list_boards_member_filter_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn agents() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::agents_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delegate_expiry() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delegate_expiry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn identity_attribution() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::identity_attribution_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_rerank_old_rank_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_rerank_old_rank_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_page_status_anchor_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_page_status_anchor_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_status_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_status_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn events_feed_cursor_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::events_feed_cursor_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn feed_error_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::feed_error_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_key_precondition_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_key_precondition_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn idempotency_lookup_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::idempotency_lookup_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn idempotency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::idempotency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn precondition_and_retry_races_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::precondition_and_retry_races_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_identity_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_identity_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn snapshot_read_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::snapshot_read_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn open_child_count_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::open_child_count_contract($store)).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn open_child_count_races_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::open_child_count_races_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_races_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_races_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comment_thread_races_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comment_thread_races_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comment_edit_races_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comment_edit_races_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comment_edit_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comment_edit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comment_delete_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comment_delete_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn commit_generation_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::commit_generation_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_delete_redaction_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_delete_redaction_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_delete_redaction_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_delete_redaction_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_delete_quote_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_delete_quote_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_delete_quote_subject_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_delete_quote_subject_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_delete_former_canonical_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_delete_former_canonical_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_delete_purged_summary_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_delete_purged_summary_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delete_blob_erasure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delete_blob_erasure_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comment_edit_participants_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comment_edit_participants_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comment_reactions_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comment_reactions_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_patch_and_timestamps_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_patch_and_timestamps_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn owner_activity_refresh_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::owner_activity_refresh_contract($store)).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn write_surface_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::write_surface_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn owner_activity_queries_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::owner_activity_queries_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn disable_agent_releases_owned_items_contract() -> Result<(), $crate::StoreError>
+            {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::disable_agent_releases_owned_items_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn heartbeat_idempotency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::heartbeat_idempotency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn heartbeat_steal_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::heartbeat_steal_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn owner_transitions_and_release_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::owner_transitions_and_release_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn owner_preconditions_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::owner_preconditions_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn done_claim_reopen_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::done_claim_reopen_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn set_owner_to_self_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::set_owner_to_self_race_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn if_owner_handoff_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::if_owner_handoff_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_change_values_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_change_values_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn owner_and_subscriber_history_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::owner_and_subscriber_history_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn activity_paging_filters_and_scope_contract() -> Result<(), $crate::StoreError>
+            {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::activity_paging_filters_and_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn project_activity_history_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::project_activity_history_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn item_history_since_cursor_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::item_history_since_cursor_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn description_revisions_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::description_revisions_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn history_keyed_replay_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::history_keyed_replay_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn optional_history_fields_compatibility_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::optional_history_fields_compatibility_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn status_delete_rank_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::status_delete_rank_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn pagination_board_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::pagination_board_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn comments_counters_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::comments_counters_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mentions_side_effects_and_current_search_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::mentions_side_effects_and_current_search_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mentions_caps_changes_and_mentioners_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::mentions_caps_changes_and_mentioners_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mentions_resolution_bounds_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::mentions_resolution_bounds_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mentions_notice_routing_and_hourly_cap_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::mentions_notice_routing_and_hourly_cap_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mentions_pair_rate_limit_and_replay_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::mentions_pair_rate_limit_and_replay_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn mentions_concurrent_subscriber_limit_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::mentions_concurrent_subscriber_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_mark_and_reopen_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_mark_and_reopen_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn creator_subscription_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::creator_subscription_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_status_role_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_status_role_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn related_items_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::related_items_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_dependency_repoint_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_dependency_repoint_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_permission_and_races_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_permission_and_races_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_replacement_and_deletion_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_replacement_and_deletion_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn default_categories_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::default_categories_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn claim_next_ordering_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::claim_next_ordering_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn claim_next_concurrency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                let elapsed = $crate::conformance::claim_next_concurrency_contract($store).await?;
+                eprintln!(
+                    "board-store conformance: 200 items / 16 claimers completed in {elapsed:?}"
+                );
+                Ok(())
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_identity_aliases_history_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_identity_aliases_history_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_status_associations_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::move_board_status_associations_contract($store)).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_duplicate_cards_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_duplicate_cards_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_dependencies_and_quota_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_dependencies_and_quota_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_people_notifications_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_people_notifications_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_permissions_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_permissions_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_member_limit_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_member_limit_contract($store).await
+            }
+        }
+    };
+}

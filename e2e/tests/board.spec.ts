@@ -1,0 +1,996 @@
+import { type Page } from "@playwright/test";
+import { test, expect } from "../backstop";
+import {
+  admin,
+  authorize,
+  boardUrl,
+  column,
+  createBoard,
+  createTask,
+  dragCard,
+  getItem,
+  joinBoard,
+  moveItem,
+  newAgent,
+  openBoard,
+  readState,
+  rpc,
+  uniqueSlug,
+} from "../helpers";
+import { SEED } from "../rpc";
+
+const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
+const PROJECT_COLUMNS = ["Planned", "Active", "In Review", "Blocked", "Done"];
+
+const card = (page: Page, reference: string) => page.locator(`article.card[data-ref="${reference}"]`);
+const total = (page: Page, name: string) => column(page, name).locator(".column-total");
+const columnNames = (page: Page) =>
+  page.locator("section.column").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-status-name")));
+
+test("the task view renders the task columns, seeded cards and literal text", async ({ page }) => {
+  const state = readState();
+  await openBoard(page, state, SEED.board);
+  await expect(page.locator("main.board")).toHaveAttribute("data-kind", "task");
+  await expect.poll(() => columnNames(page)).toEqual(TASK_COLUMNS);
+  await expect(total(page, "Backlog")).toHaveAttribute("data-total", "1");
+  await expect(total(page, "Queued")).toHaveAttribute("data-total", "1");
+  await expect(total(page, "Done")).toHaveAttribute("data-total", "1");
+  for (const name of ["In Progress", "In Review", "Blocked"]) await expect(total(page, name)).toHaveAttribute("data-total", "0");
+  // Only tasks: the board's projects are in the other view.
+  await expect(page.locator("article.card")).toHaveCount(3);
+  await expect(page.locator('article.card[data-kind="project"]')).toHaveCount(0);
+
+  const literal = card(page, "e2e#3");
+  await expect(literal.locator(".card-title")).toHaveText("<img src=x onerror=alert(1)> literal");
+  await expect(literal.locator("img")).toHaveCount(0);
+  await expect(card(page, "e2e#4").locator(".card-ref")).toHaveText("e2e#4");
+  await expect(page.locator('[data-testid="join-prompt"]')).toHaveCount(0);
+  await expect(page.locator("main.board")).toHaveAttribute("data-member", "true");
+});
+
+test("the project view renders the project columns, owners and task progress", async ({ page }) => {
+  const state = readState();
+  await openBoard(page, state, SEED.board);
+  await page.locator('[data-testid="kind-toggle"] a[data-kind="project"]').click();
+  await expect(page.locator('main.board[data-kind="project"][data-loaded="true"]')).toBeVisible();
+  await expect.poll(() => new URL(page.url()).hash).toBe(`#/b/${SEED.board}/projects`);
+  await expect.poll(() => columnNames(page)).toEqual(PROJECT_COLUMNS);
+  await expect(page.locator("article.card")).toHaveCount(2);
+  await expect(page.locator('article.card[data-kind="task"]')).toHaveCount(0);
+
+  const release = column(page, "Active").locator('article.card[data-ref="e2e#1"]');
+  await expect(release.locator(".card-title")).toHaveText("Release 1.0");
+  await expect(release.locator(".owner")).toHaveText(`@${SEED.builder}`);
+  // One of its two tasks is done: one open of two.
+  await expect(release.locator(".progress")).toHaveAttribute("data-progress", "1/2");
+  await expect(release.locator(".progress")).toHaveText("1/2 open");
+  await expect(release.locator(".label")).toHaveText(["feature"]);
+  await expect(column(page, "Planned").locator('article.card[data-ref="e2e#2"] .progress')).toHaveAttribute("data-progress", "0/0");
+
+  // The project view's label filter offers no task-only label.
+  await expect(page.locator('[data-testid="label-filter"] option')).not.toContainText(["ui"]);
+  await expect(page.locator('[data-testid="project-filter"]')).toHaveCount(0);
+
+  // And back to the task view.
+  await page.locator('[data-testid="kind-toggle"] a[data-kind="task"]').click();
+  await expect(page.locator('main.board[data-kind="task"][data-loaded="true"]')).toBeVisible();
+  await expect.poll(() => columnNames(page)).toEqual(TASK_COLUMNS);
+});
+
+test("the label and project filters narrow the task view", async ({ page }) => {
+  const state = readState();
+  await openBoard(page, state, SEED.board);
+  await expect(page.locator("article.card")).toHaveCount(3);
+  const labels = page.locator('[data-testid="label-filter"]');
+  // Grouped labels name their group.
+  await expect(labels.locator("option")).toContainText(["All labels", "type › bug", "type › feature", "literal", "ui"]);
+
+  await labels.selectOption({ label: "type › bug" });
+  await expect(page.locator("article.card")).toHaveCount(1);
+  await expect(card(page, "e2e#4")).toBeVisible();
+  // Totals stay the board's; the shown count says how many match.
+  await expect(total(page, "Queued")).toHaveText("1/1");
+  await expect(total(page, "Backlog")).toHaveText("0/1");
+  await expect(total(page, "Backlog")).toHaveAttribute("data-total", "1");
+
+  await labels.selectOption({ label: "literal" });
+  await expect(page.locator("article.card")).toHaveCount(1);
+  await expect(card(page, "e2e#3")).toBeVisible();
+
+  await page.locator('[data-testid="clear-filters"]').click();
+  await expect(page.locator("article.card")).toHaveCount(3);
+
+  const projects = page.locator('[data-testid="project-filter"]');
+  await expect(projects.locator("option")).toContainText(["All projects", "No project", "#1 Release 1.0", "#2 Docs refresh"]);
+  await projects.selectOption({ label: "#1 Release 1.0" });
+  await expect(page.locator("article.card")).toHaveCount(2);
+  await expect(card(page, "e2e#4")).toBeVisible();
+  await expect(card(page, "e2e#5")).toBeVisible();
+  await projects.selectOption({ label: "No project" });
+  await expect(page.locator("article.card")).toHaveCount(1);
+  await expect(card(page, "e2e#3")).toBeVisible();
+  await projects.selectOption({ label: "All projects" });
+  await expect(page.locator("article.card")).toHaveCount(3);
+});
+
+test("a claimed card shows its owner's activity, live after a heartbeat, and the stale filter hides it while fresh", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "active");
+  const builder = await newAgent(state, "active-builder");
+  await joinBoard(state, board, builder);
+  const claimed = await createTask(state, board, "Claimed", { status: "Backlog" });
+  const unowned = await createTask(state, board, "Unowned", { status: "Backlog" });
+  const ref = `${board}#${claimed.item.number}`;
+  await rpc(state, "claim_item", { item: ref }, builder);
+
+  await openBoard(page, state, board);
+  const claimedCard = card(page, ref);
+  const active = claimedCard.locator('[data-testid="owner-active"]');
+  await expect(active).toHaveText(/^active (now|\d+m ago)$/);
+  await expect(card(page, `${board}#${unowned.item.number}`).locator('[data-testid="owner-active"]')).toHaveCount(0);
+  const before = Number(await active.getAttribute("data-active-at"));
+  const version = (await claimedCard.getAttribute("data-version")) ?? "";
+
+  // A heartbeat arrives as `owner_activity`: the time moves, the version does not.
+  await rpc(state, "heartbeat_item", { item: ref }, builder);
+  await expect.poll(async () => Number(await active.getAttribute("data-active-at"))).toBeGreaterThan(before);
+  await expect(claimedCard).toHaveAttribute("data-version", version);
+
+  // Neither a fresh owner nor an unowned card is stale.
+  await page.locator('[data-testid="stale-filter"]').selectOption({ label: "1h" });
+  await expect(page.locator("article.card")).toHaveCount(0);
+  await page.locator('[data-testid="clear-filters"]').click();
+  await expect(page.locator("article.card")).toHaveCount(2);
+
+  // The item panel shows it too, with the absolute time in its title.
+  await claimedCard.click();
+  const panelActive = page.locator('[data-testid="item-owner-active"]');
+  await expect(panelActive).toHaveText(/^active (now|\d+m ago)$/);
+  await expect(panelActive).toHaveAttribute("title", /\d/);
+});
+
+test("presence: an owner's dot turns active when it opens a stream, and the Members panel lists it first", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "presence");
+  // Never seen: registered, then named as an owner by the human (no request of its own yet).
+  const member = await newAgent(state, "a-presence");
+  // Sorts before it by name, but disabled: active members come first.
+  const gone = await newAgent(state, "a-0-presence");
+  const task = await createTask(state, board, "Presence", { status: "Backlog", owner: member.agent.id });
+  const ref = `${board}#${task.item.number}`;
+
+  await openBoard(page, state, board);
+  const dot = card(page, ref).locator('[data-testid="presence-dot"]');
+  await expect(dot).toHaveAttribute("data-state", "inactive");
+  await expect(dot).toHaveAttribute("title", "never seen");
+
+  // The member opens its inbox stream: a presence frame turns the dot active, live.
+  const stream = new AbortController();
+  try {
+    const response = await fetch(`${state.httpUrl}/api/v1/inbox/events`, {
+      headers: { Authorization: `Bearer ${member.token}`, "Board-Protocol": "4", Accept: "text/event-stream" },
+      signal: stream.signal,
+    });
+    expect(response.status).toBe(200);
+    await expect(dot).toHaveAttribute("data-state", "active");
+    await expect(dot).toHaveAttribute("title", "active");
+    await expect(dot).toHaveAttribute("aria-label", `@${member.agent.name}: active`);
+
+    await joinBoard(state, board, member);
+    await joinBoard(state, board, gone);
+    await admin(state, "disable_agent", { agent: gone.agent.id });
+    await page.locator('[data-testid="members-toggle"]').click();
+    const rows = page.locator('[data-testid="member-row"]');
+    await expect(rows.first()).toHaveAttribute("data-agent", member.agent.id);
+    await expect(rows.first().locator('[data-testid="presence-dot"]')).toHaveAttribute("data-state", "active");
+    await expect(rows.last()).toHaveAttribute("data-agent", gone.agent.id);
+    await expect(rows.last().locator('[data-testid="member-status"]')).toHaveText("disabled");
+  } finally {
+    stream.abort();
+  }
+});
+
+test("members: a degraded push channel shows the warning mark with its words; no delivery shows no mark", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "delivery");
+  const failing = await newAgent(state, "a-push-failing");
+  const unknown = await newAgent(state, "a-push-unknown");
+  await joinBoard(state, board, failing);
+  await joinBoard(state, board, unknown);
+  // A degraded channel needs failed deliveries over minutes: the test sets the
+  // summary on the daemon's real answer, and removes it for the other member
+  // (absent: not visible to the reader, or an older daemon).
+  const failedAt = Date.now() - 2 * 60 * 60 * 1000;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const body = route.request().postDataJSON() as { method?: string } | null;
+    if (body?.method !== "list_members") return route.continue();
+    const response = await route.fetch();
+    const json = (await response.json()) as { ok: boolean; result?: { items: { agent: { id: string }; delivery?: unknown }[] } };
+    for (const member of json.result?.items ?? []) {
+      if (member.agent.id === failing.agent.id) member.delivery = { reachable: false, state: "degraded", last: { result: "failed", at: failedAt } };
+      if (member.agent.id === unknown.agent.id) delete member.delivery;
+    }
+    await route.fulfill({ response, json });
+  });
+  await openBoard(page, state, board);
+  await page.locator('[data-testid="members-toggle"]').click();
+  const row = (id: string) => page.locator(`[data-testid="member-row"][data-agent="${id}"]`);
+  const mark = row(failing.agent.id).locator('[data-testid="delivery-mark"]');
+  await expect(mark).toHaveAttribute("data-mark", "failing");
+  await expect(mark).toHaveAttribute("title", "Push failing · last delivery failed 2h ago");
+  await expect(mark).toHaveAttribute("aria-label", "Push failing · last delivery failed 2h ago");
+  await expect(row(unknown.agent.id)).toBeVisible();
+  await expect(row(unknown.agent.id).locator('[data-testid="delivery-mark"]')).toHaveCount(0);
+});
+
+test("the instructions panel shows the board's instructions as text, with their version", async ({ page }) => {
+  const state = readState();
+  await openBoard(page, state, SEED.board);
+  await expect(page.locator('[data-testid="instructions-panel"]')).toHaveCount(0);
+  await page.locator('[data-testid="instructions-toggle"]').click();
+  const panel = page.locator('[data-testid="instructions-panel"]');
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('[data-testid="instructions-version"]')).toHaveText("Version 1");
+  await expect(panel.locator('[data-testid="instructions-text"]')).toContainText("Claim a task before you edit it.");
+  await expect(panel.locator('[data-testid="instructions-text"]')).toContainText("<b>raw html stays text</b>");
+  await expect(panel.locator("b")).toHaveCount(0);
+  await panel.getByRole("button", { name: "Close instructions" }).click();
+  await expect(panel).toHaveCount(0);
+});
+
+test("instructions edited over RPC re-render the open panel with the new version", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "instr", { instructions: "First process." });
+  await openBoard(page, state, board);
+  await page.locator('[data-testid="instructions-toggle"]').click();
+  const panel = page.locator('[data-testid="instructions-panel"]');
+  await expect(panel.locator('[data-testid="instructions-text"]')).toHaveText("First process.");
+  await rpc(state, "update_board", { board, instructions: "Second process." });
+  await expect(panel.locator('[data-testid="instructions-text"]')).toHaveText("Second process.");
+  await expect(panel.locator('[data-testid="instructions-version"]')).toHaveText("Version 2");
+});
+
+test("applies another agent's create and move events without a reload", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "live");
+  await openBoard(page, state, board);
+  await expect(total(page, "Queued")).toHaveAttribute("data-total", "0");
+  const other = await newAgent(state, "live-writer");
+  await joinBoard(state, board, other);
+  const created = await createTask(state, board, "Created by another agent", { status: "Queued", owner: other.agent.name }, other);
+  const reference = `${board}#${created.item.number}`;
+  await expect(card(page, reference).locator(".card-title")).toHaveText("Created by another agent");
+  await expect(card(page, reference).locator(".owner")).toHaveText(`@${other.agent.name}`);
+  await expect(total(page, "Queued")).toHaveAttribute("data-total", "1");
+  await moveItem(state, reference, "In Review", other);
+  await expect(column(page, "In Review").locator(`article.card[data-ref="${reference}"]`)).toBeVisible();
+  await expect(total(page, "Queued")).toHaveAttribute("data-total", "0");
+  await expect(total(page, "In Review")).toHaveAttribute("data-total", "1");
+});
+
+test("label create, update and delete re-render the chips live", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "labels");
+  await rpc(state, "create_label", { board, name: "backend", color: "#2f9e5b" });
+  const created = await createTask(state, board, "Labelled", { status: "Backlog", labels: ["backend"] });
+  const chip = card(page, `${board}#${created.item.number}`).locator(".label");
+  await openBoard(page, state, board);
+  await expect(chip).toHaveText(["backend"]);
+
+  await rpc(state, "update_label", { board, label: "backend", name: "server", color: "#d38a12" });
+  await expect(chip).toHaveText(["server"]);
+  await expect.poll(() => chip.evaluate((node) => getComputedStyle(node).getPropertyValue("--label").trim())).toBe("#d38a12");
+
+  // A label created later (and applied by name) shows as soon as both events land.
+  await rpc(state, "create_label", { board, name: "urgent-fix", color: "#c92a2a" });
+  await rpc(state, "update_item", { item: `${board}#${created.item.number}`, add_labels: ["urgent-fix"] });
+  await expect(chip).toHaveText(["server", "urgent-fix"]);
+  await expect(page.locator('[data-testid="label-filter"] option')).toContainText(["server", "urgent-fix"]);
+
+  await rpc(state, "delete_label", { board, label: "server" });
+  await expect(chip).toHaveText(["urgent-fix"]);
+  await expect(page.locator('[data-testid="label-filter"] option')).not.toContainText(["server"]);
+});
+
+test("moves a card by mouse drag and applies each column total once", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "drag");
+  const created = await createTask(state, board, "Mouse drag source", { status: "Backlog" });
+  const reference = `${board}#${created.item.number}`;
+  await openBoard(page, state, board);
+  const targetTotal = total(page, "Queued");
+  await page.evaluate(() => {
+    const element = document.querySelector<HTMLElement>('section.column[data-status-name="Queued"] .column-total');
+    if (!element) throw new Error("Queued total not found");
+    element.dataset.e2eSeen = element.dataset.total ?? "";
+    new MutationObserver(() => {
+      const observed = element.dataset.e2eSeen ?? "";
+      element.dataset.e2eSeen = `${observed},${element.dataset.total ?? ""}`;
+    }).observe(element, { attributes: true, attributeFilter: ["data-total"] });
+  });
+  await dragCard(page, reference, "Queued");
+  const movedCard = column(page, "Queued").locator(`article.card[data-ref="${reference}"]`);
+  await expect(movedCard).toBeVisible();
+  await expect(movedCard).not.toHaveClass(/pending/);
+  await expect(targetTotal).toHaveAttribute("data-total", "1");
+  await expect.poll(() => targetTotal.getAttribute("data-e2e-seen")).toContain("1");
+  const server = await getItem(state, reference);
+  await expect(movedCard).toHaveAttribute("data-version", String(server.item.version));
+  const observations = (await targetTotal.getAttribute("data-e2e-seen"))?.split(",") ?? [];
+  expect(observations.filter((value) => value === "1")).toHaveLength(1);
+  expect(observations).not.toContain("2");
+  await expect(total(page, "Backlog")).toHaveAttribute("data-total", "0");
+  expect(server.item.status_id).toBe(await column(page, "Queued").getAttribute("data-status"));
+});
+
+test("rejects a stale drag, refreshes the card and shows a conflict toast", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "stale");
+  const created = await createTask(state, board, "Stale drag source", { status: "Backlog" });
+  const reference = `${board}#${created.item.number}`;
+  await page.route("**/api/v1/events**", (route) => route.abort());
+  await authorize(page, state);
+  await page.goto(boardUrl(state, board));
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible();
+  // A second agent moves the card under the UI, which has no live stream.
+  const mover = await newAgent(state, "stale-mover");
+  await joinBoard(state, board, mover);
+  const moved = await moveItem(state, reference, "Done", mover);
+  expect(moved.item.version).toBeGreaterThan(created.item.version);
+  const doneId = await column(page, "Done").getAttribute("data-status");
+  await dragCard(page, reference, "In Review");
+  await expect(page.locator('[data-testid="toast"]')).toContainText("changed meanwhile");
+  await expect(column(page, "Done").locator(`article.card[data-ref="${reference}"]`)).toBeVisible();
+  const server = await getItem(state, reference);
+  expect(server.item.status_id).toBe(doneId);
+});
+
+test("a human who is not a member sees the instructions, joins, and can then move a card", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "join", { instructions: "Join first.\nThen claim one task at a time." });
+  const created = await createTask(state, board, "Move me after joining", { status: "Backlog" });
+  const reference = `${board}#${created.item.number}`;
+  const visitor = await newAgent(state, "visitor", "human");
+  const moves: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/api/v1/rpc") && request.postData()?.includes('"move_item"')) moves.push(request.method());
+  });
+  await openBoard(page, state, board, visitor);
+
+  const prompt = page.locator('[data-testid="join-prompt"]');
+  await expect(prompt).toBeVisible();
+  await expect(page.locator("main.board")).toHaveAttribute("data-member", "false");
+  await expect(prompt.locator('[data-testid="instructions-text"]')).toHaveText("Join first.\nThen claim one task at a time.");
+  await expect(prompt.locator('[data-testid="join-board"]')).toHaveText("Join board");
+
+  // Drag-and-drop is off until joining: the card stays and nothing is sent.
+  await dragCard(page, reference, "Queued");
+  await expect(column(page, "Backlog").locator(`article.card[data-ref="${reference}"]`)).toBeVisible();
+  await expect(page.locator(".drop-line")).toHaveCount(0);
+  expect(moves).toEqual([]);
+
+  await prompt.locator('[data-testid="join-board"]').click();
+  await expect(prompt).toHaveCount(0);
+  await expect(page.locator("main.board")).toHaveAttribute("data-member", "true");
+  const members = await rpc(state, "list_members", { board });
+  expect(members.items.map((member: { agent: { id: string } }) => member.agent.id)).toContain(visitor.agent.id);
+
+  await dragCard(page, reference, "Queued");
+  const moved = column(page, "Queued").locator(`article.card[data-ref="${reference}"]`);
+  await expect(moved).toBeVisible();
+  await expect(moved).not.toHaveClass(/pending/);
+  const server = await getItem(state, reference);
+  expect(server.item.status_id).toBe(await column(page, "Queued").getAttribute("data-status"));
+  expect(moves).toHaveLength(1);
+});
+
+test("a not_a_member refusal puts the card back and shows the join prompt", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "left");
+  const created = await createTask(state, board, "Refused for non-members", { status: "Backlog" });
+  const reference = `${board}#${created.item.number}`;
+  const visitor = await newAgent(state, "leaver", "human");
+  await joinBoard(state, board, visitor);
+  // No live stream: the UI cannot hear about the leave below until it moves.
+  await page.route("**/api/v1/events**", (route) => route.abort());
+  await authorize(page, state, visitor);
+  await page.goto(boardUrl(state, board));
+  await expect(page.locator('main.board[data-loaded="true"][data-member="true"]')).toBeVisible();
+  await rpc(state, "leave_board", { board }, visitor);
+
+  await dragCard(page, reference, "Queued");
+  await expect(page.locator('[data-testid="join-prompt"]')).toBeVisible();
+  await expect(page.locator('[data-testid="toast"]')).toContainText("Join this board");
+  await expect(column(page, "Backlog").locator(`article.card[data-ref="${reference}"]`)).toBeVisible();
+  expect((await getItem(state, reference)).item.version).toBe(created.item.version);
+});
+
+test("board roles: a member sees no instructions editor, and a drag the owner policy refuses rolls back with the reason", async ({ page }) => {
+  const state = readState();
+  // The creator (the e2e human) is the board's admin.
+  const board = await createBoard(state, "roles", { instructions: "Admins write the process." });
+  const owned = await createTask(state, board, "Owned by the builder", { status: "Backlog", owner: SEED.builder });
+  const unowned = await createTask(state, board, "Owned by nobody", { status: "Backlog" });
+  const ownedRef = `${board}#${owned.item.number}`;
+  const unownedRef = `${board}#${unowned.item.number}`;
+  await rpc(state, "update_board", { board, move_policy: "owner" });
+  const viewer = await newAgent(state, "roles-member", "human");
+  await joinBoard(state, board, viewer);
+  await openBoard(page, state, board, viewer);
+  const main = page.locator("main.board");
+  await expect(main).toHaveAttribute("data-member", "true");
+  await expect(main).toHaveAttribute("data-admin", "false");
+  await expect(main).toHaveAttribute("data-move-policy", "owner");
+
+  // Members read the instructions but get no editor.
+  await page.locator('[data-testid="instructions-toggle"]').click();
+  const panel = page.locator('[data-testid="instructions-panel"]');
+  await expect(panel.locator('[data-testid="instructions-text"]')).toHaveText("Admins write the process.");
+  await expect(panel.locator('[data-testid="instructions-edit"]')).toHaveCount(0);
+  await expect(panel.locator('[data-testid="viewer-role"]')).toHaveCount(0);
+  await page.locator('[aria-label="Close instructions"]').click();
+
+  // A pointer drag of someone else's card: refused, back in place, explained.
+  await expect(card(page, ownedRef)).toHaveAttribute("data-locked", "true");
+  await dragCard(page, ownedRef, "Queued");
+  await expect(page.locator('[data-testid="toast"]')).toHaveText(`Only @${SEED.builder} or a board admin can move ${ownedRef}.`);
+  await expect(column(page, "Backlog").locator(`article.card[data-ref="${ownedRef}"]`)).toBeVisible();
+  await expect(card(page, ownedRef)).not.toHaveClass(/pending/);
+  expect((await getItem(state, ownedRef)).item.version).toBe(owned.item.version);
+
+  // A keyboard drag of an unowned card: the same rollback, worded for no owner.
+  const unownedCard = card(page, unownedRef);
+  await unownedCard.focus();
+  await page.keyboard.press("Shift+Space");
+  await expect(unownedCard).toHaveClass(/lifted/);
+  await page.keyboard.press("ArrowRight");
+  await expect(column(page, "Queued").locator(".drop-line")).toHaveCount(1);
+  await page.keyboard.press("Space");
+  await expect(page.locator('[data-testid="toast"]')).toHaveText("Only a board admin can move unowned cards on this board.");
+  await expect(column(page, "Backlog").locator(`article.card[data-ref="${unownedRef}"]`)).toBeVisible();
+  expect((await getItem(state, unownedRef)).item.version).toBe(unowned.item.version);
+
+  // Promoted live (member_role_changed): the editor appears, the cards unlock.
+  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
+  await expect(main).toHaveAttribute("data-admin", "true");
+  await expect(card(page, ownedRef)).not.toHaveAttribute("data-locked", "true");
+  await page.locator('[data-testid="instructions-toggle"]').click();
+  await expect(panel.locator('[data-testid="instructions-edit"]')).toBeVisible();
+  await expect(panel.locator('[data-testid="viewer-role"]')).toHaveText("admin");
+});
+
+test("create: a task from the board view lands in its column and opens; a project from the projects view", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "create-ui");
+  await openBoard(page, state, board);
+  const dialog = page.locator('[data-testid="create-item"]');
+  const panel = page.locator('[data-testid="item-panel"]');
+
+  // "New task": the first queued column by default; the new card opens in the panel.
+  await page.locator('[data-testid="new-item"]').click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('[data-testid="create-title"]')).toBeFocused();
+  await dialog.locator('[data-testid="create-title"]').fill("Write the brief");
+  await dialog.locator('[data-testid="create-description"]').fill("Outline **first**.");
+  await dialog.locator('[data-testid="create-submit"]').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(panel.locator('[data-testid="item-title"]')).toHaveText("Write the brief");
+  await expect(column(page, "Queued").locator("article.card", { hasText: "Write the brief" })).toHaveCount(1);
+  await expect(column(page, "Queued").locator(".column-total")).toHaveAttribute("data-total", "1");
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+
+  // A column's "+" presets its status; Ctrl+Enter creates.
+  await column(page, "In Progress").locator('[data-testid="column-new"]').click();
+  await dialog.locator('[data-testid="create-title"]').fill("Start the work");
+  await dialog.locator('[data-testid="create-title"]').press("Control+Enter");
+  await expect(column(page, "In Progress").locator("article.card", { hasText: "Start the work" })).toHaveCount(1);
+  // The new task's page is open (its keys registered) before Escape closes it.
+  await expect(panel.locator('[data-testid="item-title"]')).toHaveText("Start the work");
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+
+  // `c` opens the form outside fields; Escape closes it.
+  await page.locator("main.board").click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("c");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  const created = await rpc(state, "list_items", { board, kind: "task" });
+  expect(created.items.map((item: { title: string }) => item.title).sort()).toEqual(["Start the work", "Write the brief"]);
+
+  // "New project" in the projects view.
+  await openBoard(page, state, board, undefined, "project");
+  await page.locator('[data-testid="new-item"]').click();
+  await expect(dialog).toHaveAttribute("data-kind", "project");
+  await dialog.locator('[data-testid="create-title"]').fill("Launch plan");
+  await dialog.locator('[data-testid="create-submit"]').click();
+  await expect(column(page, "Planned").locator('article.card[data-kind="project"]', { hasText: "Launch plan" })).toHaveCount(1);
+  await expect(panel.locator('[data-testid="item-title"]')).toHaveText("Launch plan");
+});
+
+test("unified: every board's tasks by category, the Board filter, and drags across categories", async ({ page }) => {
+  const state = readState();
+  const alpha = await createBoard(state, "unified-a");
+  const beta = uniqueSlug("unified-b");
+  // Board beta has no Review status, and calls its queued status "Todo".
+  await rpc(state, "create_board", {
+    slug: beta,
+    name: "Beta board",
+    task_statuses: [
+      { name: "Todo", category: "queued" },
+      { name: "Doing", category: "active" },
+      { name: "Shipped", category: "done" },
+    ],
+  });
+  const a = await createTask(state, alpha, "Alpha work", { status: "Queued" });
+  const b = await createTask(state, beta, "Beta work", { status: "Todo" });
+  const aRef = `${alpha}#${a.item.number}`;
+  const bRef = `${beta}#${b.item.number}`;
+  await authorize(page, state);
+  await page.goto(`${state.httpUrl}/#/`);
+  await page.locator('[data-testid="unified-entry"]').click();
+  const unified = page.locator('[data-testid="unified"]');
+  await expect(unified).toBeVisible();
+  await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+  // Other tests' boards are here too: the Board filter (a menu of checkbox items) keeps this test's two.
+  const filter = page.locator('[data-testid="board-filter"]');
+  const toggle = filter.locator('[data-testid="board-filter-toggle"]');
+  // The menu is the shared Menu primitive, in a popover layer (a portal outside the toolbar).
+  const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+  const item = (slug: string) => menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`);
+  await toggle.click();
+  await expect(menu).toBeVisible();
+  await item(alpha).click();
+  await expect(item(alpha)).toHaveAttribute("aria-checked", "true");
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  // The keyboard: Down on the trigger opens the menu on its first row, and Down moves on.
+  const rows = menu.locator('[role="menuitemcheckbox"]');
+  await page.keyboard.press("ArrowDown");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(rows.first()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(rows.nth(1)).toBeFocused();
+  // Typing filters the rows (type-to-filter): beta's slug leaves its row, which takes focus;
+  // Enter toggles it (Space would type a space into the filter) and the menu stays open.
+  await page.keyboard.type(beta);
+  await expect(rows).toHaveCount(1);
+  await expect(item(beta)).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(item(beta)).toHaveAttribute("aria-checked", "true");
+  // The first Esc clears the filter, the second closes the menu, back to the trigger.
+  await page.keyboard.press("Escape");
+  await expect(rows.nth(1)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  const queued = column(page, "Queued");
+  // Both boards' cards, each with its board chip; beta's shows its own status name.
+  await expect(queued.locator(`article.card[data-ref="${aRef}"] [data-testid="board-chip"]`)).toHaveText(alpha);
+  await expect(queued.locator(`article.card[data-ref="${bRef}"] [data-testid="status-note"]`)).toHaveText("Todo");
+  await expect(queued.locator(`article.card[data-ref="${aRef}"] [data-testid="status-note"]`)).toHaveCount(0);
+
+  // The Board filter narrows the view further, and is remembered.
+  await toggle.click();
+  await item(beta).click();
+  await expect(item(beta)).toHaveAttribute("aria-checked", "false");
+  await toggle.click();
+  await expect(queued.locator(`article.card[data-ref="${bRef}"]`)).toHaveCount(0);
+  await expect(queued.locator(`article.card[data-ref="${aRef}"]`)).toHaveCount(1);
+  await page.reload();
+  await expect(column(page, "Queued").locator(`article.card[data-ref="${aRef}"]`)).toHaveCount(1);
+  await expect(column(page, "Queued").locator(`article.card[data-ref="${bRef}"]`)).toHaveCount(0);
+  await toggle.click();
+  await item(beta).click();
+  await toggle.click();
+  await expect(column(page, "Queued").locator(`article.card[data-ref="${bRef}"]`)).toHaveCount(1);
+  await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+
+  // A drag to Active moves the card to its board's first active status.
+  await dragCard(page, aRef, "Active");
+  await expect(column(page, "Active").locator(`article.card[data-ref="${aRef}"]`)).toHaveCount(1);
+  const alphaView = await rpc(state, "get_board_view", { board: alpha, kind: "task" });
+  const inProgress = alphaView.columns.find((c: { status: { name: string } }) => c.status.name === "In Progress").status.id;
+  await expect.poll(async () => (await getItem(state, aRef)).item.status_id).toBe(inProgress);
+  // Beta has no Review status: the drop is refused, and the card stays.
+  await dragCard(page, bRef, "Review");
+  await expect(page.locator('[data-testid="toast"]')).toContainText(`Board ${beta} has no Review status.`);
+  await expect(column(page, "Queued").locator(`article.card[data-ref="${bRef}"]`)).toHaveCount(1);
+
+  // Opening a card shows its item panel over the unified view; closing it returns there.
+  await column(page, "Queued").locator(`article.card[data-ref="${bRef}"]`).click();
+  await expect(page.locator('[data-testid="item-panel"] [data-testid="item-title"]')).toHaveText("Beta work");
+  await expect(page).toHaveURL(new RegExp(`#/unified/b/${beta}/i/${b.item.number}$`));
+  await page.keyboard.press("Escape");
+  await expect(page.locator('[data-testid="item-panel"]')).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/unified$/);
+});
+
+test("unified: the daemon's cross-board order, past each board's first page", async ({ page }) => {
+  const state = readState();
+  const alpha = await createBoard(state, "order-a");
+  const beta = await createBoard(state, "order-b");
+  // Alpha's first 50 queued cards (its own first page) are all priority none;
+  // its urgent card is the 51st by rank, so only the daemon's order puts it first.
+  const fillers = [];
+  for (let n = 0; n < 50; n += 1) fillers.push(await createTask(state, alpha, `Filler ${n}`, { status: "Queued" }));
+  const urgent = await createTask(state, alpha, "Urgent past the page", { status: "Queued", priority: "urgent" });
+  const high = await createTask(state, beta, "Beta high", { status: "Queued", priority: "high" });
+  const urgentRef = `${alpha}#${urgent.item.number}`;
+  const highRef = `${beta}#${high.item.number}`;
+  const firstFiller = `${alpha}#${fillers[0].item.number}`;
+  await authorize(page, state);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  await expect(page.locator('[data-testid="unified"]')).toBeVisible();
+  const filter = page.locator('[data-testid="board-filter"]');
+  const toggle = filter.locator('[data-testid="board-filter-toggle"]');
+  const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+  await toggle.click();
+  for (const slug of [alpha, beta]) await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  const queued = column(page, "Queued");
+  const refs = () => queued.locator("article.card").evaluateAll((nodes) => nodes.slice(0, 3).map((node) => node.getAttribute("data-ref")));
+  // Urgent (alpha, past its first page), then high (beta), then alpha's first none.
+  await expect.poll(refs).toEqual([urgentRef, highRef, firstFiller]);
+  await expect(queued.locator(".column-total")).toHaveAttribute("data-total", "52");
+  await expect(queued.locator('[data-testid="column-partial"]')).toHaveCount(0);
+  // A live change reorders: alpha's last filler becomes urgent, and ranks before its urgent card.
+  const lastFiller = `${alpha}#${fillers[49].item.number}`;
+  await rpc(state, "update_item", { item: lastFiller, priority: "urgent" });
+  await expect.poll(refs).toEqual([lastFiller, urgentRef, highRef]);
+  // Alpha's urgent card drops to none: it sorts after every filler, past the pages loaded so far.
+  await rpc(state, "update_item", { item: urgentRef, priority: "none" });
+  await expect.poll(refs).toEqual([lastFiller, highRef, firstFiller]);
+});
+
+test("omni-search: filter in place, quick open with a typo, and a task not loaded yet", async ({ page }) => {
+  const state = readState();
+  const slug = await createBoard(state, "omni");
+  const login = await createTask(state, slug, "Fix login bug", { status: "Queued" });
+  await createTask(state, slug, "Refactor deploy pipeline", { status: "Queued" });
+  // Backlog holds more than its first page: the 53rd task is not loaded at first.
+  for (let n = 0; n < 52; n += 1) await createTask(state, slug, `Filler ${n}`);
+  const rare = await createTask(state, slug, "Unloaded rare needle");
+  const loginRef = `${slug}#${login.item.number}`;
+  const rareRef = `${slug}#${rare.item.number}`;
+  await openBoard(page, state, slug);
+  await expect(card(page, loginRef)).toHaveCount(1);
+  await expect(card(page, rareRef)).toHaveCount(0);
+
+  // `/` focuses the search; typing filters the board in place and keeps the text in the address.
+  const search = page.getByTestId("board-search");
+  await page.locator("main.board").click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("/");
+  await expect(search).toBeFocused();
+  await search.fill("login");
+  await expect(page.locator("article.card")).toHaveCount(1);
+  await expect(card(page, loginRef)).toHaveCount(1);
+  await expect(page).toHaveURL(/\?q=login$/);
+  // Esc clears the query first.
+  await search.press("Escape");
+  await expect(search).toHaveValue("");
+  await expect(page).not.toHaveURL(/\?q=/);
+  // The in-place filter pages the column until the unloaded match shows.
+  await search.fill("rare needle");
+  await expect(card(page, rareRef)).toHaveCount(1, { timeout: 10_000 });
+  await search.press("Escape");
+
+  // ⌘K / Ctrl+K opens quick open: a typo still finds the loaded card, highlighted, and Enter opens it.
+  await page.locator("main.board").click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("ControlOrMeta+k");
+  const palette = page.getByTestId("palette");
+  await expect(palette).toBeVisible();
+  await page.getByTestId("palette-input").fill("lgoin");
+  const first = palette.getByTestId("palette-result").first();
+  await expect(first).toContainText("Fix login bug");
+  await expect(first.locator("mark")).not.toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect(palette).toHaveCount(0);
+  await expect(page.locator('[data-testid="item-panel"] [data-testid="item-title"]')).toHaveText("Fix login bug");
+  await page.keyboard.press("Escape");
+  await expect(page.locator('[data-testid="item-panel"]')).toHaveCount(0);
+
+  // A task not loaded yet comes from the daemon's title search; Esc closes the palette.
+  await page.reload();
+  await expect(card(page, loginRef)).toHaveCount(1);
+  await expect(card(page, rareRef)).toHaveCount(0);
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByTestId("palette-input").fill("rare needle");
+  const found = palette.getByTestId("palette-result").filter({ hasText: "Unloaded rare needle" });
+  await expect(found).toHaveCount(1);
+  await expect(found).toContainText(rareRef);
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByTestId("palette-input").fill("rare needle");
+  await expect(found).toHaveCount(1);
+  await found.click();
+  await expect(page.locator('[data-testid="item-panel"] [data-testid="item-title"]')).toHaveText("Unloaded rare needle");
+});
+
+// P2a: the shared top bar at narrow widths.
+test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, every action reachable", async ({ page }) => {
+  test.setTimeout(180_000);
+  const state = readState();
+  const asker = await newAgent(state, "topbar-asker", "agent", "Asker");
+  // A human with a long display name (review run 1 of PR 86: it overflowed just above the collapse width).
+  const viewer = await newAgent(state, "topbar-viewer", "human", "Avery Montgomery-Whitfield of Release Engineering");
+  const slug = uniqueSlug("topbar-release-coordination");
+  await rpc(state, "create_board", { slug, name: "Release coordination for the platform migration" });
+  // A long unbroken board name (it widened the board picker's rows past the screen).
+  const longName = `Supercalifragilistic${"x".repeat(60)}`;
+  const longSlug = uniqueSlug("topbar-unbroken-name");
+  await rpc(state, "create_board", { slug: longSlug, name: longName });
+  await joinBoard(state, slug, asker);
+  await joinBoard(state, slug, viewer);
+  // Eight waits on the viewer: enough to fill a short screen's dropdown (review run 2 of PR 86).
+  for (let i = 0; i < 8; i += 1) {
+    const task = await createTask(state, slug, `Choose the storage engine ${i + 1}`, { status: "In Progress", priority: "high" });
+    await rpc(state, "set_waiting", { item: `${slug}#${task.item.number}`, agent: viewer.agent.name, question: "Postgres or SQLite for the single-node build?" }, asker);
+  }
+  await rpc(state, "send_message", { recipients: [viewer.agent.name], subject: "Deploy window", body: "Thursday." }, asker);
+
+  // Every visible top-bar child: inside the viewport, and no two overlapping.
+  const fits = async (where: string, width: number): Promise<void> => {
+    const report = await page.evaluate(() => {
+      const bar = document.querySelector("header.topbar");
+      const boxes = [...(bar?.children ?? [])]
+        .map((el) => ({ el, r: el.getBoundingClientRect() }))
+        .filter(({ el, r }) => r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden")
+        .map(({ el, r }) => ({ name: (el as HTMLElement).dataset.testid ?? el.className ?? el.tagName, left: r.left, right: r.right, top: r.top, bottom: r.bottom }));
+      const overlaps: string[] = [];
+      for (let i = 0; i < boxes.length; i += 1)
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          const a = boxes[i]!;
+          const b = boxes[j]!;
+          if (a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5) overlaps.push(`${a.name} / ${b.name}`);
+        }
+      const title = document.querySelector("header.topbar h1");
+      return {
+        scroll: document.documentElement.scrollWidth - window.innerWidth,
+        outside: boxes.filter((b) => b.left < -0.5 || b.right > window.innerWidth + 0.5).map((b) => b.name),
+        overlaps,
+        titleWidth: title?.getBoundingClientRect().width ?? 0,
+        titleText: title === null ? "" : `${title.textContent ?? ""} ${title.getAttribute("title") ?? ""}`,
+      };
+    });
+    const at = `${where} at ${width} px`;
+    expect(report.scroll, `${at}: page scrolls sideways`).toBeLessThanOrEqual(0);
+    expect(report.outside, `${at}: outside the viewport`).toEqual([]);
+    expect(report.overlaps, `${at}: overlapping`).toEqual([]);
+    expect(report.titleWidth, `${at}: title width`).toBeGreaterThanOrEqual(48);
+  };
+
+  const more = page.locator('[data-testid="topbar-more"]');
+  const menu = page.locator('[data-testid="topbar-more-menu"]');
+  // A popover stays inside the viewport (review run 1 of PR 86: at narrow widths they spilled off the left).
+  const inside = async (what: string, locator: ReturnType<typeof page.locator>, width: number): Promise<void> => {
+    const box = await locator.boundingBox();
+    expect(box, `${what} at ${width} px`).not.toBeNull();
+    expect(box!.x, `${what} at ${width} px: left edge`).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width, `${what} at ${width} px: right edge`).toBeLessThanOrEqual(width);
+  };
+  for (const width of [1280, 1100, 1024, 768, 390, 360]) {
+    await page.setViewportSize({ width, height: 800 });
+    await openBoard(page, state, slug, viewer);
+    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAttribute("data-count", "8");
+    await fits("board view", width);
+    // Below 768 px the identity is its initials: a 24 px circle, never squeezed.
+    if (width < 768) {
+      const badge = await page.locator(".signed-in-initials").boundingBox();
+      expect(badge!.width, `initials at ${width} px`).toBeGreaterThanOrEqual(23.5);
+    }
+    // The compact markers keep a visible hint (their title).
+    for (const id of ["waiting-toggle", "inbox-toggle", "find-pr-toggle"]) await expect(page.getByTestId(id)).toHaveAttribute("title", /\S/);
+    // Find PR and Waiting on you open inside the viewport.
+    await page.locator('[data-testid="waiting-toggle"]').click();
+    await inside("Waiting on you", page.locator('[data-testid="waiting-panel"]'), width);
+    await page.locator('[data-testid="waiting-toggle"]').click();
+    await expect(page.locator('[data-testid="waiting-panel"]')).toHaveCount(0);
+    const findPr = page.locator('[data-testid="find-pr-toggle"]');
+    if (await findPr.isVisible()) {
+      await findPr.click();
+      await inside("Find PR", page.locator('[data-testid="find-pr"]'), width);
+      await findPr.click();
+      await expect(page.locator('[data-testid="find-pr"]')).toHaveCount(0);
+    }
+    // The board's actions: inline when there is room, else behind ⋯ (a Menu, keyboard first).
+    if (width >= 1100) {
+      await expect(more).toBeHidden();
+      for (const id of ["instructions-toggle", "activity-toggle", "members-toggle", "board-settings-open", "settings-toggle"]) await expect(page.getByTestId(id)).toBeVisible();
+    } else {
+      for (const id of ["instructions-toggle", "members-toggle", "board-settings-open", "settings-toggle"]) await expect(page.getByTestId(id)).toBeHidden();
+      await more.focus();
+      await page.keyboard.press("Enter");
+      await expect(menu).toBeVisible();
+      await expect(menu.getByTestId("more-instructions")).toBeFocused();
+      for (const id of ["more-activity", "more-members", "more-board-settings", "more-drop-message"]) await expect(menu.getByTestId(id)).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(menu).toHaveCount(0);
+      await expect(more).toBeFocused();
+      // A row does what its inline button does.
+      await more.click();
+      await menu.getByTestId("more-members").click();
+      await expect(page.locator('[data-testid="members-panel"]')).toBeVisible();
+      await fits("board view with the members panel", width);
+    }
+    // Compact markers keep their names (D5).
+    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAccessibleName("Waiting on you, 8");
+    await expect(page.locator('[data-testid="inbox-toggle"]')).toHaveAccessibleName(/^Inbox, \d+ unread$/);
+    await expect(page.locator('[data-testid="connection"]')).toContainText("Live");
+    await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${viewer.agent.name}`));
+
+    await page.goto(`${state.httpUrl}/#/unified`);
+    await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+    await fits("unified view", width);
+    await page.goto(`${state.httpUrl}/#/`);
+    await expect(page.locator("header.topbar h1")).toBeVisible();
+    await fits("board picker", width);
+    // The long name truncates inside its row, with the full name in its title.
+    const row = page.locator(`a.board-item[data-slug="${longSlug}"]`);
+    await expect(row).toBeVisible();
+    const rowBox = await row.boundingBox();
+    expect(rowBox!.x + rowBox!.width, `board picker row at ${width} px: right edge`).toBeLessThanOrEqual(width);
+    const name = row.locator(".board-item-name");
+    if (width < 768) expect(await name.evaluate((el) => el.scrollWidth > el.clientWidth), `board picker name at ${width} px: truncated`).toBe(true);
+    await expect(name).toHaveAttribute("title", longName);
+  }
+
+  // A short screen (a phone in landscape): the dropdown stays on screen and scrolls inside.
+  await page.setViewportSize({ width: 740, height: 360 });
+  await openBoard(page, state, slug, viewer);
+  await page.locator('[data-testid="waiting-toggle"]').click();
+  const panel = page.locator('[data-testid="waiting-panel"]');
+  // Opening reads the list again: wait for it to settle.
+  await expect(panel.locator('[data-testid="waiting-entry"]')).toHaveCount(8);
+  const box = await panel.boundingBox();
+  expect(box!.y + box!.height, "Waiting on you at 740 x 360: bottom edge").toBeLessThanOrEqual(360);
+  // It scrolls inside, down to its last entry.
+  expect(await panel.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+    return el.scrollHeight > el.clientHeight;
+  })).toBe(true);
+  await expect(panel.locator('[data-testid="waiting-entry"]').last()).toBeInViewport();
+});
+
+// The entry trim: the Inbox panel, the Find PR menu and the
+// lazy panels' stylesheets load with their chunks. Each opens with its own
+// styling applied (a rule only its chunk's CSS has), and a chunk that fails
+// to load offers Retry.
+test("lazy panels load their code and stylesheet on demand, styled, with Retry on a failed chunk", async ({ page }) => {
+  const state = readState();
+  const slug = await createBoard(state, "lazy-css");
+  const task = await createTask(state, slug, "Lazy styled task");
+  const ref = `${slug}#${task.item.number}`;
+  // The first Inbox open fails once, on its chunk's stylesheet (the shared
+  // panels' CSS): the standard lazy error, then Retry links the stylesheet
+  // again and the panel opens styled.
+  let failSheet = true;
+  await page.route(/\/assets\/panelStyles-[^/]*\.css$/, (route) => (failSheet ? route.abort() : route.continue()));
+  // Find PR's chunk is held until released: Esc must close it while it loads.
+  let releaseFind: () => void = () => undefined;
+  const findHeld = new Promise<void>((resolve) => (releaseFind = resolve));
+  await page.route(/\/assets\/FindPrMenu-[^/]*\.js$/, async (route) => {
+    await findHeld;
+    await route.continue();
+  });
+  await openBoard(page, state, slug);
+  const lazyCss = await page.evaluate(() => [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => l.getAttribute("href") ?? "").filter((h) => h.includes("panelStyles")));
+  expect(lazyCss, "the panels' stylesheet is not in the first load").toEqual([]);
+
+  await page.locator('[data-testid="inbox-toggle"]').click();
+  await expect(page.getByTestId("lazy-error")).toBeVisible();
+  failSheet = false;
+  await page.getByTestId("lazy-retry").click();
+  await expect(page.getByTestId("inbox-panel")).toBeVisible();
+  // `.inbox-list { list-style: none }` lives only in inbox-panel.css.
+  await expect(page.getByTestId("inbox-panel").locator(".inbox-list, [data-testid=inbox-empty]").first()).toBeVisible();
+  expect(await page.evaluate(() => document.querySelector(".inbox-body")?.getBoundingClientRect().width ?? 0)).toBeGreaterThan(0);
+  expect(await page.evaluate(() => getComputedStyle(document.querySelector(".inbox-body")!).paddingTop)).toBe("0px");
+  await page.locator('[data-testid="inbox-toggle"]').click();
+  await expect(page.getByTestId("inbox-panel")).toHaveCount(0);
+
+  // Find PR: the toggle is in the entry; Esc closes the menu while its chunk
+  // loads; the menu then loads on open and keeps its text while closed.
+  await page.locator('[data-testid="find-pr-toggle"]').click();
+  await expect(page.getByTestId("find-pr").getByTestId("lazy-loading")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("find-pr")).toHaveCount(0);
+  releaseFind();
+  await page.locator('[data-testid="find-pr-toggle"]').click();
+  await page.getByTestId("find-pr-input").fill("owner/repo#1");
+  await page.locator('[data-testid="find-pr-toggle"]').click();
+  await expect(page.getByTestId("find-pr")).toHaveCount(0);
+  await page.locator('[data-testid="find-pr-toggle"]').click();
+  await expect(page.getByTestId("find-pr-input")).toHaveValue("owner/repo#1");
+  await page.keyboard.press("Escape");
+
+  // The item panel brings attachments.css (`.attachments-section`'s rounded corners, `--radius-sm`).
+  await card(page, ref).click();
+  const section = page.locator('[data-testid="item-panel"] [data-testid="attachments-section"]');
+  await expect(section).toBeVisible();
+  const radius = await section.evaluate((el) => [getComputedStyle(el).borderTopLeftRadius, getComputedStyle(document.documentElement).getPropertyValue("--radius-sm").trim()]);
+  expect(radius[0]).not.toBe("0px");
+  expect(radius[0]).toBe(radius[1]);
+  await page.keyboard.press("Escape");
+
+  // Board activity brings activity.css (`.activity-filters` is a flex row).
+  await page.locator('[data-testid="activity-toggle"]').click();
+  const filters = page.locator(".activity-filters").first();
+  await expect(filters).toBeVisible();
+  expect(await filters.evaluate((el) => getComputedStyle(el).display)).toBe("flex");
+  await page.locator('[data-testid="activity-toggle"]').click();
+
+  // The settings page brings board-settings-page.css (`.board-settings` is a grid).
+  await page.locator('[data-testid="board-settings-open"]').click();
+  const settings = page.locator(".board-settings").first();
+  await expect(settings).toBeVisible();
+  expect(await settings.evaluate((el) => getComputedStyle(el).display)).toBe("grid");
+  const loaded = await page.evaluate(() => [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => l.getAttribute("href") ?? "").filter((h) => h.includes("panelStyles")));
+  expect(loaded.length, "the panels' stylesheet loaded once").toBe(1);
+});
+
+const unavailableStop = (reason: string) => ({
+  ok: false,
+  error: { code: "unavailable", message: `forced ${reason}`, details: { reason }, retryable: true },
+});
+
+/** Delays each `get_unified_column` request, counts the requests in flight, and answers some with a forced stop. */
+async function watchUnifiedPages(page: Page, answer: (category: string) => object | undefined) {
+  const seen = { inFlight: 0, most: 0, order: [] as string[] };
+  await page.route("**/api/v1/rpc", async (route) => {
+    const body = route.request().postDataJSON() as { method?: string; params?: { category?: string } } | null;
+    if (body?.method !== "get_unified_column") return route.continue();
+    const category = body.params?.category ?? "?";
+    seen.inFlight += 1;
+    seen.most = Math.max(seen.most, seen.inFlight);
+    seen.order.push(category);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const forced = answer(category);
+      if (forced !== undefined) {
+        await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify(forced) });
+        return;
+      }
+      await route.fulfill({ response: await route.fetch() });
+    } finally {
+      seen.inFlight -= 1;
+    }
+  });
+  return seen;
+}
+
+test("unified: at most two pages in flight; query_busy retries by itself, query_budget one time then Retry", async ({ page }) => {
+  const state = readState();
+  const slug = await createBoard(state, "unified-load");
+  await createTask(state, slug, "Queued one", { status: "Queued" });
+  let busyLeft = 2;
+  const seen = await watchUnifiedPages(page, (category) => {
+    if (category === "queued" && busyLeft > 0) {
+      busyLeft -= 1;
+      return unavailableStop("query_busy");
+    }
+    return category === "review" ? unavailableStop("query_budget") : undefined;
+  });
+  await authorize(page, state);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  // Two forced query_busy answers, then the third request loads the Queued
+  // column with no error. Other tests' boards can fill its first page, so
+  // the check is that it shows cards, not this task's card.
+  await expect.poll(() => seen.order.filter((category) => category === "queued").length, { timeout: 15_000 }).toBe(3);
+  await expect(column(page, "Queued").locator("article.card").first()).toBeVisible({ timeout: 15_000 });
+  await expect(column(page, "Queued").locator('[data-testid="page-error"]')).toHaveCount(0);
+  // query_budget: one automatic retry, then the manual Retry.
+  const review = column(page, "Review");
+  await expect(review.locator('[data-testid="page-error"]')).toHaveCount(1, { timeout: 15_000 });
+  expect(seen.order.filter((category) => category === "review")).toHaveLength(2);
+  await review.locator("button.retry").click();
+  await expect.poll(() => seen.order.filter((category) => category === "review").length, { timeout: 10_000 }).toBe(4);
+  await expect(review.locator('[data-testid="page-error"]')).toHaveCount(1);
+  expect(seen.most).toBeLessThanOrEqual(2);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});

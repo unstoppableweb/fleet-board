@@ -1,0 +1,22 @@
+/* ---- Board settings: what the board view needs (the page itself is
+   board-settings-page.css, loaded with `BoardSettings.tsx`) ---- */
+
+.toolbar[hidden],
+.board[hidden] {
+  display: none;
+}
+
+.gear {
+  font-size: var(--text-s);
+  line-height: 1;
+  text-decoration: none;
+}
+
+.gear[aria-current="page"] {
+  background: var(--chip-bg);
+}
+
+.dialog [aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}

@@ -1,0 +1,200 @@
+import { describe, expect, it } from "vitest";
+import type { Board, BoardView, Cursor, EventEnvelope, ItemCard, ItemId, MethodName, ParamsOf, Priority, Rpc, Status, StatusCategory, StatusId } from "../api/types";
+import { BoardController } from "./controller";
+import { applyServerPage, categoryOf, newServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, type ServerColumn, type UnifiedBoard } from "./unified";
+
+// Two boards, each with its own controller and store, merged as the unified view does.
+
+function board(id: string, slug: string): Board {
+  return {
+    id,
+    slug,
+    name: slug.toUpperCase(),
+    instructions: "",
+    instructions_version: 1,
+    version: 1,
+    created_by: { id: "agt_test", name: "test" },
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+function status(boardId: string, id: string, name: string, category: StatusCategory, position: number, role?: "duplicate"): Status {
+  return { id: id as StatusId, board_id: boardId, kind: "task", name, category, position, ...(role ? { role } : {}) };
+}
+
+function card(boardId: string, id: string, statusId: string, rank: string, priority: Priority = "none", version = 1): ItemCard {
+  return {
+    id: id as ItemId,
+    board_id: boardId,
+    kind: "task",
+    number: Number(id.replace(/\D/g, "")) || 1,
+    title: id,
+    status_id: statusId as StatusId,
+    rank,
+    subscriber_count: 0,
+    priority,
+    version,
+    comment_count: 0,
+    child_count: 0,
+    created_at: 1,
+    updated_at: 1,
+    status_changed_at: 1,
+    created_by: { id: "agt_test", name: "test" },
+  };
+}
+
+const cursor = (seq: number): Cursor => `dbs_a.${seq}.test`;
+
+function view(b: Board, columns: Array<{ status: Status; items: ItemCard[] }>): BoardView {
+  return { board: b, cursor: cursor(1), columns: columns.map((c) => ({ status: c.status, items: c.items, total: c.items.length })) };
+}
+
+/** A controller loaded from `snapshot` through a fake RPC that answers only `get_board_view`. */
+async function loaded(slug: string, snapshot: BoardView): Promise<BoardController> {
+  const rpc: Rpc = <M extends MethodName>(method: M, _params: ParamsOf<M>) =>
+    (method === "get_board_view" ? Promise.resolve(snapshot) : new Promise(() => undefined)) as ReturnType<Rpc>;
+  const controller = new BoardController(rpc, slug);
+  await controller.load();
+  return controller;
+}
+
+function event(seq: number, onBoard: string, kind: string, data: unknown): EventEnvelope {
+  return { cursor: cursor(seq), seq, at: seq, actor: "agt_test", actor_name: "test", board: onBoard, kind, data };
+}
+
+describe("the unified view's model", () => {
+  it("merges boards into category columns in priority, board and rank order, and follows one board's events", async () => {
+    const a = board("brd_a", "alpha");
+    const b = board("brd_b", "beta");
+    // Board A has two queued statuses ("Queued" and "Ready"); board B has no review status.
+    const aQueued = status(a.id, "sts_aq", "Queued", "queued", 1);
+    const aReady = status(a.id, "sts_ar", "Ready", "queued", 2);
+    const aReview = status(a.id, "sts_av", "In Review", "review", 3);
+    const aDup = status(a.id, "sts_ad", "Duplicate", "done", 4, "duplicate");
+    const aDone = status(a.id, "sts_ax", "Shipped", "done", 5);
+    const bQueued = status(b.id, "sts_bq", "Todo", "queued", 1);
+    const bDone = status(b.id, "sts_bx", "Done", "done", 2);
+    const a1 = card(a.id, "tsk_1", aQueued.id, "a1");
+    const a2 = card(a.id, "tsk_2", aReady.id, "a0", "high");
+    const a3 = card(a.id, "tsk_3", aQueued.id, "a0");
+    const b4 = card(b.id, "tsk_4", bQueued.id, "a0");
+    const b5 = card(b.id, "tsk_5", bQueued.id, "a1", "urgent");
+    const controllerA = await loaded("alpha", view(a, [
+      { status: aQueued, items: [a3, a1] },
+      { status: aReady, items: [a2] },
+      { status: aReview, items: [] },
+      { status: aDup, items: [] },
+      { status: aDone, items: [] },
+    ]));
+    const controllerB = await loaded("beta", view(b, [
+      { status: bQueued, items: [b4, b5] },
+      { status: bDone, items: [] },
+    ]));
+    const boards: UnifiedBoard[] = [
+      { id: a.id, slug: a.slug, name: a.name, order: 0, store: controllerA.store },
+      { id: b.id, slug: b.slug, name: b.name, order: 1, store: controllerB.store },
+    ];
+    const ids = (category: StatusCategory, only?: string): string[] =>
+      unifiedColumn(boards, category, (entry) => only === undefined || entry.id === only).map((entry) => entry.id);
+
+    // Priority first (urgent, high), then board order, then status position and rank.
+    expect(ids("queued")).toEqual(["tsk_5", "tsk_2", "tsk_3", "tsk_1", "tsk_4"]);
+    expect(ids("review")).toEqual([]);
+    // The Board filter keeps only the chosen boards.
+    expect(ids("queued", b.id)).toEqual(["tsk_5", "tsk_4"]);
+
+    // Category mapping: a card's status category, and the status name when it differs.
+    expect(categoryOf(controllerA.store, a2)).toBe("queued");
+    expect(statusNote(controllerA.store, a2)).toBe("Ready");
+    expect(statusNote(controllerA.store, a1)).toBeUndefined();
+    // A drop target: the board's first status in the category, never Duplicate; none for B's review.
+    expect(targetStatus(controllerA.store, "queued")?.id).toBe(aQueued.id);
+    expect(targetStatus(controllerA.store, "done")?.id).toBe(aDone.id);
+    expect(targetStatus(controllerB.store, "review")).toBeUndefined();
+
+    // An event on board A moves its card to review; board B's cards are untouched.
+    const heldB = controllerB.store.card(b4.id);
+    const moved = { ...a1, status_id: aReview.id, version: 2 };
+    controllerA.applyEvent(event(2, a.id, "item_moved", { item: moved, from_status: aQueued.id, reason: "move" }));
+    controllerB.applyEvent(event(2, a.id, "item_moved", { item: moved, from_status: aQueued.id, reason: "move" }));
+    expect(ids("review")).toEqual(["tsk_1"]);
+    expect(ids("queued")).toEqual(["tsk_5", "tsk_2", "tsk_3", "tsk_4"]);
+    expect(controllerB.store.card(b4.id)).toBe(heldB);
+    expect(controllerB.store.card(moved.id)).toBeUndefined();
+  });
+
+  it("shows held cards up to the last server card, merged by version, so the order is exact across boards", async () => {
+    const a = board("brd_a", "alpha");
+    const b = board("brd_b", "beta");
+    const aActive = status(a.id, "sts_aa", "Doing", "active", 1);
+    const bActive = status(b.id, "sts_ba", "Doing", "active", 1);
+    // Each board's own first page holds one low card and says more exist.
+    const a1 = card(a.id, "tsk_1", aActive.id, "a0");
+    const b2 = card(b.id, "tsk_2", bActive.id, "a0");
+    const paged = (bd: Board, st: Status, items: ItemCard[]): BoardView => ({
+      board: bd,
+      cursor: cursor(1),
+      columns: [{ status: st, items, total: 10, next: "more" }],
+    });
+    const controllerA = await loaded("alpha", paged(a, aActive, [a1]));
+    const controllerB = await loaded("beta", paged(b, bActive, [b2]));
+    const boards: UnifiedBoard[] = [
+      { id: a.id, slug: a.slug, name: a.name, order: 0, store: controllerA.store },
+      { id: b.id, slug: b.slug, name: b.name, order: 1, store: controllerB.store },
+    ];
+    const controllers = new Map([[a.id, controllerA], [b.id, controllerB]]);
+    const column: ServerColumn = newServerColumn();
+    const ids = (): string[] =>
+      unifiedColumn(boards, "active", undefined, { kind: "server", through: column.through }).map((entry) => entry.id);
+    const page = (items: ItemCard[], seq: number, next?: string): void =>
+      applyServerPage(
+        column,
+        { items, cursor: cursor(seq), ...(next === undefined ? {} : { next }) },
+        (id) => boards.find((entry) => entry.id === id),
+        (entry, cards, at) => controllers.get(entry.id)?.applyForeignCards(cards, at) ?? false,
+      );
+
+    // Before the first page, nothing is known to be in order.
+    expect(serverHasMore(column)).toBe(true);
+    expect(ids()).toEqual([]);
+
+    // Page 1: an urgent card past board A's loaded range, then board B's high
+    // one, then a card of a board not shown (skipped). The boards' own low
+    // cards sort after the last card shown, so they wait for a later page.
+    const a3 = card(a.id, "tsk_3", aActive.id, "a9", "urgent");
+    const b4 = card(b.id, "tsk_4", bActive.id, "a5", "high");
+    const other = card("brd_other", "tsk_9", "sts_other", "a0", "medium");
+    page([a3, b4, other], 2, "p2");
+    expect(controllerA.store.columnIds(aActive.id)).not.toContain(a3.id);
+    expect(ids()).toEqual(["tsk_3", "tsk_4"]);
+
+    // A live event raises a card neither page loaded above the last shown card: it shows.
+    const a5 = card(a.id, "tsk_5", aActive.id, "a7", "urgent", 2);
+    controllerA.applyEvent(event(3, a.id, "item_updated", { item: a5, fields: ["priority"] }));
+    expect(ids()).toEqual(["tsk_5", "tsk_3", "tsk_4"]);
+    // One lowered below it leaves the column until a page reaches it.
+    controllerA.applyEvent(event(4, a.id, "item_updated", { item: { ...a3, priority: "low", version: 2 }, fields: ["priority"] }));
+    expect(ids()).toEqual(["tsk_5", "tsk_4"]);
+
+    // The last page: an older copy of a card loses to the held version, and
+    // every held card in the category shows, in order.
+    page([{ ...a3, version: 1 }, a1, b2], 2);
+    expect(serverHasMore(column)).toBe(false);
+    expect(controllerA.store.card(a3.id)?.priority).toBe("low");
+    expect(ids()).toEqual(["tsk_5", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
+
+    // A re-rank of board A's column changes ranks without versions: its held
+    // cards keep showing (a stale rank is not hidden), and the reloaded
+    // server page's equal versions bring the fresh ranks, which reorder them.
+    const a6 = card(a.id, "tsk_6", aActive.id, "a8", "urgent");
+    page([a6], 4);
+    expect(ids()).toEqual(["tsk_5", "tsk_6", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
+    controllerA.applyEvent(event(5, a.id, "column_reranked", { status_id: aActive.id }));
+    expect(ids()).toEqual(["tsk_5", "tsk_6", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
+    Object.assign(column, newServerColumn(column.generation + 1));
+    page([{ ...a6, rank: "b1" }, { ...a5, rank: "b9" }, b4, { ...a3, priority: "low", version: 2, rank: "b5" }, { ...a1, rank: "b0" }, b2], 5);
+    expect(controllerA.store.card(a5.id)?.rank).toBe("b9");
+    expect(ids()).toEqual(["tsk_6", "tsk_5", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
+  });
+});

@@ -1,0 +1,50 @@
+name: deny
+# Licences, advisories and bans depend only on the dependency graph, so this
+# runs when it changes, plus weekly to catch new advisories against an
+# unchanged lockfile.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
+  # The merge queue. deny is NOT a required check: its pull_request
+  # path filter skips it on most changes, and a required check must always
+  # report. In the queue it runs as a non-blocking signal.
+  merge_group:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+# A merge group's ref is unique to that group, so a queue run is never
+# cancelled here; only a newer push to the same PR cancels its older run.
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # `cargo deny` shells out to `cargo metadata`; run it on the pinned
+      # toolchain instead of the action container's default.
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-deny@0.20.2
+      - run: cargo deny --locked check

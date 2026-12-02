@@ -1,0 +1,2651 @@
+{
+  "//": "Shared activity grouping fixtures (LVP-06, ARCHITECTURE §5 'Collapsed activity'). The CLI's compact history (crates/board/src/compact.rs) and the web feed (crates/board-ui/web/src/store/feedGroups.ts) must give these rows. 'net' is the web feed's net view of an open group, by the group's first seq.",
+  "cases": [
+    {
+      "name": "a run between two comments collapses, its fields in the fixed order",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_created",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_2",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 2000
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "labels"
+            ],
+            "changes": [
+              {
+                "field": "labels",
+                "added": [
+                  {
+                    "id": "lbl_1",
+                    "name": "bug",
+                    "color": null
+                  }
+                ],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "owner_changed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "reason": "assigned"
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "low",
+                "to": "high"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.6.t",
+          "seq": 6,
+          "at": 6000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_6",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 6000
+            }
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "event",
+          "seq": 1
+        },
+        {
+          "kind": "event",
+          "seq": 2
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            3,
+            4,
+            5
+          ],
+          "fields": [
+            "priority",
+            "owner",
+            "labels"
+          ],
+          "summary": "3 events: changed priority, owner and labels"
+        },
+        {
+          "kind": "event",
+          "seq": 6
+        }
+      ]
+    },
+    {
+      "name": "a run at the start of a partial history and at the end of the feed",
+      "events": [
+        {
+          "cursor": "dbs_x.10.t",
+          "seq": 10,
+          "at": 10000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "project_id"
+            ],
+            "changes": [
+              {
+                "field": "project_id",
+                "from": null,
+                "to": {
+                  "id": "prj_1",
+                  "number": 7,
+                  "title": "Plan"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.11.t",
+          "seq": 11,
+          "at": 11000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "parent_id"
+            ],
+            "changes": [
+              {
+                "field": "parent_id",
+                "from": null,
+                "to": {
+                  "id": "tsk_9",
+                  "number": 9,
+                  "title": "Epic"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.12.t",
+          "seq": 12,
+          "at": 12000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "labels"
+            ],
+            "changes": [
+              {
+                "field": "labels",
+                "added": [
+                  {
+                    "id": "lbl_1",
+                    "name": "bug",
+                    "color": null
+                  }
+                ],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.13.t",
+          "seq": 13,
+          "at": 13000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_13",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 13000
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.14.t",
+          "seq": 14,
+          "at": 14000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "subscribers_changed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "added": [],
+            "removed": []
+          }
+        },
+        {
+          "cursor": "dbs_x.15.t",
+          "seq": 15,
+          "at": 15000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "labels"
+            ],
+            "changes": [
+              {
+                "field": "labels",
+                "added": [
+                  {
+                    "id": "lbl_1",
+                    "name": "bug",
+                    "color": null
+                  }
+                ],
+                "removed": []
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            10,
+            11,
+            12
+          ],
+          "fields": [
+            "labels",
+            "project",
+            "parent"
+          ],
+          "summary": "3 events: changed labels, project and parent"
+        },
+        {
+          "kind": "event",
+          "seq": 13
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            14,
+            15
+          ],
+          "fields": [
+            "labels",
+            "subscribers"
+          ],
+          "summary": "2 events: changed labels and subscribers"
+        }
+      ]
+    },
+    {
+      "name": "one event alone stays a row",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_1",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 1000
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "none",
+                "to": "low"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_3",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 3000
+            }
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "event",
+          "seq": 1
+        },
+        {
+          "kind": "event",
+          "seq": 2
+        },
+        {
+          "kind": "event",
+          "seq": 3
+        }
+      ]
+    },
+    {
+      "name": "events that stay visible split runs: creation, a status message, a wait, a duplicate mark, the latest status change",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_created",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_queued"
+            },
+            "from_status": "sts_backlog",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_backlog",
+                  "name": "backlog",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_queued",
+                  "name": "queued",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "low",
+                "to": "high"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_active"
+            },
+            "from_status": "sts_queued",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_queued",
+                  "name": "queued",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_active",
+                  "name": "active",
+                  "category": "queued"
+                }
+              }
+            ],
+            "message": "starting"
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "labels"
+            ],
+            "changes": [
+              {
+                "field": "labels",
+                "added": [
+                  {
+                    "id": "lbl_1",
+                    "name": "bug",
+                    "color": null
+                  }
+                ],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.6.t",
+          "seq": 6,
+          "at": 6000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "labels"
+            ],
+            "changes": [
+              {
+                "field": "labels",
+                "added": [
+                  {
+                    "id": "lbl_1",
+                    "name": "bug",
+                    "color": null
+                  }
+                ],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.7.t",
+          "seq": 7,
+          "at": 7000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "waiting_on"
+            ],
+            "changes": [
+              {
+                "field": "waiting_on",
+                "from": null,
+                "to": {
+                  "agent": {
+                    "id": "agt_b",
+                    "name": "bob"
+                  },
+                  "question": "which?",
+                  "wait_id": "wqt_1"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.8.t",
+          "seq": 8,
+          "at": 8000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "a",
+                "to": "b"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.9.t",
+          "seq": 9,
+          "at": 9000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "b",
+                "to": "c"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.10.t",
+          "seq": 10,
+          "at": 10000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "relations_changed",
+          "data": {
+            "item_id": "tsk_1",
+            "added": [
+              {
+                "kind": "duplicates",
+                "item": {
+                  "id": "tsk_2"
+                }
+              }
+            ],
+            "reason": "marked"
+          }
+        },
+        {
+          "cursor": "dbs_x.11.t",
+          "seq": 11,
+          "at": 11000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "project_id"
+            ],
+            "changes": [
+              {
+                "field": "project_id",
+                "from": null,
+                "to": {
+                  "id": "prj_1",
+                  "number": 7,
+                  "title": "Plan"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.12.t",
+          "seq": 12,
+          "at": 12000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_review"
+            },
+            "from_status": "sts_active",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_active",
+                  "name": "active",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_review",
+                  "name": "review",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.13.t",
+          "seq": 13,
+          "at": 13000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "parent_id"
+            ],
+            "changes": [
+              {
+                "field": "parent_id",
+                "from": null,
+                "to": {
+                  "id": "tsk_9",
+                  "number": 9,
+                  "title": "Epic"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.14.t",
+          "seq": 14,
+          "at": 14000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "owner_changed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "reason": "assigned"
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "event",
+          "seq": 1
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            2,
+            3
+          ],
+          "fields": [
+            "status",
+            "priority"
+          ],
+          "summary": "2 events: changed status and priority"
+        },
+        {
+          "kind": "event",
+          "seq": 4
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            5,
+            6
+          ],
+          "fields": [
+            "labels"
+          ],
+          "summary": "2 events: changed labels"
+        },
+        {
+          "kind": "event",
+          "seq": 7
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            8,
+            9
+          ],
+          "fields": [
+            "title"
+          ],
+          "summary": "2 events: changed title"
+        },
+        {
+          "kind": "event",
+          "seq": 10
+        },
+        {
+          "kind": "event",
+          "seq": 11
+        },
+        {
+          "kind": "event",
+          "seq": 12
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            13,
+            14
+          ],
+          "fields": [
+            "owner",
+            "parent"
+          ],
+          "summary": "2 events: changed owner and parent"
+        }
+      ]
+    },
+    {
+      "name": "a related-task link collapses; a duplicate move and a duplicate release stay",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "relations_changed",
+          "data": {
+            "item_id": "tsk_1",
+            "added": [
+              {
+                "kind": "related",
+                "item": {
+                  "id": "tsk_3"
+                }
+              }
+            ],
+            "reason": "related"
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "labels"
+            ],
+            "changes": [
+              {
+                "field": "labels",
+                "added": [
+                  {
+                    "id": "lbl_1",
+                    "name": "bug",
+                    "color": null
+                  }
+                ],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_dup"
+            },
+            "from_status": "sts_active",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_active",
+                  "name": "active",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_dup",
+                  "name": "dup",
+                  "category": "queued"
+                }
+              }
+            ],
+            "reason": "marked_duplicate"
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_released",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "from_status": "sts_q",
+            "previous_owner": {
+              "id": "agt_b",
+              "name": "bob"
+            },
+            "reason": "marked_duplicate"
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_done"
+            },
+            "from_status": "sts_dup",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_dup",
+                  "name": "dup",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_done",
+                  "name": "done",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2
+          ],
+          "fields": [
+            "labels",
+            "related tasks"
+          ],
+          "summary": "2 events: changed labels and related tasks"
+        },
+        {
+          "kind": "event",
+          "seq": 3
+        },
+        {
+          "kind": "event",
+          "seq": 4
+        },
+        {
+          "kind": "event",
+          "seq": 5
+        }
+      ]
+    },
+    {
+      "name": "legacy events without changes use their field names; a legacy status move is a status change",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "labels",
+              "custom"
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_b"
+            },
+            "from_status": "sts_a"
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_b"
+            },
+            "from_status": "sts_b"
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2
+          ],
+          "fields": [
+            "priority",
+            "labels",
+            "other details"
+          ],
+          "summary": "2 events: changed priority, labels and other details"
+        },
+        {
+          "kind": "event",
+          "seq": 3
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            4,
+            5
+          ],
+          "fields": [
+            "title",
+            "other details"
+          ],
+          "summary": "2 events: changed title and other details"
+        }
+      ]
+    },
+    {
+      "name": "claims, attachments, board moves, description revisions and unknown kinds collapse with their own names",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_claimed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "from_status": "sts_q"
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "attachment_added",
+          "data": {
+            "attachment": {
+              "id": "att_1"
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "attachment_removed",
+          "data": {
+            "attachment": {
+              "id": "att_1"
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_board_changed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "changes": [
+              {
+                "field": "board",
+                "from": {
+                  "board_id": "brd_1",
+                  "number": 1
+                },
+                "to": {
+                  "board_id": "brd_2",
+                  "number": 4
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "description"
+            ],
+            "changes": [
+              {
+                "field": "description",
+                "revision": 2
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.6.t",
+          "seq": 6,
+          "at": 6000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "future_kind",
+          "data": {}
+        },
+        {
+          "cursor": "dbs_x.7.t",
+          "seq": 7,
+          "at": 7000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "pull_requests"
+            ],
+            "changes": [
+              {
+                "field": "pull_requests",
+                "added": [
+                  "o/r#1"
+                ],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.8.t",
+          "seq": 8,
+          "at": 8000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "links"
+            ],
+            "changes": [
+              {
+                "field": "links",
+                "added": [
+                  "url=https://example.com"
+                ],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.9.t",
+          "seq": 9,
+          "at": 9000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "dependencies"
+            ],
+            "changes": [
+              {
+                "field": "dependencies",
+                "added": [],
+                "removed": []
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.10.t",
+          "seq": 10,
+          "at": 10000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "fields"
+            ],
+            "changes": [
+              {
+                "field": "fields",
+                "set": {
+                  "k": "v"
+                },
+                "unset": {}
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.11.t",
+          "seq": 11,
+          "at": 11000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "subscription_level"
+            ],
+            "changes": [
+              {
+                "field": "subscription_level",
+                "agent": {
+                  "id": "agt_b",
+                  "name": "bob"
+                },
+                "from": "status",
+                "to": "all"
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11
+          ],
+          "fields": [
+            "owner",
+            "description",
+            "pull requests",
+            "links",
+            "subscribers",
+            "dependencies",
+            "fields",
+            "attachments",
+            "board",
+            "other details"
+          ],
+          "summary": "11 events: changed owner, description, pull requests, links, subscribers, dependencies, fields, attachments, board and other details"
+        }
+      ]
+    },
+    {
+      "name": "net: one actor's A to B to A within 10 minutes is no net change",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_1",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 1000
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 0,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "low",
+                "to": "high"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 60000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "a",
+                "to": "b"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 300000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "high",
+                "to": "low"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_5",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 5000
+            }
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "event",
+          "seq": 1
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            2,
+            3,
+            4
+          ],
+          "fields": [
+            "priority",
+            "title"
+          ],
+          "summary": "3 events: changed priority and title"
+        },
+        {
+          "kind": "event",
+          "seq": 5
+        }
+      ],
+      "net": {
+        "2": [
+          {
+            "kind": "noop",
+            "field": "priority",
+            "seqs": [
+              2,
+              4
+            ]
+          },
+          {
+            "kind": "event",
+            "seq": 3
+          }
+        ]
+      }
+    },
+    {
+      "name": "net: another actor's change back, or one after 10 minutes, is not folded",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 0,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "low",
+                "to": "high"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 60000,
+          "actor": "agt_b",
+          "actor_name": "bob",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "high",
+                "to": "low"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 120000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "low",
+                "to": "high"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 780000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "high",
+                "to": "low"
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "fields": [
+            "priority"
+          ],
+          "summary": "4 events: changed priority"
+        }
+      ],
+      "net": {
+        "1": [
+          {
+            "kind": "event",
+            "seq": 1
+          },
+          {
+            "kind": "event",
+            "seq": 2
+          },
+          {
+            "kind": "event",
+            "seq": 3
+          },
+          {
+            "kind": "event",
+            "seq": 4
+          }
+        ]
+      }
+    },
+    {
+      "name": "net: a chain that ends elsewhere shows each change; three changes back to the start fold",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 0,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "low",
+                "to": "high"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 60000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "high",
+                "to": "urgent"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 120000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "a",
+                "to": "b"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 180000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "b",
+                "to": "c"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 240000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "c",
+                "to": "a"
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "fields": [
+            "priority",
+            "title"
+          ],
+          "summary": "5 events: changed priority and title"
+        }
+      ],
+      "net": {
+        "1": [
+          {
+            "kind": "event",
+            "seq": 1
+          },
+          {
+            "kind": "event",
+            "seq": 2
+          },
+          {
+            "kind": "noop",
+            "field": "title",
+            "seqs": [
+              3,
+              4,
+              5
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a legacy wait (fields only, no changes) stays a row and splits the run",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "a",
+                "to": "b"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "b",
+                "to": "c"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "waiting_on"
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "c",
+                "to": "d"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "title"
+            ],
+            "changes": [
+              {
+                "field": "title",
+                "from": "d",
+                "to": "e"
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2
+          ],
+          "fields": [
+            "title"
+          ],
+          "summary": "2 events: changed title"
+        },
+        {
+          "kind": "event",
+          "seq": 3
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            4,
+            5
+          ],
+          "fields": [
+            "title"
+          ],
+          "summary": "2 events: changed title"
+        }
+      ]
+    },
+    {
+      "name": "change fields named like object properties read other details",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "__proto__"
+            ],
+            "changes": [
+              {
+                "field": "__proto__",
+                "from": null,
+                "to": 1
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "toString"
+            ],
+            "changes": [
+              {
+                "field": "toString",
+                "from": null,
+                "to": 2
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "constructor"
+            ],
+            "changes": [
+              {
+                "field": "constructor",
+                "from": null,
+                "to": 3
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2,
+            3
+          ],
+          "fields": [
+            "other details"
+          ],
+          "summary": "3 events: changed other details"
+        }
+      ]
+    },
+    {
+      "name": "net: a change back by another kind of event (a move, then a claim) is not folded",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 0,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_b"
+            },
+            "from_status": "sts_a",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_a",
+                  "name": "a",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_b",
+                  "name": "b",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_claimed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_a"
+            },
+            "from_status": "sts_b",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_b",
+                  "name": "b",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_a",
+                  "name": "a",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_c"
+            },
+            "from_status": "sts_a",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_a",
+                  "name": "a",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_c",
+                  "name": "c",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "group",
+          "seqs": [
+            1,
+            2
+          ],
+          "fields": [
+            "status",
+            "owner"
+          ],
+          "summary": "2 events: changed status and owner"
+        },
+        {
+          "kind": "event",
+          "seq": 3
+        }
+      ],
+      "net": {
+        "1": [
+          {
+            "kind": "event",
+            "seq": 1
+          },
+          {
+            "kind": "event",
+            "seq": 2
+          }
+        ]
+      }
+    },
+    {
+      "name": "net: two claims of one status cycle by one actor are not folded (the owner handoffs stay seen)",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_1",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 1000
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 0,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_claimed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_b"
+            },
+            "from_status": "sts_a",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_a",
+                  "name": "a",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_b",
+                  "name": "b",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_claimed",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_a"
+            },
+            "from_status": "sts_b",
+            "previous_owner": {
+              "id": "agt_b",
+              "name": "bob"
+            },
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_b",
+                  "name": "b",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_a",
+                  "name": "a",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_moved",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_c"
+            },
+            "from_status": "sts_a",
+            "changes": [
+              {
+                "field": "status",
+                "from": {
+                  "id": "sts_a",
+                  "name": "a",
+                  "category": "queued"
+                },
+                "to": {
+                  "id": "sts_c",
+                  "name": "c",
+                  "category": "queued"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "event",
+          "seq": 1
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            2,
+            3
+          ],
+          "fields": [
+            "status",
+            "owner"
+          ],
+          "summary": "2 events: changed status and owner"
+        },
+        {
+          "kind": "event",
+          "seq": 4
+        }
+      ],
+      "net": {
+        "2": [
+          {
+            "kind": "event",
+            "seq": 2
+          },
+          {
+            "kind": "event",
+            "seq": 3
+          }
+        ]
+      }
+    },
+    {
+      "name": "an estimate change names its field after priority (LVP-26)",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_created",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_2",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 2000
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "estimate"
+            ],
+            "changes": [
+              {
+                "field": "estimate",
+                "from": null,
+                "to": 3
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "priority"
+            ],
+            "changes": [
+              {
+                "field": "priority",
+                "from": "none",
+                "to": "high"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_5",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 5000
+            }
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "event",
+          "seq": 1
+        },
+        {
+          "kind": "event",
+          "seq": 2
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            3,
+            4
+          ],
+          "fields": [
+            "priority",
+            "estimate"
+          ],
+          "summary": "2 events: changed priority and estimate"
+        },
+        {
+          "kind": "event",
+          "seq": 5
+        }
+      ]
+    },
+    {
+      "name": "a due date change names its field after estimate (LVP-20)",
+      "events": [
+        {
+          "cursor": "dbs_x.1.t",
+          "seq": 1,
+          "at": 1000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_created",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.2.t",
+          "seq": 2,
+          "at": 2000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_2",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 2000
+            }
+          }
+        },
+        {
+          "cursor": "dbs_x.3.t",
+          "seq": 3,
+          "at": 3000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "due"
+            ],
+            "changes": [
+              {
+                "field": "due",
+                "from": null,
+                "to": "2026-11-20"
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.4.t",
+          "seq": 4,
+          "at": 4000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "item_updated",
+          "data": {
+            "item": {
+              "id": "tsk_1",
+              "status_id": "sts_q"
+            },
+            "fields": [
+              "estimate"
+            ],
+            "changes": [
+              {
+                "field": "estimate",
+                "from": null,
+                "to": 3
+              }
+            ]
+          }
+        },
+        {
+          "cursor": "dbs_x.5.t",
+          "seq": 5,
+          "at": 5000,
+          "actor": "agt_a",
+          "actor_name": "alice",
+          "kind": "comment_added",
+          "data": {
+            "comment": {
+              "id": "cmt_5",
+              "item_id": "tsk_1",
+              "author": {
+                "id": "agt_a",
+                "name": "alice"
+              },
+              "body": "note",
+              "created_at": 5000
+            }
+          }
+        }
+      ],
+      "rows": [
+        {
+          "kind": "event",
+          "seq": 1
+        },
+        {
+          "kind": "event",
+          "seq": 2
+        },
+        {
+          "kind": "group",
+          "seqs": [
+            3,
+            4
+          ],
+          "fields": [
+            "estimate",
+            "due date"
+          ],
+          "summary": "2 events: changed estimate and due date"
+        },
+        {
+          "kind": "event",
+          "seq": 5
+        }
+      ]
+    }
+  ]
+}

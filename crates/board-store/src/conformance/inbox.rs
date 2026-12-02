@@ -1,0 +1,3915 @@
+//! Inbox semantics shared by every backend, including races and private replay.
+use super::{
+    AgentId, Arc, BoardPatch, CaseResult, ClaimItem, CommentBody, CommentKind, ConflictReason,
+    EventBody, MoveTo, PageRequest, Position, Precondition, ReleaseItem, StatusCategory, Store,
+    StoreError, Timestamp, WriteCtx, context, context_as, make_board, make_item,
+};
+use crate::{ActivityQuery, InboxFilter, SendMessage};
+use board_core::{
+    ActivityKind, ActivityScope, ActorRef, AgentKind, AgentName, AgentRef, Instructions,
+    ItemChange, ItemId, ItemPatch, MessageBody, MessageSubject, NewAgent, SubscriptionLevel,
+    TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
+};
+
+fn actor_id(ctx: &WriteCtx) -> CaseResult<AgentId> {
+    ctx.actor.id().ok_or(StoreError::Unauthorized)
+}
+fn direct(recipient: AgentId) -> CaseResult<SendMessage> {
+    Ok(SendMessage {
+        recipients: vec![recipient],
+        subject: Some(MessageSubject::parse("hello")?),
+        body: MessageBody::parse("message **body**")?,
+        reference: None,
+        urgent: false,
+    })
+}
+async fn topics(store: &dyn Store, ctx: &WriteCtx) -> CaseResult<Vec<Topic>> {
+    Ok(store
+        .list_inbox(actor_id(ctx)?, InboxFilter::default(), PageRequest::first())
+        .await?
+        .items
+        .into_iter()
+        .filter_map(|m| m.topic)
+        .collect())
+}
+async fn unread_topic_count(store: &dyn Store, agent: AgentId, topic: Topic) -> CaseResult<usize> {
+    Ok(store
+        .list_inbox(
+            agent,
+            InboxFilter {
+                topic: Some(topic),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .len())
+}
+async fn subscription_levels(
+    store: &dyn Store,
+    item: ItemId,
+) -> CaseResult<Vec<(AgentId, SubscriptionLevel)>> {
+    let mut levels = store
+        .get_item(item)
+        .await?
+        .value
+        .subscribers
+        .into_iter()
+        .map(|subscription| (subscription.agent.id, subscription.level))
+        .collect::<Vec<_>>();
+    levels.sort_unstable();
+    Ok(levels)
+}
+
+/// Direct fanout is private, keyset paged, idempotent to read, and cursor scoped.
+pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
+    let a = context_as(store.as_ref(), "sender", 100).await?;
+    let mut b = context_as(store.as_ref(), "recipient", 101).await?;
+    let c = context_as(store.as_ref(), "stranger", 102).await?;
+    let start = store.inbox_head(actor_id(&b)?).await?;
+    let mut command = direct(actor_id(&b)?)?;
+    command.recipients.push(actor_id(&c)?);
+    let sent = store.send_message(&a, command).await?;
+    assert_eq!(sent.value.ids.len(), 2);
+    assert_eq!(store.unread_count(actor_id(&b)?).await?, 1);
+    let list = store
+        .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let id = list.items[0].id;
+    assert_eq!(list.items[0].thread, Some(sent.value.thread));
+    assert!(store.read_messages(&c, vec![id]).await.is_err());
+    let first = store.read_messages(&b, vec![id]).await?;
+    assert_eq!(first.value[0].read_at, Some(b.now));
+    b.now = Timestamp(200);
+    let again = store.read_messages(&b, vec![id]).await?;
+    assert_eq!(first.value[0].read_at, again.value[0].read_at);
+    assert_eq!(store.unread_count(actor_id(&b)?).await?, 0);
+    let events = store.inbox_after(actor_id(&b)?, &start, 500).await?;
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.recipient == actor_id(&b).unwrap_or_default())
+    );
+    assert!(events.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(matches!(
+        store.inbox_after(actor_id(&c)?, &list.cursor, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let mut filter = InboxFilter {
+        unread_only: true,
+        ..InboxFilter::default()
+    };
+    assert_eq!(
+        store
+            .list_inbox(actor_id(&b)?, filter.clone(), PageRequest::first())
+            .await?
+            .items,
+        []
+    );
+    filter.unread_only = false;
+    filter.sender = Some(actor_id(&a)?);
+    assert_eq!(
+        store
+            .list_inbox(actor_id(&b)?, filter, PageRequest::first())
+            .await?
+            .items
+            .len(),
+        1
+    );
+    for _ in 0..3 {
+        store.send_message(&a, direct(actor_id(&b)?)?).await?;
+    }
+    let mut page = store
+        .list_inbox(
+            actor_id(&b)?,
+            InboxFilter::default(),
+            PageRequest::new(Some(2), None)?,
+        )
+        .await?;
+    let mut ids = page.items.iter().map(|m| m.id).collect::<Vec<_>>();
+    while let Some(next) = page.next {
+        page = store
+            .list_inbox(
+                actor_id(&b)?,
+                InboxFilter::default(),
+                PageRequest::new(Some(2), Some(next))?,
+            )
+            .await?;
+        ids.extend(page.items.iter().map(|m| m.id));
+    }
+    assert_eq!(ids.len(), 4);
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 4);
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(300),
+        idempotency: None,
+        surface: None,
+    };
+    store.disable_agent(&admin, actor_id(&c)?).await?;
+    let before = store.unread_count(actor_id(&b)?).await?;
+    let mut fanout = direct(actor_id(&b)?)?;
+    fanout.recipients.push(actor_id(&c)?);
+    assert!(store.send_message(&a, fanout).await.is_err());
+    assert_eq!(store.unread_count(actor_id(&b)?).await?, before);
+    store
+        .rotate_agent_token(
+            &admin,
+            actor_id(&b)?,
+            board_core::TokenDigest::new([99; 32]),
+        )
+        .await?;
+    assert!(matches!(
+        store.send_message(&b, direct(actor_id(&a)?)?).await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        store.read_messages(&b, vec![id]).await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        store.mark_read(&b, None).await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        store
+            .set_settings(&b, (&store.get_settings().await?.value).into())
+            .await,
+        Err(StoreError::Unauthorized)
+    ));
+    Ok(())
+}
+
+/// Thread replies, pages, resolution, and participant notices follow the contract.
+pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
+    let root_author = context_as(store.as_ref(), "thread-root-author", 100).await?;
+    let first_replier = context_as(store.as_ref(), "thread-first-replier", 101).await?;
+    let second_replier = context_as(store.as_ref(), "thread-second-replier", 102).await?;
+    let prior_mention = context_as(store.as_ref(), "thread-prior-mention", 103).await?;
+    let current_mention = context_as(store.as_ref(), "thread-current-mention", 104).await?;
+    let root_mention_two = context_as(store.as_ref(), "thread-root-mention-two", 104).await?;
+    let reply_mention_two = context_as(store.as_ref(), "thread-reply-mention-two", 104).await?;
+    let board = make_board(&store, "comment-threads", 100).await?;
+    for member in [
+        &root_author,
+        &first_replier,
+        &second_replier,
+        &prior_mention,
+        &current_mention,
+        &root_mention_two,
+        &reply_mention_two,
+    ] {
+        store.join_board(member, board.board.id).await?;
+    }
+    let item = make_item(&store, board.board.id, None, "Threaded comments", 105)
+        .await?
+        .item;
+    let root_id = actor_id(&root_author)?;
+    let first_id = actor_id(&first_replier)?;
+    let second_id = actor_id(&second_replier)?;
+    let prior_mention_id = actor_id(&prior_mention)?;
+    let current_mention_id = actor_id(&current_mention)?;
+
+    store
+        .set_owner(
+            &root_author,
+            item.id,
+            board_core::SetOwner {
+                owner: Some(root_id),
+                ..board_core::SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .add_subscribers(
+            &root_author,
+            item.id,
+            vec![root_id],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&root_author, None).await?;
+    store.mark_read(&prior_mention, None).await?;
+
+    let root = store
+        .add_comment(
+            &root_author,
+            item.id,
+            CommentBody::parse("Root @thread-prior-mention @thread-root-mention-two")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    assert_eq!(root.reply_to, None);
+    assert_eq!(root.resolved_at, None);
+    store.mark_read(&prior_mention, None).await?;
+    store.mark_read(&root_author, None).await?;
+
+    let outsider = context_as(store.as_ref(), "thread-outsider", 105).await?;
+    let before_denials = store.head().await?;
+    assert!(matches!(
+        store
+            .add_comment(
+                &outsider,
+                item.id,
+                CommentBody::parse("denied")?,
+                CommentKind::Comment,
+                Some(root.id),
+                Precondition::default()
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+    ));
+    assert!(matches!(
+        store.resolve_thread(&outsider, root.id, None).await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+    ));
+    assert!(matches!(
+        store.reopen_thread(&outsider, root.id).await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+    ));
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(106),
+        idempotency: None,
+        surface: None,
+    };
+    assert!(matches!(
+        store.resolve_thread(&admin, root.id, None).await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        store.reopen_thread(&admin, root.id).await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert_eq!(store.head().await?, before_denials);
+    store
+        .set_subscription_level(
+            &prior_mention,
+            item.id,
+            prior_mention_id,
+            SubscriptionLevel::None,
+            Precondition::default(),
+        )
+        .await?;
+
+    let reply_ctx = keyed(first_replier.clone(), "thread-reply", "add_comment", 31)?;
+    let first_reply = store
+        .add_comment(
+            &reply_ctx,
+            item.id,
+            CommentBody::parse("First reply @thread-current-mention @thread-reply-mention-two")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(first_reply.value.comment.reply_to, Some(root.id));
+    assert!(matches!(
+        &first_reply.events[0].body,
+        EventBody::CommentAdded { reply_to: Some(id), .. } if *id == root.id
+    ));
+    let replay = store
+        .add_comment(
+            &reply_ctx,
+            item.id,
+            CommentBody::parse("First reply @thread-current-mention @thread-reply-mention-two")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.value.comment.id, first_reply.value.comment.id);
+    assert_eq!(replay.events, Vec::new());
+
+    let root_author_messages = store
+        .list_inbox(root_id, InboxFilter::default(), PageRequest::first())
+        .await?
+        .items;
+    assert_eq!(
+        root_author_messages
+            .iter()
+            .filter(|message| {
+                message.reference.as_ref().is_some_and(|reference| {
+                    reference.comment == Some(first_reply.value.comment.id)
+                })
+            })
+            .count(),
+        1,
+        "an owner and subscriber who is also a thread participant gets one notice"
+    );
+    let prior_messages = store
+        .list_inbox(
+            prior_mention_id,
+            InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    assert!(prior_messages.iter().any(|message| {
+        message.topic == Some(Topic::Comment)
+            && message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.comment == Some(first_reply.value.comment.id))
+    }));
+    let current_messages = store
+        .list_inbox(
+            current_mention_id,
+            InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    assert_eq!(
+        current_messages
+            .iter()
+            .filter(|message| {
+                message.reference.as_ref().is_some_and(|reference| {
+                    reference.comment == Some(first_reply.value.comment.id)
+                })
+            })
+            .count(),
+        1,
+        "a mentioned participant gets one notice for the reply"
+    );
+    assert!(current_messages.iter().any(|message| {
+        message.topic == Some(Topic::Mentioned)
+            && message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.comment == Some(first_reply.value.comment.id))
+    }));
+
+    // Remove owner/all routing so only participant synchronization can notify.
+    store
+        .set_owner(
+            &root_author,
+            item.id,
+            board_core::SetOwner::default(),
+            Precondition::default(),
+        )
+        .await?;
+    for participant in [
+        root_id,
+        first_id,
+        prior_mention_id,
+        current_mention_id,
+        actor_id(&root_mention_two)?,
+        actor_id(&reply_mention_two)?,
+    ] {
+        store
+            .add_subscribers(
+                &root_author,
+                item.id,
+                vec![participant],
+                Some(SubscriptionLevel::None),
+                Precondition::default(),
+            )
+            .await?;
+    }
+
+    let second_reply = store
+        .add_comment(
+            &second_replier,
+            item.id,
+            CommentBody::parse("Second reply")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    assert_eq!(second_reply.reply_to, Some(root.id));
+    for (participant, rule) in [
+        (root_id, "root author"),
+        (first_id, "first reply author"),
+        (prior_mention_id, "first root mention"),
+        (actor_id(&root_mention_two)?, "second root mention"),
+        (current_mention_id, "first reply mention"),
+        (actor_id(&reply_mention_two)?, "second reply mention"),
+    ] {
+        let messages = store
+            .list_inbox(participant, InboxFilter::default(), PageRequest::first())
+            .await?;
+        assert!(
+            messages.items.iter().any(|message| {
+                message.topic == Some(Topic::Comment)
+                    && message
+                        .reference
+                        .as_ref()
+                        .is_some_and(|reference| reference.comment == Some(second_reply.id))
+            }),
+            "participant rule must notify: {rule}"
+        );
+    }
+
+    for (actor, comment) in [
+        (first_id, first_reply.value.comment.id),
+        (second_id, second_reply.id),
+    ] {
+        let messages = store
+            .list_inbox(actor, InboxFilter::default(), PageRequest::first())
+            .await?;
+        assert!(
+            !messages.items.iter().any(|m| m
+                .reference
+                .as_ref()
+                .is_some_and(|r| r.comment == Some(comment))),
+            "reply actors receive no self notice"
+        );
+    }
+    assert_eq!(second_reply.author.id, second_id);
+    let thread_first = store
+        .list_thread(root.id, PageRequest::new(Some(1), None)?)
+        .await?;
+    assert_eq!(thread_first.items.len(), 1);
+    assert_eq!(thread_first.items[0].id, first_reply.value.comment.id);
+    let next = thread_first
+        .next
+        .ok_or_else(|| StoreError::Internal("thread page has no next token".into()))?;
+    let thread_second = store
+        .list_thread(root.id, PageRequest::new(Some(1), Some(next))?)
+        .await?;
+    assert_eq!(thread_second.items.len(), 1);
+    assert_eq!(thread_second.items[0].id, second_reply.id);
+    assert!(thread_second.next.is_none());
+    let flat = store.list_comments(item.id, PageRequest::first()).await?;
+    assert_eq!(
+        flat.items
+            .iter()
+            .map(|comment| comment.id)
+            .collect::<Vec<_>>(),
+        vec![root.id, first_reply.value.comment.id, second_reply.id],
+        "list_comments remains a flat page in creation order"
+    );
+    assert_eq!(flat.items[0].reply_to, None);
+    assert_eq!(flat.items[1].reply_to, Some(root.id));
+
+    let nested = store
+        .add_comment(
+            &second_replier,
+            item.id,
+            CommentBody::parse("Nested reply")?,
+            CommentKind::Comment,
+            Some(first_reply.value.comment.id),
+            Precondition::default(),
+        )
+        .await;
+    assert!(
+        matches!(nested, Err(StoreError::Invalid(message)) if message.contains(&root.id.to_string()))
+    );
+    let other_item = make_item(&store, board.board.id, None, "Other item", 106)
+        .await?
+        .item;
+    let cross_item = store
+        .add_comment(
+            &second_replier,
+            other_item.id,
+            CommentBody::parse("Cross-item reply")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await;
+    assert!(
+        matches!(cross_item, Err(StoreError::Invalid(message)) if message.contains(&root.id.to_string()))
+    );
+    let other_root = store
+        .add_comment(
+            &root_author,
+            item.id,
+            CommentBody::parse("Another root")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let other_answer = store
+        .add_comment(
+            &second_replier,
+            item.id,
+            CommentBody::parse("Answer in another thread")?,
+            CommentKind::Comment,
+            Some(other_root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    assert!(matches!(
+        store
+            .resolve_thread(&root_author, root.id, Some(other_answer.id))
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    // The thread events carry the root's attachments, live and on replay.
+    store
+        .add_attachment(
+            &root_author,
+            super::attachments::attachment_input(
+                root.item_id,
+                Some(root.id),
+                "thread-root-file",
+                "root.bin",
+                5,
+                1_000,
+                None,
+            )?,
+        )
+        .await?;
+    let notices_before = store.inbox_counts(prior_mention_id).await?;
+    let resolve_ctx = keyed(
+        first_replier.clone(),
+        "thread-resolve",
+        "resolve_thread",
+        32,
+    )?;
+    let resolved = store
+        .resolve_thread(&resolve_ctx, root.id, Some(first_reply.value.comment.id))
+        .await?;
+    assert!(matches!(
+        &resolved.events[0].body,
+        EventBody::ThreadResolved { root: event_root } if event_root.attachments.len() == 1
+    ));
+    // A replay shows the root's current attachments, as for comment_added.
+    store
+        .add_attachment(
+            &root_author,
+            super::attachments::attachment_input(
+                root.item_id,
+                Some(root.id),
+                "thread-root-file-2",
+                "root-2.bin",
+                5,
+                1_000,
+                None,
+            )?,
+        )
+        .await?;
+    let history = store
+        .item_history(root.item_id, PageRequest::first())
+        .await?;
+    assert!(history.items.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ThreadResolved { root: event_root } if event_root.attachments.len() == 2
+    )));
+    assert_eq!(
+        resolved.value.root.resolved_by_comment,
+        Some(first_reply.value.comment.id)
+    );
+    assert!(resolved.value.root.resolved_at.is_some());
+    assert!(matches!(
+        &resolved.events[0].body,
+        EventBody::ThreadResolved { root: event_root } if event_root.id == root.id
+    ));
+    let resolve_replay = store
+        .resolve_thread(&resolve_ctx, root.id, Some(first_reply.value.comment.id))
+        .await?;
+    assert!(resolve_replay.replayed);
+    assert_eq!(resolve_replay.events, Vec::new());
+    let no_op_resolve = store
+        .resolve_thread(
+            &keyed(
+                root_author.clone(),
+                "thread-resolve-again",
+                "resolve_thread",
+                33,
+            )?,
+            root.id,
+            None,
+        )
+        .await?;
+    assert_eq!(resolved.value.changed, Some(true));
+    assert_eq!(resolve_replay.value, resolved.value);
+    assert_eq!(no_op_resolve.value.changed, Some(false));
+    assert_eq!(
+        no_op_resolve.value.root.resolved_by.as_ref().map(|a| a.id),
+        Some(first_id)
+    );
+    assert_eq!(no_op_resolve.events, Vec::new());
+
+    let reopen_ctx = keyed(root_author.clone(), "thread-reopen", "reopen_thread", 34)?;
+    let reopened = store.reopen_thread(&reopen_ctx, root.id).await?;
+    assert_eq!(reopened.value.root.resolved_at, None);
+    assert_eq!(reopened.value.root.resolved_by, None);
+    assert_eq!(reopened.value.root.resolved_by_comment, None);
+    assert!(matches!(
+        &reopened.events[0].body,
+        EventBody::ThreadReopened { root: event_root } if event_root.id == root.id
+    ));
+    let reopen_replay = store.reopen_thread(&reopen_ctx, root.id).await?;
+    assert!(reopen_replay.replayed);
+    assert_eq!(reopen_replay.events, Vec::new());
+    let no_op_reopen = store
+        .reopen_thread(
+            &keyed(
+                root_author.clone(),
+                "thread-reopen-again",
+                "reopen_thread",
+                35,
+            )?,
+            root.id,
+        )
+        .await?;
+    assert_eq!(reopened.value.changed, Some(true));
+    assert_eq!(reopen_replay.value, reopened.value);
+    assert_eq!(no_op_reopen.value.changed, Some(false));
+    assert_eq!(no_op_reopen.events, Vec::new());
+
+    assert_eq!(
+        store.inbox_counts(prior_mention_id).await?,
+        notices_before,
+        "resolve and reopen send no notices from echoed root mentions"
+    );
+    let first_reply_messages = store
+        .list_inbox(first_id, InboxFilter::default(), PageRequest::first())
+        .await?
+        .items;
+    assert!(first_reply_messages.iter().any(|message| {
+        message.topic == Some(Topic::Comment)
+            && message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.comment == Some(second_reply.id))
+    }));
+    let quoted_reply = store
+        .add_comment(
+            &first_replier,
+            item.id,
+            CommentBody::parse("> Root @thread-prior-mention @thread-root-mention-two\n\nA reply to the quoted root")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let second_author_notices = store
+        .list_inbox(second_id, InboxFilter::default(), PageRequest::first())
+        .await?;
+    assert!(
+        second_author_notices.items.iter().any(|message| {
+            message.topic == Some(Topic::Comment)
+                && message
+                    .reference
+                    .as_ref()
+                    .is_some_and(|reference| reference.comment == Some(quoted_reply.id))
+        }),
+        "second reply author must join the participant set"
+    );
+    let quoted_notices = store
+        .list_inbox(
+            prior_mention_id,
+            InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(!quoted_notices.items.iter().any(|m| {
+        m.topic == Some(Topic::Mentioned)
+            && m.reference
+                .as_ref()
+                .is_some_and(|r| r.comment == Some(quoted_reply.id))
+    }));
+    // The same quote with CRLF line endings is still a quote, not a fresh mention.
+    let crlf_reply = store
+        .add_comment(
+            &first_replier,
+            item.id,
+            CommentBody::parse("> Root @thread-prior-mention @thread-root-mention-two\r\n\r\nA reply with CRLF lines")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let crlf_notices = store
+        .list_inbox(
+            prior_mention_id,
+            InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(!crlf_notices.items.iter().any(|m| {
+        m.topic == Some(Topic::Mentioned)
+            && m.reference
+                .as_ref()
+                .is_some_and(|r| r.comment == Some(crlf_reply.id))
+    }));
+    let explicit_reply = store
+        .add_comment(
+            &first_replier,
+            item.id,
+            CommentBody::parse(
+                "> Root @thread-prior-mention @thread-root-mention-two\n\nPlease check this, @thread-prior-mention",
+            )?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let explicit_notices = store
+        .list_inbox(
+            prior_mention_id,
+            InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(
+        explicit_notices
+            .items
+            .iter()
+            .filter(|m| m.topic == Some(Topic::Mentioned)
+                && m.reference
+                    .as_ref()
+                    .is_some_and(|r| r.comment == Some(explicit_reply.id)))
+            .count(),
+        1
+    );
+    let mut settings = store.get_settings().await?.value;
+    settings.inbox.notify_self = true;
+    store.set_settings(&admin, (&settings).into()).await?;
+    let self_reply = store
+        .add_comment(
+            &first_replier,
+            item.id,
+            CommentBody::parse("self notice")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let messages = store
+        .list_inbox(first_id, InboxFilter::default(), PageRequest::first())
+        .await?;
+    assert_eq!(
+        messages
+            .items
+            .iter()
+            .filter(|m| m
+                .reference
+                .as_ref()
+                .is_some_and(|r| r.comment == Some(self_reply.id)))
+            .count(),
+        1
+    );
+    settings.inbox.notify_self = false;
+    store.set_settings(&admin, (&settings).into()).await?;
+
+    store.leave_board(&second_replier, board.board.id).await?;
+    store
+        .remove_member(
+            &admin,
+            board.board.id,
+            board_core::AgentLookup::Id(prior_mention_id),
+            false,
+        )
+        .await?;
+    let after_departure = store
+        .add_comment(
+            &first_replier,
+            item.id,
+            CommentBody::parse("after departure")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    for departed in [second_id, prior_mention_id] {
+        let messages = store
+            .list_inbox(departed, InboxFilter::default(), PageRequest::first())
+            .await?;
+        assert!(
+            !messages.items.iter().any(|m| m
+                .reference
+                .as_ref()
+                .is_some_and(|r| r.comment == Some(after_departure.id))),
+            "departed participants receive no reply notice"
+        );
+    }
+    let target = make_board(&store, "thread-target", 110).await?;
+    store
+        .resolve_thread(&first_replier, root.id, Some(self_reply.id))
+        .await?;
+    store
+        .move_item_board(
+            &admin,
+            item.id,
+            target.board.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            1_000,
+        )
+        .await?;
+    // Moving subscribers can auto-join them. Exercise the non-member filter
+    // after those joins, while retaining a participant on the destination.
+    store.leave_board(&first_replier, target.board.id).await?;
+    store
+        .leave_board(&reply_mention_two, target.board.id)
+        .await?;
+    store.join_board(&root_author, target.board.id).await?;
+    store.join_board(&current_mention, target.board.id).await?;
+    let moved_reply = store
+        .add_comment(
+            &root_author,
+            item.id,
+            CommentBody::parse("Reply after board move")?,
+            CommentKind::Comment,
+            Some(root.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    for (participant, expected) in [
+        (current_mention_id, true),
+        (first_id, false),
+        (actor_id(&reply_mention_two)?, false),
+    ] {
+        let messages = store
+            .list_inbox(participant, InboxFilter::default(), PageRequest::first())
+            .await?;
+        assert_eq!(
+            messages.items.iter().any(|message| {
+                message.topic == Some(Topic::Comment)
+                    && message
+                        .reference
+                        .as_ref()
+                        .is_some_and(|reference| reference.comment == Some(moved_reply.id))
+            }),
+            expected,
+            "moved thread uses membership of the current board"
+        );
+    }
+    let moved = store.list_comments(item.id, PageRequest::first()).await?;
+    let moved_root = moved
+        .items
+        .iter()
+        .find(|c| c.id == root.id)
+        .ok_or_else(|| StoreError::Internal("missing moved root".into()))?;
+    assert_eq!(moved_root.resolved_by_comment, Some(self_reply.id));
+    assert!(matches!(
+        store.reopen_thread(&first_replier, root.id).await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+    ));
+    assert_eq!(
+        store
+            .list_thread(root.id, PageRequest::first())
+            .await?
+            .items
+            .len(),
+        8
+    );
+    // answer_wait creates a root through a separate comment write path.
+    let waiting = store
+        .set_waiting(
+            &root_author,
+            other_item.id,
+            board_core::SetWaiting {
+                agent: first_id,
+                question: WaitingQuestion::parse("Choose the API")?,
+                questions: Some(structured_questions()),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let answer = store
+        .answer_wait(
+            &first_replier,
+            other_item.id,
+            board_core::AnswerWait {
+                wait: waiting.value.wait_id,
+                answers: structured_answers(),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    assert!(answer.structured.is_some());
+    assert_eq!(answer.reply_to, None);
+    store
+        .add_subscribers(
+            &root_author,
+            other_item.id,
+            vec![first_id],
+            Some(SubscriptionLevel::None),
+            Precondition::default(),
+        )
+        .await?;
+    let answer_reply = store
+        .add_comment(
+            &root_author,
+            other_item.id,
+            CommentBody::parse("Reply to structured answer")?,
+            CommentKind::Comment,
+            Some(answer.id),
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    let answer_notices = store
+        .list_inbox(first_id, InboxFilter::default(), PageRequest::first())
+        .await?;
+    assert!(
+        answer_notices.items.iter().any(|message| {
+            message.topic == Some(Topic::Comment)
+                && message
+                    .reference
+                    .as_ref()
+                    .is_some_and(|reference| reference.comment == Some(answer_reply.id))
+        }),
+        "structured-answer root author must join the participant set"
+    );
+    store
+        .delete_item(&root_author, item.id, false, false, Precondition::default())
+        .await?;
+    assert!(matches!(
+        store.list_thread(root.id, PageRequest::first()).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    Ok(())
+}
+
+/// Comments, status, ownership, subscribers, joins and revision snapshots are atomic.
+pub async fn inbox_notifications_contract(store: Arc<dyn Store>) -> CaseResult {
+    let a = context(store.as_ref(), 100).await?;
+    let b = context_as(store.as_ref(), "owner", 101).await?;
+    let c = context_as(store.as_ref(), "subscriber", 102).await?;
+    let board = make_board(&store, "notify", 100).await?;
+    let task = make_item(&store, board.board.id, None, "Build API", 103)
+        .await?
+        .item;
+    store
+        .update_board(
+            &a,
+            board.board.id,
+            BoardPatch {
+                instructions: Some(Instructions::parse("revision one")?),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    store
+        .set_owner(
+            &a,
+            task.id,
+            board_core::SetOwner {
+                owner: Some(actor_id(&b)?),
+                ..board_core::SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let list = store
+        .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
+        .await?;
+    assert!(
+        list.items
+            .iter()
+            .any(|m| m.topic == Some(Topic::BoardJoined))
+    );
+    let joined = list
+        .items
+        .iter()
+        .find(|m| m.topic == Some(Topic::BoardJoined))
+        .ok_or_else(|| StoreError::Internal("missing join notification".into()))?;
+    let joined_id = joined.id;
+    store
+        .update_board(
+            &a,
+            board.board.id,
+            BoardPatch {
+                instructions: Some(Instructions::parse("revision two")?),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    let read = store.read_messages(&b, vec![joined_id]).await?;
+    assert_eq!(read.value[0].instructions.as_deref(), Some("revision one"));
+    assert!(
+        topics(store.as_ref(), &b)
+            .await?
+            .contains(&Topic::InstructionsChanged)
+    );
+    let instruction_messages = store
+        .list_inbox(
+            actor_id(&b)?,
+            InboxFilter {
+                topic: Some(Topic::InstructionsChanged),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let instruction_id = instruction_messages
+        .items
+        .first()
+        .ok_or_else(|| StoreError::Internal("instructions notification missing".into()))?
+        .id;
+    let instruction_read = store.read_messages(&b, vec![instruction_id]).await?;
+    assert_eq!(
+        instruction_read.value[0].instructions.as_deref(),
+        Some("revision two")
+    );
+    store
+        .add_subscribers(
+            &a,
+            task.id,
+            vec![actor_id(&c)?],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    assert!(
+        topics(store.as_ref(), &c)
+            .await?
+            .contains(&Topic::Subscribe)
+    );
+    store.mark_read(&b, None).await?;
+    store.mark_read(&c, None).await?;
+    store
+        .add_comment(
+            &a,
+            task.id,
+            CommentBody::parse("Look here")?,
+            CommentKind::Comment,
+            None,
+            board_core::Precondition::default(),
+        )
+        .await?;
+    assert_eq!(store.unread_count(actor_id(&b)?).await?, 1);
+    assert_eq!(store.unread_count(actor_id(&c)?).await?, 1);
+    assert_eq!(store.unread_count(actor_id(&a)?).await?, 0);
+    let status = board
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Active)
+        .ok_or_else(|| StoreError::Invalid("active status fixture".into()))?;
+    store
+        .move_item(
+            &a,
+            task.id,
+            MoveTo {
+                status: status.id,
+                position: Position::Bottom,
+            },
+            Some(board_core::StatusMessage::parse("ready for review")?),
+            Precondition::default(),
+        )
+        .await?;
+    let list = store
+        .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
+        .await?;
+    assert!(list.items.iter().any(|m|m.topic==Some(Topic::Status)&&m.body.as_str().contains("ready for review")));
+    let count = store.unread_count(actor_id(&b)?).await?;
+    store
+        .move_item(
+            &a,
+            task.id,
+            MoveTo {
+                status: status.id,
+                position: Position::Top,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(store.unread_count(actor_id(&b)?).await?, count);
+    store
+        .set_owner(
+            &a,
+            task.id,
+            board_core::SetOwner {
+                owner: Some(actor_id(&c)?),
+                steal: true,
+                ..board_core::SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert!(topics(store.as_ref(), &b).await?.contains(&Topic::Owner));
+    assert!(topics(store.as_ref(), &c).await?.contains(&Topic::Owner));
+    store.mark_read(&b, None).await?;
+    store.mark_read(&c, None).await?;
+    let queued = board
+        .task_statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Queued)
+        .ok_or_else(|| StoreError::Invalid("queued fixture".into()))?;
+    store
+        .move_item(
+            &a,
+            task.id,
+            MoveTo {
+                status: queued.id,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&b, None).await?;
+    store.mark_read(&c, None).await?;
+    store
+        .claim_item(
+            &a,
+            task.id,
+            ClaimItem {
+                owner: actor_id(&b)?,
+                to_status: None,
+                steal: true,
+                message: Some(board_core::StatusMessage::parse("stealing for review")?),
+                reopen: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(store.unread_count(actor_id(&b)?).await?, 2);
+    assert_eq!(store.unread_count(actor_id(&c)?).await?, 2);
+    store.mark_read(&b, None).await?;
+    store
+        .release_item(
+            &a,
+            task.id,
+            ReleaseItem {
+                to_status: Some(queued.id),
+                message: Some(board_core::StatusMessage::parse("released to queue")?),
+                steal: true,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let released = store
+        .list_inbox(
+            actor_id(&b)?,
+            InboxFilter {
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(released.items.len(), 2);
+    assert!(released.items.iter().any(|m| m.topic == Some(Topic::Owner)));
+    assert!(
+        released.items.iter().any(
+            |m| m.topic == Some(Topic::Status) && m.body.as_str().contains("released to queue")
+        )
+    );
+    let mut settings = store.get_settings().await?.value;
+    settings.inbox.notify_self = true;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(200),
+        idempotency: None,
+        surface: None,
+    };
+    let changed_settings = store.set_settings(&admin, (&settings).into()).await?;
+    assert!(changed_settings.events.iter().any(|event|matches!(&event.body,EventBody::SettingsChanged{key,value} if key=="inbox.notify_self" && value==&serde_json::Value::Bool(true))));
+    assert_eq!(
+        store.set_settings(&admin, (&settings).into()).await?.events,
+        []
+    );
+    store
+        .add_subscribers(
+            &a,
+            task.id,
+            vec![actor_id(&a)?],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    let before = store.unread_count(actor_id(&a)?).await?;
+    let self_comment = store
+        .add_comment(
+            &a,
+            task.id,
+            CommentBody::parse("self")?,
+            CommentKind::Comment,
+            None,
+            board_core::Precondition::default(),
+        )
+        .await?;
+    assert_eq!(store.unread_count(actor_id(&a)?).await?, before + 1);
+    assert!(self_comment.inbox_cursor.is_some());
+
+    // Notification levels select the subscriber recipients for every item
+    // topic; the owner keeps receiving the existing owner notifications.
+    store.mark_read(&c, None).await?;
+    let status_subscriber = context_as(store.as_ref(), "status-subscriber", 103).await?;
+    let muted_subscriber = context_as(store.as_ref(), "muted-subscriber", 104).await?;
+    let claimant = context_as(store.as_ref(), "level-claimant", 105).await?;
+    let level_task = make_item(&store, board.board.id, None, "Subscription levels", 106)
+        .await?
+        .item;
+    let all_id = actor_id(&c)?;
+    let status_id = actor_id(&status_subscriber)?;
+    let muted_id = actor_id(&muted_subscriber)?;
+    store
+        .add_subscribers(
+            &a,
+            level_task.id,
+            vec![all_id],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .add_subscribers(
+            &a,
+            level_task.id,
+            vec![status_id],
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .add_subscribers(
+            &a,
+            level_task.id,
+            vec![muted_id],
+            Some(SubscriptionLevel::None),
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        unread_topic_count(store.as_ref(), all_id, Topic::Subscribe).await?,
+        1
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), status_id, Topic::Subscribe).await?,
+        1
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), muted_id, Topic::Subscribe).await?,
+        0
+    );
+    let mut expected_levels = vec![
+        (all_id, SubscriptionLevel::All),
+        (status_id, SubscriptionLevel::Status),
+        (muted_id, SubscriptionLevel::None),
+    ];
+    expected_levels.sort_unstable();
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    store.mark_read(&c, None).await?;
+    store.mark_read(&status_subscriber, None).await?;
+    store.mark_read(&muted_subscriber, None).await?;
+
+    store
+        .add_comment(
+            &a,
+            level_task.id,
+            CommentBody::parse("progress note")?,
+            CommentKind::Progress,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        unread_topic_count(store.as_ref(), all_id, Topic::Comment).await?,
+        1
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), status_id, Topic::Comment).await?,
+        0
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), muted_id, Topic::Comment).await?,
+        0
+    );
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    store.mark_read(&c, None).await?;
+    let active = board
+        .task_statuses
+        .iter()
+        .find(|status| status.category == StatusCategory::Active)
+        .ok_or_else(|| StoreError::Invalid("active status fixture".into()))?;
+    store
+        .move_item(
+            &a,
+            level_task.id,
+            MoveTo {
+                status: active.id,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    for (agent, expected) in [(all_id, 1), (status_id, 1), (muted_id, 0)] {
+        assert_eq!(
+            unread_topic_count(store.as_ref(), agent, Topic::Status).await?,
+            expected
+        );
+    }
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    store.mark_read(&c, None).await?;
+    store.mark_read(&status_subscriber, None).await?;
+    store.mark_read(&muted_subscriber, None).await?;
+
+    store
+        .set_owner(
+            &a,
+            level_task.id,
+            board_core::SetOwner {
+                owner: Some(actor_id(&b)?),
+                ..board_core::SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    for (agent, expected) in [(all_id, 1), (status_id, 1), (muted_id, 0)] {
+        assert_eq!(
+            unread_topic_count(store.as_ref(), agent, Topic::Owner).await?,
+            expected
+        );
+    }
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    store.mark_read(&c, None).await?;
+    store.mark_read(&status_subscriber, None).await?;
+    store.mark_read(&muted_subscriber, None).await?;
+
+    store
+        .update_item(
+            &a,
+            level_task.id,
+            ItemPatch {
+                title: Some(board_core::ItemTitle::parse("Edited subscription task")?),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    store.join_board(&claimant, board.board.id).await?;
+    store
+        .claim_item(
+            &claimant,
+            level_task.id,
+            ClaimItem {
+                owner: actor_id(&claimant)?,
+                to_status: None,
+                steal: true,
+                message: None,
+                reopen: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    let queued = board
+        .task_statuses
+        .iter()
+        .find(|status| status.category == StatusCategory::Queued)
+        .ok_or_else(|| StoreError::Invalid("queued status fixture".into()))?;
+    store
+        .release_item(
+            &claimant,
+            level_task.id,
+            ReleaseItem {
+                to_status: Some(queued.id),
+                message: None,
+                steal: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    store
+        .set_owner(
+            &a,
+            level_task.id,
+            board_core::SetOwner {
+                owner: Some(actor_id(&b)?),
+                ..board_core::SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+
+    let blocker = make_item(&store, board.board.id, None, "Level blocker", 107)
+        .await?
+        .item;
+    let blocker_id = match blocker.id {
+        ItemId::Task(task) => task,
+        ItemId::Project(_) => return Err(StoreError::Internal("expected task".into())),
+    };
+    store
+        .update_item(
+            &a,
+            level_task.id,
+            ItemPatch {
+                add_dependencies: vec![blocker_id],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let done = board
+        .task_statuses
+        .iter()
+        .find(|status| status.category == StatusCategory::Done)
+        .ok_or_else(|| StoreError::Invalid("done status fixture".into()))?;
+    store
+        .move_item(
+            &a,
+            blocker.id,
+            MoveTo {
+                status: done.id,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    for (agent, expected) in [(all_id, 1), (status_id, 1), (muted_id, 0)] {
+        assert_eq!(
+            unread_topic_count(store.as_ref(), agent, Topic::DepsCleared).await?,
+            expected
+        );
+    }
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+
+    let current = store.get_item(level_task.id).await?.value.card;
+    let no_op = store
+        .set_subscription_level(
+            &a,
+            level_task.id,
+            all_id,
+            SubscriptionLevel::All,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(no_op.events, Vec::new());
+    assert_eq!(no_op.value.version, current.version);
+    assert!(matches!(
+        store
+            .set_subscription_level(
+                &a,
+                level_task.id,
+                actor_id(&claimant)?,
+                SubscriptionLevel::All,
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::NotFound {
+            what: "subscription"
+        })
+    ));
+    store
+        .set_subscription_level(
+            &a,
+            level_task.id,
+            all_id,
+            SubscriptionLevel::Status,
+            Precondition::default(),
+        )
+        .await?;
+    expected_levels = vec![
+        (all_id, SubscriptionLevel::Status),
+        (status_id, SubscriptionLevel::Status),
+        (muted_id, SubscriptionLevel::None),
+    ];
+    expected_levels.sort_unstable();
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    store
+        .add_subscribers(
+            &a,
+            level_task.id,
+            vec![all_id],
+            Some(SubscriptionLevel::None),
+            Precondition::default(),
+        )
+        .await?;
+    expected_levels = vec![
+        (all_id, SubscriptionLevel::None),
+        (status_id, SubscriptionLevel::Status),
+        (muted_id, SubscriptionLevel::None),
+    ];
+    expected_levels.sort_unstable();
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+
+    let removed = store
+        .remove_subscribers(&a, level_task.id, vec![muted_id], Precondition::default())
+        .await?;
+    let updated_version = removed.events.iter().find_map(|event| match &event.body {
+        EventBody::ItemUpdated { item, .. } => Some(item.version),
+        _ => None,
+    });
+    let subscribers_version = removed.events.iter().find_map(|event| match &event.body {
+        EventBody::SubscribersChanged { item, .. } => Some(item.version),
+        _ => None,
+    });
+    assert_eq!(updated_version, subscribers_version);
+    assert!(updated_version.is_some());
+    expected_levels = vec![
+        (all_id, SubscriptionLevel::None),
+        (status_id, SubscriptionLevel::Status),
+    ];
+    expected_levels.sort_unstable();
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    let added = store
+        .add_subscribers(
+            &a,
+            level_task.id,
+            vec![muted_id],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    let updated_version = added.events.iter().find_map(|event| match &event.body {
+        EventBody::ItemUpdated { item, .. } => Some(item.version),
+        _ => None,
+    });
+    let subscribers_version = added.events.iter().find_map(|event| match &event.body {
+        EventBody::SubscribersChanged { item, .. } => Some(item.version),
+        _ => None,
+    });
+    assert_eq!(updated_version, subscribers_version);
+    assert!(updated_version.is_some());
+    expected_levels.push((muted_id, SubscriptionLevel::All));
+    expected_levels.sort_unstable();
+    assert_eq!(
+        subscription_levels(store.as_ref(), level_task.id).await?,
+        expected_levels
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), muted_id, Topic::Subscribe).await?,
+        1
+    );
+
+    let history = store
+        .item_history(level_task.id, PageRequest::first())
+        .await?;
+    assert!(history.items.iter().any(|event| matches!(&event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::SubscriptionLevel {
+                    agent,
+                    from: None,
+                    to: Some(SubscriptionLevel::Status),
+                } if agent.id == status_id
+            ))
+    )));
+    assert!(history.items.iter().any(|event| matches!(&event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::SubscriptionLevel {
+                    agent,
+                    from: Some(SubscriptionLevel::All),
+                    to: Some(SubscriptionLevel::Status),
+                } if agent.id == all_id
+            ))
+    )));
+    assert!(history.items.iter().any(|event| matches!(&event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::SubscriptionLevel {
+                    agent,
+                    from: Some(SubscriptionLevel::None),
+                    to: None,
+                } if agent.id == muted_id
+            ))
+    )));
+    let activity = store
+        .activity(
+            ActivityQuery {
+                scope: ActivityScope::Item(level_task.id),
+                kinds: vec![ActivityKind::Subscribers],
+                since: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(activity.items.iter().any(|event| matches!(&event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change, ItemChange::SubscriptionLevel { .. }))
+    )));
+    Ok(())
+}
+
+async fn human_context(store: &dyn Store, name: &str, now: i64) -> CaseResult<WriteCtx> {
+    let name = AgentName::parse(name)?;
+    let token_digest = TokenDigest::new({
+        let mut bytes = [0; 32];
+        for (index, byte) in name.as_str().bytes().enumerate() {
+            bytes[index % bytes.len()] ^= byte;
+        }
+        bytes
+    });
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    };
+    let agent = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: name.clone(),
+                kind: AgentKind::Human,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+                parent: None,
+                ttl_secs: None,
+            },
+            token_digest,
+        )
+        .await?
+        .value;
+    Ok(WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef {
+                id: agent.id,
+                name: agent.name,
+                presence: None,
+            },
+            token_digest,
+        },
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    })
+}
+
+/// Waiting changes persist their asker, auto-join humans, clear on the target's
+/// comment, and notify the target plus status-level item recipients.
+pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context_as(store.as_ref(), "wait-asker", 100).await?;
+    let reasker = context_as(store.as_ref(), "wait-reasker", 101).await?;
+    let owner = context_as(store.as_ref(), "wait-owner", 102).await?;
+    let all_subscriber = context_as(store.as_ref(), "wait-all", 103).await?;
+    let status_subscriber = context_as(store.as_ref(), "wait-status", 104).await?;
+    let muted_subscriber = context_as(store.as_ref(), "wait-muted", 105).await?;
+    let commenter = context_as(store.as_ref(), "wait-commenter", 106).await?;
+    let target = human_context(store.as_ref(), "wait-human", 107).await?;
+    let replacement_target = human_context(store.as_ref(), "wait-human-next", 109).await?;
+    let target_id = actor_id(&target)?;
+    let replacement_target_id = actor_id(&replacement_target)?;
+    let asker_id = actor_id(&asker)?;
+    let board = make_board(&store, "waiting-on", 100).await?;
+    let item = make_item(&store, board.board.id, None, "Waiting task", 108)
+        .await?
+        .item;
+    for member in [&asker, &reasker, &commenter] {
+        store.join_board(member, board.board.id).await?;
+    }
+    store
+        .set_owner(
+            &asker,
+            item.id,
+            board_core::SetOwner {
+                owner: Some(actor_id(&owner)?),
+                ..board_core::SetOwner::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    for (ctx, level) in [
+        (&all_subscriber, SubscriptionLevel::All),
+        (&status_subscriber, SubscriptionLevel::Status),
+        (&muted_subscriber, SubscriptionLevel::None),
+    ] {
+        store
+            .add_subscribers(
+                &asker,
+                item.id,
+                vec![actor_id(ctx)?],
+                Some(level),
+                Precondition::default(),
+            )
+            .await?;
+    }
+    store
+        .add_subscribers(
+            &asker,
+            item.id,
+            vec![actor_id(&commenter)?],
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        subscription_levels(store.as_ref(), item.id)
+            .await?
+            .iter()
+            .find(|(agent, _)| *agent == actor_id(&commenter).unwrap_or_default())
+            .map(|(_, level)| *level),
+        Some(SubscriptionLevel::Status),
+        "new subscriptions default to status"
+    );
+    for recipient in [
+        &asker,
+        &reasker,
+        &owner,
+        &all_subscriber,
+        &status_subscriber,
+        &muted_subscriber,
+        &commenter,
+        &target,
+    ] {
+        store.mark_read(recipient, None).await?;
+    }
+
+    let question = WaitingQuestion::parse("Which API shape should I use?")?;
+    let first = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: question.clone(),
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert!(first.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::MemberJoined { agent, auto: true, .. } if agent.id == target_id
+    )));
+    let waiting_event = first
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+        .ok_or_else(|| StoreError::Internal("missing waiting update".into()))?;
+    assert!(matches!(
+        &waiting_event.body,
+        EventBody::ItemUpdated {
+            fields,
+            changes: Some(changes),
+            item,
+        } if fields == &["waiting_on"]
+            && item.waiting_on.as_ref().is_some_and(|agent| agent.id == target_id)
+            && item.waiting_by.as_ref().is_some_and(|agent| agent.id == asker_id)
+            && item.waiting_question.as_deref() == Some(question.as_str())
+            && changes.iter().any(|change| matches!(change,
+                ItemChange::WaitingOn { from: None, to: Some(snapshot), comment: None, .. }
+                    if snapshot.agent.id == target_id
+                        && snapshot.question == question.as_str()
+            ))
+    ));
+    let detail = store.get_item(item.id).await?.value;
+    assert_eq!(
+        detail.card.waiting_by.as_ref().map(|agent| agent.id),
+        Some(actor_id(&asker)?)
+    );
+    assert_eq!(detail.card.waiting_since, Some(asker.now));
+    assert_eq!(
+        unread_topic_count(store.as_ref(), actor_id(&target)?, Topic::BoardJoined).await?,
+        1
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), actor_id(&target)?, Topic::WaitingOn).await?,
+        1
+    );
+    for agent in [
+        actor_id(&owner)?,
+        actor_id(&all_subscriber)?,
+        actor_id(&status_subscriber)?,
+        actor_id(&commenter)?,
+    ] {
+        assert_eq!(
+            unread_topic_count(store.as_ref(), agent, Topic::WaitingOn).await?,
+            1
+        );
+    }
+    assert_eq!(
+        unread_topic_count(store.as_ref(), actor_id(&asker)?, Topic::WaitingOn).await?,
+        0,
+        "the acting asker is omitted by default"
+    );
+    assert_eq!(
+        unread_topic_count(
+            store.as_ref(),
+            actor_id(&muted_subscriber)?,
+            Topic::WaitingOn
+        )
+        .await?,
+        0
+    );
+    let target_notice = store
+        .list_inbox(
+            actor_id(&target)?,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(
+        target_notice.items[0]
+            .subject
+            .as_ref()
+            .map(MessageSubject::as_str),
+        Some("waiting-on#1 Waiting task: Waiting on you")
+    );
+    assert_eq!(target_notice.items[0].body.as_str(), question.as_str());
+
+    store
+        .add_subscribers(
+            &asker,
+            item.id,
+            vec![actor_id(&target)?],
+            Some(SubscriptionLevel::None),
+            Precondition::default(),
+        )
+        .await?;
+    let next_question = WaitingQuestion::parse("Can you confirm the response shape?")?;
+    let reasked = store
+        .set_waiting(
+            &reasker,
+            item.id,
+            board_core::SetWaiting {
+                agent: replacement_target_id,
+                question: next_question.clone(),
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        reasked.value.waiting_by.as_ref().map(|agent| agent.id),
+        Some(actor_id(&reasker)?)
+    );
+    assert_eq!(
+        reasked.value.waiting_on.as_ref().map(|agent| agent.id),
+        Some(replacement_target_id)
+    );
+    assert_eq!(
+        reasked.value.waiting_question.as_deref(),
+        Some(next_question.as_str())
+    );
+    assert!(reasked.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::WaitingOn {
+                    from: Some(from), to: Some(to), comment: None, ..
+                } if from.question == question.as_str()
+                    && to.question == next_question.as_str()
+            ))
+    )));
+    for agent in [
+        actor_id(&owner)?,
+        actor_id(&all_subscriber)?,
+        actor_id(&status_subscriber)?,
+        actor_id(&commenter)?,
+    ] {
+        assert_eq!(
+            unread_topic_count(store.as_ref(), agent, Topic::WaitingOn).await?,
+            2,
+        );
+    }
+    assert_eq!(
+        unread_topic_count(store.as_ref(), target_id, Topic::WaitingOn).await?,
+        2,
+        "the previous target gets the set and a no-longer-waiting notice"
+    );
+    let previous_target_notice = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .into_iter()
+        .find(|message| {
+            message
+                .subject
+                .as_ref()
+                .is_some_and(|subject| subject.as_str().contains("No longer waiting on you"))
+        })
+        .ok_or_else(|| StoreError::Internal("previous target notice missing".into()))?;
+    assert!(
+        previous_target_notice
+            .body
+            .as_str()
+            .contains("@wait-reasker")
+    );
+    assert!(
+        previous_target_notice
+            .body
+            .as_str()
+            .contains("@wait-human-next")
+    );
+    assert!(
+        !previous_target_notice
+            .body
+            .as_str()
+            .contains(question.as_str())
+    );
+    assert!(
+        !previous_target_notice
+            .body
+            .as_str()
+            .contains(next_question.as_str())
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), replacement_target_id, Topic::WaitingOn).await?,
+        1,
+        "the new waited-on agent gets the re-ask"
+    );
+    assert_eq!(
+        unread_topic_count(
+            store.as_ref(),
+            actor_id(&muted_subscriber)?,
+            Topic::WaitingOn
+        )
+        .await?,
+        0
+    );
+    store.mark_read(&target, None).await?;
+    store.mark_read(&replacement_target, None).await?;
+    for recipient in [
+        &owner,
+        &all_subscriber,
+        &status_subscriber,
+        &muted_subscriber,
+        &commenter,
+    ] {
+        store.mark_read(recipient, None).await?;
+    }
+
+    let cleared = store
+        .clear_waiting(&asker, item.id, None, Precondition::default())
+        .await?;
+    assert_eq!(cleared.value.waiting_on, None);
+    assert_eq!(cleared.value.waiting_by, None);
+    assert_eq!(cleared.value.waiting_question, None);
+    assert_eq!(cleared.value.waiting_since, None);
+    assert!(cleared.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::WaitingOn { from: Some(from), to: None, comment: None, .. }
+                    if from.question == next_question.as_str()
+            ))
+    )));
+    for agent in [
+        replacement_target_id,
+        actor_id(&owner)?,
+        actor_id(&all_subscriber)?,
+        actor_id(&status_subscriber)?,
+        actor_id(&commenter)?,
+    ] {
+        assert_eq!(
+            unread_topic_count(store.as_ref(), agent, Topic::WaitingOn).await?,
+            1
+        );
+    }
+    assert_eq!(
+        unread_topic_count(
+            store.as_ref(),
+            actor_id(&muted_subscriber)?,
+            Topic::WaitingOn
+        )
+        .await?,
+        0
+    );
+    let target_clear_notice = store
+        .list_inbox(
+            replacement_target_id,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .into_iter()
+        .find(|message| {
+            message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.item == Some(item.id))
+        })
+        .ok_or_else(|| StoreError::Internal("explicit clear notice missing".into()))?;
+    assert!(
+        target_clear_notice
+            .body
+            .as_str()
+            .contains("@wait-asker cleared the wait for @wait-human-next explicitly.")
+    );
+    store.mark_read(&replacement_target, None).await?;
+    for recipient in [
+        &owner,
+        &all_subscriber,
+        &status_subscriber,
+        &muted_subscriber,
+    ] {
+        store.mark_read(recipient, None).await?;
+    }
+    let before_noop = store.get_item(item.id).await?.value.card;
+    let no_op = store
+        .clear_waiting(&asker, item.id, None, Precondition::default())
+        .await?;
+    assert_eq!(no_op.events.len(), 0);
+    assert_eq!(no_op.value.version, before_noop.version);
+
+    store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Please review the latest response.")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    for recipient in [
+        &target,
+        &owner,
+        &all_subscriber,
+        &status_subscriber,
+        &muted_subscriber,
+        &commenter,
+    ] {
+        store.mark_read(recipient, None).await?;
+    }
+    store
+        .add_comment(
+            &commenter,
+            item.id,
+            CommentBody::parse("I added context, but I am not the target.")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store
+            .get_item(item.id)
+            .await?
+            .value
+            .card
+            .waiting_on
+            .as_ref()
+            .map(|agent| agent.id),
+        Some(actor_id(&target)?)
+    );
+    let answer = store
+        .add_comment(
+            &target,
+            item.id,
+            CommentBody::parse("Here is the answer.")?,
+            CommentKind::Progress,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(store.get_item(item.id).await?.value.card.waiting_on, None);
+    let comment_position = answer
+        .events
+        .iter()
+        .position(|event| matches!(&event.body, EventBody::CommentAdded { comment, .. } if comment.id == answer.value.comment.id))
+        .ok_or_else(|| StoreError::Internal("missing answer comment event".into()))?;
+    assert!(matches!(
+        answer.events.get(comment_position + 1).map(|event| &event.body),
+        Some(EventBody::ItemUpdated { changes: Some(changes), .. })
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::WaitingOn {
+                    from: Some(_), to: None, comment: Some(id), ..
+                } if *id == answer.value.comment.id
+            ))
+    ));
+    for agent in [
+        actor_id(&owner)?,
+        actor_id(&all_subscriber)?,
+        actor_id(&status_subscriber)?,
+        actor_id(&commenter)?,
+    ] {
+        assert_eq!(
+            unread_topic_count(store.as_ref(), agent, Topic::WaitingOn).await?,
+            1
+        );
+    }
+    assert_eq!(
+        unread_topic_count(
+            store.as_ref(),
+            actor_id(&muted_subscriber)?,
+            Topic::WaitingOn
+        )
+        .await?,
+        0
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), actor_id(&target)?, Topic::WaitingOn).await?,
+        0,
+        "an answering target is not notified about its own answer"
+    );
+    let owner_answer_notice = store
+        .list_inbox(
+            actor_id(&owner)?,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .into_iter()
+        .find(|message| {
+            message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.item == Some(item.id))
+        })
+        .ok_or_else(|| StoreError::Internal("answer notice missing".into()))?;
+    assert!(
+        owner_answer_notice
+            .body
+            .as_str()
+            .contains("@wait-human answered the question for @wait-human by comment.")
+    );
+
+    let history = store.item_history(item.id, PageRequest::first()).await?;
+    let waiting_changes = history
+        .items
+        .iter()
+        .flat_map(|event| match &event.body {
+            EventBody::ItemUpdated {
+                changes: Some(changes),
+                ..
+            } => changes.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|change| match change {
+            ItemChange::WaitingOn {
+                from, to, comment, ..
+            } => Some((from, to, comment)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(waiting_changes.iter().any(|(from, to, comment)| {
+        from.is_none()
+            && to.as_ref().is_some_and(|snapshot| {
+                snapshot.agent.id == target_id && snapshot.question == question.as_str()
+            })
+            && comment.is_none()
+    }));
+    assert!(waiting_changes.iter().any(|(from, to, comment)| {
+        from.as_ref()
+            .is_some_and(|snapshot| snapshot.question == question.as_str())
+            && to.as_ref().is_some_and(|snapshot| {
+                snapshot.agent.id == replacement_target_id
+                    && snapshot.question == next_question.as_str()
+            })
+            && comment.is_none()
+    }));
+    assert!(waiting_changes.iter().any(|(from, to, comment)| {
+        from.as_ref()
+            .is_some_and(|snapshot| snapshot.question == next_question.as_str())
+            && to.is_none()
+            && comment.is_none()
+    }));
+    assert!(waiting_changes.iter().any(|(from, to, comment)| {
+        from.is_some() && to.is_none() && comment.is_some_and(|id| id == answer.value.comment.id)
+    }));
+    Ok(())
+}
+
+pub(super) fn structured_questions() -> Vec<WaitQuestion> {
+    vec![
+        WaitQuestion {
+            id: "api-shape".to_owned(),
+            header: "API shape".to_owned(),
+            question: "Which API should @structured-wait-target use?".to_owned(),
+            options: vec![
+                WaitOption {
+                    label: "REST".to_owned(),
+                    description: Some("Keep the current endpoints".to_owned()),
+                },
+                WaitOption {
+                    label: "GraphQL".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            recommended: Some(0),
+            context: None,
+        },
+        WaitQuestion {
+            id: "rollout".to_owned(),
+            header: "Rollout".to_owned(),
+            question: "Which rollout steps are needed?".to_owned(),
+            options: vec![
+                WaitOption {
+                    label: "Canary".to_owned(),
+                    description: None,
+                },
+                WaitOption {
+                    label: "Feature flag".to_owned(),
+                    description: Some("Enable it gradually".to_owned()),
+                },
+            ],
+            multi_select: true,
+            recommended: None,
+            context: Some("https://example.test/rollout".to_owned()),
+        },
+    ]
+}
+
+pub(super) fn structured_answers() -> Vec<WaitAnswer> {
+    vec![
+        WaitAnswer {
+            question_id: "api-shape".to_owned(),
+            selected: vec![0],
+            freeform: Some("The existing clients depend on the current shape.".to_owned()),
+        },
+        WaitAnswer {
+            question_id: "rollout".to_owned(),
+            selected: vec![0, 1],
+            freeform: None,
+        },
+    ]
+}
+
+/// Structured waits validate before mutation, answer atomically, replay once,
+/// and remain clearable by a legacy plain comment.
+pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context_as(store.as_ref(), "structured-wait-asker", 300).await?;
+    let target = context_as(store.as_ref(), "structured-wait-target", 301).await?;
+    let other = context_as(store.as_ref(), "structured-wait-other", 302).await?;
+    let asker_id = actor_id(&asker)?;
+    let board = make_board(&store, "structured-waits", 300).await?.board;
+    let item = make_item(&store, board.id, None, "Structured wait", 300)
+        .await?
+        .item;
+    for member in [&asker, &target, &other] {
+        store.join_board(member, board.id).await?;
+    }
+
+    let before_invalid = store.get_item(item.id).await?.value.card;
+    let before_invalid_head = store.head().await?;
+    let invalid_questions = vec![
+        WaitQuestion {
+            id: "duplicate".to_owned(),
+            header: "First".to_owned(),
+            question: "First question?".to_owned(),
+            options: Vec::new(),
+            multi_select: false,
+            recommended: None,
+            context: None,
+        },
+        WaitQuestion {
+            id: "duplicate".to_owned(),
+            header: "Second".to_owned(),
+            question: "Second question?".to_owned(),
+            options: Vec::new(),
+            multi_select: false,
+            recommended: None,
+            context: None,
+        },
+    ];
+    assert!(matches!(
+        store
+            .set_waiting(
+                &asker,
+                item.id,
+                board_core::SetWaiting {
+                    agent: actor_id(&target)?,
+                    question: WaitingQuestion::parse("legacy text")?,
+                    questions: Some(invalid_questions),
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.get_item(item.id).await?.value.card, before_invalid);
+    assert_eq!(store.head().await?, before_invalid_head);
+
+    let (questions, rendered_question) = board_core::render_wait_questions(structured_questions())?;
+    let waiting = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: rendered_question.clone(),
+                questions: Some(questions.clone()),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let wait_id = waiting
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("structured wait has no id".into()))?;
+    assert_eq!(
+        waiting.value.waiting_questions.as_deref(),
+        Some(questions.as_slice())
+    );
+    assert_eq!(
+        waiting.value.waiting_question.as_deref(),
+        Some(rendered_question.as_str())
+    );
+    assert!(rendered_question.as_str().contains("1. REST (recommended)"));
+    assert!(
+        rendered_question
+            .as_str()
+            .contains("Context: https://example.test/rollout")
+    );
+    assert!(waiting.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::WaitingOn {
+                    to: Some(snapshot), ..
+                } if snapshot.wait_id == Some(wait_id)
+                    && snapshot.questions.as_deref() == Some(questions.as_slice())
+                    && snapshot.asker.as_ref().is_some_and(|agent| agent.id == asker_id)
+            ))
+    )));
+
+    let wrong_target = store
+        .answer_wait(
+            &other,
+            item.id,
+            board_core::AnswerWait {
+                wait: Some(wait_id),
+                answers: structured_answers(),
+            },
+            Precondition::default(),
+        )
+        .await;
+    assert!(matches!(
+        wrong_target,
+        Err(StoreError::Forbidden(
+            crate::ForbiddenReason::WaitTargetOnly
+        ))
+    ));
+
+    let invalid_answers = [
+        vec![WaitAnswer {
+            question_id: "api-shape".to_owned(),
+            selected: vec![0],
+            freeform: None,
+        }],
+        vec![
+            WaitAnswer {
+                question_id: "api-shape".to_owned(),
+                selected: vec![0, 0],
+                freeform: None,
+            },
+            WaitAnswer {
+                question_id: "rollout".to_owned(),
+                selected: vec![0],
+                freeform: None,
+            },
+        ],
+        vec![
+            WaitAnswer {
+                question_id: "api-shape".to_owned(),
+                selected: vec![8],
+                freeform: None,
+            },
+            WaitAnswer {
+                question_id: "rollout".to_owned(),
+                selected: vec![0],
+                freeform: None,
+            },
+        ],
+        vec![
+            WaitAnswer {
+                question_id: "api-shape".to_owned(),
+                selected: vec![0, 1],
+                freeform: None,
+            },
+            WaitAnswer {
+                question_id: "rollout".to_owned(),
+                selected: vec![0],
+                freeform: None,
+            },
+        ],
+        vec![
+            WaitAnswer {
+                question_id: "api-shape".to_owned(),
+                selected: Vec::new(),
+                freeform: Some("  \n".to_owned()),
+            },
+            WaitAnswer {
+                question_id: "rollout".to_owned(),
+                selected: vec![0],
+                freeform: None,
+            },
+        ],
+    ];
+    for answers in invalid_answers {
+        assert!(matches!(
+            store
+                .answer_wait(
+                    &target,
+                    item.id,
+                    board_core::AnswerWait {
+                        wait: Some(wait_id),
+                        answers,
+                    },
+                    Precondition {
+                        if_version: Some(waiting.value.version),
+                        ..Precondition::default()
+                    },
+                )
+                .await,
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(
+            store.get_item(item.id).await?.value.card.version,
+            waiting.value.version
+        );
+    }
+
+    assert!(matches!(
+        store
+            .answer_wait(
+                &target,
+                item.id,
+                board_core::AnswerWait {
+                    wait: Some(board_core::WaitId::new()),
+                    answers: structured_answers(),
+                },
+                Precondition {
+                    if_version: Some(waiting.value.version + 50),
+                    ..Precondition::default()
+                },
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    assert!(matches!(
+        store
+            .answer_wait(
+                &target,
+                item.id,
+                board_core::AnswerWait {
+                    wait: Some(wait_id),
+                    answers: structured_answers(),
+                },
+                Precondition {
+                    if_version: Some(waiting.value.version + 50),
+                    ..Precondition::default()
+                },
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. }))
+    ));
+
+    store.mark_read(&asker, None).await?;
+    store.mark_read(&target, None).await?;
+    let answer_version = waiting.value.version;
+    // From a named client: the answer's comment and events record it.
+    let answer_ctx = WriteCtx {
+        surface: Some(board_core::Surface::Web),
+        ..keyed(target.clone(), "structured-answer", "answer_wait", 21)?
+    };
+    let answer = board_core::AnswerWait {
+        wait: Some(wait_id),
+        answers: structured_answers(),
+    };
+    let first = store
+        .answer_wait(
+            &answer_ctx,
+            item.id,
+            answer.clone(),
+            Precondition {
+                if_version: Some(answer_version),
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    let replay = store
+        .answer_wait(
+            &answer_ctx,
+            item.id,
+            answer.clone(),
+            Precondition {
+                if_version: Some(answer_version),
+                ..Precondition::default()
+            },
+        )
+        .await?;
+    assert_eq!(first.value.comment.surface, Some(board_core::Surface::Web));
+    assert!(
+        first
+            .events
+            .iter()
+            .all(|event| event.surface == Some(board_core::Surface::Web))
+    );
+    assert!(replay.replayed);
+    assert_eq!(replay.value.comment.id, first.value.comment.id);
+    assert_eq!(replay.value.comment.surface, Some(board_core::Surface::Web));
+    assert_eq!(replay.cursor, first.cursor);
+    assert_eq!(replay.events.as_slice(), &[]);
+    let changed_key = keyed(target.clone(), "structured-answer", "answer_wait", 22)?;
+    assert!(matches!(
+        store
+            .answer_wait(&changed_key, item.id, answer, Precondition::default())
+            .await,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+
+    let written = &first.value;
+    assert_eq!(
+        written.comment.structured.as_ref().map(|v| v.wait_id),
+        Some(wait_id)
+    );
+    let structured = written
+        .comment
+        .structured
+        .as_ref()
+        .ok_or_else(|| StoreError::Internal("answer comment has no structured data".into()))?;
+    assert_eq!(structured.answers.len(), 2);
+    assert_eq!(structured.answers[0].selected[0].label, "REST");
+    assert_eq!(
+        structured.answers[0].freeform.as_deref(),
+        Some("The existing clients depend on the current shape.")
+    );
+    assert_eq!(structured.answers[1].selected[1].label, "Feature flag");
+    assert!(
+        written.comment.mentions.is_empty(),
+        "rendered prompt text must not create mentions"
+    );
+    assert!(written.comment.body.as_str().contains("Selected: REST"));
+    assert!(
+        written
+            .comment
+            .body
+            .as_str()
+            .contains("Response: The existing clients depend on the current shape.")
+    );
+    assert_eq!(written.item.waiting_on, None);
+    assert_eq!(written.item.waiting_by, None);
+    assert_eq!(written.item.waiting_question, None);
+    assert_eq!(written.item.waiting_questions, None);
+    assert_eq!(written.item.wait_id, None);
+    assert_eq!(written.item.waiting_since, None);
+    assert_eq!(written.item.comment_count, 1);
+    assert_eq!(
+        first.events.len(),
+        2,
+        "the comment and wait clear share one write"
+    );
+    assert!(matches!(
+        &first.events[0].body,
+        EventBody::CommentAdded { comment, .. }
+            if comment.id == written.comment.id
+                && comment.structured.as_ref().is_some_and(|answers| answers.wait_id == wait_id)
+    ));
+    assert!(matches!(
+        &first.events[1].body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::WaitingOn {
+                    from: Some(snapshot), to: None, comment: Some(comment), answers: Some(answers),
+                } if snapshot.wait_id == Some(wait_id)
+                    && *comment == written.comment.id
+                    && answers.as_ref() == structured.answers.as_slice()
+            ))
+    ));
+    let comments = store.list_comments(item.id, PageRequest::first()).await?;
+    assert_eq!(comments.items.len(), 1);
+    assert_eq!(comments.items[0].id, written.comment.id);
+    let asker_messages = store
+        .list_inbox(
+            actor_id(&asker)?,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    let asker_notice = asker_messages
+        .iter()
+        .find(|message| {
+            message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.item == Some(item.id))
+                && message.answers.is_some()
+        })
+        .ok_or_else(|| StoreError::Internal("structured answer notice missing".into()))?;
+    assert_eq!(
+        asker_notice.answers.as_deref(),
+        Some(structured.answers.as_slice())
+    );
+    assert_eq!(
+        asker_messages
+            .iter()
+            .filter(|message| {
+                message
+                    .reference
+                    .as_ref()
+                    .is_some_and(|reference| reference.item == Some(item.id))
+                    && message.answers.is_some()
+            })
+            .count(),
+        1,
+        "a keyed retry creates no duplicate answer notice"
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), actor_id(&target)?, Topic::WaitingOn).await?,
+        0,
+        "the answering agent does not receive a self-notice"
+    );
+
+    // A maximal accepted group uses all ten questions and eight options per
+    // question, maximum headers, and the longest prompts that fit the legacy
+    // wait-text cap. The answer comment omits those escaped prompts.
+    let max_header = "@\\".repeat(board_core::limits::MAX_WAIT_QUESTION_HEADER_CHARS / 2);
+    let max_prompt = "@\\".repeat(board_core::limits::MAX_WAIT_QUESTION_PROMPT_CHARS / 2);
+    let shorter_prompt = format!("{}@", "@\\".repeat(277));
+    let mut max_questions = (0..board_core::limits::MAX_WAIT_QUESTIONS)
+        .map(|index| WaitQuestion {
+            id: format!("max-{index}"),
+            header: max_header.clone(),
+            question: if index < 7 {
+                max_prompt.clone()
+            } else {
+                shorter_prompt.clone()
+            },
+            options: (0..board_core::limits::MAX_WAIT_OPTIONS)
+                .map(|_| WaitOption {
+                    label: "@".to_owned(),
+                    description: None,
+                })
+                .collect(),
+            multi_select: false,
+            recommended: None,
+            context: None,
+        })
+        .collect::<Vec<_>>();
+    // Literal headers/labels add 320 bytes: the old 16,383-byte fixture
+    // now renders to 16,703 bytes, 319 over the unchanged 16 KiB cap.
+    assert!(board_core::render_wait_questions(max_questions.clone()).is_err());
+    max_questions
+        .last_mut()
+        .ok_or_else(|| StoreError::Internal("maximal group is empty".into()))?
+        .question = format!("{}@", "@\\".repeat(117));
+    let (max_questions, max_rendered) = board_core::render_wait_questions(max_questions)?;
+    assert_eq!(
+        max_rendered.as_str().len(),
+        board_core::limits::MAX_WAITING_QUESTION_BYTES - 1
+    );
+    let max_wait = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: max_rendered,
+                questions: Some(max_questions.clone()),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let max_wait_id = max_wait
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("maximal wait has no id".into()))?;
+    let minimal_answers = max_questions
+        .iter()
+        .map(|question| WaitAnswer {
+            question_id: question.id.clone(),
+            selected: vec![0],
+            freeform: None,
+        })
+        .collect();
+    let minimal_answer = store
+        .answer_wait(
+            &target,
+            item.id,
+            board_core::AnswerWait {
+                wait: Some(max_wait_id),
+                answers: minimal_answers,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let compact_body = minimal_answer.value.comment.body.as_str();
+    assert!(compact_body.len() <= board_core::limits::MAX_COMMENT_BYTES);
+    assert!(
+        max_questions
+            .iter()
+            .all(|question| !compact_body.contains(&question.question))
+    );
+    assert!(compact_body.contains("Selected:"));
+    assert_eq!(minimal_answer.value.comment.mentions, Vec::new());
+
+    // Per-answer freeform limits remain usable, while an aggregate body that
+    // exceeds the comment cap fails with a specific byte-limit error.
+    let oversized_wait = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Long explanations")?,
+                questions: Some(max_questions.clone()),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let oversized_wait_id = oversized_wait
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("oversized wait has no id".into()))?;
+    let too_much_freeform = max_questions
+        .iter()
+        .map(|question| WaitAnswer {
+            question_id: question.id.clone(),
+            selected: vec![0],
+            freeform: Some("x".repeat(board_core::limits::MAX_WAIT_ANSWER_FREEFORM_BYTES)),
+        })
+        .collect();
+    let before_oversized_answer = store.get_item(item.id).await?.value.card;
+    let before_oversized_head = store.head().await?;
+    assert!(matches!(
+        store
+            .answer_wait(
+                &target,
+                item.id,
+                board_core::AnswerWait {
+                    wait: Some(oversized_wait_id),
+                    answers: too_much_freeform,
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Invalid(message))
+            if message.contains("16 KiB") && message.contains("over")
+    ));
+    assert_eq!(
+        store.get_item(item.id).await?.value.card,
+        before_oversized_answer
+    );
+    assert_eq!(store.head().await?, before_oversized_head);
+
+    // Text supplied by the asker is rendered into the answer comment, but it
+    // must never create mentions or mention side effects under the answerer's
+    // identity, including when the text already contains backslashes.
+    store.mark_read(&other, None).await?;
+    let other_id = actor_id(&other)?;
+    let other_name = "structured-wait-other";
+    let mention_text = format!(r"\@{other_name} \\@{other_name} @{other_name} ` [ !");
+    let mention_questions = vec![WaitQuestion {
+        id: "mention-proof".to_owned(),
+        header: "Mention proof".to_owned(),
+        question: mention_text.clone(),
+        options: vec![WaitOption {
+            label: mention_text,
+            description: None,
+        }],
+        multi_select: false,
+        recommended: None,
+        context: None,
+    }];
+    let (mention_questions, rendered_mention_question) =
+        board_core::render_wait_questions(mention_questions)?;
+    let mention_wait = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: rendered_mention_question,
+                questions: Some(mention_questions),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let mention_wait_id = mention_wait
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("mention wait has no id".into()))?;
+    let mention_answer = store
+        .answer_wait(
+            &target,
+            item.id,
+            board_core::AnswerWait {
+                wait: Some(mention_wait_id),
+                answers: vec![WaitAnswer {
+                    question_id: "mention-proof".to_owned(),
+                    selected: vec![0],
+                    freeform: None,
+                }],
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(mention_answer.value.comment.mentions, Vec::new());
+    assert!(
+        !subscription_levels(store.as_ref(), item.id)
+            .await?
+            .iter()
+            .any(|(agent, _)| *agent == other_id)
+    );
+    let other_mention_notices = store
+        .list_inbox(
+            other_id,
+            InboxFilter {
+                topic: Some(Topic::Mentioned),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    assert!(!other_mention_notices.iter().any(|message| {
+        message
+            .reference
+            .as_ref()
+            .is_some_and(|reference| reference.item == Some(item.id))
+    }));
+
+    assert!(matches!(
+        store
+            .answer_wait(
+                &target,
+                item.id,
+                board_core::AnswerWait {
+                    wait: Some(wait_id),
+                    answers: structured_answers(),
+                },
+                Precondition {
+                    if_version: Some(answer_version),
+                    ..Precondition::default()
+                },
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+
+    // Reusing question ids with reordered options must not let an old or
+    // unguarded submission answer a replacement wait.
+    let mut deploy = structured_questions().remove(0);
+    "deploy".clone_into(&mut deploy.id);
+    deploy.options = ["Ship", "Hold"]
+        .map(|label| WaitOption {
+            label: label.to_owned(),
+            description: None,
+        })
+        .to_vec();
+    let w1 = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Deploy?")?,
+                questions: Some(vec![deploy.clone()]),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    deploy.options.reverse();
+    let w2 = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Deploy again?")?,
+                questions: Some(vec![deploy]),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    assert_ne!(w1.wait_id, w2.wait_id);
+    let before_comments = store
+        .list_comments(item.id, PageRequest::first())
+        .await?
+        .items;
+    let before_head = store.head().await?;
+    for wait in [w1.wait_id, None] {
+        let result = store
+            .answer_wait(
+                &target,
+                item.id,
+                board_core::AnswerWait {
+                    wait,
+                    answers: vec![WaitAnswer {
+                        question_id: "deploy".to_owned(),
+                        selected: vec![0],
+                        freeform: None,
+                    }],
+                },
+                Precondition::default(),
+            )
+            .await;
+        if wait.is_some() {
+            assert!(matches!(
+                result,
+                Err(StoreError::Conflict(ConflictReason::WaitCleared))
+            ));
+        } else {
+            assert!(
+                matches!(result, Err(StoreError::Invalid(_))),
+                "an answer without a wait id must be rejected (unguarded answer landed: {})",
+                result.is_ok()
+            );
+        }
+        assert_eq!(store.get_item(item.id).await?.value.card, w2);
+        assert_eq!(
+            store
+                .list_comments(item.id, PageRequest::first())
+                .await?
+                .items,
+            before_comments
+        );
+        assert_eq!(store.head().await?, before_head);
+    }
+    let current = store
+        .answer_wait(
+            &target,
+            item.id,
+            board_core::AnswerWait {
+                wait: w2.wait_id,
+                answers: vec![WaitAnswer {
+                    question_id: "deploy".to_owned(),
+                    selected: vec![0],
+                    freeform: None,
+                }],
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        current
+            .value
+            .comment
+            .structured
+            .as_ref()
+            .map(|group| group.answers[0].selected[0].label.as_str()),
+        Some("Hold")
+    );
+
+    assert!(
+        matches!(
+            store
+                .answer_wait(
+                    &target,
+                    board_core::TaskId::new().into(),
+                    board_core::AnswerWait {
+                        wait: None,
+                        answers: Vec::new(),
+                    },
+                    Precondition::default()
+                )
+                .await,
+            Err(StoreError::Invalid(_))
+        ),
+        "missing wait id must be rejected before looking up the item"
+    );
+
+    // Attachment context is scoped to the item's board, including when the
+    // asker belongs to both boards. Missing ids have the same invalid result.
+    let foreign_board = make_board(&store, "structured-foreign-context", 303)
+        .await?
+        .board;
+    let foreign_item = make_item(&store, foreign_board.id, None, "Foreign context", 303)
+        .await?
+        .item;
+    store.join_board(&asker, foreign_board.id).await?;
+    let mut attachments = Vec::new();
+    for attachment_item in [foreign_item.id, item.id] {
+        let attachment = store
+            .add_attachment(
+                &asker,
+                crate::NewAttachment {
+                    item: attachment_item,
+                    comment: None,
+                    blob: board_core::BlobDigest {
+                        key: format!("context-{attachment_item}"),
+                        size: 1,
+                        sha256: board_core::Sha256Hex::parse(&"a".repeat(64))?,
+                    },
+                    name: board_core::AttachmentName::sanitize("context.txt"),
+                    content_type: board_core::ContentType::parse("text/plain")?,
+                    quota_bytes: u64::MAX,
+                    total_quota_bytes: u64::MAX,
+                    if_owner: None,
+                },
+            )
+            .await?
+            .value;
+        attachments.push(attachment.id);
+    }
+    let before_context = store.get_item(item.id).await?.value.card;
+    let before_context_head = store.head().await?;
+    for attachment in [attachments[0], board_core::AttachmentId::new()] {
+        let mut question = structured_questions().remove(0);
+        question.context = Some(attachment.to_string());
+        let result = store
+            .set_waiting(
+                &asker,
+                item.id,
+                board_core::SetWaiting {
+                    agent: actor_id(&target)?,
+                    question: WaitingQuestion::parse("Context?")?,
+                    questions: Some(vec![question]),
+                },
+                Precondition::default(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Invalid(_))),
+            "foreign/missing attachment context must be invalid"
+        );
+        assert_eq!(store.get_item(item.id).await?.value.card, before_context);
+        assert_eq!(store.head().await?, before_context_head);
+    }
+    let mut question = structured_questions().remove(0);
+    question.context = Some(attachments[1].to_string());
+    let local_context = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Local context?")?,
+                questions: Some(vec![question]),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        local_context
+            .value
+            .waiting_questions
+            .as_ref()
+            .and_then(|q| q[0].context.as_deref()),
+        Some(attachments[1].to_string().as_str())
+    );
+
+    // Structured questions and answers are task-only even for direct callers;
+    // project items retain their plain-wait workflow.
+    let mut project_input = super::item_input(
+        board.id,
+        None,
+        "Plain project wait",
+        Position::default(),
+        None,
+        None,
+    )?;
+    project_input.kind = board_core::ItemKind::Project;
+    let project = store
+        .create_item(&asker, project_input, None)
+        .await?
+        .value
+        .item;
+    let before_project_head = store.head().await?;
+    let result = store
+        .set_waiting(
+            &asker,
+            project.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Project decision?")?,
+                questions: Some(structured_questions()),
+            },
+            Precondition::default(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::Invalid(message)) if message == "structured questions are only supported on tasks"),
+        "structured project wait must be invalid"
+    );
+    assert_eq!(store.get_item(project.id).await?.value.card, project);
+    assert_eq!(store.head().await?, before_project_head);
+    let plain_project = store
+        .set_waiting(
+            &asker,
+            project.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Plain project question")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    assert!(plain_project.waiting_on.is_some());
+    assert_eq!(plain_project.waiting_questions, None);
+    let before_project_answer_head = store.head().await?;
+    let result = store
+        .answer_wait(
+            &target,
+            project.id,
+            board_core::AnswerWait {
+                wait: Some(board_core::WaitId::new()),
+                answers: structured_answers(),
+            },
+            Precondition::default(),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::Invalid(message)) if message == "structured questions are only supported on tasks")
+    );
+    assert_eq!(store.get_item(project.id).await?.value.card, plain_project);
+    assert_eq!(store.head().await?, before_project_answer_head);
+
+    // An old client that sends only a regular comment still clears a structured wait.
+    store.mark_read(&asker, None).await?;
+    let next = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: WaitingQuestion::parse("Legacy answer path")?,
+                questions: Some(board_core::render_wait_questions(structured_questions())?.0),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let legacy_answer = store
+        .add_comment(
+            &target,
+            item.id,
+            CommentBody::parse("Answered by a plain comment.")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(item.id).await?.value.card.waiting_questions,
+        None
+    );
+    assert_eq!(store.get_item(item.id).await?.value.card.wait_id, None);
+    assert!(legacy_answer.value.comment.structured.is_none());
+    assert!(legacy_answer.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::WaitingOn { from: Some(snapshot), to: None, comment: Some(id), answers: None }
+                    if snapshot.wait_id == next.value.wait_id && *id == legacy_answer.value.comment.id
+            ))
+    )));
+    let notices = store
+        .list_inbox(
+            actor_id(&asker)?,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    assert!(notices.iter().any(|message| {
+        message
+            .reference
+            .as_ref()
+            .is_some_and(|reference| reference.item == Some(item.id))
+            && message.answers.is_none()
+    }));
+    Ok(())
+}
+
+/// Two simultaneous answers to one wait commit exactly one answer and notice.
+pub async fn structured_wait_answer_race_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context_as(store.as_ref(), "structured-race-asker", 400).await?;
+    let target = context_as(store.as_ref(), "structured-race-target", 401).await?;
+    let board = make_board(&store, "structured-wait-race", 400).await?.board;
+    let item = make_item(&store, board.id, None, "Wait answer race", 400)
+        .await?
+        .item;
+    store.join_board(&asker, board.id).await?;
+    store.join_board(&target, board.id).await?;
+    let questions = structured_questions();
+    let (questions, rendered) = board_core::render_wait_questions(questions)?;
+    let waiting = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: actor_id(&target)?,
+                question: rendered,
+                questions: Some(questions),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&target, None).await?;
+
+    let first_ctx = keyed(target.clone(), "wait-race-a", "answer_wait", 31)?;
+    let second_ctx = keyed(target.clone(), "wait-race-b", "answer_wait", 32)?;
+    let waiting_version = waiting.value.version;
+    let wait = waiting
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("structured wait has no id".into()))?;
+    let first_store = Arc::clone(&store);
+    let second_store = Arc::clone(&store);
+    let (first, second) = tokio::join!(
+        async move {
+            first_store
+                .answer_wait(
+                    &first_ctx,
+                    item.id,
+                    board_core::AnswerWait {
+                        wait: Some(wait),
+                        answers: structured_answers(),
+                    },
+                    Precondition {
+                        if_version: Some(waiting_version),
+                        ..Precondition::default()
+                    },
+                )
+                .await
+        },
+        async move {
+            second_store
+                .answer_wait(
+                    &second_ctx,
+                    item.id,
+                    board_core::AnswerWait {
+                        wait: Some(wait),
+                        answers: structured_answers(),
+                    },
+                    Precondition {
+                        if_version: Some(waiting_version),
+                        ..Precondition::default()
+                    },
+                )
+                .await
+        }
+    );
+    let successes = [first.as_ref(), second.as_ref()]
+        .into_iter()
+        .flatten()
+        .count();
+    let wait_cleared = [first.as_ref(), second.as_ref()]
+        .into_iter()
+        .filter_map(Result::err)
+        .filter_map(|error| match error {
+            StoreError::Conflict(ConflictReason::WaitCleared) => Some(()),
+            _ => None,
+        })
+        .count();
+    assert_eq!(successes, 1);
+    assert_eq!(wait_cleared, 1);
+    let comments = store.list_comments(item.id, PageRequest::first()).await?;
+    assert_eq!(comments.items.len(), 1);
+    assert!(comments.items[0].structured.is_some());
+    assert_eq!(store.get_item(item.id).await?.value.card.waiting_on, None);
+    let asker_notices = store
+        .list_inbox(
+            actor_id(&asker)?,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .into_iter()
+        .filter(|message| {
+            message
+                .reference
+                .as_ref()
+                .is_some_and(|reference| reference.item == Some(item.id))
+                && message.answers.is_some()
+        })
+        .count();
+    assert_eq!(asker_notices, 1);
+    Ok(())
+}
+
+/// Retention uses injected time, preserves unread rows, and keeps latest cursor valid.
+pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResult {
+    let mut a = context_as(store.as_ref(), "sender", 100).await?;
+    let mut b = context_as(store.as_ref(), "reader", 100).await?;
+    let mut settings = store.get_settings().await?.value;
+    settings.inbox.read_retention = 3600;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(100),
+        idempotency: None,
+        surface: None,
+    };
+    store.set_settings(&admin, (&settings).into()).await?;
+    store.send_message(&a, direct(actor_id(&b)?)?).await?;
+    let list = store
+        .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let received_cursor = list.cursor;
+    store.read_messages(&b, vec![list.items[0].id]).await?;
+    store.send_message(&a, direct(actor_id(&b)?)?).await?;
+    a.now = Timestamp(3_600_101);
+    store.send_message(&a, direct(actor_id(&b)?)?).await?;
+    assert!(
+        store
+            .read_messages(&b, vec![list.items[0].id])
+            .await
+            .is_err()
+    );
+    assert_eq!(store.unread_count(actor_id(&b)?).await?, 2);
+    let old_head = store.inbox_head(actor_id(&b)?).await?;
+    b.now = Timestamp(31 * 86_400_000);
+    store.mark_read(&b, Some(vec![])).await?;
+    assert!(matches!(
+        store
+            .inbox_after(actor_id(&b)?, &received_cursor, 100)
+            .await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert_eq!(store.inbox_after(actor_id(&b)?, &old_head, 100).await?, []);
+    let relisted = store
+        .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
+        .await?;
+    assert_eq!(relisted.cursor, old_head);
+    assert_eq!(
+        store
+            .inbox_after(actor_id(&b)?, &relisted.cursor, 100)
+            .await?,
+        []
+    );
+    Ok(())
+}
+
+/// Overflow admission is race-free; folds replace rather than mutate a digest.
+pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
+    let a = context(store.as_ref(), 10).await?;
+    let b = context_as(store.as_ref(), "full-recipient", 11).await?;
+    let recipient = actor_id(&b)?;
+    let board = make_board(&store, "overflow", 10).await?;
+    let mut items = Vec::new();
+    for i in 0..60 {
+        let item = make_item(&store, board.board.id, None, &format!("fold {i}"), 12)
+            .await?
+            .item;
+        store
+            .set_owner(
+                &a,
+                item.id,
+                board_core::SetOwner {
+                    owner: Some(recipient),
+                    ..board_core::SetOwner::default()
+                },
+                Precondition::default(),
+            )
+            .await?;
+        items.push(item.id);
+    }
+    let answer_item = items
+        .last()
+        .copied()
+        .ok_or_else(|| StoreError::Internal("overflow fixture has no items".into()))?;
+    store.join_board(&b, board.board.id).await?;
+    store
+        .set_waiting(
+            &b,
+            answer_item,
+            board_core::SetWaiting {
+                agent: actor_id(&a)?,
+                question: WaitingQuestion::parse("Which option?")?,
+                questions: Some(vec![WaitQuestion {
+                    id: "digest-answer".to_owned(),
+                    header: "Choice".to_owned(),
+                    question: "Which option should be used?".to_owned(),
+                    options: vec![WaitOption {
+                        label: "First".to_owned(),
+                        description: None,
+                    }],
+                    multi_select: false,
+                    recommended: Some(0),
+                    context: None,
+                }]),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&b, None).await?;
+    // Concurrent admission must stop at exactly 10,000, including requests
+    // queued together in one backend group commit.
+    let mut accepted = 0;
+    for _ in 0..101 {
+        let mut jobs = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let store = Arc::clone(&store);
+            let a = a.clone();
+            let command = direct(recipient)?;
+            jobs.spawn(async move { store.send_message(&a, command).await });
+        }
+        while let Some(result) = jobs.join_next().await {
+            match result.map_err(|e| StoreError::Internal(e.to_string()))? {
+                Ok(_) => accepted += 1,
+                Err(StoreError::Conflict(ConflictReason::InboxFull { .. })) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    assert_eq!(accepted, 10_000);
+    assert_eq!(store.unread_count(recipient).await?, 10_000);
+    let start = store.inbox_head(recipient).await?;
+    for &item in &items {
+        if item == answer_item {
+            let wait_id = store
+                .get_item(item)
+                .await?
+                .value
+                .card
+                .wait_id
+                .ok_or_else(|| StoreError::Internal("overflow fixture wait has no id".into()))?;
+            store
+                .answer_wait(
+                    &a,
+                    item,
+                    board_core::AnswerWait {
+                        wait: Some(wait_id),
+                        answers: vec![WaitAnswer {
+                            question_id: "digest-answer".to_owned(),
+                            selected: vec![0],
+                            freeform: None,
+                        }],
+                    },
+                    Precondition::default(),
+                )
+                .await?;
+        } else {
+            store
+                .add_comment(
+                    &a,
+                    item,
+                    CommentBody::parse("folded progress")?,
+                    CommentKind::Comment,
+                    None,
+                    board_core::Precondition::default(),
+                )
+                .await?;
+        }
+    }
+    assert_eq!(store.unread_count(recipient).await?, 10_001);
+    let page = store
+        .list_inbox(
+            recipient,
+            InboxFilter {
+                topic: Some(Topic::Overflow),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    let digest = &page.items[0];
+    assert!(
+        digest.answers.is_none(),
+        "overflow digest must not retain per-notice answers"
+    );
+    // The folds are owner notices (comments) and an asker notice (the
+    // answer, folded last): the aggregate has its own role, not the last one.
+    assert_eq!(digest.role, Some(board_core::RecipientRole::Member));
+    assert_eq!(digest.urgency, Some(board_core::Urgency::Digest));
+    assert!(digest.body.as_str().contains("and 10 more items"));
+    assert!(digest.body.as_str().len() < 16 * 1024);
+    assert_eq!(digest.body.as_str().matches("tsk_").count(), 50);
+    let events = store.inbox_after(recipient, &start, 500).await?;
+    assert_eq!(events.len(), 121);
+    let superseded = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.body,
+                board_core::InboxEventBody::MessagesRemoved {
+                    reason: board_core::MessageRemovalReason::Superseded,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(superseded, 60);
+    assert!(store.send_message(&a, direct(recipient)?).await.is_err());
+    let regular = store
+        .list_inbox(
+            recipient,
+            InboxFilter {
+                unread_only: true,
+                sender: Some(actor_id(&a)?),
+                ..InboxFilter::default()
+            },
+            PageRequest::new(Some(1), None)?,
+        )
+        .await?;
+    store.read_messages(&b, vec![regular.items[0].id]).await?;
+    store
+        .add_comment(
+            &a,
+            items[0],
+            CommentBody::parse("admitted after read")?,
+            CommentKind::Comment,
+            None,
+            board_core::Precondition::default(),
+        )
+        .await?;
+    assert_eq!(store.unread_count(recipient).await?, 10_001);
+    // A human's change folded last keeps the aggregate at
+    // digest. It covers many actors, not the one of the last fold.
+    let overflow = || {
+        store.list_inbox(
+            recipient,
+            InboxFilter {
+                topic: Some(Topic::Overflow),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+    };
+    let folded = overflow().await?.items;
+    let human = human_context(store.as_ref(), "overflow-human", 13).await?;
+    store.join_board(&human, board.board.id).await?;
+    store
+        .add_comment(
+            &human,
+            items[1],
+            CommentBody::parse("human progress")?,
+            CommentKind::Comment,
+            None,
+            board_core::Precondition::default(),
+        )
+        .await?;
+    let refolded = overflow().await?.items;
+    assert_eq!((folded.len(), refolded.len()), (1, 1));
+    assert_ne!(refolded[0].id, folded[0].id, "the human's notice folded");
+    assert_eq!(refolded[0].urgency, Some(board_core::Urgency::Digest));
+    Ok(())
+}
+
+/// Concurrent instructions/join and assignment/disable observe one transaction order.
+pub async fn inbox_races_contract(store: Arc<dyn Store>) -> CaseResult {
+    let a = context(store.as_ref(), 10).await?;
+    let board = make_board(&store, "inbox-races", 10).await?;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(20),
+        idempotency: None,
+        surface: None,
+    };
+    for i in 0..12 {
+        let b = context_as(store.as_ref(), &format!("joining-{i}"), 20).await?;
+        let recipient = actor_id(&b)?;
+        let item = make_item(&store, board.board.id, None, "race", 20)
+            .await?
+            .item;
+        let instructions = format!("race revision {i}");
+        let left = Arc::clone(&store);
+        let right = Arc::clone(&store);
+        let ctx = a.clone();
+        let edit_ctx = a.clone();
+        let new_instructions = Instructions::parse(&instructions)?;
+        let board_id = board.board.id;
+        let (assignment, edit) = tokio::join!(
+            async move {
+                left.set_owner(
+                    &ctx,
+                    item.id,
+                    board_core::SetOwner {
+                        owner: Some(recipient),
+                        ..board_core::SetOwner::default()
+                    },
+                    Precondition::default(),
+                )
+                .await
+            },
+            async move {
+                right
+                    .update_board(
+                        &edit_ctx,
+                        board_id,
+                        BoardPatch {
+                            instructions: Some(new_instructions),
+                            ..BoardPatch::default()
+                        },
+                    )
+                    .await
+            }
+        );
+        assignment?;
+        edit?;
+        let messages = store
+            .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+            .await?
+            .items;
+        let revision = messages
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.topic,
+                    Some(Topic::BoardJoined | Topic::InstructionsChanged)
+                )
+            })
+            .max_by_key(|m| m.reference.as_ref().and_then(|r| r.instruction_version))
+            .ok_or_else(|| StoreError::Internal("join race lost instructions".into()))?;
+        let read = store.read_messages(&b, vec![revision.id]).await?;
+        assert_eq!(
+            read.value[0].instructions.as_deref(),
+            Some(instructions.as_str())
+        );
+        let unowned = make_item(&store, board.board.id, None, "assignment disable race", 20)
+            .await?
+            .item;
+        let left = Arc::clone(&store);
+        let right = Arc::clone(&store);
+        let ctx = a.clone();
+        let admin = admin.clone();
+        let (assigned, disabled) = tokio::join!(
+            async move {
+                left.set_owner(
+                    &ctx,
+                    unowned.id,
+                    board_core::SetOwner {
+                        owner: Some(recipient),
+                        ..board_core::SetOwner::default()
+                    },
+                    Precondition::default(),
+                )
+                .await
+            },
+            async move { right.disable_agent(&admin, recipient).await }
+        );
+        disabled?;
+        match assigned {
+            Ok(_) | Err(StoreError::Invalid(_)) => {}
+            Err(error) => return Err(error),
+        }
+        assert!(matches!(
+            store.mark_read(&b, None).await,
+            Err(StoreError::Unauthorized)
+        ));
+    }
+    Ok(())
+}
+
+fn keyed(mut ctx: WriteCtx, key: &str, method: &str, fingerprint: u8) -> CaseResult<WriteCtx> {
+    ctx.idempotency = Some(crate::Idempotency {
+        key: board_core::IdempotencyKey::parse(key)?,
+        method: method.to_owned(),
+        fingerprint: board_core::Fingerprint::from_bytes([fingerprint; 32]),
+    });
+    Ok(ctx)
+}
+
+/// Keyed inbox mutations replay their first result and change nothing; a
+/// settings patch changes only the values it names, merged in the write.
+pub async fn inbox_keyed_replay_and_settings_patch_contract(store: Arc<dyn Store>) -> CaseResult {
+    let a = context_as(store.as_ref(), "keyed-sender", 100).await?;
+    let b = context_as(store.as_ref(), "keyed-reader", 100).await?;
+    let reader = actor_id(&b)?;
+
+    let send = keyed(a.clone(), "send-1", "send_message", 1)?;
+    let first = store.send_message(&send, direct(reader)?).await?;
+    let again = store.send_message(&send, direct(reader)?).await?;
+    assert!(!first.replayed);
+    assert!(again.replayed);
+    assert_eq!(again.value.ids, first.value.ids);
+    assert_eq!(again.cursor, first.cursor);
+    assert_eq!(again.events, []);
+    assert_eq!(
+        store.unread_count(reader).await?,
+        1,
+        "a replay delivers no copy"
+    );
+
+    let read = keyed(b.clone(), "read-1", "read_messages", 2)?;
+    let first_read = store.read_messages(&read, first.value.ids.clone()).await?;
+    let again_read = store.read_messages(&read, first.value.ids.clone()).await?;
+    assert!(again_read.replayed);
+    assert_eq!(again_read.value, first_read.value);
+
+    store.send_message(&a, direct(reader)?).await?;
+    let mark = keyed(b.clone(), "mark-1", "mark_read", 3)?;
+    let first_mark = store.mark_read(&mark, None).await?;
+    store.send_message(&a, direct(reader)?).await?;
+    let again_mark = store.mark_read(&mark, None).await?;
+    assert!(again_mark.replayed);
+    assert_eq!(again_mark.value, first_mark.value);
+    assert_eq!(
+        store.unread_count(reader).await?,
+        1,
+        "the replay did not mark the newer message"
+    );
+
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(100),
+        idempotency: None,
+        surface: None,
+    };
+    let retention = board_core::SettingsPatch {
+        inbox: board_core::InboxSettingsPatch {
+            read_retention: Some(7_200),
+            notify_self: None,
+        },
+        ..board_core::SettingsPatch::default()
+    };
+    let notify = board_core::SettingsPatch {
+        inbox: board_core::InboxSettingsPatch {
+            read_retention: None,
+            notify_self: Some(true),
+        },
+        ..board_core::SettingsPatch::default()
+    };
+    store.set_settings(&admin, retention).await?;
+    let merged = store.set_settings(&admin, notify).await?.value;
+    assert_eq!(
+        merged.inbox.read_retention, 7_200,
+        "an absent field is kept"
+    );
+    assert!(merged.inbox.notify_self);
+    let out_of_range = board_core::SettingsPatch {
+        inbox: board_core::InboxSettingsPatch {
+            read_retention: Some(1),
+            notify_self: None,
+        },
+        ..board_core::SettingsPatch::default()
+    };
+    assert!(store.set_settings(&admin, out_of_range).await.is_err());
+    assert_eq!(store.get_settings().await?.value, merged);
+
+    // Concurrent patches of different keys both land: the merge happens in
+    // the write, so neither writer undoes the other.
+    for round in 0..16u64 {
+        let retention = board_core::SettingsPatch {
+            inbox: board_core::InboxSettingsPatch {
+                read_retention: Some(3_600 + round),
+                notify_self: None,
+            },
+            ..board_core::SettingsPatch::default()
+        };
+        let notify = board_core::SettingsPatch {
+            inbox: board_core::InboxSettingsPatch {
+                read_retention: None,
+                notify_self: Some(round % 2 == 0),
+            },
+            ..board_core::SettingsPatch::default()
+        };
+        let (first, second) = tokio::join!(
+            store.set_settings(&admin, retention),
+            store.set_settings(&admin, notify)
+        );
+        first?;
+        second?;
+        let settings = store.get_settings().await?.value;
+        assert_eq!(settings.inbox.read_retention, 3_600 + round);
+        assert_eq!(settings.inbox.notify_self, round % 2 == 0);
+    }
+
+    // Pages walk one recipient's messages exactly once, newest first, even
+    // when several share a timestamp, while other inboxes take messages.
+    let c = context_as(store.as_ref(), "keyed-paged", 500).await?;
+    let paged = actor_id(&c)?;
+    let mut sent = Vec::new();
+    for n in 0..5 {
+        let mut at = a.clone();
+        at.now = Timestamp(500 + n / 2);
+        sent.extend(store.send_message(&at, direct(paged)?).await?.value.ids);
+        store.send_message(&at, direct(reader)?).await?;
+    }
+    let mut seen = Vec::new();
+    let mut page = board_core::PageRequest::new(Some(2), None)?;
+    loop {
+        let listed = store
+            .list_inbox(paged, InboxFilter::default(), page)
+            .await?;
+        seen.extend(listed.items.iter().map(|m| (m.created_at, m.id)));
+        match listed.next {
+            Some(next) => page = board_core::PageRequest::new(Some(2), Some(next))?,
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 5, "every message once: {seen:?}");
+    let mut sorted = seen.clone();
+    sorted.sort_by(|x, y| y.cmp(x));
+    assert_eq!(seen, sorted, "newest first, ties by id");
+    let mut ids: Vec<_> = seen.into_iter().map(|(_, id)| id).collect();
+    ids.sort_unstable();
+    sent.sort_unstable();
+    assert_eq!(ids, sent);
+    Ok(())
+}

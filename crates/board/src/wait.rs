@@ -1,0 +1,577 @@
+//! Client-side task waits over the resumable board event stream.
+
+use super::{
+    ApiError, App, Client, ClientError, DaemonStatusMethod, DaemonStatusParams, GetItemMethod,
+    GetItemParams, ListStatusesMethod, ListStatusesParams, Result,
+};
+use board_client::ClientEvent;
+use board_core::{
+    BoardId, BoardRef, Cursor, EventBody, ItemCard, ItemChange, ItemId, ItemKind, ItemRef, Status,
+    StatusCategory, StatusId, StatusName, StatusSnapshot,
+};
+use board_protocol::{
+    ErrorCode,
+    rpc::{EventsAfterMethod, EventsAfterParams},
+};
+use futures::StreamExt as _;
+use std::time::Duration;
+
+/// A task wait ended because the task or its board was deleted. The CLI
+/// reports it as `not_found` (exit 5); `board mcp` as `item_deleted`.
+#[derive(Debug)]
+pub(crate) struct TaskDeleted(pub(crate) String);
+
+impl std::fmt::Display for TaskDeleted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TaskDeleted {}
+
+/// What the task must reach.
+pub(crate) enum Condition {
+    Status(StatusName),
+    Category(StatusCategory),
+}
+
+/// The task's status and its board's task statuses, as last observed.
+struct Observed {
+    status: StatusId,
+    statuses: Vec<ObservedStatus>,
+}
+
+/// The part of a status needed to evaluate a wait condition.
+struct ObservedStatus {
+    id: StatusId,
+    name: StatusName,
+    category: StatusCategory,
+}
+
+impl From<Status> for ObservedStatus {
+    fn from(status: Status) -> Self {
+        Self {
+            id: status.id,
+            name: status.name,
+            category: status.category,
+        }
+    }
+}
+
+impl From<StatusSnapshot> for ObservedStatus {
+    fn from(status: StatusSnapshot) -> Self {
+        Self {
+            id: status.id,
+            name: status.name,
+            category: status.category,
+        }
+    }
+}
+
+impl Observed {
+    fn matches(&self, condition: &Condition) -> bool {
+        let Some(status) = self.statuses.iter().find(|s| s.id == self.status) else {
+            return false;
+        };
+        match condition {
+            Condition::Status(wanted) => status.name.as_str().eq_ignore_ascii_case(wanted.as_str()),
+            Condition::Category(wanted) => status.category == *wanted,
+        }
+    }
+
+    fn set_status(&mut self, status: StatusSnapshot) {
+        let status = ObservedStatus::from(status);
+        match self.statuses.iter_mut().find(|known| known.id == status.id) {
+            Some(known) => *known = status,
+            None => self.statuses.push(status),
+        }
+    }
+}
+
+/// Waits until one task's current status matches the requested condition.
+///
+/// Exit 2 when it does (at once if it already does), 0 on timeout or Ctrl-C.
+/// The deadline covers the whole wait, including the reads it makes.
+pub(super) async fn run(
+    app: &App,
+    client: &Client,
+    raw_item: String,
+    raw_status: Option<String>,
+    category: Option<StatusCategory>,
+    duration: Option<Duration>,
+) -> Result<u8> {
+    let condition = match (raw_status, category) {
+        (Some(raw), None) => Condition::Status(
+            StatusName::parse(&raw)
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+        ),
+        (None, Some(category)) => Condition::Category(category),
+        _ => {
+            return Err(
+                ApiError::invalid_request("provide exactly one of --status or --category").into(),
+            );
+        }
+    };
+    let item = app
+        .item(&raw_item)
+        .map_err(|error| ApiError::invalid_request(format!("{error:#}")))?;
+    let deadline = match duration {
+        Some(duration) => Some(
+            tokio::time::Instant::now()
+                .checked_add(duration)
+                .ok_or_else(|| ApiError::invalid_request("timeout is too large"))?,
+        ),
+        None => None,
+    };
+    tokio::select! {
+        () = expire(deadline) => Ok(0),
+        signal = tokio::signal::ctrl_c() => { signal?; Ok(0) }
+        result = watch(client, item, &condition) => result.map_err(|error| {
+            match error.downcast::<TaskDeleted>() {
+                Ok(deleted) => ApiError::not_found(deleted.0).into(),
+                Err(error) => error,
+            }
+        }),
+    }
+}
+
+async fn expire(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits, without a deadline, until the task meets `condition`: `Ok(2)`, or
+/// a [`TaskDeleted`] error. Shared by `board task wait` and `board mcp`.
+pub(crate) async fn watch(client: &Client, item: ItemRef, condition: &Condition) -> Result<u8> {
+    let snapshot = read(client, &item).await?;
+    let item_id = snapshot.item_id;
+    let mut board_id = snapshot.board_id;
+    let mut observed = snapshot.observed;
+    if let Condition::Status(wanted) = condition
+        && !observed
+            .statuses
+            .iter()
+            .any(|status| status.name.as_str().eq_ignore_ascii_case(wanted.as_str()))
+    {
+        return Err(ApiError::invalid_request(format!(
+            "unknown task status `{wanted}` on this board"
+        ))
+        .into());
+    }
+    if observed.matches(condition) {
+        return Ok(2);
+    }
+
+    // Follow from the snapshot's own position, so no change after it is
+    // missed and none before it is applied on top of it.
+    let item = ItemRef::Id(item_id);
+    let mut seen = snapshot.cursor.seq;
+    let mut resume = snapshot.cursor;
+    loop {
+        let stream = client.events(vec![BoardRef::Id(board_id)], None, Some(resume));
+        futures::pin_mut!(stream);
+        let mut rebind = false;
+        while let Some(event) = stream.next().await {
+            match event? {
+                // Already reflected in the latest snapshot.
+                ClientEvent::Event(event) if event.seq <= seen => continue,
+                // Each event carries the state it recorded, so a status the task
+                // enters and leaves again is still seen.
+                ClientEvent::Event(event) => match event.body()? {
+                    Some(EventBody::ItemDeleted {
+                        item_id: deleted, ..
+                    }) if deleted == item_id => {
+                        return Err(TaskDeleted(format!("task {item_id} was deleted")).into());
+                    }
+                    Some(EventBody::BoardDeleted { .. }) => {
+                        return Err(TaskDeleted(format!(
+                            "the board of task {item_id} was deleted"
+                        ))
+                        .into());
+                    }
+                    Some(
+                        EventBody::ItemUpdated { item: card, .. }
+                        | EventBody::ItemMoved { item: card, .. }
+                        | EventBody::ItemClaimed { item: card, .. }
+                        | EventBody::ItemReleased { item: card, .. },
+                    ) if card.id == item_id => observed.status = card.status_id,
+                    Some(EventBody::ItemBoardChanged {
+                        item: card,
+                        departure: true,
+                        to,
+                        changes,
+                        ..
+                    }) if card.id == item_id => {
+                        if let Some(status) = changes.iter().find_map(|change| match change {
+                            ItemChange::Status { to, .. } => Some(to.clone()),
+                            _ => None,
+                        }) {
+                            observed.set_status(status);
+                        }
+                        observed.status = card.status_id;
+                        if observed.matches(condition) {
+                            return Ok(2);
+                        }
+                        let departure_cursor = event.cursor;
+                        let replay_cursor = client
+                            .call::<DaemonStatusMethod>(DaemonStatusParams {})
+                            .await?
+                            .cursor;
+                        let replay = replay_target_events(
+                            client,
+                            ReplayProgress {
+                                after: departure_cursor,
+                                board_id: to.board_id,
+                                observed,
+                            },
+                            item_id,
+                            replay_cursor,
+                            condition,
+                        )
+                        .await?;
+                        let Some(replay_progress) = replay else {
+                            return Ok(2);
+                        };
+                        let snapshot_result = read(client, &item).await;
+                        let snapshot = match snapshot_result {
+                            Ok(snapshot) => snapshot,
+                            Err(error) if is_not_found(&error) => {
+                                let latest_cursor = client
+                                    .call::<DaemonStatusMethod>(DaemonStatusParams {})
+                                    .await?
+                                    .cursor;
+                                if replay_target_events(
+                                    client,
+                                    replay_progress,
+                                    item_id,
+                                    latest_cursor,
+                                    condition,
+                                )
+                                .await?
+                                .is_none()
+                                {
+                                    return Ok(2);
+                                }
+                                return Err(TaskDeleted(format!(
+                                    "task {item_id} was deleted: {error:#}"
+                                ))
+                                .into());
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        if replay_target_events(
+                            client,
+                            replay_progress,
+                            item_id,
+                            snapshot.cursor,
+                            condition,
+                        )
+                        .await?
+                        .is_none()
+                        {
+                            return Ok(2);
+                        }
+                        board_id = snapshot.board_id;
+                        resume = snapshot.cursor;
+                        seen = resume.seq;
+                        observed = snapshot.observed;
+                        if observed.matches(condition) {
+                            return Ok(2);
+                        }
+                        rebind = true;
+                        break;
+                    }
+                    Some(EventBody::ItemBoardChanged {
+                        item: card,
+                        departure: false,
+                        changes,
+                        ..
+                    }) if card.id == item_id => {
+                        if let Some(status) = changes.iter().find_map(|change| match change {
+                            ItemChange::Status { to, .. } => Some(to.clone()),
+                            _ => None,
+                        }) {
+                            observed.set_status(status);
+                        }
+                        observed.status = card.status_id;
+                    }
+                    Some(
+                        EventBody::StatusCreated { status } | EventBody::StatusUpdated { status },
+                    ) if status.kind == ItemKind::Task => {
+                        observed.set_status(StatusSnapshot {
+                            id: status.id,
+                            name: status.name,
+                            category: status.category,
+                        });
+                    }
+                    Some(EventBody::StatusesReordered {
+                        kind: ItemKind::Task,
+                        statuses,
+                    }) => {
+                        observed.statuses =
+                            statuses.into_iter().map(ObservedStatus::from).collect();
+                    }
+                    Some(EventBody::StatusDeleted {
+                        status_id,
+                        kind: ItemKind::Task,
+                        moved_to,
+                        ..
+                    }) => {
+                        observed.statuses.retain(|status| status.id != status_id);
+                        if observed.status == status_id
+                            && let Some(moved_to) = moved_to
+                        {
+                            observed.status = moved_to;
+                        }
+                    }
+                    _ => continue,
+                },
+                // The replay is gone: take a new consistent snapshot and skip the
+                // events it already covers. A move may have changed the board filter.
+                ClientEvent::Reset { .. } => {
+                    let snapshot = read(client, &item).await?;
+                    rebind = snapshot.board_id != board_id;
+                    board_id = snapshot.board_id;
+                    resume = snapshot.cursor;
+                    seen = resume.seq;
+                    observed = snapshot.observed;
+                }
+                ClientEvent::Presence(_) | ClientEvent::PresenceResync => continue,
+            }
+            if observed.matches(condition) {
+                return Ok(2);
+            }
+            if rebind {
+                break;
+            }
+        }
+        if rebind {
+            continue;
+        }
+        anyhow::bail!("board event stream ended before the task reached its status");
+    }
+}
+
+/// Replays retained events from a move's departure through a supplied log
+/// cursor, following the task across each board move.
+struct ReplayProgress {
+    after: Cursor,
+    board_id: BoardId,
+    observed: Observed,
+}
+
+async fn replay_target_events(
+    client: &Client,
+    mut progress: ReplayProgress,
+    item_id: ItemId,
+    through: Cursor,
+    condition: &Condition,
+) -> Result<Option<ReplayProgress>> {
+    loop {
+        if progress.after.seq.0 >= through.seq.0 {
+            return Ok(Some(progress));
+        }
+        let page_after = progress.after;
+        let batch = client
+            .call::<EventsAfterMethod>(EventsAfterParams {
+                after: progress.after,
+                boards: vec![BoardRef::Id(progress.board_id)],
+                item: None,
+                limit: Some(500),
+                budgeted: false,
+            })
+            .await?;
+        if batch.events.is_empty() {
+            return Ok(Some(progress));
+        }
+        let mut rebound = false;
+        for envelope in &batch.events {
+            if envelope.seq.0 > through.seq.0 {
+                return Ok(Some(progress));
+            }
+            if envelope.board == Some(progress.board_id) {
+                let body = envelope.body()?;
+                progress.after = envelope.cursor;
+                if let Some(body) = body {
+                    match &body {
+                        EventBody::ItemDeleted {
+                            item_id: deleted, ..
+                        } if *deleted == item_id => {
+                            return Err(TaskDeleted(format!("task {item_id} was deleted")).into());
+                        }
+                        EventBody::BoardDeleted { board_id } if *board_id == progress.board_id => {
+                            return Err(TaskDeleted(format!(
+                                "the board of task {item_id} was deleted"
+                            ))
+                            .into());
+                        }
+                        _ => {}
+                    }
+                    let moved_to = match &body {
+                        EventBody::ItemBoardChanged {
+                            item,
+                            to,
+                            departure: true,
+                            ..
+                        } if item.id == item_id => Some(to.board_id),
+                        _ => None,
+                    };
+                    observe_event(&mut progress.observed, envelope.item, body, item_id);
+                    if progress.observed.matches(condition) {
+                        return Ok(None);
+                    }
+                    if let Some(board) = moved_to {
+                        progress.board_id = board;
+                        rebound = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if rebound {
+            continue;
+        }
+        if batch.events.len() < 500
+            || batch.cursor.seq.0 >= through.seq.0
+            || batch.cursor.seq.0 <= page_after.seq.0
+        {
+            return Ok(Some(progress));
+        }
+        progress.after = batch.cursor;
+    }
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ClientError>(),
+        Some(ClientError::Api(api)) if api.code == ErrorCode::NotFound
+    )
+}
+
+fn observe_event(
+    observed: &mut Observed,
+    event_item: Option<board_core::ItemId>,
+    body: EventBody,
+    item_id: board_core::ItemId,
+) {
+    match body {
+        EventBody::ItemUpdated { item, changes, .. }
+        | EventBody::ItemMoved { item, changes, .. }
+        | EventBody::ItemClaimed { item, changes, .. }
+        | EventBody::ItemReleased { item, changes, .. }
+            if item.id == item_id && event_item == Some(item_id) =>
+        {
+            observe_status_changes(observed, changes);
+            observed.status = item.status_id;
+        }
+        EventBody::ItemBoardChanged { item, changes, .. }
+            if item.id == item_id && event_item == Some(item_id) =>
+        {
+            observe_status_changes(observed, Some(changes));
+            observed.status = item.status_id;
+        }
+        EventBody::StatusCreated { status } | EventBody::StatusUpdated { status }
+            if status.kind == ItemKind::Task =>
+        {
+            observed.set_status(StatusSnapshot {
+                id: status.id,
+                name: status.name,
+                category: status.category,
+            });
+        }
+        EventBody::StatusesReordered {
+            kind: ItemKind::Task,
+            statuses,
+        } => {
+            observed.statuses = statuses.into_iter().map(ObservedStatus::from).collect();
+        }
+        EventBody::StatusDeleted {
+            status_id,
+            kind: ItemKind::Task,
+            moved_to,
+            ..
+        } => {
+            observed.statuses.retain(|status| status.id != status_id);
+            if observed.status == status_id
+                && let Some(moved_to) = moved_to
+            {
+                observed.status = moved_to;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn observe_status_changes(observed: &mut Observed, changes: Option<Vec<ItemChange>>) {
+    if let Some(status) = changes.and_then(|changes| {
+        changes.into_iter().find_map(|change| match change {
+            ItemChange::Status { to, .. } => Some(to),
+            _ => None,
+        })
+    }) {
+        observed.set_status(status);
+    }
+}
+
+/// The task's status and its board's task statuses at one log position.
+struct Snapshot {
+    item_id: board_core::ItemId,
+    board_id: BoardId,
+    observed: Observed,
+    cursor: Cursor,
+}
+
+/// Attempts at a consistent snapshot before giving up on a task that keeps
+/// changing between reads.
+const SNAPSHOT_ATTEMPTS: usize = 8;
+
+/// Reads the statuses between two reads of the task. When the task's version
+/// did not change, its status held for the whole interval, so it pairs with
+/// the statuses at their own cursor: one consistent position to follow from.
+async fn read(client: &Client, item: &ItemRef) -> Result<Snapshot> {
+    let mut before = read_card(client, item).await?;
+    for _ in 0..SNAPSHOT_ATTEMPTS {
+        let list = client
+            .call::<ListStatusesMethod>(ListStatusesParams {
+                board: BoardRef::Id(before.board_id),
+                kind: ItemKind::Task,
+            })
+            .await?;
+        let after = read_card(client, item).await?;
+        if after.version == before.version {
+            return Ok(Snapshot {
+                item_id: after.id,
+                board_id: after.board_id,
+                observed: Observed {
+                    status: after.status_id,
+                    statuses: list
+                        .statuses
+                        .into_iter()
+                        .map(ObservedStatus::from)
+                        .collect(),
+                },
+                cursor: list.cursor,
+            });
+        }
+        before = after;
+    }
+    Err(ApiError::new(
+        ErrorCode::Unavailable,
+        "the task kept changing while task wait read it; retry",
+    )
+    .into())
+}
+
+async fn read_card(client: &Client, item: &ItemRef) -> Result<ItemCard> {
+    let card = client
+        .call::<GetItemMethod>(GetItemParams { item: item.clone() })
+        .await?
+        .item
+        .card;
+    if card.kind != ItemKind::Task {
+        return Err(ApiError::invalid_request("task wait requires a task item").into());
+    }
+    Ok(card)
+}

@@ -1,0 +1,131 @@
+{
+  "canonical": "status:Backlog label:bug owner:@me (priority>=high OR is:blocked) updated<7d",
+  "classes": [
+    "card",
+    "card",
+    "card",
+    "card",
+    "card",
+    "server"
+  ],
+  "filter": {
+    "all": [
+      {
+        "field": "status",
+        "op": "is",
+        "values": [
+          "Backlog"
+        ]
+      },
+      {
+        "field": "label",
+        "op": "includes_any",
+        "values": [
+          "bug"
+        ]
+      },
+      {
+        "field": "owner",
+        "op": "is",
+        "values": [
+          "@me"
+        ]
+      },
+      {
+        "any": [
+          {
+            "field": "priority",
+            "op": "at_least",
+            "values": [
+              "high"
+            ]
+          },
+          {
+            "field": "blocked",
+            "op": "true"
+          }
+        ]
+      },
+      {
+        "field": "updated",
+        "op": "after",
+        "values": [
+          "7d"
+        ]
+      }
+    ]
+  },
+  "resolved": {
+    "all": [
+      {
+        "class": "card",
+        "field": "status",
+        "op": "is",
+        "values": {
+          "type": "statuses",
+          "values": [
+            "sts_0"
+          ]
+        }
+      },
+      {
+        "class": "card",
+        "field": "label",
+        "op": "includes_any",
+        "values": {
+          "type": "labels",
+          "values": [
+            [
+              "lbl_1"
+            ]
+          ]
+        }
+      },
+      {
+        "class": "card",
+        "field": "owner",
+        "op": "is",
+        "values": {
+          "type": "agents",
+          "values": [
+            "agt_2"
+          ]
+        }
+      },
+      {
+        "any": [
+          {
+            "class": "card",
+            "field": "priority",
+            "op": "at_least",
+            "values": {
+              "type": "priorities",
+              "values": [
+                "high"
+              ]
+            }
+          },
+          {
+            "class": "card",
+            "field": "blocked",
+            "op": "true",
+            "values": {
+              "type": "none"
+            }
+          }
+        ]
+      },
+      {
+        "class": "server",
+        "field": "updated",
+        "op": "after",
+        "values": {
+          "type": "times",
+          "values": [
+            0
+          ]
+        }
+      }
+    ]
+  }
+}

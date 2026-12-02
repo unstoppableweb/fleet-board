@@ -1,0 +1,2153 @@
+import { describe, expect, it, vi } from "vitest";
+import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
+import { ApiError } from "../api/client";
+import { ItemStore, MAX_EARLY } from "./item";
+import { COMMENT_PAGE, ItemController, MAX_PENDING, ReloadPendingError, type AttachmentTransport } from "./itemController";
+import { BoardController } from "./controller";
+import { mergeFeed } from "./feed";
+
+const store = "dbs_a";
+const boardId = "brd_board";
+const itemId = "tsk_one";
+const todo = "sts_todo";
+const doing = "sts_doing";
+
+function cursor(seq: number, id = store): Cursor {
+  return `${id}.${seq}.tag`;
+}
+
+function card(version: number, patch: Partial<ItemCard> = {}): ItemCard {
+  return {
+    id: itemId,
+    board_id: boardId,
+    kind: "task",
+    number: 4,
+    title: "Task",
+    status_id: todo,
+    rank: "U",
+    subscriber_count: 0,
+    priority: "none",
+    version,
+    comment_count: 0,
+    created_by: { id: "agt_h", name: "human" },
+    created_at: 1,
+    updated_at: 1,
+    status_changed_at: 1,
+    ...patch,
+  };
+}
+
+function detail(version: number, description: string, patch: Partial<ItemDetail> = {}): ItemDetail {
+  return { ...card(version), description, ...patch };
+}
+
+function comment(id: string, at: number, body = id): Comment {
+  return { id, item_id: itemId, author: { id: "agt_b", name: "builder" }, body, kind: "comment", created_at: at };
+}
+
+function event(seq: number, kind: string, data: unknown, patch: Partial<EventEnvelope> = {}): EventEnvelope {
+  return { cursor: cursor(seq), seq, at: seq, actor: "agt_b", actor_name: "builder", board: boardId, item: itemId, kind, data, ...patch };
+}
+
+function page<T>(items: T[], seq: number, next?: string): Paged<T> {
+  return next === undefined ? { items, cursor: cursor(seq) } : { items, cursor: cursor(seq), next };
+}
+
+function conflict(reason: string): ApiError {
+  return new ApiError({ code: "conflict", message: reason, details: { reason }, retryable: false }, 409);
+}
+
+interface Call {
+  method: MethodName;
+  params: Record<string, unknown>;
+}
+
+/** An RPC fake: each method answers from its handler (a value, a thrown error, or a promise). */
+function fakeRpc(handlers: Partial<Record<MethodName, (params: Record<string, unknown>, call: number) => unknown>>): { rpc: Rpc; calls: Call[] } {
+  const calls: Call[] = [];
+  const counts = new Map<MethodName, number>();
+  const rpc = (async (method: MethodName, params: unknown) => {
+    const n = (counts.get(method) ?? 0) + 1;
+    counts.set(method, n);
+    calls.push({ method, params: params as Record<string, unknown> });
+    const handler = handlers[method];
+    if (!handler) throw new Error(`unexpected ${method}`);
+    return handler(params as Record<string, unknown>, n);
+  }) as Rpc;
+  return { rpc, calls };
+}
+
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 10; i += 1) await Promise.resolve();
+};
+
+const boardInfo = {
+  board: { id: boardId, slug: "web", name: "Web", instructions: "", instructions_version: 1, version: 1, created_by: { id: "agt_h", name: "human" }, created_at: 1, updated_at: 1 },
+  task_statuses: [
+    { id: todo, board_id: boardId, kind: "task", name: "Todo", category: "queued", position: 0 },
+    { id: doing, board_id: boardId, kind: "task", name: "Doing", category: "active", position: 1 },
+  ],
+  project_statuses: [],
+  cursor: cursor(1),
+};
+
+// ---- The store -------------------------------------------------------------
+
+describe("ItemStore: versions and seqs", () => {
+  it("applies a card only when its version is newer", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(3, "text"), cursor(10));
+    s.applyEvent(event(11, "item_moved", { item: card(2, { status_id: doing }), from_status: todo }));
+    expect(s.card?.status_id).toBe(todo);
+    s.applyEvent(event(12, "item_moved", { item: card(4, { status_id: doing }), from_status: todo }));
+    expect(s.card?.status_id).toBe(doing);
+    expect(s.card?.version).toBe(4);
+    // A late read of an older version changes nothing.
+    s.applyDetail(detail(3, "old text"), cursor(9));
+    expect(s.card?.version).toBe(4);
+    expect(s.description).toBe("text");
+
+    // Subscription levels (the card lists only ids) follow the same version rule.
+    const levels = new ItemStore();
+    const agent = { id: "agt_a", name: "a" };
+    const level = (version: number, from: string | null, to: string | null) =>
+      event(20 + version, "item_updated", { item: card(version), fields: ["subscribers"], changes: [{ field: "subscription_level", agent, from, to }] });
+    levels.applyDetail(detail(3, "text", { subscribers: [{ agent, level: "status" }] }), cursor(10));
+    levels.applyEvent(level(4, "status", "all"));
+    expect(levels.level("agt_a")).toBe("all");
+    // An older read or event, and a write answered as of an older version, change nothing.
+    levels.applyDetail(detail(3, "text", { subscribers: [{ agent, level: "status" }] }), cursor(9));
+    levels.applyEvent(level(2, "all", "none"));
+    levels.applyWrittenLevel("agt_a", "none", 4);
+    expect(levels.level("agt_a")).toBe("all");
+    // A newer write answer shows; a newer read replaces the levels; a removal forgets one.
+    levels.applyWrittenLevel("agt_a", "none", 5);
+    expect(levels.level("agt_a")).toBe("none");
+    levels.applyDetail(detail(6, "text", { subscribers: [{ agent, level: "status" }] }), cursor(12));
+    expect(levels.level("agt_a")).toBe("status");
+    levels.applyEvent(level(7, "status", null));
+    expect(levels.level("agt_a")).toBeUndefined();
+    // A newer subscribers_changed adding an agent whose level is not held (a
+    // comment mention's auto-subscription carries no level change) re-reads.
+    const added = (version: number) => event(40 + version, "subscribers_changed", { item: card(version), added: [agent], removed: [] });
+    expect(levels.applyEvent(added(8)).repull).toBe(true);
+    levels.applyDetail(detail(8, "text", { subscribers: [{ agent, level: "status" }] }), cursor(50));
+    expect(levels.level("agt_a")).toBe("status");
+    // With the level held, or for an older card, it does not.
+    expect(levels.applyEvent(added(9)).repull).toBe(false);
+    expect(levels.applyEvent(added(7)).repull).toBe(false);
+  });
+
+  it("takes a status_category-only item_updated at an equal version, and nothing else from it", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(3, "text", { status_category: "active", fields: { brief: "a" } }), cursor(10));
+    // A reclassified status: no version bump, only the projection changes.
+    s.applyEvent(event(11, "item_updated", { item: card(3, { status_category: "review", title: "stale" }), fields: ["status_category"] }));
+    expect(s.card).toMatchObject({ version: 3, status_category: "review", title: "Task", fields: { brief: "a" } });
+    // Any other equal-version update is still ignored, and an older one too.
+    s.applyEvent(event(12, "item_updated", { item: card(3, { status_category: "done", title: "stale" }), fields: ["title"] }));
+    s.applyEvent(event(13, "item_updated", { item: card(2, { status_category: "done" }), fields: ["status_category"] }));
+    expect(s.card).toMatchObject({ version: 3, status_category: "review", title: "Task" });
+    // A newer card replaces it whole, its fields included.
+    s.applyEvent(event(14, "item_updated", { item: card(4, { status_category: "review", fields: { brief: "b" } }), fields: ["fields"] }));
+    expect(s.card).toMatchObject({ version: 4, fields: { brief: "b" } });
+  });
+
+  it("marks the text stale when an event names the description, and adopts only newer text", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, "one"), cursor(5));
+    const moved = s.applyEvent(event(6, "item_moved", { item: card(2), from_status: todo }));
+    expect(moved.repull).toBe(false);
+    const updated = s.applyEvent(event(7, "item_updated", { item: card(3), fields: ["description"] }));
+    expect(updated.repull).toBe(true);
+    expect(s.textStale).toBe(true);
+    expect(s.card?.version).toBe(3);
+    // A re-pull that raced and returns version 2 does not satisfy it.
+    s.applyDetail(detail(2, "one"), cursor(6));
+    expect(s.textStale).toBe(true);
+    s.applyDetail(detail(3, "three"), cursor(7));
+    expect(s.textStale).toBe(false);
+    expect(s.description).toBe("three");
+    expect(s.descriptionVersion).toBe(3);
+    // The dependency list is detail-only too: a dependency done (only the
+    // counters change) marks it stale, and a read no older than the last
+    // adopted one (by its cursor's seq) replaces it.
+    const dep = (done: boolean, title = "Dep") => ({ id: "tsk_2", number: 2, title, status_id: done ? doing : todo, done });
+    s.applyDetail(detail(4, "three", { dependencies: [dep(false)], dep_count: 1, open_deps: 1 }), cursor(8));
+    expect(s.card).not.toHaveProperty("dependencies");
+    expect(s.applyEvent(event(9, "item_updated", { item: card(5, { dep_count: 1, open_deps: 0 }), fields: ["open_deps"], changes: [] })).repull).toBe(true);
+    s.applyDetail(detail(4, "three", { dependencies: [dep(false)] }), cursor(9));
+    expect(s.dependencies.map((d) => d.done)).toEqual([false]);
+    s.applyDetail(detail(5, "three", { dependencies: [dep(true)], dep_count: 1, open_deps: 0 }), cursor(10));
+    expect(s.textStale).toBe(false);
+    expect(s.dependencies.map((d) => d.done)).toEqual([true]);
+    // A dependency renamed: the dependent's version stays, a later read at
+    // the same version adopts the fresher rows (its own fields untouched).
+    s.applyDetail(detail(5, "three", { dependencies: [dep(true, "Dep renamed")], dep_count: 1, open_deps: 0 }), cursor(12));
+    expect(s.dependencies.map((d) => d.title)).toEqual(["Dep renamed"]);
+    expect(s.descriptionVersion).toBe(5);
+    // A read from before that one, answering late, never overwrites the newer rows.
+    s.applyDetail(detail(5, "three", { dependencies: [dep(true)], dep_count: 1, open_deps: 0 }), cursor(11));
+    expect(s.dependencies.map((d) => d.title)).toEqual(["Dep renamed"]);
+    // Cross-board dependencies: a task on another board starting to depend
+    // on this one is this item's own `dependents` change (version +1, on
+    // this board's stream): it re-pulls, and the dependents (the "Blocks"
+    // rows) follow the dependency rows' rule, so an older read never
+    // replaces them.
+    const dependent = { id: "tsk_7", number: 7, title: "Ship", status_id: "sts_other", done: false, board: { id: "brd_ops", slug: "ops" } };
+    expect(s.applyEvent(event(13, "item_updated", { item: card(6), fields: ["dependents"], changes: [{ field: "dependents", added: [dependent] }] })).repull).toBe(true);
+    s.applyDetail(detail(6, "three", { dependents: [dependent] }), cursor(14));
+    expect(s.dependents.map((d) => `${d.board?.slug ?? ""}#${d.number}`)).toEqual(["ops#7"]);
+    s.applyDetail(detail(5, "three"), cursor(13));
+    expect(s.dependents).toHaveLength(1);
+  });
+
+  it("holds title and description mentions with the texts they were read for, and re-pulls for newer ones", () => {
+    const bob = { id: "agt_bob", name: "bob" };
+    const s = new ItemStore();
+    s.applyDetail(detail(1, "ask @bob", { title: "Fix @bob", mentions: [
+      { source: { kind: "title" }, agent: bob, start: 4, len: 4 },
+      { source: { kind: "description" }, agent: bob, start: 4, len: 4 },
+    ] }), cursor(5));
+    expect(s.titleMentions.map((m) => m.start)).toEqual([4]);
+    expect(s.descriptionMentions.map((m) => m.start)).toEqual([4]);
+    // A rename to a title with an @ wants that title's mentions: a re-pull; the old ones no longer apply.
+    const renamed = s.applyEvent(event(6, "item_updated", { item: card(2, { title: "Now @bob fixes" }), fields: ["title"] }));
+    expect(renamed.repull).toBe(true);
+    expect(s.mentionsStale).toBe(true);
+    expect(s.titleMentions).toEqual([]);
+    expect(s.descriptionMentions).toHaveLength(1);
+    // A re-pull that raced (older version) neither satisfies it nor replaces the held ones.
+    s.applyDetail(detail(1, "ask @bob", { title: "Fix @bob" }), cursor(6));
+    expect(s.mentionsStale).toBe(true);
+    s.applyDetail(detail(2, "ask @bob", { title: "Now @bob fixes", mentions: [
+      { source: { kind: "title" }, agent: bob, start: 4, len: 4 },
+      { source: { kind: "description" }, agent: bob, start: 4, len: 4 },
+    ] }), cursor(7));
+    expect(s.mentionsStale).toBe(false);
+    expect(s.titleMentions.map((m) => m.start)).toEqual([4]);
+    // A rename without an @ wants nothing; the held mentions stop applying to the new title.
+    expect(s.applyEvent(event(8, "item_updated", { item: card(3, { title: "Plain" }), fields: ["title"] })).repull).toBe(false);
+    expect(s.titleMentions).toEqual([]);
+    // A recorded mention change wants newer ones too (a description edit already re-pulls).
+    expect(s.applyEvent(event(9, "item_updated", { item: card(4, { title: "Plain" }), fields: ["title"], changes: [
+      { field: "mentions", source: { kind: "title" }, removed: [bob] },
+    ] })).repull).toBe(true);
+    // The viewer's own save: its answer has no occurrences; the re-read after it brings them.
+    s.applyWritten(card(5, { title: "Again @bob" }), { description: "ask @bob", links: [], base: 2 });
+    s.wantMentions(5);
+    s.applyDetail(detail(5, "ask @bob", { title: "Again @bob", mentions: [{ source: { kind: "title" }, agent: bob, start: 6, len: 4 }] }), cursor(10));
+    expect(s.mentionsStale).toBe(false);
+    expect(s.titleMentions.map((m) => m.start)).toEqual([6]);
+    expect(s.descriptionMentions).toEqual([]);
+  });
+
+  it("applies the comment count by seq, never by version", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, "", { comment_count: 2 }), cursor(10));
+    expect(s.commentCount).toBe(2);
+    s.applyEvent(event(9, "comment_added", { comment: comment("cmt_old", 1), comment_count: 1 }));
+    expect(s.commentCount).toBe(2);
+    s.applyEvent(event(12, "comment_added", { comment: comment("cmt_new", 5), comment_count: 3 }));
+    expect(s.commentCount).toBe(3);
+    s.applyEvent(event(11, "item_counters", { item_id: itemId, comment_count: 9 }));
+    expect(s.commentCount).toBe(3);
+  });
+
+  it("applies the sub-task counters by seq: a newer event wins, an older one or read never undoes it", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, "", { child_count: 0, open_child_count: 0 }), cursor(10));
+    expect(s.subTaskCounts).toEqual({ total: 0, open: 0 });
+    // An event held while the first read ran is replayed after it: newer than the read, it wins.
+    s.applyEvent(event(12, "item_counters", { item_id: itemId, comment_count: 0, child_count: 2, open_child_count: 1 }));
+    expect(s.subTaskCounts).toEqual({ total: 2, open: 1 });
+    s.applyEvent(event(11, "item_counters", { item_id: itemId, comment_count: 0, child_count: 9, open_child_count: 9 }));
+    s.applyDetail(detail(1, "", { child_count: 0, open_child_count: 0 }), cursor(11));
+    expect(s.subTaskCounts).toEqual({ total: 2, open: 1 });
+    // Without the feature the open count is absent, never 0.
+    s.applyEvent(event(13, "item_counters", { item_id: itemId, comment_count: 0, child_count: 3 }));
+    expect(s.subTaskCounts).toEqual({ total: 3, open: undefined });
+    // A reload (after a stream reset) is the new timeline: its counters stand.
+    s.adoptReload(detail(2, "", { child_count: 4, open_child_count: 2 }), cursor(5));
+    expect(s.subTaskCounts).toEqual({ total: 4, open: 2 });
+  });
+
+  it("applies the attachment count by seq and never restores a removed attachment from an older read", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, "", { attachment_count: 1 }), cursor(10));
+    const file = { id: "att_1", board_id: boardId, item_id: itemId, comment_id: "cmt_a", name: "a.png", size: 3, content_type: "image/png", sha256: "0".repeat(64), uploader: { id: "agt_b", name: "builder" }, created_at: 2 };
+    s.applyEvent(event(9, "attachment_added", { item: card(1, { attachment_count: 0 }), attachment: file }));
+    expect(s.attachmentCount).toBe(1);
+    s.applyEvent(event(11, "attachment_removed", { item: card(1, { attachment_count: 0 }), attachment: file }));
+    expect(s.attachmentCount).toBe(0);
+    expect(s.attachments.has("att_1")).toBe(false);
+    // A list page or comment read from before the removal still carries it.
+    s.applyAttachmentsPage(page([file], 10));
+    s.applyCommentsPage(page([{ ...comment("cmt_a", 1), attachments: [file] }], 10));
+    expect(s.attachments.has("att_1")).toBe(false);
+    expect(s.attachments.forComment("cmt_a")).toEqual([]);
+  });
+
+  it("ignores events of other items and other stores", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    s.applyEvent(event(2, "item_moved", { item: { ...card(5), id: "tsk_other" }, from_status: todo }, { item: "tsk_other" }));
+    s.applyEvent({ ...event(3, "item_moved", { item: card(6), from_status: todo }), cursor: cursor(3, "dbs_other") });
+    expect(s.card?.version).toBe(1);
+  });
+
+  it("treats item_deleted as final", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, "x"), cursor(1));
+    const effect = s.applyEvent(event(2, "item_deleted", { item_id: itemId, kind: "task", status_id: todo, version: 1 }, { item: undefined }));
+    expect(effect.deleted).toBe(true);
+    expect(s.deleted).toBe(true);
+    s.applyEvent(event(3, "item_updated", { item: card(9), fields: ["title"] }));
+    s.applyDetail(detail(9, "back"), cursor(9));
+    expect(s.card?.version).toBe(1);
+    expect(s.description).toBe("x");
+  });
+});
+
+describe("ItemStore: comment paging", () => {
+  it("holds live comments until the last page, then shows each once, in creation order", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    s.applyCommentsPage(page([comment("cmt_a", 1), comment("cmt_b", 2)], 10, "p2"));
+    expect(s.comments.complete).toBe(false);
+    // Arrives while page 2 is outstanding: held, not shown out of order.
+    s.applyEvent(event(11, "comment_added", { comment: comment("cmt_d", 4), comment_count: 4 }));
+    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b"]);
+    // Page 2 was read before cmt_d: it is merged from the held ones.
+    s.applyCommentsPage(page([comment("cmt_c", 3)], 10));
+    expect(s.comments.complete).toBe(true);
+    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d"]);
+    // A replayed event and a duplicate page change nothing.
+    s.applyEvent(event(11, "comment_added", { comment: comment("cmt_d", 4), comment_count: 4 }));
+    s.applyCommentsPage(page([comment("cmt_c", 3), comment("cmt_d", 4)], 12));
+    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d"]);
+    // Once complete, live comments show at once; an earlier timestamp sorts in place.
+    s.applyEvent(event(13, "comment_added", { comment: comment("cmt_e", 6), comment_count: 6 }));
+    s.applyOwnComment(comment("cmt_0", 5), 6, cursor(14));
+    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d", "cmt_0", "cmt_e"]);
+  });
+
+  it("orders history by seq and deduplicates it", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    const created = event(1, "item_created", { item: card(1) });
+    const moved = event(5, "item_moved", { item: card(2, { status_id: doing }), from_status: todo, message: "why" });
+    s.applyEvent(moved);
+    s.applyHistoryPage(page([created, moved], 5));
+    s.applyEvent(moved);
+    s.applyEvent(event(7, "comment_added", { comment: comment("cmt_x", 7), comment_count: 1 }));
+    s.applyEvent(event(8, "item_counters", { item_id: itemId, comment_count: 1 }));
+    expect(s.history.items.map((e) => e.seq)).toEqual([1, 5, 7]);
+  });
+});
+
+// ---- Comment threads ---------------------------------
+
+describe("ItemStore: comment threads", () => {
+  const human = { id: "agt_h", name: "human" };
+  const reply = (id: string, at: number, root: string): Comment => ({ ...comment(id, at), reply_to: root });
+  const resolved = (root: Comment, at: number, answer?: string): Comment => ({ ...root, resolved_at: at, resolved_by: human, ...(answer === undefined ? {} : { resolved_by_comment: answer }) });
+  const ids = (list: readonly Comment[]): string[] => list.map((c) => c.id);
+
+  it("holds replies under their root from every source, once each, in creation order", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    const root = comment("cmt_r", 1);
+    s.applyHistoryPage(page([event(2, "comment_added", { comment: root, comment_count: 1 }), event(3, "comment_added", { comment: reply("cmt_a", 3, "cmt_r"), comment_count: 2, reply_to: "cmt_r" })], 3, "h2"));
+    // A live reply naming its root only on the event; a comment page; the thread's own page; the own answer.
+    s.applyEvent(event(9, "comment_added", { comment: comment("cmt_d", 9), comment_count: 5, reply_to: "cmt_r" }));
+    s.applyCommentsPage(page([root, reply("cmt_a", 3, "cmt_r"), reply("cmt_b", 4, "cmt_r")], 8, "c2"));
+    s.applyThreadPage("cmt_r", page([reply("cmt_a", 3, "cmt_r"), reply("cmt_b", 4, "cmt_r"), reply("cmt_c", 5, "cmt_r")], 8));
+    s.applyOwnComment(reply("cmt_e", 10, "cmt_r"), 6, cursor(10));
+    s.applyEvent(event(10, "comment_added", { comment: reply("cmt_e", 10, "cmt_r"), comment_count: 6, reply_to: "cmt_r" }));
+    expect(ids(s.threads.repliesOf("cmt_r"))).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d", "cmt_e"]);
+    // The history and the comment list still page; the thread read every reply.
+    expect(s.history.complete).toBe(false);
+    expect(s.threadComplete("cmt_r")).toBe(true);
+    expect(s.threadComplete("cmt_other")).toBe(false);
+    // The thread reader's comment pages (for the threads only): replies join, the feed's list does not
+    // change, and the last page holds every root's replies.
+    const listed = s.comments.items.map((c) => c.id);
+    s.applyReplyPage(page([reply("cmt_f", 11, "cmt_r")], 12, "r2"));
+    expect(s.threadComplete("cmt_other")).toBe(false);
+    s.applyReplyPage(page([reply("cmt_g", 12, "cmt_other")], 12));
+    expect(ids(s.threads.repliesOf("cmt_r"))).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d", "cmt_e", "cmt_f"]);
+    expect(ids(s.threads.repliesOf("cmt_other"))).toEqual(["cmt_g"]);
+    expect(s.comments.items.map((c) => c.id)).toEqual(listed);
+    expect(s.threadComplete("cmt_other")).toBe(true);
+  });
+
+  it("keeps a reply that arrives before its root out of the roots until the root arrives", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    s.applyHistoryPage(page([], 1));
+    s.applyCommentsPage(page([], 1));
+    // Event order across a reconnect: the reply first.
+    s.applyEvent(event(6, "comment_added", { comment: reply("cmt_a", 6, "cmt_r"), comment_count: 2, reply_to: "cmt_r" }));
+    expect(ids(s.threads.repliesOf("cmt_r"))).toEqual(["cmt_a"]);
+    // Not a root of the feed's: `replyRoot` names its thread, so the panel never lists it as one.
+    expect(s.comments.items.find((c) => c.id === "cmt_a")?.reply_to).toBe("cmt_r");
+    s.applyEvent(event(5, "comment_added", { comment: comment("cmt_r", 5), comment_count: 2 }));
+    expect(ids(s.threads.repliesOf("cmt_r"))).toEqual(["cmt_a"]);
+    expect(s.threads.resolution("cmt_r")).toBeNull();
+  });
+
+  it("orders a root's resolution by seq, from events, history and pages, never by arrival", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    const root = comment("cmt_r", 1);
+    // A page read at seq 20 holds the thread resolved with an answer.
+    s.applyCommentsPage(page([resolved(root, 15, "cmt_a"), reply("cmt_a", 2, "cmt_r")], 20));
+    expect(s.threads.resolution("cmt_r")).toEqual({ at: 15, by: human, answer: "cmt_a" });
+    // The history (older events) arrives after it: neither the root as written (open) nor an older resolve wins.
+    s.applyHistoryPage(page([event(3, "comment_added", { comment: root, comment_count: 1 }), event(12, "thread_resolved", { root: resolved(root, 12, "cmt_x") })], 20));
+    expect(s.threads.resolution("cmt_r")?.answer).toBe("cmt_a");
+    // A newer reopen applies; a page read before it, answered after, changes nothing.
+    s.applyEvent(event(21, "thread_reopened", { root }));
+    expect(s.threads.resolution("cmt_r")).toBeNull();
+    s.applyCommentsPage(page([resolved(root, 15, "cmt_a")], 20));
+    expect(s.threads.resolution("cmt_r")).toBeNull();
+    // A replayed resolve (equal seq) and an older one change nothing; a newer one applies.
+    s.applyEvent(event(21, "thread_resolved", { root: resolved(root, 21) }));
+    s.applyEvent(event(19, "thread_resolved", { root: resolved(root, 19) }));
+    expect(s.threads.resolution("cmt_r")).toBeNull();
+    s.applyEvent(event(22, "thread_resolved", { root: resolved(root, 22) }));
+    expect(s.threads.resolution("cmt_r")).toEqual({ at: 22, by: human, answer: undefined });
+    // A live comment_added of the root as written (open) never reopens it.
+    s.applyEvent(event(4, "comment_added", { comment: root, comment_count: 1 }));
+    expect(s.threads.resolution("cmt_r")?.at).toBe(22);
+    // The two thread events are history, but not feed rows of their own.
+    expect(s.history.items.some((e) => e.kind === "thread_resolved")).toBe(true);
+    expect(mergeFeed(s.history.items, s.comments.items, "complete").some((entry) => entry.type === "event" && entry.event.kind.startsWith("thread_"))).toBe(false);
+  });
+
+  it("forgets threads with the old timeline on a reload", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    s.applyEvent(event(5, "thread_resolved", { root: resolved(comment("cmt_r", 1), 5) }));
+    s.applyEvent(event(6, "comment_added", { comment: reply("cmt_a", 6, "cmt_r"), comment_count: 2, reply_to: "cmt_r" }));
+    s.adoptReload(detail(1, ""), cursor(3));
+    expect(s.threads.resolution("cmt_r")).toBeNull();
+    expect(s.threads.repliesOf("cmt_r")).toEqual([]);
+    // The new timeline may reuse seqs: an event at seq 4 applies.
+    s.applyEvent(event(4, "thread_resolved", { root: resolved(comment("cmt_r", 1), 4) }));
+    expect(s.threads.resolution("cmt_r")?.at).toBe(4);
+  });
+});
+
+describe("ItemController: replies and resolutions", () => {
+  const human = { id: "agt_h", name: "human" };
+  const loaded = async (handlers: Parameters<typeof fakeRpc>[0]) => {
+    const fake = fakeRpc({ get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }), get_board: () => boardInfo, list_comments: () => page([comment("cmt_r", 1)], 5), item_history: () => page([], 5), ...handlers });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    return { c, fake };
+  };
+  const shown = (c: ItemController): string[] => [...c.store.threads.repliesOf("cmt_r").map((r) => r.id), ...c.store.threads.pendingOf("cmt_r").map((p) => p.key.startsWith("pending:") ? `pending:${p.body}` : p.key)];
+
+  const mine = (id: string, at: number, body: string): Comment => ({ ...comment(id, at, body), author: human, reply_to: "cmt_r" });
+
+  it("shows a reply at once, then the answer by id, with no duplicate whether its event comes first or last", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const written = (body: string) => ({ comment: mine("cmt_mine", 9, body), comment_count: 2, cursor: cursor(9), replayed: false });
+    const { c, fake } = await loaded({ add_comment: () => new Promise((resolve) => (answer = resolve)) });
+    const sending = c.addReply("cmt_r", "on it", human, "key-1");
+    await settle();
+    expect(fake.calls.find((x) => x.method === "add_comment")?.params).toEqual({ item: itemId, body: "on it", kind: "comment", reply_to: "cmt_r" });
+    expect(shown(c)).toEqual(["pending:on it"]);
+    // Its event arrives before the answer: only the reply shows, at once (no "Sending…" row beside it).
+    c.applyEvent(event(9, "comment_added", { comment: mine("cmt_mine", 9, "on it"), comment_count: 2, reply_to: "cmt_r" }));
+    expect(shown(c)).toEqual(["cmt_mine"]);
+    const held = c.store.threads.repliesOf("cmt_r");
+    // The answer then reconciles with no change.
+    answer(written("on it"));
+    expect((await sending).id).toBe("cmt_mine");
+    expect(shown(c)).toEqual(["cmt_mine"]);
+    expect(c.store.threads.repliesOf("cmt_r")).toBe(held);
+    expect(c.store.threads.posted("pending:1")).toBeUndefined();
+    // The event again (a replay) changes nothing.
+    c.applyEvent(event(9, "comment_added", { comment: mine("cmt_mine", 9, "on it"), comment_count: 2, reply_to: "cmt_r" }));
+    expect(shown(c)).toEqual(["cmt_mine"]);
+
+    // The answer first, then the event.
+    const second = await loaded({ add_comment: () => ({ ...written("again"), comment: { ...comment("cmt_two", 10, "again"), reply_to: "cmt_r" }, cursor: cursor(10) }) });
+    await second.c.addReply("cmt_r", "again", human, "key-2");
+    second.c.applyEvent(event(10, "comment_added", { comment: { ...comment("cmt_two", 10, "again"), reply_to: "cmt_r" }, comment_count: 2, reply_to: "cmt_r" }));
+    expect(shown(second.c)).toEqual(["cmt_two"]);
+  });
+
+  it("takes a reply as posted when its own event came before a lost answer; no other reply takes its place", async () => {
+    let lose: (error: unknown) => void = () => undefined;
+    const { c } = await loaded({ add_comment: () => new Promise((_resolve, reject) => (lose = reject)) });
+    const sending = c.addReply("cmt_r", "same", human, "key-7");
+    await settle();
+    // An older reply of the same text (a replay at a seq the panel held at the send), another agent's
+    // reply of the same text and the signed-in agent's reply in another thread: the pending one stays.
+    c.applyEvent(event(4, "comment_added", { comment: mine("cmt_old", 4, "same"), comment_count: 2, reply_to: "cmt_r" }));
+    c.applyEvent(event(7, "comment_added", { comment: { ...comment("cmt_theirs", 7, "same"), reply_to: "cmt_r" }, comment_count: 3, reply_to: "cmt_r" }));
+    c.applyEvent(event(8, "comment_added", { comment: { ...mine("cmt_elsewhere", 8, "same"), reply_to: "cmt_x" }, comment_count: 4, reply_to: "cmt_x" }));
+    expect(shown(c)).toEqual(["cmt_old", "cmt_theirs", "pending:same"]);
+    // Its own event: the reply takes the pending one's place.
+    c.applyEvent(event(9, "comment_added", { comment: mine("cmt_mine", 9, "same"), comment_count: 5, reply_to: "cmt_r" }));
+    expect(shown(c)).toEqual(["cmt_old", "cmt_theirs", "cmt_mine"]);
+    // The answer is lost: the reply is posted, so the write resolves with it (no draft comes back).
+    lose(new ApiError({ code: "unavailable", message: "connection lost", retryable: true }, 503));
+    expect((await sending).id).toBe("cmt_mine");
+    expect(shown(c)).toEqual(["cmt_old", "cmt_theirs", "cmt_mine"]);
+
+    // Without its event first, a lost answer is a refusal: the pending reply goes, the error reaches the caller.
+    const again = c.addReply("cmt_r", "same", human, "key-8");
+    await settle();
+    expect(shown(c)).toEqual(["cmt_old", "cmt_theirs", "cmt_mine", "pending:same"]);
+    lose(new ApiError({ code: "unavailable", message: "connection lost", retryable: true }, 503));
+    await expect(again).rejects.toThrow("connection lost");
+    expect(shown(c)).toEqual(["cmt_old", "cmt_theirs", "cmt_mine"]);
+  });
+
+  it("takes a reply that a comment page brought first as posted when its own event arrives", async () => {
+    const answers: Array<{ resolve: (value: unknown) => void; reject: (error: unknown) => void }> = [];
+    const answer = (n: number) => answers[n] ?? { resolve: () => expect.unreachable(), reject: () => expect.unreachable() };
+    const { c } = await loaded({ add_comment: () => new Promise((resolve, reject) => answers.push({ resolve, reject })) });
+    const sending = c.addReply("cmt_r", "paged", human, "key-9");
+    await settle();
+    // The thread reader's comment page holds the reply before its event: the pending row still waits.
+    c.store.applyReplyPage(page([mine("cmt_mine", 9, "paged")], 9, "more"));
+    expect(shown(c)).toEqual(["cmt_mine", "pending:paged"]);
+    // Its own event: the reply was held already, and the event still takes the pending one's place.
+    let notified = 0;
+    const stop = c.store.subscribe(() => (notified += 1));
+    c.applyEvent(event(9, "comment_added", { comment: mine("cmt_mine", 9, "paged"), comment_count: 2, reply_to: "cmt_r" }));
+    stop();
+    expect(shown(c)).toEqual(["cmt_mine"]);
+    expect(notified).toBeGreaterThan(0);
+    // A lost answer then resolves with the posted reply: no draft comes back.
+    answer(0).reject(new ApiError({ code: "unavailable", message: "connection lost", retryable: true }, 503));
+    expect((await sending).id).toBe("cmt_mine");
+
+    // Two replies of the same text in flight: an event matches one of them only, and a replay of
+    // that event (after its answer settled it) never takes the other's place.
+    const one = c.addReply("cmt_r", "twice", human, "key-10");
+    const two = c.addReply("cmt_r", "twice", human, "key-11");
+    await settle();
+    c.applyEvent(event(10, "comment_added", { comment: mine("cmt_t1", 10, "twice"), comment_count: 3, reply_to: "cmt_r" }));
+    expect(shown(c)).toEqual(["cmt_mine", "cmt_t1", "pending:twice"]);
+    answer(1).resolve({ comment: mine("cmt_t1", 10, "twice"), comment_count: 3, cursor: cursor(10), replayed: false });
+    expect((await one).id).toBe("cmt_t1");
+    c.applyEvent(event(10, "comment_added", { comment: mine("cmt_t1", 10, "twice"), comment_count: 3, reply_to: "cmt_r" }));
+    expect(shown(c)).toEqual(["cmt_mine", "cmt_t1", "pending:twice"]);
+    answer(2).reject(new ApiError({ code: "unavailable", message: "connection lost", retryable: true }, 503));
+    await expect(two).rejects.toThrow("connection lost");
+    expect(shown(c)).toEqual(["cmt_mine", "cmt_t1"]);
+  });
+
+  it("never takes an older reply that a page brought as a later send's own: the page's cursor moves the watermark", async () => {
+    let lose: (error: unknown) => void = () => undefined;
+    const { c } = await loaded({ add_comment: () => new Promise((_resolve, reject) => (lose = reject)) });
+    // A list_thread page read at seq 9 holds an older reply of the same text (its event, seq 8, not held yet).
+    c.store.applyThreadPage("cmt_r", page([mine("cmt_old", 8, "same")], 9, "t2"));
+    const sending = c.addReply("cmt_r", "same", human, "key-12");
+    await settle();
+    expect(shown(c)).toEqual(["cmt_old", "pending:same"]);
+    // That reply's event arrives late (a history page, a slow stream): it is not this send's own.
+    c.store.applyHistoryPage(page([event(8, "comment_added", { comment: mine("cmt_old", 8, "same"), comment_count: 2, reply_to: "cmt_r" })], 9, "h2"));
+    expect(shown(c)).toEqual(["cmt_old", "pending:same"]);
+    // The write fails: a refusal, so the draft comes back, and no file attaches to the older reply.
+    lose(new ApiError({ code: "unavailable", message: "connection lost", retryable: true }, 503));
+    await expect(sending).rejects.toThrow("connection lost");
+    expect(shown(c)).toEqual(["cmt_old"]);
+
+    // The same for an older reply that the thread reader's comment page brought.
+    c.store.applyReplyPage(page([mine("cmt_older", 10, "again")], 11, "r2"));
+    const again = c.addReply("cmt_r", "again", human, "key-13");
+    await settle();
+    c.applyEvent(event(10, "comment_added", { comment: mine("cmt_older", 10, "again"), comment_count: 3, reply_to: "cmt_r" }));
+    lose(new ApiError({ code: "unavailable", message: "connection lost", retryable: true }, 503));
+    await expect(again).rejects.toThrow("connection lost");
+    expect(shown(c)).toEqual(["cmt_old", "cmt_older"]);
+  });
+
+  it("removes a refused reply, so no ghost stays, and rejects with the daemon's error", async () => {
+    const { c } = await loaded({ add_comment: () => Promise.reject(new ApiError({ code: "invalid_request", message: "reply_to must name a root comment; root is cmt_r", retryable: false }, 400)) });
+    await expect(c.addReply("cmt_r", "lost?", human, "key-3")).rejects.toThrow("root is cmt_r");
+    expect(shown(c)).toEqual([]);
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_r"]);
+  });
+
+  it("drops a reply answered after a reload: the new timeline's events say what exists", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const { c } = await loaded({ add_comment: () => new Promise((resolve) => (answer = resolve)) });
+    const sending = c.addReply("cmt_r", "late", human, "key-4");
+    await settle();
+    await c.load();
+    await settle();
+    answer({ comment: { ...comment("cmt_late", 9, "late"), reply_to: "cmt_r" }, comment_count: 2, cursor: cursor(9), replayed: false });
+    await sending;
+    expect(shown(c)).toEqual([]);
+  });
+
+  it("resolves and reopens with the daemon's events, not optimistically, and reads missing replies with list_thread", async () => {
+    const { c, fake } = await loaded({
+      resolve_thread: () => ({ cursor: cursor(7), replayed: false }),
+      reopen_thread: () => ({ cursor: cursor(8), replayed: false }),
+      list_thread: (params) => (params.after === undefined ? page([{ ...comment("cmt_a", 2), reply_to: "cmt_r" }], 6, "t2") : page([{ ...comment("cmt_b", 3), reply_to: "cmt_r" }], 6)),
+    });
+    await c.resolveThread("cmt_r", "cmt_a", "key-5");
+    expect(fake.calls.find((x) => x.method === "resolve_thread")?.params).toEqual({ root: "cmt_r", answer: "cmt_a" });
+    // The answer is not the thread's state: a refusal elsewhere (already resolved) would make it wrong.
+    expect(c.store.threads.resolution("cmt_r")).toBeNull();
+    c.applyEvent(event(7, "thread_resolved", { root: { ...comment("cmt_r", 1), resolved_at: 7, resolved_by: human, resolved_by_comment: "cmt_a" } }));
+    expect(c.store.threads.resolution("cmt_r")?.answer).toBe("cmt_a");
+    await c.reopenThread("cmt_r", "key-6");
+    expect(fake.calls.find((x) => x.method === "reopen_thread")?.params).toEqual({ root: "cmt_r" });
+    c.applyEvent(event(8, "thread_reopened", { root: comment("cmt_r", 1) }));
+    expect(c.store.threads.resolution("cmt_r")).toBeNull();
+    // Both lists are complete here: the panel holds every reply, so nothing is read.
+    c.wantThread("cmt_r");
+    await settle();
+    expect(fake.calls.some((x) => x.method === "list_thread")).toBe(false);
+  });
+
+  it("reads every page of a thread the lists do not hold yet, once", async () => {
+    const { c, fake } = await loaded({
+      // More comments left than one batch of comment pages holds: the thread reads its own replies.
+      get_item: () => ({ item: detail(1, "", { comment_count: 5000 }), cursor: cursor(5) }),
+      list_comments: () => page([comment("cmt_r", 1)], 5, "c2"),
+      item_history: () => page([], 5, "h2"),
+      list_thread: (params) => (params.after === undefined ? page([{ ...comment("cmt_a", 2), reply_to: "cmt_r" }], 6, "t2") : page([{ ...comment("cmt_b", 3), reply_to: "cmt_r" }], 6)),
+    });
+    c.wantThread("cmt_r");
+    c.wantThread("cmt_r");
+    // The reader is a lazy chunk: its import settles first.
+    await vi.waitFor(() => expect(c.store.threadComplete("cmt_r")).toBe(true));
+    await settle();
+    expect(fake.calls.filter((x) => x.method === "list_thread").map((x) => x.params)).toEqual([{ root: "cmt_r", limit: 100 }, { root: "cmt_r", limit: 100, after: "t2" }]);
+    expect(c.store.threads.repliesOf("cmt_r").map((r) => r.id)).toEqual(["cmt_a", "cmt_b"]);
+    expect(c.store.threadComplete("cmt_r")).toBe(true);
+  });
+
+  it("reads the threads asked after a reload when a comment page from before it settles late", async () => {
+    let late: (value: unknown) => void = () => undefined;
+    const { c, fake } = await loaded({
+      get_item: () => ({ item: detail(1, "", { comment_count: 150 }), cursor: cursor(5) }),
+      // The panel's own first page, before and after the reload; then the thread reader's pages.
+      list_comments: (params, n) => {
+        if (params.after === undefined) return n === 1 ? page([comment("cmt_r", 1)], 5, "old") : page([comment("cmt_r", 1), comment("cmt_s", 2)], 7, "new");
+        if (params.after === "old") return new Promise((resolve) => (late = resolve));
+        return page([{ ...comment("cmt_b", 3), reply_to: "cmt_s" }], 7);
+      },
+      item_history: () => page([], 5, "h2"),
+      list_thread: () => page([], 7),
+    });
+    c.wantThread("cmt_r");
+    await vi.waitFor(() => expect(fake.calls.some((x) => x.method === "list_comments" && x.params.after === "old")).toBe(true));
+    // A reload while that page is in flight, and a root asked for in the new epoch.
+    await c.load();
+    await settle();
+    c.wantThread("cmt_s");
+    await settle();
+    // The old epoch's page settles last: the reader starts again for the new epoch.
+    late(page([{ ...comment("cmt_a", 2), reply_to: "cmt_r" }], 6));
+    await vi.waitFor(() => expect(c.store.threadComplete("cmt_s")).toBe(true));
+    expect(c.store.threads.repliesOf("cmt_s").map((r) => r.id)).toEqual(["cmt_b"]);
+    // The old page applied nothing to the new timeline.
+    expect(c.store.threads.repliesOf("cmt_r")).toEqual([]);
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, "old", undefined, "new"]);
+  });
+
+  it("sends an owed reply file again with its first key, so the daemon replays it and the reply holds it once", async () => {
+    const held: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, comment_id: "cmt_mine", name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
+    const sent: UploadMeta[] = [];
+    // The daemon replays a known key: the second upload with "file-key" writes nothing new.
+    const attachments: AttachmentTransport = {
+      upload: async (meta) => {
+        sent.push(meta);
+        return { attachment: held, cursor: cursor(9), replayed: sent.filter((m) => m.idempotency_key === meta.idempotency_key).length > 1 };
+      },
+      download: () => Promise.reject(new Error("unused")),
+    };
+    const fake = fakeRpc({ get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }), get_board: () => boardInfo, list_comments: () => page([comment("cmt_r", 1)], 5), item_history: () => page([], 5), list_attachments: () => page([], 5), get_attachment: () => ({ attachment: held, cursor: cursor(9) }) });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { attachments });
+    await c.load();
+    await settle();
+    const file = { name: "one.txt", blob: new Blob(["one"]), key: "file-key" };
+    // The first upload lands, but its panel closed before it learned that; the next panel sends the owed file again.
+    expect((await c.uploadAttachments([file], "cmt_mine")).attached.map((a) => a.id)).toEqual(["att_one"]);
+    expect((await c.uploadAttachments([file], "cmt_mine")).attached.map((a) => a.id)).toEqual(["att_one"]);
+    await settle();
+    expect(sent.map((m) => m.idempotency_key)).toEqual(["file-key", "file-key"]);
+    expect(sent.map((m) => m.comment)).toEqual(["cmt_mine", "cmt_mine"]);
+    expect(c.store.attachments.forComment("cmt_mine").map((a) => a.id)).toEqual(["att_one"]);
+    // A replayed answer is read again by id: a later panel that never saw the attachment's removal does not show it again.
+    const gone = new ApiError({ code: "not_found", message: "no such attachment", retryable: false }, 404);
+    const later = fakeRpc({ get_item: () => ({ item: detail(1, ""), cursor: cursor(10) }), get_board: () => boardInfo, list_comments: () => page([comment("cmt_r", 1)], 10), item_history: () => page([], 10), list_attachments: () => page([], 10), get_attachment: () => { throw gone; } });
+    const next = new ItemController(later.rpc, `${boardId}#4`, boardId, { attachments });
+    await next.load();
+    await settle();
+    await next.uploadAttachments([file], "cmt_mine");
+    await settle();
+    expect(sent.at(-1)?.idempotency_key).toBe("file-key");
+    expect(later.calls.filter((x) => x.method === "get_attachment").map((x) => x.params)).toEqual([{ attachment: "att_one" }]);
+    expect(next.store.attachments.forComment("cmt_mine")).toEqual([]);
+  });
+});
+
+// ---- The controller ----------------------------------------------------------
+
+describe("ItemController", () => {
+  it("loads the item, comments and history, and replays events received while loading", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: () => new Promise((resolve) => (answer = resolve)),
+      get_board: () => boardInfo,
+      list_comments: () => page([comment("cmt_a", 1)], 5),
+      item_history: () => page([event(1, "item_created", { item: card(1) })], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    const loading = c.load();
+    await settle();
+    expect(fake.calls[0]).toEqual({ method: "get_item", params: { item: `${boardId}#4` } });
+    // The stream is ahead of the read: this move must not be lost.
+    c.applyEvent(event(6, "item_moved", { item: card(2, { status_id: doing }), from_status: todo }));
+    answer({ item: detail(1, "hello"), cursor: cursor(5) });
+    await loading;
+    await settle();
+    expect(c.store.card?.status_id).toBe(doing);
+    expect(c.store.description).toBe("hello");
+    expect(c.statusName(doing)).toBe("Doing");
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a"]);
+    expect(fake.calls.find((x) => x.method === "list_comments")?.params).toEqual({ item: itemId, limit: COMMENT_PAGE, after: undefined });
+    // The move event arrived after the history page's cursor and the page is complete: shown.
+    expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 6]);
+  });
+
+  it("pages comments forward with the page token", async () => {
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: (params) => (params.after === undefined ? page([comment("cmt_a", 1)], 5, "tok") : page([comment("cmt_b", 2)], 6)),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    expect(c.store.comments.complete).toBe(false);
+    await c.loadMoreComments();
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, "tok"]);
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a", "cmt_b"]);
+    await c.loadMoreComments();
+    expect(fake.calls.filter((x) => x.method === "list_comments")).toHaveLength(2);
+  });
+
+  it("saves a description with if_version and keeps its text", async () => {
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(3, "old"), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: () => ({ item: card(4), created: false, cursor: cursor(6), replayed: false }),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const result = await c.saveDescription("new", { text: "old", version: 3, timeline: 0 });
+    expect(result).toEqual({ ok: true });
+    expect(fake.calls.find((x) => x.method === "update_item")?.params).toEqual({ item: itemId, description: "new", if_version: 3 });
+    expect(c.store.description).toBe("new");
+    expect(c.store.descriptionVersion).toBe(4);
+    expect(c.store.textStale).toBe(false);
+  });
+
+  it("sets the due date under its idempotency key and if_version, and passes a version conflict through", async () => {
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(3, "old"), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: (params) => {
+        if (params.if_version !== 3) throw conflict("version_mismatch");
+        return { item: card(4, { due: "2026-11-20" }), created: false, cursor: cursor(6), replayed: false };
+      },
+    });
+    const metas: unknown[] = [];
+    const rpc = ((method, params, signal, meta) => {
+      metas.push(meta);
+      return fake.rpc(method, params, signal, meta);
+    }) as Rpc;
+    const c = new ItemController(rpc, `${boardId}#4`, boardId);
+    await c.load();
+    expect((await c.setDue("2026-11-20", "due-key", 3)).due).toBe("2026-11-20");
+    const set = fake.calls.findIndex((x) => x.method === "update_item");
+    expect(fake.calls[set]?.params).toEqual({ item: itemId, due: "2026-11-20", if_version: 3 });
+    expect(metas[set]).toEqual({ idempotency_key: "due-key" });
+    // A stale version is the daemon's conflict, not a write: the caller sees it.
+    await expect(c.setDue(null, "clear-key", 2)).rejects.toMatchObject({ code: "conflict" });
+    expect(fake.calls.filter((x) => x.method === "update_item").at(-1)?.params).toEqual({ item: itemId, due: null, if_version: 2 });
+    expect(metas.at(-1)).toEqual({ idempotency_key: "clear-key" });
+  });
+
+  it("on a conflict shows the newer text (the draft stays the caller's)", async () => {
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(3, "old"), cursor: cursor(5) } : { item: detail(4, "theirs"), cursor: cursor(6) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: () => {
+        throw conflict("version_mismatch");
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const result = await c.saveDescription("mine", { text: "old", version: 3, timeline: 0 });
+    expect(result).toEqual({ ok: false, conflict: true, reason: "changed" });
+    expect(c.store.description).toBe("theirs");
+    expect(c.store.descriptionVersion).toBe(4);
+    expect(fake.calls.filter((x) => x.method === "update_item")).toHaveLength(1);
+  });
+
+  it("retries once when the conflict left the description unchanged", async () => {
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(3, "old"), cursor: cursor(5) } : { item: detail(5, "old", { status_id: doing }), cursor: cursor(7) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: (params) => {
+        if (params.if_version === 3) throw conflict("version_mismatch");
+        return { item: card(6, { status_id: doing }), created: false, cursor: cursor(8), replayed: false };
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    expect(await c.saveDescription("mine", { text: "old", version: 3, timeline: 0 })).toEqual({ ok: true });
+    expect(fake.calls.filter((x) => x.method === "update_item").map((x) => x.params.if_version)).toEqual([3, 5]);
+    expect(c.store.description).toBe("mine");
+  });
+
+  it("renames with if_version: retries once when only another field changed, else reports the newer title", async () => {
+    let reads = 0;
+    const fake = fakeRpc({
+      get_item: () => {
+        reads += 1;
+        if (reads === 1) return { item: detail(3, "d", { title: "Old" }), cursor: cursor(5) };
+        if (reads === 2) return { item: detail(4, "d", { title: "Old", status_id: doing }), cursor: cursor(6) };
+        if (reads === 3) return { item: detail(5, "d", { title: "Mine @bob", status_id: doing }), cursor: cursor(8) };
+        return { item: detail(7, "d", { title: "Theirs" }), cursor: cursor(9) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: (params) => {
+        if (params.if_version !== 4) throw conflict("version_mismatch");
+        return { item: card(5, { title: "Mine @bob", status_id: doing }), created: false, cursor: cursor(7), replayed: false, unresolved_mentions: [{ name: "bob", reason: "unknown" }] };
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const base = c.titleBase();
+    expect(base).toEqual({ title: "Old", version: 3, timeline: 0 });
+    // Another field changed: retried on the newer version, and the answer's mention outcome passed on.
+    expect(await c.saveTitle("Mine @bob", base!)).toEqual({ ok: true, outcome: { unresolved_mentions: [{ name: "bob", reason: "unknown" }] } });
+    expect(fake.calls.filter((x) => x.method === "update_item").map((x) => [x.params.title, x.params.if_version])).toEqual([["Mine @bob", 3], ["Mine @bob", 4]]);
+    expect(c.store.card?.title).toBe("Mine @bob");
+    // A title with an @ wants its mentions: a re-read follows (and satisfies it).
+    await settle();
+    expect(reads).toBe(3);
+    expect(c.store.mentionsStale).toBe(false);
+    // The title itself changed meanwhile: not retried, the newer title is held for review.
+    expect(await c.saveTitle("Again", { title: "Mine @bob", version: 5, timeline: 0 })).toEqual({ ok: false, conflict: true, reason: "changed" });
+    expect(c.store.card?.title).toBe("Theirs");
+    expect(fake.calls.filter((x) => x.method === "update_item")).toHaveLength(3);
+  });
+
+  it("passes other errors through (a non-member gets the join prompt from the view)", async () => {
+    const notMember = conflict("not_a_member");
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: () => {
+        throw notMember;
+      },
+      add_comment: () => {
+        throw notMember;
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    expect(await c.saveDescription("x", { text: "", version: 1, timeline: 0 })).toEqual({ ok: false, conflict: false, error: notMember });
+    await expect(c.addComment("hi", "progress")).rejects.toBe(notMember);
+  });
+
+  it("adds comments, links and subscribers, re-pulling links it cannot know exactly", async () => {
+    const link = { kind: "pr" as const, target: "https://example.com/pr/1" };
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(1, "d"), cursor: cursor(5) } : { item: detail(2, "d", { links: [link] }), cursor: cursor(6) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      add_comment: (params) => ({ comment: { ...comment("cmt_mine", 9, String(params.body)), kind: params.kind }, comment_count: 1, cursor: cursor(7), replayed: false }),
+      update_item: () => ({ item: card(2), created: false, cursor: cursor(6), replayed: false }),
+      add_subscribers: () => ({ item: card(3, { subscriber_ids: ["agt_r"], subscriber_count: 1 }), created: false, cursor: cursor(8), replayed: false }),
+      set_owner: (params) => ({ item: card(4, { owner: { id: String(params.owner), name: "builder" }, subscriber_ids: ["agt_r"], subscriber_count: 1 }), created: false, cursor: cursor(9), replayed: false }),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    await c.addComment("progress!", "progress");
+    expect(c.store.comments.items.map((x) => [x.id, x.kind])).toEqual([["cmt_mine", "progress"]]);
+    expect(c.store.commentCount).toBe(1);
+    await c.addLink(link);
+    expect(fake.calls.find((x) => x.method === "update_item")?.params).toEqual({ item: itemId, add_links: [link] });
+    expect(c.store.links).toEqual([link]);
+    await c.addSubscribers(["agt_r"]);
+    const ownerVersion = c.store.card?.version ?? 0;
+    await c.setOwner("agt_b", undefined, ownerVersion);
+    expect(c.store.card?.owner?.id).toBe("agt_b");
+    expect(c.store.card?.subscriber_ids).toEqual(["agt_r"]);
+    expect(fake.calls.find((x) => x.method === "set_owner")?.params).toEqual({ item: itemId, owner: "agt_b", if_version: ownerVersion });
+  });
+
+  it("stops at item_deleted and on a changed store", async () => {
+    const fresh = () =>
+      fakeRpc({
+        get_item: (_p, n) => ({ item: detail(1, ""), cursor: n === 1 ? cursor(5) : cursor(5, "dbs_new") }),
+        get_board: () => boardInfo,
+        list_comments: () => page([], 5),
+        item_history: () => page([], 5),
+      });
+    const deletedCase = new ItemController(fresh().rpc, `${boardId}#4`, boardId);
+    await deletedCase.load();
+    deletedCase.applyEvent(event(6, "item_deleted", { item_id: itemId }, { item: undefined }));
+    expect(deletedCase.store.deleted).toBe(true);
+    expect(deletedCase.isDisposed).toBe(true);
+
+    const restored = new ItemController(fresh().rpc, `${boardId}#4`, boardId);
+    await restored.load();
+    await restored.load();
+    expect(restored.isDisposed).toBe(true);
+  });
+
+  it("reports a missing item as the load error", async () => {
+    const missing = new ApiError({ code: "not_found", message: "no item", retryable: false }, 404);
+    const fake = fakeRpc({
+      get_item: () => {
+        throw missing;
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#99`, boardId);
+    await expect(c.load()).rejects.toBe(missing);
+    expect(c.loadError).toBe(missing);
+  });
+});
+
+// ---- Board controller: instructions and drop messages -------------------------
+
+describe("BoardController: instructions editor and move messages", () => {
+  const view = (version: number, instructions = "v1") => ({
+    board: { ...boardInfo.board, version, instructions_version: version, instructions },
+    columns: [
+      { status: boardInfo.task_statuses[0], items: [card(1)], total: 1 },
+      { status: boardInfo.task_statuses[1], items: [], total: 0 },
+    ],
+    cursor: cursor(5),
+  });
+
+  it("saves instructions when the version is still the editor's base", async () => {
+    const fake = fakeRpc({
+      get_board_view: () => view(1),
+      list_members: () => ({ items: [], cursor: cursor(5) }),
+      get_board: () => ({ ...boardInfo, board: { ...boardInfo.board, instructions: "v1" }, cursor: cursor(6) }),
+      update_board: (params) => ({ ...boardInfo, board: { ...boardInfo.board, version: 2, instructions_version: 2, instructions: params.instructions }, cursor: cursor(7), replayed: false }),
+    });
+    const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
+    await c.load();
+    expect(await c.saveInstructions("v2 text", 1)).toEqual({ ok: true, version: 2 });
+    expect(fake.calls.find((x) => x.method === "update_board")?.params).toEqual({ board: boardId, instructions: "v2 text" });
+    expect(c.store.board()?.instructions).toBe("v2 text");
+    expect(c.store.board()?.instructions_version).toBe(2);
+  });
+
+  it("reports a newer version as a conflict without writing", async () => {
+    const fake = fakeRpc({
+      get_board_view: () => view(1),
+      list_members: () => ({ items: [], cursor: cursor(5) }),
+      get_board: () => ({ ...boardInfo, board: { ...boardInfo.board, version: 3, instructions_version: 3, instructions: "theirs" }, cursor: cursor(8) }),
+    });
+    const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
+    await c.load();
+    expect(await c.saveInstructions("mine", 1)).toEqual({ ok: false, version: 3, text: "theirs" });
+    expect(fake.calls.some((x) => x.method === "update_board")).toBe(false);
+    expect(c.store.board()?.instructions).toBe("theirs");
+  });
+
+  // With `board.instructions_edit` the save is one
+  // guarded write, so an append landing after the editor read the board is
+  // refused instead of overwritten.
+  it("with board.instructions_edit, saves with if_instructions_version and no pre-read", async () => {
+    const fake = fakeRpc({
+      get_board_view: () => view(1),
+      list_members: () => ({ items: [], cursor: cursor(5) }),
+      update_board: (params) => ({ ...boardInfo, board: { ...boardInfo.board, version: 2, instructions_version: 2, instructions: params.instructions }, cursor: cursor(7), replayed: false }),
+    });
+    const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
+    await c.load();
+    expect(await c.saveInstructions("v2 text", 1, true)).toEqual({ ok: true, version: 2 });
+    expect(fake.calls.filter((x) => x.method === "get_board")).toHaveLength(0);
+    expect(fake.calls.find((x) => x.method === "update_board")?.params).toEqual({ board: boardId, instructions: "v2 text", if_instructions_version: 1 });
+    expect(c.store.board()?.instructions_version).toBe(2);
+  });
+
+  it("with board.instructions_edit, an instructions_version_mismatch reads the newer text and reports a conflict", async () => {
+    const fake = fakeRpc({
+      get_board_view: () => view(1),
+      list_members: () => ({ items: [], cursor: cursor(5) }),
+      // An agent appended after the editor opened at version 1: the daemon refuses the stale save.
+      update_board: async () => {
+        throw { code: "conflict", message: "instructions mismatch", details: { reason: "instructions_version_mismatch", current_version: 2 }, retryable: false };
+      },
+      get_board: () => ({ ...boardInfo, board: { ...boardInfo.board, version: 2, instructions_version: 2, instructions: "v1\n\nAppended rule." }, cursor: cursor(8) }),
+    });
+    const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
+    await c.load();
+    expect(await c.saveInstructions("mine", 1, true)).toEqual({ ok: false, version: 2, text: "v1\n\nAppended rule." });
+    expect(fake.calls.map((x) => x.method).filter((m) => m === "update_board" || m === "get_board")).toEqual(["update_board", "get_board"]);
+    expect(c.store.board()?.instructions).toBe("v1\n\nAppended rule.");
+  });
+
+  it("sends a drop's message with the move, and none when it is blank", async () => {
+    const fake = fakeRpc({
+      get_board_view: () => view(1),
+      list_members: () => ({ items: [], cursor: cursor(5) }),
+      move_item: (params) => ({ item: card(Number(params.if_version) + 1, { status_id: String((params.to as { status: string }).status) }), created: false, cursor: cursor(9), replayed: false }),
+    });
+    const c = new BoardController(fake.rpc, "web", { self: "agt_h" });
+    await c.load();
+    await c.move(itemId, doing, "top", "Ready for review");
+    await c.move(itemId, todo, "top", "   ");
+    const moves = fake.calls.filter((x) => x.method === "move_item").map((x) => x.params);
+    expect(moves[0]).toMatchObject({ item: itemId, to: { status: doing }, message: "Ready for review" });
+    expect(moves[1]).not.toHaveProperty("message");
+  });
+});
+
+// ---- Review fixes: data currency of the panel ---------------------------------
+
+describe("ItemController: the description editor's base (finding 1)", () => {
+  it("never pairs old text with the card's newer version: a stale text is re-pulled first", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(1, "old"), cursor: cursor(5) } : new Promise((resolve) => (answer = resolve))),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    // Another agent changed the description: the card is at version 2, the text not yet.
+    c.applyEvent(event(6, "item_updated", { item: card(2), fields: ["description"] }));
+    expect(c.store.card?.version).toBe(2);
+    expect(c.store.description).toBe("old");
+    expect(c.editBase()).toBeNull();
+    const editing = c.beginEdit();
+    await settle();
+    answer({ item: detail(2, "theirs"), cursor: cursor(6) });
+    expect(await editing).toEqual({ text: "theirs", version: 2, timeline: 0 });
+  });
+
+  it("bases the editor on the text's own version, so an older text conflicts instead of overwriting", async () => {
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(1, "old"), cursor: cursor(5) } : { item: detail(3, "theirs"), cursor: cursor(8) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: (params) => {
+        // The daemon holds version 3 with "theirs".
+        if (params.if_version !== 3) throw conflict("version_mismatch");
+        return { item: card(4), created: false, cursor: cursor(9), replayed: false };
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    // A move bumped the card (text unchanged), then a description edit landed whose event is not here yet.
+    c.applyEvent(event(6, "item_moved", { item: card(2, { status_id: doing }), from_status: todo }));
+    const base = c.editBase();
+    expect(base).toEqual({ text: "old", version: 1, timeline: 0 });
+    expect(await c.saveDescription("mine", base!)).toEqual({ ok: false, conflict: true, reason: "changed" });
+    expect(fake.calls.filter((x) => x.method === "update_item").map((x) => x.params.if_version)).toEqual([1]);
+    expect(c.store.description).toBe("theirs");
+    expect(c.editBase()).toEqual({ text: "theirs", version: 3, timeline: 0 });
+  });
+
+  it("returns null when a stale text cannot be re-pulled", async () => {
+    const fake = fakeRpc({
+      get_item: (_p, n) => {
+        if (n === 1) return { item: detail(1, "old"), cursor: cursor(5) };
+        throw new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    c.applyEvent(event(6, "item_updated", { item: card(2), fields: ["description"] }));
+    expect(await c.beginEdit()).toBeNull();
+  });
+});
+
+describe("ItemController: reload after a gap (findings 2-4)", () => {
+  const reloadable = (second: () => unknown, comments?: (call: number) => Paged<Comment>, historyItems?: (call: number) => Paged<EventEnvelope>) =>
+    fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(10, "ten", { comment_count: 1 }), cursor: cursor(50) } : second()),
+      get_board: () => boardInfo,
+      list_comments: (_p, n) => comments?.(n) ?? page([comment("cmt_a", 1)], 50),
+      item_history: (_p, n) => historyItems?.(n) ?? page([event(1, "item_created", { item: card(1) })], 50),
+    });
+
+  it("adopts a reloaded item whatever its versions, and pages comments and history again", async () => {
+    const fake = reloadable(
+      // A restored snapshot of the same store: older versions and seqs.
+      () => ({ item: detail(3, "three", { comment_count: 2, status_id: doing }), cursor: cursor(20) }),
+      (n) => (n === 1 ? page([comment("cmt_a", 1)], 50) : page([comment("cmt_a", 1), comment("cmt_gap", 2)], 20)),
+      (n) => (n === 1 ? page([event(1, "item_created", { item: card(1) })], 50) : page([event(1, "item_created", { item: card(1) }), event(15, "comment_added", { comment: comment("cmt_gap", 2) })], 20)),
+    );
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    expect(c.store.comments.complete).toBe(true);
+    await c.load();
+    await settle();
+    expect(c.store.card?.version).toBe(3);
+    expect(c.store.card?.status_id).toBe(doing);
+    expect(c.store.description).toBe("three");
+    expect(c.store.commentCount).toBe(2);
+    // Paged again from the start; what was held is not duplicated.
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, undefined]);
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a", "cmt_gap"]);
+    expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 15]);
+    // Later events apply from the new timeline.
+    c.applyEvent(event(21, "item_moved", { item: card(4, { status_id: todo }), from_status: doing }));
+    expect(c.store.card?.status_id).toBe(todo);
+  });
+
+  it("re-pages even when a page request from before the reload is still in flight", async () => {
+    let stuck: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: (_p, n) => (n === 1 ? new Promise((resolve) => (stuck = resolve)) : page([comment("cmt_new", 2)], 6)),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await c.load();
+    await settle();
+    expect(fake.calls.filter((x) => x.method === "list_comments")).toHaveLength(2);
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_new"]);
+    // The old answer, arriving late, is dropped.
+    stuck(page([comment("cmt_old", 1)], 5));
+    await settle();
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_new"]);
+  });
+
+  it("holds events during a reload and applies them after it", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const fake = reloadable(() => new Promise((resolve) => (answer = resolve)));
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const reloading = c.load();
+    await settle();
+    c.applyEvent(event(31, "item_moved", { item: card(4, { status_id: doing }), from_status: todo }));
+    expect(c.store.card?.status_id).toBe(todo);
+    answer({ item: detail(3, "three"), cursor: cursor(30) });
+    await reloading;
+    expect(c.store.card?.version).toBe(4);
+    expect(c.store.card?.status_id).toBe(doing);
+  });
+
+  it("marks the item deleted when the reload finds it gone (finding 4)", async () => {
+    const fake = reloadable(() => {
+      throw new ApiError({ code: "not_found", message: "no such item", retryable: false }, 404);
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    let notified = 0;
+    c.store.subscribe(() => (notified += 1));
+    await expect(c.load()).resolves.toBeUndefined();
+    expect(c.store.deleted).toBe(true);
+    expect(c.isDisposed).toBe(true);
+    expect(notified).toBeGreaterThan(0);
+  });
+
+  it("a re-pull that finds the item gone marks it deleted too", async () => {
+    const fake = reloadable(() => {
+      throw new ApiError({ code: "not_found", message: "no such item", retryable: false }, 404);
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await c.repull();
+    expect(c.store.deleted).toBe(true);
+  });
+
+  it("keeps the old item and its events on a transient reload failure", async () => {
+    const fake = reloadable(() => {
+      throw new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await expect(c.load()).rejects.toMatchObject({ code: "unavailable" });
+    expect(c.store.deleted).toBe(false);
+    c.applyEvent(event(60, "item_moved", { item: card(11, { status_id: doing }), from_status: todo }));
+    expect(c.store.card?.status_id).toBe(doing);
+  });
+
+  it("signals a replaced store, so the view mounts a fresh panel (finding 3)", async () => {
+    const fake = reloadable(() => ({ item: detail(1, "restored"), cursor: cursor(5, "dbs_restored") }));
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    let notified = 0;
+    c.store.subscribe(() => (notified += 1));
+    await c.load();
+    expect(c.replaced).toBe(true);
+    expect(c.isDisposed).toBe(true);
+    expect(notified).toBeGreaterThan(0);
+    expect(c.store.description).toBe("ten");
+  });
+});
+
+describe("ItemController: failed comment and history pages (finding 5)", () => {
+  it("keeps the failure for a Retry instead of loading forever", async () => {
+    const down = new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: (_p, n) => {
+        if (n === 1) throw down;
+        return page([comment("cmt_a", 1)], 6);
+      },
+      item_history: (_p, n) => {
+        if (n === 1) throw down;
+        return page([event(1, "item_created", { item: card(1) })], 6);
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    expect(c.commentsFailed).toBe(down);
+    expect(c.historyFailed).toBe(down);
+    expect(c.commentsLoading).toBe(false);
+    expect(c.store.comments.loaded).toBe(false);
+    // Retry: neither call rejects, and success clears the failure.
+    await expect(c.loadMoreComments()).resolves.toBeUndefined();
+    await expect(c.loadMoreHistory()).resolves.toBeUndefined();
+    expect(c.commentsFailed).toBeNull();
+    expect(c.historyFailed).toBeNull();
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a"]);
+    expect(c.store.history.items.map((e) => e.seq)).toEqual([1]);
+  });
+});
+
+// ---- Review run 2: the reload path ------------------------------------------------
+
+describe("ItemController: a reload that fails transiently (run 2, finding 1)", () => {
+  it("keeps the lists complete and live, instead of restarting them without re-paging", async () => {
+    const fake = fakeRpc({
+      get_item: (_p, n) => {
+        if (n === 1) return { item: detail(1, ""), cursor: cursor(5) };
+        throw new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([comment("cmt_a", 1)], 5),
+      item_history: () => page([event(1, "item_created", { item: card(1) })], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    await expect(c.load()).rejects.toMatchObject({ code: "unavailable" });
+    await settle();
+    expect(c.store.comments.complete).toBe(true);
+    expect(c.store.history.complete).toBe(true);
+    // A live comment shows at once (it is not held for a page that never comes).
+    c.applyEvent(event(6, "comment_added", { comment: comment("cmt_live", 2), comment_count: 2 }));
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a", "cmt_live"]);
+    expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 6]);
+  });
+
+  it("requests again a first page that the failed reload's epoch dropped (it pages or offers Retry)", async () => {
+    let stuck: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: (_p, n) => {
+        if (n === 1) return { item: detail(1, ""), cursor: cursor(5) };
+        throw new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+      },
+      get_board: () => boardInfo,
+      list_comments: (_p, n) => (n === 1 ? new Promise((resolve) => (stuck = resolve)) : page([comment("cmt_a", 1)], 6)),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await expect(c.load()).rejects.toMatchObject({ code: "unavailable" });
+    await settle();
+    stuck(page([comment("cmt_old", 0)], 5));
+    await settle();
+    expect(fake.calls.filter((x) => x.method === "list_comments")).toHaveLength(2);
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a"]);
+    expect(c.commentsLoading).toBe(false);
+  });
+});
+
+describe("ItemController: an edit across a reload (run 2, finding 2)", () => {
+  it("never sends a base from an older timeline: the user reviews the current text first", async () => {
+    const fake = fakeRpc({
+      // The restored timeline reuses version 3 for other text.
+      get_item: (_p, n) => (n === 1 ? { item: detail(3, "before") , cursor: cursor(9) } : { item: detail(3, "restored"), cursor: cursor(4) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: () => ({ item: card(4), created: false, cursor: cursor(10), replayed: false }),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const base = c.editBase()!;
+    expect(base).toEqual({ text: "before", version: 3, timeline: 0 });
+    await c.load();
+    expect(c.timeline).toBe(1);
+    expect(await c.saveDescription("mine", base)).toEqual({ ok: false, conflict: true, reason: "reloaded" });
+    expect(fake.calls.some((x) => x.method === "update_item")).toBe(false);
+    // Rebased on what the user now sees, the save goes through.
+    const reviewed = c.rebaseEdit();
+    expect(reviewed).toEqual({ text: "restored", version: 3, timeline: 1 });
+    expect(await c.saveDescription("mine", reviewed)).toEqual({ ok: true });
+    expect(fake.calls.filter((x) => x.method === "update_item").map((x) => x.params.if_version)).toEqual([3]);
+  });
+});
+
+describe("ItemStore: a reload adopts a new timeline (run 2, finding 3)", () => {
+  it("drops comments the restore removed, accepts a reused history seq, and forgets held live entries", async () => {
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(5, ""), cursor: cursor(9) } : { item: detail(2, ""), cursor: cursor(4) }),
+      get_board: () => boardInfo,
+      list_comments: (_p, n) => (n === 1 ? page([comment("cmt_a", 1), comment("cmt_b", 2)], 9, "more") : page([comment("cmt_a", 1)], 4)),
+      item_history: (_p, n) =>
+        n === 1
+          ? page([event(1, "item_created", { item: card(1) }), event(5, "item_moved", { item: card(5), from_status: todo })], 9)
+          : page([event(1, "item_created", { item: card(1) }), event(5, "comment_added", { comment: comment("cmt_a", 1) })], 4),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    // Held while comments are still paging (the list has a next page).
+    c.applyEvent(event(10, "comment_added", { comment: comment("cmt_old_timeline", 3), comment_count: 3 }));
+    await c.load();
+    await settle();
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a"]);
+    expect(c.store.comments.complete).toBe(true);
+    expect(c.store.history.items.map((e) => [e.seq, e.kind])).toEqual([[1, "item_created"], [5, "comment_added"]]);
+  });
+});
+
+describe("ItemController: writes answered after a reload (run 2, finding 4)", () => {
+  const setup = () => {
+    const held: Record<string, (value: unknown) => void> = {};
+    const hold = (name: string) => new Promise((resolve) => (held[name] = resolve));
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(5, "five"), cursor: cursor(9) } : { item: detail(1, "one"), cursor: cursor(2) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 2),
+      item_history: () => page([], 2),
+      set_owner: () => hold("set_owner"),
+      add_subscribers: () => hold("add_subscribers"),
+      add_comment: () => hold("add_comment"),
+      update_item: () => hold("update_item"),
+    });
+    return { fake, held };
+  };
+
+  it("does not apply an owner, subscriber, comment or links answer from before the reload", async () => {
+    const { fake, held } = setup();
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const owner = c.setOwner("agt_b", undefined, c.store.card?.version ?? 0);
+    const subscribers = c.addSubscribers(["agt_r"]);
+    const commented = c.addComment("hi", "comment");
+    const linked = c.addLink({ kind: "url", target: "https://example.com" });
+    await settle();
+    await c.load(); // A restored timeline: version 1.
+    expect(c.store.card?.version).toBe(1);
+    held.set_owner?.({ item: card(6, { owner: { id: "agt_b", name: "builder" } }), created: false, cursor: cursor(10), replayed: false });
+    held.add_subscribers?.({ item: card(7, { subscriber_ids: ["agt_r"], subscriber_count: 1 }), created: false, cursor: cursor(11), replayed: false });
+    held.add_comment?.({ comment: comment("cmt_mine", 9), comment_count: 9, cursor: cursor(12), replayed: false });
+    held.update_item?.({ item: card(8), created: false, cursor: cursor(13), replayed: false });
+    await Promise.all([owner, subscribers, commented, linked]);
+    await settle();
+    expect(c.store.card?.version).toBe(1);
+    expect(c.store.card?.owner).toBeUndefined();
+    expect(c.store.card?.subscriber_ids).toBeUndefined();
+    expect(c.store.commentCount).toBe(0);
+    expect(c.store.comments.items).toEqual([]);
+    expect(c.store.description).toBe("one");
+    // No re-pull for the stale links answer either (only the two loads read the item).
+    expect(fake.calls.filter((x) => x.method === "get_item")).toHaveLength(2);
+  });
+
+  it("does not apply a description save answered after a reload", async () => {
+    const { fake, held } = setup();
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const saving = c.saveDescription("mine", c.editBase()!);
+    await settle();
+    await c.load();
+    held.update_item?.({ item: card(6), created: false, cursor: cursor(10), replayed: false });
+    expect(await saving).toEqual({ ok: true });
+    expect(c.store.card?.version).toBe(1);
+    expect(c.store.description).toBe("one");
+  });
+});
+
+describe("ItemController: status names (run 2, finding 5)", () => {
+  const renamed = (name: string) => ({
+    ...boardInfo,
+    task_statuses: [{ ...boardInfo.task_statuses[0], name }, boardInfo.task_statuses[1]],
+  });
+
+  it("refreshes the names on a status event and on a reload, latest answer only", async () => {
+    let names = ["Todo", "To do", "Ready"];
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: (_p, n) => renamed(names[Math.min(n - 1, names.length - 1)] ?? "?"),
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    expect(c.statusName(todo)).toBe("Todo");
+    c.applyEvent(event(6, "status_updated", { status: { ...boardInfo.task_statuses[0], name: "To do" } }, { item: undefined }));
+    await settle();
+    expect(c.statusName(todo)).toBe("To do");
+    await c.load();
+    await settle();
+    expect(c.statusName(todo)).toBe("Ready");
+    names = [];
+  });
+
+  it("keeps only the latest names when answers arrive out of order", async () => {
+    const answers: Array<(value: unknown) => void> = [];
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: () => new Promise((resolve) => answers.push(resolve)),
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    c.applyEvent(event(6, "status_created", { status: { ...boardInfo.task_statuses[0] } }, { item: undefined }));
+    await settle();
+    answers[1]?.(renamed("Newest"));
+    await settle();
+    answers[0]?.(renamed("Oldest"));
+    await settle();
+    expect(c.statusName(todo)).toBe("Newest");
+  });
+});
+
+// ---- Review run 3: a reload's read in flight is its own state -----------------
+
+describe("ItemController: while a reload is pending (run 3)", () => {
+  /** A controller loaded once, with its reload's `get_item` held until `answer`. */
+  const pendingReload = async (lists: { comments?: (n: number) => unknown; history?: (n: number) => unknown } = {}) => {
+    let answer: (value: unknown) => void = () => undefined;
+    let fail: (error: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: (_p, n) =>
+        n === 1 ? { item: detail(3, "before"), cursor: cursor(9) } : new Promise((resolve, reject) => ((answer = resolve), (fail = reject))),
+      get_board: () => boardInfo,
+      list_comments: (params, n) => lists.comments?.(n) ?? (params.after === undefined ? page([comment("cmt_a", 1)], 9, "old-token") : page([comment("cmt_stale", 9)], 9)),
+      item_history: (params, n) => lists.history?.(n) ?? (params.after === undefined ? page([event(1, "item_created", { item: card(1) })], 9, "old-token") : page([event(8, "item_moved", { item: card(3), from_status: todo })], 9)),
+      update_item: () => ({ item: card(4), created: false, cursor: cursor(10), replayed: false }),
+      set_owner: () => ({ item: card(4), created: false, cursor: cursor(10), replayed: false }),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    const reloading = c.load();
+    await settle();
+    return { c, fake, reloading, answer: (v: unknown) => answer(v), fail: (e: unknown) => fail(e) };
+  };
+  const count = (fake: { calls: Array<{ method: string }> }, method: string) => fake.calls.filter((x) => x.method === method).length;
+
+  it("starts no page request (finding 1): the fresh first pages show after the reload", async () => {
+    const { c, fake, reloading, answer } = await pendingReload();
+    expect(c.reloading).toBe(true);
+    // "Newer comments", "Later events" or Retry while the read is in flight: nothing is sent.
+    await c.loadMoreComments();
+    await c.loadMoreHistory();
+    expect(count(fake, "list_comments")).toBe(1);
+    expect(count(fake, "item_history")).toBe(1);
+    answer({ item: detail(3, "restored"), cursor: cursor(4) });
+    await reloading;
+    await settle();
+    expect(c.reloading).toBe(false);
+    // The fresh first pages were requested from the start, not with the old timeline's token.
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, undefined]);
+    expect(fake.calls.filter((x) => x.method === "item_history").map((x) => x.params.after)).toEqual([undefined, undefined]);
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a"]);
+    expect(c.store.history.items.map((e) => e.seq)).toEqual([1]);
+  });
+
+  it("drops a page started on the old timeline and still loads the fresh first page", async () => {
+    let stale: (value: unknown) => void = () => undefined;
+    let answer: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(3, ""), cursor: cursor(9) } : new Promise((resolve) => (answer = resolve))),
+      get_board: () => boardInfo,
+      list_comments: (params) => (params.after === "old-token" ? new Promise((resolve) => (stale = resolve)) : page([comment("cmt_a", 1)], 9, "old-token")),
+      item_history: () => page([], 9),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    void c.loadMoreComments(); // Page 2 of the old timeline, in flight.
+    await settle();
+    const reloading = c.load();
+    await settle();
+    answer({ item: detail(3, ""), cursor: cursor(4) });
+    await reloading;
+    await settle();
+    stale(page([comment("cmt_stale", 9)], 9));
+    await settle();
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, "old-token", undefined]);
+    expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a"]);
+  });
+
+  it("holds a description save until the reload settles, then asks for review (finding 2)", async () => {
+    const { c, fake, reloading, answer } = await pendingReload();
+    const base = { text: "before", version: 3, timeline: 0 };
+    const saving = c.saveDescription("mine", base);
+    await settle();
+    expect(count(fake, "update_item")).toBe(0);
+    // The restore reuses version 3 for other text.
+    answer({ item: detail(3, "restored"), cursor: cursor(4) });
+    await reloading;
+    expect(await saving).toEqual({ ok: false, conflict: true, reason: "reloaded" });
+    expect(count(fake, "update_item")).toBe(0);
+    expect(c.store.description).toBe("restored");
+  });
+
+  it("sends a held save once a reload fails (the old timeline stands)", async () => {
+    const { c, fake, reloading, fail } = await pendingReload();
+    const saving = c.saveDescription("mine", { text: "before", version: 3, timeline: 0 });
+    await settle();
+    expect(count(fake, "update_item")).toBe(0);
+    fail(new ApiError({ code: "unavailable", message: "down", retryable: true }, 503));
+    await expect(reloading).rejects.toMatchObject({ code: "unavailable" });
+    expect(await saving).toEqual({ ok: true });
+    expect(fake.calls.filter((x) => x.method === "update_item").map((x) => x.params.if_version)).toEqual([3]);
+  });
+
+  it("refuses other writes and skips re-pulls, then allows them after the reload", async () => {
+    const { c, fake, reloading, answer } = await pendingReload();
+    await expect(c.setOwner("agt_b", undefined, c.store.card?.version ?? 0)).rejects.toBeInstanceOf(ReloadPendingError);
+    await expect(c.addComment("hi", "comment")).rejects.toMatchObject({ code: "reload_pending" });
+    await expect(c.addLink({ kind: "url", target: "https://example.com" })).rejects.toMatchObject({ code: "reload_pending" });
+    await c.repull();
+    expect(count(fake, "set_owner")).toBe(0);
+    expect(count(fake, "add_comment")).toBe(0);
+    expect(count(fake, "update_item")).toBe(0);
+    expect(count(fake, "get_item")).toBe(2);
+    answer({ item: detail(3, "restored"), cursor: cursor(4) });
+    await reloading;
+    await c.setOwner("agt_b", undefined, c.store.card?.version ?? 0);
+    expect(count(fake, "set_owner")).toBe(1);
+  });
+
+  it("ends the pending state when the reload finds the item gone or another store", async () => {
+    const gone = await pendingReload();
+    gone.fail(new ApiError({ code: "not_found", message: "gone", retryable: false }, 404));
+    await gone.reloading;
+    expect(gone.c.reloading).toBe(false);
+    expect(gone.c.store.deleted).toBe(true);
+    // A save held across it is released (and finds the item closed).
+    const other = await pendingReload();
+    const saving = other.c.saveDescription("mine", { text: "before", version: 3, timeline: 0 });
+    other.answer({ item: detail(3, "x"), cursor: cursor(4, "dbs_other") });
+    await other.reloading;
+    expect(other.c.replaced).toBe(true);
+    expect(other.c.reloading).toBe(false);
+    expect(await saving).toMatchObject({ ok: false, conflict: false });
+  });
+});
+
+// ---- Review run 4: overflow while a read is in flight; failed first loads -----
+
+describe("ItemController: events overflowing a read in flight (run 4, finding 1)", () => {
+  /** MAX_PENDING events about another item, then one renaming this item: the rename is beyond the buffer. */
+  const flood = (c: ItemController, from: number): void => {
+    for (let k = 0; k < MAX_PENDING; k += 1) {
+      c.applyEvent(event(from + k, "item_moved", { item: { ...card(k + 1), id: "tsk_other" }, from_status: todo }, { item: "tsk_other" }));
+    }
+    c.applyEvent(event(from + MAX_PENDING, "item_updated", { item: card(2, { title: "Renamed during the read" }), fields: ["title"] }));
+  };
+
+  it("reads the item again instead of replaying a truncated buffer (first load)", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? new Promise((resolve) => (answer = resolve)) : { item: detail(2, "", { title: "Renamed during the read" }), cursor: cursor(5000) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5000),
+      item_history: () => page([], 5000),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    const loading = c.load();
+    await settle();
+    flood(c, 10);
+    answer({ item: detail(1, ""), cursor: cursor(9) }); // A read from before the flood.
+    await loading;
+    await settle();
+    expect(fake.calls.filter((x) => x.method === "get_item")).toHaveLength(2);
+    expect(c.store.card?.title).toBe("Renamed during the read");
+    expect(c.timeline).toBe(1);
+    expect(c.reloading).toBe(false);
+    // Lists were paged on the recovered timeline.
+    expect(c.store.comments.complete).toBe(true);
+    expect(c.store.history.complete).toBe(true);
+  });
+
+  it("recovers the same way when the overflow happens during a reload", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: (_p, n) =>
+        n === 1
+          ? { item: detail(1, ""), cursor: cursor(9) }
+          : n === 2
+            ? new Promise((resolve) => (answer = resolve))
+            : { item: detail(2, "", { title: "Renamed during the read" }), cursor: cursor(5000) },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const reloading = c.load();
+    await settle();
+    flood(c, 10);
+    answer({ item: detail(1, ""), cursor: cursor(9) });
+    await reloading;
+    await settle();
+    expect(fake.calls.filter((x) => x.method === "get_item")).toHaveLength(3);
+    expect(c.store.card?.title).toBe("Renamed during the read");
+    expect(c.reloading).toBe(false);
+  });
+
+  it("after an overflow whose read failed, reads again with backoff until one succeeds", async () => {
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    let answer: (value: unknown) => void = () => undefined;
+    let reject: (error: unknown) => void = () => undefined;
+    const down = new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+    const fake = fakeRpc({
+      get_item: (_p, n) => {
+        if (n === 1) return { item: detail(1, ""), cursor: cursor(9) };
+        if (n === 2) return new Promise((resolve, fail) => ((answer = resolve), (reject = fail)));
+        if (n === 3) throw down;
+        return { item: detail(2, "", { title: "Renamed during the read" }), cursor: cursor(5000) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { setTimer: (fn, ms) => timers.push({ fn, ms }), clearTimer: () => undefined });
+    await c.load();
+    const reloading = c.load();
+    await settle();
+    flood(c, 10);
+    reject(down);
+    await expect(reloading).rejects.toBe(down);
+    void answer;
+    // The truncated buffer was not replayed; a recovery read is scheduled.
+    expect(c.store.card?.title).toBe("Task");
+    expect(timers.map((t) => t.ms)).toEqual([1000]);
+    timers.shift()?.fn(); // Fails again: the next attempt backs off.
+    await settle();
+    expect(timers.map((t) => t.ms)).toEqual([2000]);
+    timers.shift()?.fn();
+    await settle();
+    expect(c.store.card?.title).toBe("Renamed during the read");
+    expect(timers).toEqual([]);
+    expect(fake.calls.filter((x) => x.method === "get_item")).toHaveLength(4);
+  });
+});
+
+describe("ItemController: a failed first load (run 4, finding 2)", () => {
+  it("announces the failure and clears it, announced, when a later load succeeds", async () => {
+    const down = new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+    const fake = fakeRpc({
+      get_item: (_p, n) => {
+        if (n === 1) throw down;
+        return { item: detail(1, "back"), cursor: cursor(5) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    const seen: unknown[] = [];
+    c.store.subscribe(() => seen.push(c.loadError));
+    await expect(c.load()).rejects.toBe(down);
+    expect(c.loadError).toBe(down);
+    expect(seen).toContain(down);
+    // Retry (or a board reload) runs the load again.
+    await c.load();
+    expect(c.loadError).toBeNull();
+    expect(seen[seen.length - 1]).toBeNull();
+    expect(seen.indexOf(null)).toBeGreaterThan(seen.indexOf(down));
+    expect(c.store.description).toBe("back");
+  });
+});
+
+// ---- Review run 5: recovery obligations survive; held live entries are never evicted ----
+
+describe("ItemController: the overflow recovery obligation (run 5, finding 1)", () => {
+  it("keeps it when the recovering read fails, and retries with backoff until a read succeeds", async () => {
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    let answer: (value: unknown) => void = () => undefined;
+    const down = new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+    const fake = fakeRpc({
+      get_item: (_p, n) => {
+        if (n === 1) return new Promise((resolve) => (answer = resolve));
+        if (n === 2) throw down; // The recovering read (right after the overflowed one) fails.
+        return { item: detail(2, "", { title: "Renamed during the read" }), cursor: cursor(5000) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { setTimer: (fn, ms) => timers.push({ fn, ms }), clearTimer: () => undefined });
+    const loading = c.load();
+    await settle();
+    for (let k = 0; k < MAX_PENDING; k += 1) {
+      c.applyEvent(event(10 + k, "item_moved", { item: { ...card(k + 1), id: "tsk_other" }, from_status: todo }, { item: "tsk_other" }));
+    }
+    c.applyEvent(event(10 + MAX_PENDING, "item_updated", { item: card(2, { title: "Renamed during the read" }), fields: ["title"] }));
+    answer({ item: detail(1, ""), cursor: cursor(9) });
+    await expect(loading).rejects.toBe(down);
+    expect(c.store.card?.title).toBe("Task");
+    // Still owed: a retry is scheduled.
+    expect(timers.map((t) => t.ms)).toEqual([1000]);
+    timers.shift()?.fn();
+    await settle();
+    expect(c.store.card?.title).toBe("Renamed during the read");
+    expect(timers).toEqual([]);
+    expect(fake.calls.filter((x) => x.method === "get_item")).toHaveLength(3);
+  });
+
+  it("is cleared only by a read that started after the overflow", async () => {
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    let answer: (value: unknown) => void = () => undefined;
+    const down = new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);
+    const fake = fakeRpc({
+      get_item: (_p, n) => {
+        if (n === 1) return { item: detail(1, ""), cursor: cursor(9) };
+        if (n === 2) return new Promise((_resolve, reject) => (answer = reject));
+        if (n === 3) throw down;
+        return { item: detail(2, "", { title: "Recovered" }), cursor: cursor(5000) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { setTimer: (fn, ms) => timers.push({ fn, ms }), clearTimer: () => undefined });
+    await c.load();
+    const reloading = c.load();
+    await settle();
+    for (let k = 0; k <= MAX_PENDING; k += 1) c.applyEvent(event(10 + k, "item_moved", { item: { ...card(k + 1), id: "tsk_other" }, from_status: todo }, { item: "tsk_other" }));
+    answer(down);
+    await expect(reloading).rejects.toBe(down);
+    expect(timers.map((t) => t.ms)).toEqual([1000]);
+    timers.shift()?.fn(); // Read 3 fails: the obligation stays and the next retry backs off.
+    await settle();
+    expect(timers.map((t) => t.ms)).toEqual([2000]);
+    timers.shift()?.fn();
+    await settle();
+    expect(c.store.card?.title).toBe("Recovered");
+    expect(timers).toEqual([]);
+  });
+});
+
+describe("Paged lists never evict a held live entry (run 5, finding 2)", () => {
+  it("reads the completing page again when held live comments overflowed", async () => {
+    let first: (value: unknown) => void = () => undefined;
+    const all = Array.from({ length: MAX_EARLY + 1 }, (_, k) => comment(`cmt_${String(k).padStart(5, "0")}`, 10 + k));
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      // The first page was read before the live comments existed; a repeated read has them all.
+      list_comments: (_p, n) => (n === 1 ? new Promise((resolve) => (first = resolve)) : page(all, 2000)),
+      item_history: () => page([], 5),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    all.forEach((x, k) => c.applyEvent(event(6 + k, "comment_added", { comment: x, comment_count: k + 1 })));
+    first(page([], 5));
+    await settle();
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, undefined]);
+    expect(c.store.comments.complete).toBe(true);
+    expect(c.store.comments.items).toHaveLength(MAX_EARLY + 1);
+    expect(c.store.comments.items[0]?.id).toBe("cmt_00000");
+  });
+
+  it("repeats from the completing request's token, not from the start", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    s.applyHistoryPage(page([event(1, "item_created", { item: card(1) })], 5, "tok"));
+    for (let k = 0; k <= MAX_EARLY; k += 1) s.applyEvent(event(100 + k, "comment_added", { comment: comment(`cmt_${k}`, k), comment_count: k + 1 }));
+    // The final page, requested with "tok", predates the overflowed entries.
+    s.applyHistoryPage(page([event(2, "item_moved", { item: card(2), from_status: todo })], 6), "tok");
+    expect(s.history.complete).toBe(false);
+    expect(s.history.repeating).toBe(true);
+    expect(s.history.after).toBe("tok");
+    const repeated = [event(2, "item_moved", { item: card(2), from_status: todo }), ...Array.from({ length: MAX_EARLY + 1 }, (_, k) => event(100 + k, "comment_added", { comment: comment(`cmt_${k}`, k) }))];
+    s.applyHistoryPage(page(repeated, 2000), "tok");
+    expect(s.history.complete).toBe(true);
+    expect(s.history.items.map((e) => e.seq)).toEqual([1, 2, ...Array.from({ length: MAX_EARLY + 1 }, (_, k) => 100 + k)]);
+  });
+
+  it("keeps entries held after the overflow and merges them when the repeat completes", () => {
+    const s = new ItemStore();
+    s.applyDetail(detail(1, ""), cursor(1));
+    s.applyCommentsPage(page([comment("cmt_a", 1)], 5, "tok"));
+    for (let k = 0; k <= MAX_EARLY; k += 1) s.applyEvent(event(100 + k, "comment_added", { comment: comment(`cmt_x${k}`, 100 + k), comment_count: k + 2 }));
+    s.applyCommentsPage(page([], 6), "tok"); // Completes too early: repeat owed.
+    // Arrives after the repeat was sent: held, then merged.
+    s.applyEvent(event(5000, "comment_added", { comment: comment("cmt_late", 9000), comment_count: 2000 }));
+    const repeated = Array.from({ length: MAX_EARLY + 1 }, (_, k) => comment(`cmt_x${k}`, 100 + k));
+    s.applyCommentsPage(page(repeated, 4999), "tok");
+    expect(s.comments.complete).toBe(true);
+    expect(s.comments.items.map((x) => x.id)).toEqual(["cmt_a", ...repeated.map((x) => x.id), "cmt_late"]);
+  });
+});
+
+// ---- Pull-request references --------------------------------------------------
+
+describe("ItemController: pull-request references", () => {
+  const written = (version: number, refs?: string[]) => ({ item: card(version, refs ? { pull_requests: refs } : {}), created: false, cursor: cursor(20 + version), replayed: false });
+  const loaded = async (updateItem: (params: Record<string, unknown>, n: number) => unknown, item = detail(3, "text", { pull_requests: ["acme/api#7"] })) => {
+    let reads = 0;
+    const fake = fakeRpc({
+      get_item: () => {
+        reads += 1;
+        return reads === 1 ? { item, cursor: cursor(9) } : { item: detail(5, "text", { pull_requests: ["acme/api#7"] }), cursor: cursor(12) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+      update_item: updateItem,
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    return { c, fake, updates: () => fake.calls.filter((x) => x.method === "update_item").map((x) => x.params) };
+  };
+
+  it("adds the input as typed and removes the canonical reference, with the card's if_version", async () => {
+    const { c, updates } = await loaded((params, n) => (n === 1 ? written(4, ["acme/api#7", "acme/api#12"]) : written(5, ["acme/api#12"])));
+    await c.addPullRequest("https://github.com/Acme/API/pull/12/files");
+    expect(c.store.card?.pull_requests).toEqual(["acme/api#7", "acme/api#12"]);
+    await c.removePullRequest("acme/api#7");
+    expect(c.store.card?.pull_requests).toEqual(["acme/api#12"]);
+    expect(updates()).toEqual([
+      { item: itemId, add_pull_requests: ["https://github.com/Acme/API/pull/12/files"], if_version: 3 },
+      { item: itemId, remove_pull_requests: ["acme/api#7"], if_version: 4 },
+    ]);
+  });
+
+  it("rejects with the daemon's invalid_request, changing nothing", async () => {
+    const invalid = new ApiError({ code: "invalid_request", message: "pull_requests: expected owner/repo#number", retryable: false }, 400);
+    const { c, updates } = await loaded(() => {
+      throw invalid;
+    });
+    await expect(c.addPullRequest("not a ref")).rejects.toBe(invalid);
+    expect(updates()).toHaveLength(1);
+    expect(c.store.card?.pull_requests).toEqual(["acme/api#7"]);
+  });
+
+  it("retries once on a version conflict, on the re-pulled version", async () => {
+    const { c, updates } = await loaded((_p, n) => {
+      if (n === 1) throw conflict("version_mismatch");
+      return written(6, ["acme/api#7", "acme/web#1"]);
+    });
+    await c.addPullRequest("acme/web#1");
+    expect(updates().map((p) => p.if_version)).toEqual([3, 5]);
+    expect(c.store.card?.pull_requests).toEqual(["acme/api#7", "acme/web#1"]);
+  });
+
+  it("a second conflict rejects; a removal whose reference is gone after the re-pull is done", async () => {
+    const twice = await loaded(() => {
+      throw conflict("version_mismatch");
+    });
+    await expect(twice.c.addPullRequest("acme/web#1")).rejects.toMatchObject({ code: "conflict" });
+    expect(twice.updates()).toHaveLength(2);
+
+    const gone = await loaded(() => {
+      throw conflict("version_mismatch");
+    }, detail(3, "text", { pull_requests: ["acme/api#7", "acme/web#2"] }));
+    // The re-pull (version 5) no longer carries acme/web#2: nothing to retry.
+    await gone.c.removePullRequest("acme/web#2");
+    expect(gone.updates()).toHaveLength(1);
+  });
+
+  it("refuses while a reload is pending, and a live item_updated naming pull_requests updates the card", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const fake = fakeRpc({
+      get_item: (_p, n) => (n === 1 ? { item: detail(3, "text"), cursor: cursor(9) } : new Promise((resolve) => (answer = resolve))),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+      update_item: () => written(4, ["acme/api#1"]),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    c.applyEvent(event(10, "item_updated", { item: card(4, { pull_requests: ["acme/api#9"] }), fields: ["pull_requests"] }));
+    expect(c.store.card?.pull_requests).toEqual(["acme/api#9"]);
+    // Not a text change: no re-pull.
+    expect(c.store.textStale).toBe(false);
+    const reloading = c.load();
+    await settle();
+    await expect(c.addPullRequest("acme/api#1")).rejects.toBeInstanceOf(ReloadPendingError);
+    await expect(c.removePullRequest("acme/api#9")).rejects.toMatchObject({ code: "reload_pending" });
+    expect(fake.calls.filter((x) => x.method === "update_item")).toHaveLength(0);
+    answer({ item: detail(4, "text", { pull_requests: ["acme/api#9"] }), cursor: cursor(11) });
+    await reloading;
+  });
+
+  it("a write answered after a reload does not overwrite the reloaded card", async () => {
+    let finish: (value: unknown) => void = () => undefined;
+    let reads = 0;
+    const fake = fakeRpc({
+      get_item: () => {
+        reads += 1;
+        return reads === 1 ? { item: detail(3, "text"), cursor: cursor(9) } : { item: detail(2, "restored"), cursor: cursor(4) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+      update_item: () => new Promise((resolve) => (finish = resolve)),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await settle();
+    const adding = c.addPullRequest("acme/api#1");
+    await settle();
+    await c.load();
+    finish(written(9, ["acme/api#1"]));
+    await adding;
+    expect(c.store.card?.version).toBe(2);
+    expect(c.store.card?.pull_requests).toBeUndefined();
+  });
+});
+
+// Review run 2 on PR #21: a dependency's event during the read that lists it is not lost.
+describe("ItemController: dependency events during the read that lists them", () => {
+  const dep = (title: string) => ({ id: "tsk_2", number: 2, title, status_id: todo, done: false });
+  const depEvent = (seq: number, title: string, id = "tsk_2", number = 2) => event(seq, "item_updated", { item: { ...card(8), id, number, title }, fields: ["title"] }, { item: id });
+  /** get_item answers in order; each entry is an answer or a gate the test opens with the answer. */
+  const setup = () => {
+    const gates: Array<(value: unknown) => void> = [];
+    const answers: unknown[] = [];
+    const fake = fakeRpc({
+      get_item: () => {
+        if (answers.length === 0) return new Promise((resolve) => gates.push(resolve));
+        const answer = answers.shift();
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 9),
+      item_history: () => page([], 9),
+      update_item: () => ({ item: card(4, { dep_count: 1, open_deps: 1 }), created: false, cursor: cursor(14), replayed: false }),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    const reads = () => fake.calls.filter((x) => x.method === "get_item").length;
+    const read = (version: number, seq: number, title?: string) => ({ item: detail(version, "text", title === undefined ? {} : { dependencies: [dep(title)], dep_count: 1, open_deps: 1 }), cursor: cursor(seq) });
+    return { c, reads, read, answers, open: (value: unknown) => (gates.shift() as (v: unknown) => void)(value) };
+  };
+
+  it("an empty list, a dependency added, renamed while the read is pending: a follow-up read makes the row fresh", async () => {
+    const t = setup();
+    t.answers.push(t.read(3, 9));
+    await t.c.load();
+    await settle();
+    expect(t.c.store.dependencies).toEqual([]);
+    const adding = t.c.addDependency("web#2");
+    await settle();
+    expect(t.reads()).toBe(2);
+    // The rename lands while the read is in flight; that read answers from before it.
+    t.c.applyEvent(depEvent(20, "Dep renamed"));
+    t.answers.push(t.read(4, 22, "Dep renamed"));
+    t.open(t.read(4, 15, "Dep"));
+    await adding;
+    await settle();
+    expect(t.reads()).toBe(3);
+    expect(t.c.store.dependencies.map((d) => d.title)).toEqual(["Dep renamed"]);
+  });
+
+  it("an unrelated item's event during the read causes no follow-up", async () => {
+    const t = setup();
+    t.answers.push(t.read(3, 9));
+    await t.c.load();
+    await settle();
+    const adding = t.c.addDependency("web#2");
+    await settle();
+    t.c.applyEvent(depEvent(20, "Other", "tsk_9", 9));
+    t.open(t.read(4, 21, "Dep"));
+    await adding;
+    await settle();
+    expect(t.reads()).toBe(2);
+    expect(t.c.store.dependencies.map((d) => d.title)).toEqual(["Dep"]);
+  });
+});
+
+describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
+  const rel = (id: string, number: number, title = `T${number}`, board_id = boardId) => ({ id, board_id, number, title });
+  const C = rel("tsk_c", 7, "Canonical");
+  const D = rel("tsk_d", 3, "Other canonical", "brd_other");
+  const X = rel("tsk_x", 9, "Related");
+  const Y = rel("tsk_y", 10, "Also related");
+  const withRelations = (version: number, relations: ItemDetail["relations"]): ItemDetail => detail(version, "", { relations });
+  const lists = (s: ItemStore) => ({ of: s.relations.duplicateOf?.id, duplicates: s.relations.duplicates.map((i) => i.id), related: s.relations.related.map((i) => i.id) });
+
+  it("a stale read completing after a reopening never restores the cleared relation", () => {
+    const s = new ItemStore();
+    s.applyDetail(withRelations(3, { duplicate_of: C }), cursor(10));
+    expect(lists(s).of).toBe("tsk_c");
+    // Reopened: the move carries the removed relation (ItemChange::Relations).
+    s.applyEvent(event(12, "item_moved", { item: card(4), from_status: doing, changes: [{ field: "relations", removed: [{ kind: "duplicates", item: C }] }] }));
+    expect(lists(s).of).toBeUndefined();
+    // A read sent before the reopening answers late (its cursor, and its version, are older).
+    s.applyDetail(withRelations(3, { duplicate_of: C }), cursor(11));
+    expect(lists(s).of).toBeUndefined();
+    // A read at the reopening's seq or later applies.
+    s.applyDetail(withRelations(5, { duplicate_of: D }), cursor(14));
+    expect(lists(s).of).toBe("tsk_d");
+  });
+
+  it("relations_changed patches the lists; an event no newer than the read (replayed on it) changes nothing", () => {
+    const s = new ItemStore();
+    s.applyDetail(withRelations(1, { related: [X] }), cursor(20));
+    // Related at 18 and unrelated at 19: the read at 20 has neither; a held event replayed on it is ignored.
+    s.applyEvent(event(18, "relations_changed", { item_id: itemId, added: [{ kind: "related", item: Y }], reason: "related" }));
+    expect(lists(s).related).toEqual(["tsk_x"]);
+    s.applyEvent(event(21, "relations_changed", { item_id: itemId, added: [{ kind: "related", item: Y }], reason: "related" }));
+    s.applyEvent(event(22, "relations_changed", { item_id: itemId, added: [{ kind: "duplicated_by", item: rel("tsk_12", 12) }], reason: "marked" }));
+    expect(lists(s)).toEqual({ of: undefined, duplicates: ["tsk_12"], related: ["tsk_x", "tsk_y"] });
+    s.applyEvent(event(23, "relations_changed", { item_id: itemId, removed: [{ kind: "related", item: X }, { kind: "duplicated_by", item: rel("tsk_12", 12) }], reason: "unrelated" }));
+    expect(lists(s)).toEqual({ of: undefined, duplicates: [], related: ["tsk_y"] });
+    // A delayed read from between them restores neither.
+    s.applyDetail(withRelations(1, { related: [X, Y], duplicates: [rel("tsk_12", 12)] }), cursor(22));
+    expect(lists(s)).toEqual({ of: undefined, duplicates: [], related: ["tsk_y"] });
+  });
+
+  it("an accepted write's answer: an older read never restores what it removed, earlier events about other relations still apply", () => {
+    const s = new ItemStore();
+    s.applyDetail(withRelations(1, { related: [X] }), cursor(10));
+    // unrelate_items answered at 15, before its event arrives.
+    s.applyWrittenRelations({ removed: [{ kind: "related", item: X }] }, 15);
+    expect(lists(s).related).toEqual([]);
+    // An earlier event about another relation still applies; one re-adding X from before the answer does not.
+    s.applyEvent(event(13, "relations_changed", { item_id: itemId, added: [{ kind: "related", item: X }, { kind: "related", item: Y }], reason: "related" }));
+    expect(lists(s).related).toEqual(["tsk_y"]);
+    // A read from before the answer is not adopted.
+    s.applyDetail(withRelations(1, { related: [X, Y] }), cursor(14));
+    expect(lists(s).related).toEqual(["tsk_y"]);
+    // The write's own event (seq 15) changes nothing more; a read after it is adopted.
+    s.applyEvent(event(15, "relations_changed", { item_id: itemId, removed: [{ kind: "related", item: X }], reason: "unrelated" }));
+    s.applyDetail(withRelations(1, { related: [Y] }), cursor(16));
+    expect(lists(s).related).toEqual(["tsk_y"]);
+  });
+
+  it("a mark reply at seq 12 arriving after a seq-15 read that shows the relation cleared leaves it cleared; newer replies still apply", () => {
+    const s = new ItemStore();
+    s.applyDetail(withRelations(3, {}), cursor(10));
+    // Marked at 12 (its reply delayed), reopened at 14; a read at 15 shows the relation cleared and is adopted.
+    s.applyDetail(withRelations(5, { related: [X] }), cursor(15));
+    expect(lists(s)).toEqual({ of: undefined, duplicates: [], related: ["tsk_x"] });
+    // The delayed reply: its card is older by version, and its relation patch is no newer than the adopted read.
+    s.applyWritten(card(4, { duplicate_of: { id: C.id, board_id: C.board_id, number: C.number } }));
+    s.applyMarked(C, 12);
+    expect(lists(s)).toEqual({ of: undefined, duplicates: [], related: ["tsk_x"] });
+    expect(s.card?.duplicate_of).toBeUndefined();
+    // A reply at the read's own seq is in the read already; one after it still applies, relation by relation.
+    s.applyWrittenRelations({ removed: [{ kind: "related", item: X }] }, 15);
+    expect(lists(s).related).toEqual(["tsk_x"]);
+    s.applyWrittenRelations({ removed: [{ kind: "related", item: X }] }, 16);
+    s.applyEvent(event(16, "relations_changed", { item_id: itemId, added: [{ kind: "related", item: Y }], reason: "related" }));
+    expect(lists(s).related).toEqual(["tsk_y"]);
+  });
+
+  it("a cleared_relation (a drag that reopened the duplicate) clears the canonical; an older read does not restore it", () => {
+    const s = new ItemStore();
+    s.applyDetail(withRelations(3, { duplicate_of: C, related: [X] }), cursor(10));
+    s.applyClearedRelation({ canonical: C, repointed: [] }, 12);
+    expect(lists(s)).toEqual({ of: undefined, duplicates: [], related: ["tsk_x"] });
+    s.applyDetail(withRelations(3, { duplicate_of: C, related: [X] }), cursor(11));
+    expect(lists(s).of).toBeUndefined();
+  });
+
+  it("a re-point replaces the canonical in one event; the card follows by version", () => {
+    const s = new ItemStore();
+    s.applyDetail(withRelations(3, { duplicate_of: C }), cursor(10));
+    s.applyEvent(event(11, "relations_changed", {
+      item_id: itemId,
+      item: card(4, { duplicate_of: { id: D.id, board_id: D.board_id, number: D.number } }),
+      added: [{ kind: "duplicates", item: D }],
+      removed: [{ kind: "duplicates", item: C }],
+      reason: "repointed",
+      derived: true,
+    }));
+    expect(lists(s).of).toBe("tsk_d");
+    expect(s.card?.duplicate_of?.id).toBe("tsk_d");
+    expect(s.relations.duplicateOf?.board_id).toBe("brd_other");
+  });
+
+  it("a reset reloads: the reload's read is adopted whatever its seq, and the marks start over", () => {
+    const s = new ItemStore();
+    s.applyDetail(withRelations(3, { related: [X] }), cursor(40));
+    s.applyEvent(event(50, "relations_changed", { item_id: itemId, removed: [{ kind: "related", item: X }], reason: "unrelated" }));
+    // A restored snapshot: older seqs, other relations.
+    s.adoptReload(withRelations(2, { duplicate_of: C, related: [X] }), cursor(5));
+    expect(lists(s)).toEqual({ of: "tsk_c", duplicates: [], related: ["tsk_x"] });
+    s.applyEvent(event(6, "relations_changed", { item_id: itemId, added: [{ kind: "related", item: Y }], reason: "related" }));
+    expect(lists(s).related).toEqual(["tsk_x", "tsk_y"]);
+  });
+
+  it("mark_duplicate's answer applies the card and the relation (its own duplicates re-pointed away), guarded by the owner shown", async () => {
+    const canonicalCard: ItemCard = { ...card(2), id: "tsk_c", number: 7, title: "Canonical", status_category: "active" };
+    const owner = { id: "agt_b", name: "builder" };
+    const fake = fakeRpc({
+      get_item: () => ({ item: withRelations(3, { duplicates: [rel("tsk_5", 5)] }), cursor: cursor(10) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 10),
+      item_history: () => page([], 10),
+      mark_duplicate: () => ({ item: card(4, { duplicate_of: { id: "tsk_c", board_id: boardId, number: 7 } }), canonical: canonicalCard, cursor: cursor(14), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    await settle();
+    await controller.markDuplicate("web#7", { repointDeps: true, ifOwner: owner });
+    expect(fake.calls.find((c) => c.method === "mark_duplicate")?.params).toEqual({ item: itemId, of: "web#7", repoint_deps: true, if_owner: owner });
+    expect(controller.store.card?.duplicate_of?.id).toBe("tsk_c");
+    expect(controller.store.relations.duplicateOf).toEqual({ id: "tsk_c", board_id: boardId, number: 7, title: "Canonical", status_category: "active" });
+    expect(controller.store.relations.duplicates).toEqual([]);
+    // A read sent before the mark answers late: nothing comes back.
+    controller.store.applyDetail(withRelations(3, { duplicates: [rel("tsk_5", 5)] }), cursor(12));
+    expect(controller.store.relations.duplicates).toEqual([]);
+    expect(controller.store.relations.duplicateOf?.id).toBe("tsk_c");
+  });
+});

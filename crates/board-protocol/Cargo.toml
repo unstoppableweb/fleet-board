@@ -1,0 +1,32 @@
+[package]
+name = "board-protocol"
+description = "fleet-board wire protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples, so no doctest run (docs/agents/rust.md, "Test binaries").
+[lib]
+doctest = false
+
+[dependencies]
+board-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+schemars = { workspace = true, optional = true }
+sha2.workspace = true
+
+[features]
+# JSON Schemas for the MCP tool surface (ADR 0002, O6).
+json-schema = ["dep:schemars", "board-core/json-schema"]
+
+[dev-dependencies]
+insta.workspace = true
+pretty_assertions.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,99 @@
+/* ---- Mentions (phase 15) ----------------------------------------------------- */
+
+/* A rendered mention (`span.mention`, markdownDom.ts). */
+.mention {
+  color: var(--fg-accent);
+  font-weight: var(--font-weight-bold);
+  background: var(--bg-accent-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0 0;
+  white-space: nowrap;
+  /* An agent-written display name cannot reorder the text around it. */
+  unicode-bidi: isolate;
+}
+
+.item-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-inline);
+}
+
+.item-title-row .item-title {
+  flex: 1;
+  min-width: 0;
+}
+
+/* An `.editor` in the title's font. */
+.title-input {
+  font-family: var(--font-sans);
+  font-size: var(--text-m);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--text-m--line-height);
+  padding: var(--space-tight) var(--space-inline);
+}
+
+.mention-field {
+  position: relative;
+}
+
+.mention-list {
+  position: absolute;
+  z-index: var(--z-index-dropdown);
+  top: calc(100% + 2px);
+  left: 0;
+  min-width: 220px;
+  max-width: 100%;
+  margin: 0;
+  padding: var(--space-tight) 0;
+  list-style: none;
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-surface-lg);
+}
+
+.mention-option {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-tight);
+  padding: var(--space-tight) var(--space-inline);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.mention-option[aria-selected="true"] {
+  background: var(--bg-accent-subtle);
+}
+
+.mention-option-display {
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mention-option-kind {
+  margin-left: auto;
+  font-size: var(--text-2xs);
+  color: var(--chip-fg);
+  background: var(--chip-bg);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--space-tight);
+}
+
+.mention-notes {
+  margin: var(--space-tight) 0 0;
+  font-size: var(--text-xs);
+}
+
+/* The push-reach mark's slot at the end of an `@` option.
+   It is here, not in the mark's lazy stylesheet, so the slot has its width
+   before the mark's chunk loads: the options' marks align in a column, and a
+   mark that appears never moves the option's text. */
+.delivery-slot {
+  flex: none;
+  display: inline-flex;
+  align-self: center;
+  width: 12px;
+}

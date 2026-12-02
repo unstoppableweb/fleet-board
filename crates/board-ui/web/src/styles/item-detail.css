@@ -1,0 +1,315 @@
+/* ---- Item detail panel (lazy) -----------------------------------------
+   Loaded with the panel's chunk (`views/panelStyles.ts`); the rules the first
+   load needs stay in `item-panel.css`. */
+
+.item-panel {
+  width: min(640px, 100vw);
+  /* Below the side panels (the drawer layer), which may open over it. */
+  z-index: var(--z-index-sticky);
+}
+
+.item-panel:focus {
+  outline: none;
+}
+
+.item-ref {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.item-kind,
+.link-kind {
+  font-size: var(--text-2xs);
+  color: var(--chip-fg);
+  background: var(--chip-bg);
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+}
+
+.item-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-group);
+}
+
+.item-body > .notice {
+  margin: 0;
+}
+
+.item-join {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+}
+
+.item-title {
+  margin: 0;
+  font-size: var(--text-m);
+  line-height: var(--text-xs--line-height);
+  overflow-wrap: anywhere;
+}
+
+/* The panel's title: 20/28 at medium weight, as the page's, the
+   peek's and the title editor's (docs/design/views.md, "Item panel"). A click on it
+   starts the rename in place; Rename stays as the keyboard path. */
+.item-panel .item-title,
+.item-panel .title-input {
+  font-size: var(--text-xl);
+  line-height: var(--text-xl--line-height);
+  font-weight: var(--font-weight-medium);
+}
+
+.item-panel .item-title[data-editable] {
+  cursor: text;
+}
+
+.item-fields {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: var(--space-inline) var(--space-item);
+  margin: 0;
+  align-items: center;
+}
+
+.item-fields dt {
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.item-fields dd {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+}
+
+.picker-select,
+.link-form select,
+.link-form input:not(.ui-input) {
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--fg-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  padding: var(--space-tight) var(--space-tight);
+  min-width: 0;
+  max-width: min(260px, 100%);
+}
+
+.subscriber {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  font-size: var(--text-xs);
+  padding: 0 0 0 var(--space-inline);
+  border-radius: var(--radius-full);
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+}
+
+.chip-x {
+  border: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  font: inherit;
+  font-size: var(--text-s);
+  line-height: 1;
+  padding: 0 var(--space-tight);
+  cursor: pointer;
+  border-radius: var(--radius-full);
+}
+
+/* The remove control draws the kit's close icon (no Unicode icons). */
+.chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chip-x .ui-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.chip-x:hover,
+.chip-x:focus-visible {
+  color: var(--fg-primary);
+  background: var(--line-primary);
+  outline: none;
+}
+
+.item-section {
+  border-top: 1px solid var(--line-primary);
+  padding-top: var(--space-item);
+}
+
+/* A narrow gutter or panel wraps whole controls onto a new line, never a label. */
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-inline);
+  margin-bottom: var(--space-inline);
+}
+
+.section-head h3 {
+  margin: 0;
+  font-size: var(--text-xs);
+}
+
+.item-section > .muted {
+  margin: 0;
+}
+
+.item-links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.item-links li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.item-links a,
+.link-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.link-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-tight);
+  margin-top: var(--space-inline);
+}
+
+.link-form input[data-testid="link-target"] {
+  flex: 1 1 200px;
+}
+
+.item-fields {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.field-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.field-key {
+  flex: 0 0 auto;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.field-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.field-edit-form {
+  flex: 1 1 auto;
+  margin-top: 0;
+}
+
+.field-edit-form input,
+.field-form .field-value-input {
+  flex: 1 1 200px;
+}
+
+.field-form .field-key-input {
+  flex: 0 1 180px;
+}
+
+/* A wait asked, shown like a comment: its header line, then the question. */
+.wait-entry {
+  padding: var(--space-inline) var(--space-inline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  border-left: 3px solid var(--status-started);
+}
+
+.wait-entry > .history-line {
+  margin-bottom: var(--space-tight);
+}
+
+.history-message {
+  margin: var(--space-tight) 0 0 var(--space-item);
+  padding-left: var(--space-inline);
+  border-left: 2px solid var(--line-primary);
+  font-size: var(--text-xs);
+}
+
+/* A picker beside its icon (the owner's presence dot, the priority icon) leaves
+   room for it, so the icon never wraps onto a line of its own. */
+.item-fields dd > .picker-select {
+  max-width: min(260px, calc(100% - var(--space-block)));
+}
+
+
+.picker-select:focus-visible,
+.link-form input:not(.ui-input):focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+/* The peek's header: the ref never breaks; it truncates, with the
+   full ref in its tooltip, and the actions keep their labels on one line. */
+.item-panel .panel-head .item-ref {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.item-panel:not(.item-page) .panel-head > :not(.item-ref, .spacer) {
+  flex: none;
+}
+
+/* The due date button: the date, colored like the card's (overdue
+   in the destructive ink, due soon in the warning ink), and its shortcut. */
+.due-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-inline);
+  cursor: pointer;
+  text-align: left;
+}
+.due-button[data-mark="overdue"] {
+  color: var(--fg-destructive);
+}
+.due-button[data-mark="soon"] {
+  color: var(--fg-warning);
+}
+.due-key {
+  font-size: var(--text-2xs);
+  color: var(--fg-quaternary);
+}

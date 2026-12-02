@@ -1,0 +1,19 @@
+/* ---- Inbox --------------------------------------------------------------- */
+
+.inbox-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+}
+
+.badge {
+  min-width: 18px;
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-full);
+  background: var(--bg-destructive);
+  color: var(--fg-emphasis);
+  font-size: var(--text-2xs);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--text-xs--line-height);
+  text-align: center;
+}

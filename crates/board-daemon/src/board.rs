@@ -1,0 +1,6085 @@
+//! The shared daemon service that validates requests and dispatches them to a
+//! backend-neutral [`Store`](board_store::Store).
+
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use board_core::{
+    ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
+    AgentState, BoardRef, BoardWatchLevel, CommentKind, Cursor, DeliveryChannelRegistration,
+    DeliveryReach, Description, Fingerprint, ItemRef, Link, LinkKind, NewAgent, PageRequest,
+    Presence, PresenceState, Priority, StatusCategory, Timestamp, TokenDigest,
+    input::{
+        BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MarkDuplicate, MoveTo, NewBoard,
+        NewItem, NewStatus, Position, Precondition, ReleaseItem, SetOwner, SetSubscriptionLevel,
+        SetWaiting, StatusPatch,
+    },
+    limits,
+};
+use board_core::{ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
+use board_protocol::{
+    ApiError, Manifest, ManifestLimits,
+    event::EventEnvelope,
+    feature,
+    rpc::{
+        self, AttachmentDeleted, AttachmentResult, BackupResult, BoardColumn, BoardView,
+        BoardWritten, Claimed, CommentWritten, DaemonStatus, Deleted, DuplicateWritten, EventBatch,
+        EventPage, ItemInfo, ItemWritten, RelationWritten, Request, RequestBody, ShutdownAck,
+        StatusDeleted, StatusList, StatusWritten, StatusesWritten,
+    },
+};
+use board_store::{
+    AgentListQuery, DeliveryReader, EventFilter, Idempotency, MemberListQuery, Store, StoreError,
+    StoredResult, WriteCtx, Written,
+};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::attachments::{AttachmentLimits, AttachmentService};
+use crate::hub::EventHub;
+use crate::presence::{PresenceRegistry, PresenceStreamGuard};
+use board_blob::{BlobLock, BlobStore};
+
+/// Metadata shared by the daemon status endpoint and discovery record.
+#[derive(Debug, Clone)]
+pub struct DaemonMeta {
+    /// Daemon package version.
+    pub version: String,
+    /// Build identifier.
+    pub build: String,
+    /// Process identifier.
+    pub pid: u32,
+    /// When the daemon started.
+    pub started_at: Timestamp,
+    /// Optional loopback HTTP URL.
+    pub http_url: Option<String>,
+    /// Resolved fleet executable used for fleet delivery, if one was found.
+    pub fleet_bin: Option<String>,
+}
+
+/// The validated request dispatcher and daemon lifecycle signals.
+#[derive(Debug, Clone)]
+pub struct Board {
+    store: Arc<dyn Store>,
+    meta: DaemonMeta,
+    hub: Arc<EventHub>,
+    presence: PresenceRegistry,
+    presence_window: Duration,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    identities: Arc<Mutex<HashMap<AgentId, IdentityState>>>,
+    pub(crate) delivery:
+        Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::delivery::Probe>>>,
+    pub(crate) delivery_nudges: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentId>>>,
+    pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
+    attachments: Option<Arc<AttachmentService>>,
+    /// Whether `/mcp` is served (`boardd --mcp-http`).
+    mcp_http: bool,
+    /// Whether MCP Events are served (`boardd --mcp-events`).
+    mcp_events: bool,
+    /// The test hooks (`crate::test_support`); built only with
+    /// `test-support`.
+    #[cfg(feature = "test-support")]
+    hooks: Arc<crate::test_support::Hooks>,
+}
+
+#[derive(Debug, Default)]
+struct IdentityState {
+    /// One revocation signal per credential (token digest), so revoking one
+    /// token never trips a newer, still-current one of the same agent.
+    tokens: HashMap<TokenDigest, TokenSignal>,
+    last_touch: Option<Instant>,
+    /// Last delivery recovery nudge sent to the worker.
+    last_probe_nudge: Option<Instant>,
+    /// The agent's credential lock ([`Authenticated::credential`]).
+    credential: Arc<CredentialLock>,
+    /// Credential changes of this agent that set their revocation flags
+    /// before their commit and have not ended yet ([`PendingRevocation`]).
+    /// While one is in flight, every tracked credential reads as revoked,
+    /// also one first tracked meanwhile.
+    changing: usize,
+}
+
+/// The revocation signal of one tracked credential.
+#[derive(Debug)]
+struct TokenSignal {
+    /// True while the credential must not be trusted: a change of the agent
+    /// is in flight, a change ended with an unknown outcome, or the store
+    /// confirmed the revocation. Streams of the credential end when it rises.
+    flag: tokio::sync::watch::Sender<bool>,
+    /// Set (before `flag`) only when the store confirmed that the credential
+    /// is revoked ([`Board::revoke_stale`]). A set `flag` without it is not
+    /// a revocation: the answer is a retryable `unavailable`, never 401, so
+    /// a client keeps a token that stays valid.
+    confirmed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TokenSignal {
+    fn new(flag: bool) -> Self {
+        Self {
+            flag: tokio::sync::watch::channel(flag).0,
+            confirmed: Arc::default(),
+        }
+    }
+}
+
+/// The answer to a request whose credential has a pending change: the same
+/// for every token, and it says nothing about which token the change
+/// revokes. Retryable: the client sends the request again with its token.
+pub fn credential_change_pending() -> ApiError {
+    ApiError::credential_change_pending()
+}
+
+/// One credential change (a rotation or a disable) from before its store
+/// commit to its outcome. It sets the revocation flag of every tracked
+/// credential of the agent before the commit, so a check after the commit
+/// never reads a stale "not revoked" (fail closed: while the change is in
+/// flight, a check answers the retryable [`credential_change_pending`], not
+/// 401, so a client keeps a token that a refused change leaves valid; only
+/// `revoke_stale` makes a flag a confirmed revocation). When it ends known (the
+/// store refused it before any commit, or it committed and `revoke_stale`
+/// ran) and no other change is in flight, the credentials still tracked are
+/// current, and their flags clear. When it ends unknown (an error after the
+/// commit, or a panic), it retires every tracked flag (set, and dropped from
+/// the map), so a later authentication reads the store again.
+struct PendingRevocation {
+    board: Board,
+    agent: AgentId,
+    known: bool,
+    /// False only under the test hook `skip_precommit_revocation`: then
+    /// this change sets and clears no flag. Release builds have no field.
+    #[cfg(feature = "test-support")]
+    active: bool,
+}
+
+impl PendingRevocation {
+    fn begin(board: &Board, agent: AgentId) -> Result<Self, ApiError> {
+        #[cfg(feature = "test-support")]
+        if board.hooks().take_skip_precommit_revocation() {
+            return Ok(Self {
+                board: board.clone(),
+                agent,
+                known: false,
+                active: false,
+            });
+        }
+        let mut identities = board
+            .identities
+            .lock()
+            .map_err(|_| ApiError::internal("identity lock poisoned"))?;
+        let state = identities.entry(agent).or_default();
+        state.changing += 1;
+        for signal in state.tokens.values() {
+            signal.flag.send_replace(true);
+        }
+        Ok(Self {
+            board: board.clone(),
+            agent,
+            known: false,
+            #[cfg(feature = "test-support")]
+            active: true,
+        })
+    }
+}
+
+impl Drop for PendingRevocation {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        if !self.active {
+            return;
+        }
+        let Ok(mut identities) = self.board.identities.lock() else {
+            return;
+        };
+        let Some(state) = identities.get_mut(&self.agent) else {
+            return;
+        };
+        state.changing = state.changing.saturating_sub(1);
+        if !self.known {
+            for (_, signal) in state.tokens.drain() {
+                signal.flag.send_replace(true);
+            }
+        } else if state.changing == 0 {
+            for signal in state.tokens.values() {
+                signal.flag.send_replace(false);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CredentialChange {
+    Rotate(TokenDigest),
+    Disable,
+}
+
+/// Authenticated public identity and a stream cancellation signal.
+#[derive(Debug, Clone)]
+pub struct Authenticated {
+    /// Current public agent row.
+    pub agent: Agent,
+    token_digest: TokenDigest,
+    /// Becomes true when this credential must not be trusted: a change of
+    /// the agent is in flight or ended unknown, or it is revoked
+    /// ([`Self::refusal`] tells them apart).
+    pub revoked: tokio::sync::watch::Receiver<bool>,
+    /// Whether the store confirmed the revocation ([`TokenSignal`]).
+    confirmed: Arc<std::sync::atomic::AtomicBool>,
+    /// The agent's credential lock (#174 Table E): a rotation or a disable
+    /// holds it (shared) from before its store commit until `revoked`
+    /// flips, and an egress decides each frame while it holds it alone.
+    pub credential: Arc<CredentialLock>,
+    /// The credential lock's unknown count when this credential was
+    /// authenticated, noted before the recheck read (#174 re-check, item 2):
+    /// a change whose state became unknown after that read is seen by every
+    /// later check of this request, also one that starts after the upload.
+    pub unknowns: u64,
+}
+
+/// The credential lock of one agent (#174 gate, Table E). The rule: a frame
+/// release and a credential change never overlap.
+///
+/// - A credential change (a rotation or a disable) holds the SHARED side
+///   from before its store commit until its revocation signal is sent, so
+///   two changes of one agent do not wait for each other directly (an admin
+///   change can go through while a self-change waits in the store). The
+///   lock is fair, so a frame that waits behind a held change also holds
+///   back a later change, for at most the frame's wait cap (10 s by
+///   default); then the frame ends its response. A change that
+///   cannot get there (its post-commit read fails, its task panics, or the
+///   store fails it in an unknown state) marks the state unknown before it
+///   releases the lock. A change that the store refuses before any commit
+///   leaves the state known.
+/// - An egress decides each frame while it holds the EXCLUSIVE side, and
+///   drops it before the frame goes to the client: a frame never holds the
+///   lock across an await on the client, so a slow client never delays a
+///   credential change. Frames of one agent take turns for their decision
+///   only. The lock is fair: a waiting frame stops new changes from going
+///   ahead of it.
+///
+/// So a response that started before an unknown outcome never sends again.
+#[derive(Debug, Default)]
+pub struct CredentialLock {
+    lock: Arc<tokio::sync::RwLock<()>>,
+    unknown: std::sync::atomic::AtomicU64,
+    /// Wakes [`Self::unknown_past`] when the unknown count rises.
+    unknown_rose: tokio::sync::Notify,
+}
+
+impl CredentialLock {
+    /// The exclusive side for one frame decision, waited for at most
+    /// `limit` (a change in progress holds the shared side); `None` past
+    /// it. Hold it only to decide, never across an await on the client.
+    pub async fn decide(&self, limit: Duration) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        tokio::time::timeout(limit, self.lock.write()).await.ok()
+    }
+
+    /// How many changes of this agent ended in an unknown state. A response
+    /// notes it when it starts; a change in the count closes the response.
+    pub fn unknowns(&self) -> u64 {
+        self.unknown.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Returns once the unknown count is no longer `baseline` (the count
+    /// that [`Authenticated::unknowns`] noted): an open stream of this
+    /// credential, such as the inbox stream that `board mcp`'s revocation
+    /// watch follows, ends then (#174 r4, R4-D02).
+    pub async fn unknown_past(&self, baseline: u64) {
+        loop {
+            let rose = self.unknown_rose.notified();
+            tokio::pin!(rose);
+            // Registered before the check, so a rise between the check and
+            // the wait still wakes it.
+            rose.as_mut().enable();
+            if self.unknowns() != baseline {
+                return;
+            }
+            rose.await;
+        }
+    }
+
+    /// Takes the shared side for one change.
+    async fn change(self: &Arc<Self>) -> CredentialChangeGuard {
+        CredentialChangeGuard {
+            shared: Some(Arc::clone(&self.lock).read_owned().await),
+            lock: Arc::clone(self),
+            known: false,
+        }
+    }
+}
+
+/// One credential change, holding the shared side. Dropping it before it is
+/// known ([`Self::signalled`], [`Self::refused`]) marks the state unknown
+/// (an error after the commit, or a panic), and only then releases the
+/// lock.
+struct CredentialChangeGuard {
+    lock: Arc<CredentialLock>,
+    shared: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    known: bool,
+}
+
+impl CredentialChangeGuard {
+    /// The revocation signal is sent: the state is known.
+    fn signalled(mut self) {
+        self.known = true;
+    }
+
+    /// The store refused the change before any commit: nothing changed.
+    fn refused(mut self) {
+        self.known = true;
+    }
+}
+
+impl Drop for CredentialChangeGuard {
+    fn drop(&mut self) {
+        if !self.known {
+            self.lock
+                .unknown
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.lock.unknown_rose.notify_waiters();
+        }
+        drop(self.shared.take());
+    }
+}
+
+impl Authenticated {
+    /// Carries the exact authenticated credential into transactional writes.
+    pub fn actor(&self) -> ActorRef {
+        ActorRef::Agent {
+            agent: board_core::AgentRef::from(&self.agent),
+            token_digest: self.token_digest,
+        }
+    }
+
+    /// The refusal of this credential when its revocation flag is set, with
+    /// no await: 401 `credential revoked` only when the store confirmed the
+    /// revocation, else [`credential_change_pending`] (a change is in flight
+    /// or ended unknown, and the token can stay valid).
+    pub fn refusal(&self) -> Option<ApiError> {
+        (*self.revoked.borrow()).then(|| flag_refusal(&self.confirmed))
+    }
+}
+
+fn flag_refusal(confirmed: &std::sync::atomic::AtomicBool) -> ApiError {
+    if confirmed.load(std::sync::atomic::Ordering::Acquire) {
+        ApiError::unauthorized("credential revoked")
+    } else {
+        credential_change_pending()
+    }
+}
+
+fn credential_active(agent: &Agent, now: Timestamp) -> bool {
+    agent.state == AgentState::Active && agent.expires_at.is_none_or(|expires_at| expires_at > now)
+}
+
+impl Board {
+    /// Creates a board service over a backend-neutral store.
+    pub fn new(store: Arc<dyn Store>, meta: DaemonMeta) -> Self {
+        Self::with_presence_window(store, meta, Duration::from_mins(5))
+    }
+
+    /// Creates a board service with the configured agent presence window.
+    pub fn with_presence_window(
+        store: Arc<dyn Store>,
+        meta: DaemonMeta,
+        presence_window: Duration,
+    ) -> Self {
+        let hub = Arc::new(EventHub::new(Arc::clone(&store)));
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        Self {
+            store,
+            meta,
+            hub,
+            presence: PresenceRegistry::new(presence_window),
+            presence_window,
+            shutdown,
+            identities: Arc::new(Mutex::new(HashMap::new())),
+            delivery: Arc::new(std::sync::OnceLock::new()),
+            delivery_nudges: Arc::new(std::sync::OnceLock::new()),
+            message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
+            attachments: None,
+            mcp_http: false,
+            mcp_events: false,
+            #[cfg(feature = "test-support")]
+            hooks: Arc::default(),
+        }
+    }
+
+    /// The test hooks.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn hooks(&self) -> &crate::test_support::Hooks {
+        &self.hooks
+    }
+
+    /// Loads last-seen profiles into the daemon's in-memory presence registry.
+    pub async fn initialize_presence(&self) -> Result<(), ApiError> {
+        let mut after = None;
+        loop {
+            let page = self
+                .store
+                .list_agents(PageRequest {
+                    limit: board_core::limits::MAX_PAGE_LIMIT,
+                    after,
+                })
+                .await
+                .map_err(map_store_error)?;
+            let next = page.next;
+            self.presence.seed(page.items);
+            let Some(next_page) = next else {
+                return Ok(());
+            };
+            after = Some(next_page);
+        }
+    }
+
+    /// Starts the bounded once-a-minute lapse sweep until daemon shutdown.
+    pub fn start_presence_sweeper(&self) -> tokio::task::JoinHandle<()> {
+        let presence = self.presence.clone();
+        let mut shutdown = self.shutdown_receiver();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow_and_update() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => presence.sweep(Timestamp::now()),
+                }
+            }
+        })
+    }
+
+    /// Presence window in seconds, advertised in the protocol manifest.
+    pub fn presence_window_secs(&self) -> u64 {
+        self.presence_window.as_secs()
+    }
+
+    /// Current in-memory presence for a known agent, with minute-rounded last-seen time.
+    pub fn presence_for(&self, agent: AgentId, now: Timestamp) -> Option<Presence> {
+        self.presence.get(agent, now)
+    }
+
+    /// Current presence transition revision.
+    pub fn presence_revision(&self) -> board_core::PresenceRev {
+        self.presence.revision()
+    }
+
+    /// Current connection and recent-request sets used for presence filters.
+    fn presence_query_parts(&self, now: Timestamp) -> (Vec<AgentId>, Vec<AgentId>) {
+        self.presence.query_sets(now)
+    }
+
+    /// Registers one stream and subscribes to global presence transitions.
+    pub fn presence_stream(
+        &self,
+        agent: &Agent,
+        now: Timestamp,
+    ) -> (
+        PresenceStreamGuard,
+        tokio::sync::broadcast::Receiver<board_protocol::sse::PresenceFrame>,
+    ) {
+        self.presence.stream(agent, now)
+    }
+
+    /// Enables attachment operations over a backend-neutral blob store.
+    #[must_use]
+    pub fn with_attachments(
+        mut self,
+        blobs: Arc<dyn BlobStore>,
+        lock: BlobLock,
+        limits: AttachmentLimits,
+    ) -> Self {
+        self.attachments = Some(Arc::new(AttachmentService::new(
+            Arc::clone(&self.store),
+            blobs,
+            lock,
+            limits,
+        )));
+        self
+    }
+
+    /// Test only: a hook that each upload awaits after its admission and
+    /// before it takes the publication lock. Call it right after
+    /// [`Self::with_attachments`]; it does nothing without attachments.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_upload_admitted_hook(mut self, hook: crate::attachments::UploadHook) -> Self {
+        if let Some(service) = self.attachments.as_mut().and_then(Arc::get_mut) {
+            service.set_admitted_hook(hook);
+        }
+        self
+    }
+
+    /// Serves MCP over Streamable HTTP at `/mcp` (ADR 0002) and announces the
+    /// `mcp.http` feature.
+    #[must_use]
+    pub fn with_mcp_http(mut self, enabled: bool) -> Self {
+        self.mcp_http = enabled;
+        self
+    }
+
+    /// Whether `/mcp` is served.
+    pub fn mcp_http(&self) -> bool {
+        self.mcp_http
+    }
+
+    /// Serves experimental MCP Events and announces the `mcp.events`
+    /// feature (ADR 0002, M2), on stdio and on `/mcp`.
+    #[must_use]
+    pub fn with_mcp_events(mut self, enabled: bool) -> Self {
+        self.mcp_events = enabled;
+        self
+    }
+
+    /// Returns the configured attachment service, when enabled.
+    pub fn attachments(&self) -> Option<&Arc<AttachmentService>> {
+        self.attachments.as_ref()
+    }
+
+    /// Builds the manifest for this daemon's configured features.
+    pub fn manifest(&self) -> Manifest {
+        let mut manifest = Manifest::current_with_presence_window(self.presence_window_secs());
+        if let Some(attachments) = &self.attachments {
+            let limits = attachments.limits();
+            manifest.limits = Some(ManifestLimits {
+                attachment_max_bytes: Some(limits.max_bytes),
+                attachment_board_quota_bytes: Some(limits.quota_bytes),
+                attachment_total_bytes: Some(limits.total_quota_bytes),
+                presence_window_secs: Some(self.presence_window_secs()),
+                wait_questions_max: Some(board_core::limits::MAX_WAIT_QUESTIONS as u64),
+                wait_question_id_max_bytes: Some(
+                    board_core::limits::MAX_WAIT_QUESTION_ID_BYTES as u64,
+                ),
+                wait_question_header_max_chars: Some(
+                    board_core::limits::MAX_WAIT_QUESTION_HEADER_CHARS as u64,
+                ),
+                wait_question_prompt_max_chars: Some(
+                    board_core::limits::MAX_WAIT_QUESTION_PROMPT_CHARS as u64,
+                ),
+                wait_options_max: Some(board_core::limits::MAX_WAIT_OPTIONS as u64),
+                wait_option_label_max_chars: Some(
+                    board_core::limits::MAX_WAIT_OPTION_LABEL_CHARS as u64,
+                ),
+                wait_option_description_max_chars: Some(
+                    board_core::limits::MAX_WAIT_OPTION_DESCRIPTION_CHARS as u64,
+                ),
+                wait_context_max_bytes: Some(board_core::limits::MAX_WAIT_CONTEXT_BYTES as u64),
+                wait_rendered_max_bytes: Some(
+                    board_core::limits::MAX_WAITING_QUESTION_BYTES as u64,
+                ),
+                wait_answer_freeform_max_bytes: Some(
+                    board_core::limits::MAX_WAIT_ANSWER_FREEFORM_BYTES as u64,
+                ),
+                wait_answer_comment_max_bytes: Some(board_core::limits::MAX_COMMENT_BYTES as u64),
+                filter_max_conditions: Some(board_core::limits::MAX_FILTER_CONDITIONS as u64),
+                filter_max_values: Some(board_core::limits::MAX_FILTER_VALUES as u64),
+                filter_max_text_bytes: Some(board_core::limits::MAX_FILTER_TEXT_BYTES as u64),
+                query_page_budget_ms: Some(board_core::limits::QUERY_PAGE_BUDGET_MS),
+                query_max_groups: Some(board_core::limits::MAX_QUERY_GROUPS as u64),
+                query_max_sub_groups: Some(board_core::limits::MAX_QUERY_SUB_GROUPS as u64),
+            });
+        } else {
+            manifest
+                .features
+                .retain(|name| *name != feature::ATTACHMENTS);
+            manifest.methods.retain(|name| {
+                !matches!(
+                    name.as_str(),
+                    "list_attachments" | "get_attachment" | "delete_attachment" | "backup"
+                )
+            });
+        }
+        if self.mcp_http {
+            manifest.features.push(feature::MCP_HTTP.to_owned());
+        }
+        if self.mcp_events {
+            manifest.features.push(feature::MCP_EVENTS.to_owned());
+        }
+        manifest
+    }
+
+    /// Authenticates a bearer credential; digest resolution uses a unique index.
+    pub async fn authenticate(&self, token: &str) -> Result<Authenticated, ApiError> {
+        let digest = TokenDigest::new(Sha256::digest(token.as_bytes()).into());
+        let agent = self
+            .store
+            .agent_by_token(&digest)
+            .await
+            .map_err(map_store_error)?
+            .filter(|agent| credential_active(agent, Timestamp::now()))
+            .ok_or_else(|| ApiError::unauthorized("a valid agent token is required"))?;
+        let (revoked, confirmed, touch, credential, unknowns) = {
+            let mut identities = self
+                .identities
+                .lock()
+                .map_err(|_| ApiError::internal("identity lock poisoned"))?;
+            let state = identities.entry(agent.id).or_default();
+            let touch = state
+                .last_touch
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+            if touch {
+                state.last_touch = Some(Instant::now());
+            }
+            // A credential first tracked during a change starts revoked, as
+            // the change set every tracked one ([`PendingRevocation`]).
+            let changing = state.changing > 0;
+            let signal = state
+                .tokens
+                .entry(digest)
+                .or_insert_with(|| TokenSignal::new(changing));
+            let (revoked, confirmed) = (signal.flag.subscribe(), Arc::clone(&signal.confirmed));
+            // Noted before the recheck below: a change that commits after
+            // that read either fails it or is counted after this note.
+            let unknowns = state.credential.unknowns();
+            (
+                revoked,
+                confirmed,
+                touch,
+                Arc::clone(&state.credential),
+                unknowns,
+            )
+        };
+        // Subscribe before rechecking so rotation between lookup and stream
+        // creation either invalidates this lookup or trips this receiver.
+        let mut agent = self
+            .store
+            .agent_by_token(&digest)
+            .await
+            .map_err(map_store_error)?
+            .filter(|agent| credential_active(agent, Timestamp::now()))
+            .ok_or_else(|| ApiError::unauthorized("a valid agent token is required"))?;
+        if *revoked.borrow() {
+            return Err(flag_refusal(&confirmed));
+        }
+        let previous_seen = agent.last_seen_at;
+        let now = Timestamp::now();
+        if touch {
+            self.store
+                .touch_agent(agent.id, now)
+                .await
+                .map_err(map_store_error)?;
+            agent.last_seen_at = Some(agent.last_seen_at.map_or(now, |seen| seen.max(now)));
+        }
+        if *revoked.borrow() {
+            return Err(flag_refusal(&confirmed));
+        }
+        self.presence.touch_agent(&agent, previous_seen, now);
+        if agent
+            .delivery_channels
+            .iter()
+            .any(|channel| channel.state == board_core::DeliveryChannelState::Degraded)
+            && let Some(sender) = self.delivery_nudges.get()
+        {
+            let should_nudge = {
+                let mut identities = self
+                    .identities
+                    .lock()
+                    .map_err(|_| ApiError::internal("identity lock poisoned"))?;
+                let state = identities.entry(agent.id).or_default();
+                let should_nudge = state
+                    .last_probe_nudge
+                    .is_none_or(|sent| sent.elapsed() >= Duration::from_secs(60));
+                if should_nudge {
+                    state.last_probe_nudge = Some(Instant::now());
+                }
+                should_nudge
+            };
+            if should_nudge {
+                let _ = sender.try_send(agent.id);
+            }
+        }
+        Ok(Authenticated {
+            agent,
+            token_digest: digest,
+            revoked,
+            confirmed,
+            credential,
+            unknowns,
+        })
+    }
+
+    /// Confirms that a credential authenticated earlier is still current.
+    ///
+    /// Called after an authenticated call completes and before its answer is
+    /// sent. Revocation is permanent (a rotated or disabled token never becomes
+    /// valid again), so a credential that is still current now was current for
+    /// the whole call: a read or a replay that raced a rotation or a disable
+    /// cannot return data under the revoked token.
+    pub async fn still_valid(&self, auth: &Authenticated) -> Result<(), ApiError> {
+        if let Some(refusal) = auth.refusal() {
+            return Err(refusal);
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(error) = self.hooks().take_credential_check_error() {
+            return Err(map_store_error(error));
+        }
+        let current = self
+            .store
+            .agent_by_token(&auth.token_digest)
+            .await
+            .map_err(map_store_error)?
+            .filter(|agent| {
+                agent.id == auth.agent.id && credential_active(agent, Timestamp::now())
+            });
+        if current.is_none() {
+            return Err(ApiError::unauthorized("credential revoked"));
+        }
+        Ok(())
+    }
+
+    /// Trips the revocation signal of every tracked credential of `id` that is
+    /// no longer current in the store. Deciding by the committed state, not by
+    /// which change ran last, keeps two rotations that finish out of commit
+    /// order from revoking the newer token.
+    async fn revoke_stale(&self, id: AgentId) -> Result<(), ApiError> {
+        #[cfg(feature = "test-support")]
+        if self.hooks().take_fail_revocation_read() {
+            return Err(ApiError::internal("test hook: the revocation read failed"));
+        }
+        let tracked: Vec<TokenDigest> = {
+            let identities = self
+                .identities
+                .lock()
+                .map_err(|_| ApiError::internal("identity lock poisoned"))?;
+            identities
+                .get(&id)
+                .map(|state| state.tokens.keys().copied().collect())
+                .unwrap_or_default()
+        };
+        let mut stale = Vec::new();
+        for digest in tracked {
+            let current = self
+                .store
+                .agent_by_token(&digest)
+                .await
+                .map_err(map_store_error)?
+                .is_some_and(|agent| agent.id == id && credential_active(&agent, Timestamp::now()));
+            if !current {
+                stale.push(digest);
+            }
+        }
+        let mut identities = self
+            .identities
+            .lock()
+            .map_err(|_| ApiError::internal("identity lock poisoned"))?;
+        if let Some(state) = identities.get_mut(&id) {
+            for digest in stale {
+                if let Some(signal) = state.tokens.remove(&digest) {
+                    signal
+                        .confirmed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    signal.flag.send_replace(true);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn change_credential(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        change: CredentialChange,
+    ) -> Result<Written<Agent>, ApiError> {
+        let board = self.clone();
+        let ctx = ctx.clone();
+        // A store job can commit even when its caller drops the reply future.
+        // Keep revocation attached to that job, independent of HTTP cancellation.
+        // Dropping this JoinHandle detaches the item instead of cancelling it.
+        let credential = {
+            let mut identities = self
+                .identities
+                .lock()
+                .map_err(|_| ApiError::internal("identity lock poisoned"))?;
+            Arc::clone(&identities.entry(agent).or_default().credential)
+        };
+        tokio::spawn(async move {
+            // The shared side, from before the commit until the signal; an
+            // error after the commit or a panic marks the state unknown
+            // (#174 Table E).
+            let guard = credential.change().await;
+            // Flags set before the commit, so a check after it never passes.
+            let mut pending = PendingRevocation::begin(&board, agent)?;
+            let disabling = matches!(&change, CredentialChange::Disable);
+            #[cfg(feature = "test-support")]
+            if let Some((held, release)) = board.hooks().take_change_hold() {
+                let _ = held.send(());
+                let _ = release.await;
+            }
+            #[cfg(feature = "test-support")]
+            let refused_by_hook = board.hooks().take_refuse_credential_change();
+            #[cfg(not(feature = "test-support"))]
+            let refused_by_hook = false;
+            let written = if refused_by_hook {
+                Err(StoreError::Invalid(
+                    "test hook: the store refused the credential change".to_owned(),
+                ))
+            } else {
+                match change {
+                    CredentialChange::Rotate(digest) => {
+                        board.store.rotate_agent_token(&ctx, agent, digest).await
+                    }
+                    CredentialChange::Disable => board.store.disable_agent(&ctx, agent).await,
+                }
+            };
+            let written = match written {
+                Ok(written) => written,
+                // A refusal rolls the transaction back: nothing committed.
+                Err(
+                    error @ (StoreError::Unauthorized
+                    | StoreError::NotFound { .. }
+                    | StoreError::Conflict(_)
+                    | StoreError::Invalid(_)
+                    | StoreError::Forbidden(_)
+                    | StoreError::LocalAdminRequired),
+                ) => {
+                    // Flags clear before the lock goes, so no frame decides
+                    // on a flag of a change that never committed.
+                    pending.known = true;
+                    drop(pending);
+                    guard.refused();
+                    return Err(map_store_error(error));
+                }
+                // Any other failure may follow a commit: unknown (fail closed).
+                Err(error) => return Err(map_store_error(error)),
+            };
+            #[cfg(feature = "test-support")]
+            assert!(
+                !board.hooks().take_panic_after_commit(),
+                "test hook: a panic after the credential commit"
+            );
+            if disabling {
+                board
+                    .presence
+                    .update_agent(&written.value, Timestamp::now());
+            }
+            board.revoke_stale(agent).await?;
+            pending.known = true;
+            drop(pending);
+            guard.signalled();
+            Ok(written)
+        })
+        .await
+        .map_err(|_| ApiError::internal("credential operation interrupted"))?
+    }
+
+    pub(crate) async fn expire_due_agents(&self, limit: u32) -> Result<Vec<AgentId>, ApiError> {
+        let ctx = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp::now(),
+            idempotency: None,
+            surface: None,
+        };
+        let expired = self
+            .store
+            .expire_agents(&ctx, limit)
+            .await
+            .map_err(map_store_error)?
+            .value;
+        for agent_id in &expired {
+            let agent = self
+                .store
+                .get_agent(&AgentLookup::Id(*agent_id))
+                .await
+                .map_err(map_store_error)?;
+            self.presence.update_agent(&agent, Timestamp::now());
+            self.revoke_stale(*agent_id).await?;
+        }
+        Ok(expired)
+    }
+
+    pub(crate) fn start_expiry_sweeper(&self) -> tokio::task::JoinHandle<()> {
+        let board = self.clone();
+        let mut shutdown = self.shutdown_receiver();
+        tokio::spawn(async move {
+            while !*shutdown.borrow() {
+                let mut failed = false;
+                loop {
+                    match board.expire_due_agents(128).await {
+                        Ok(expired) if !expired.is_empty() => {}
+                        Ok(_) => break,
+                        Err(_) => {
+                            tracing::error!("agent.expiry_sweep.failed");
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                let now = Timestamp::now();
+                let poll_at = Timestamp(now.0.saturating_add(60_000));
+                let next_due = if failed {
+                    Timestamp(now.0.saturating_add(1_000))
+                } else {
+                    board
+                        .store
+                        .next_agent_expiry()
+                        .await
+                        .ok()
+                        .flatten()
+                        .map_or(poll_at, |expiry| expiry.min(poll_at))
+                };
+                let delay = Duration::from_millis(
+                    u64::try_from(next_due.0.saturating_sub(now.0)).unwrap_or(0),
+                );
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => {},
+                    () = tokio::time::sleep(delay) => {},
+                }
+            }
+        })
+    }
+
+    /// Returns the backend-neutral store handle.
+    pub fn store(&self) -> &Arc<dyn Store> {
+        &self.store
+    }
+
+    /// Returns immutable daemon metadata.
+    pub fn meta(&self) -> &DaemonMeta {
+        &self.meta
+    }
+
+    /// Returns the live event hub.
+    pub fn hub(&self) -> &EventHub {
+        &self.hub
+    }
+
+    /// Follows only this authenticated agent's private inbox.
+    pub fn inbox_stream(
+        &self,
+        agent: AgentId,
+        resume: Option<Cursor>,
+    ) -> impl futures::Stream<Item = crate::InboxHubItem> + Send + 'static + use<> {
+        use futures::StreamExt as _;
+        self.inbox_stream_tagged(agent, resume)
+            .map(|(_, item)| item)
+    }
+
+    /// [`Self::inbox_stream`], with each item paired with the redaction
+    /// generation checked at its handoff (see `EventHub::subscribe_tagged`).
+    pub fn inbox_stream_tagged(
+        &self,
+        agent: AgentId,
+        resume: Option<Cursor>,
+    ) -> impl futures::Stream<Item = (u64, crate::InboxHubItem)> + Send + 'static + use<> {
+        crate::inbox_hub::subscribe(Arc::clone(&self.store), agent, resume)
+    }
+
+    /// Returns a receiver that observes a requested graceful shutdown.
+    pub fn shutdown_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// Signals the daemon to begin graceful shutdown.
+    pub fn request_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// Dispatches a typed protocol request and returns its JSON result value.
+    ///
+    /// Identity comes exclusively from the authenticated transport. Mutations
+    /// receive a single timestamp and, when supplied, an idempotency identity
+    /// based on the protocol request fingerprint.
+    ///
+    /// Its writes record the surface `api` (a client that did not name
+    /// itself). A transport that knows its client calls `dispatch_from`
+    /// with that surface (`/mcp` passes `Surface::Mcp`).
+    pub async fn dispatch(&self, request: Request, actor: &ActorRef) -> Result<Value, ApiError> {
+        // Boxed: `dispatch_from`'s future is large, and callers hold this one.
+        Box::pin(self.dispatch_from(request, actor, Some(board_core::Surface::Api))).await
+    }
+
+    /// `dispatch`, recording the client surface the request came through
+    /// on the events and comments it writes.
+    pub async fn dispatch_from(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+    ) -> Result<Value, ApiError> {
+        Box::pin(self.dispatch_inner(request, actor, surface, None)).await
+    }
+
+    /// Reads the stored result of a keyed mutation again, after `first`
+    /// replayed it, and never runs the mutation: a transport sends a replay
+    /// again when a delete or purge began while it prepared the reply
+    /// (ARCHITECTURE §5 "Buffered copies"). The result is the stored result
+    /// that the delete rewrote. When the stored result is gone or replaced
+    /// (an expired key, a removed `create_item` key), the result is the
+    /// read-first `unavailable` ([`ApiError::read_first`]): `retryable: false`
+    /// and `details.read_first: true`, with a message that tells the client to
+    /// read the current state before it sends the request again.
+    pub async fn replay_stored(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        first: &Value,
+    ) -> Result<Value, ApiError> {
+        if !request.body.mutates() {
+            return Err(ApiError::internal("only a mutation has a stored result"));
+        }
+        Box::pin(self.dispatch_inner(request, actor, surface, Some(first))).await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        again: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        // The write-time token guard on the request's meta:
+        // the idempotency key is stored with the result, so it is checked
+        // before any lookup. (`on_behalf_of` is an agent id, no caller text.)
+        if let Some(key) = &request.meta.idempotency_key
+            && board_core::holds_token(key.as_str())
+        {
+            return Err(token_refused(request.body.name(), "meta.idempotency_key"));
+        }
+        if request.meta.on_behalf_of.is_some() && !actor.is_local_admin() {
+            return Err(ApiError::forbidden(
+                "on_behalf_of is only accepted for local-administrator requests",
+            ));
+        }
+        self.authorize(&request.body, actor).await?;
+        let effective_actor = if let Some(agent_id) = request.meta.on_behalf_of {
+            let agent = self
+                .store
+                .get_agent(&AgentLookup::Id(agent_id))
+                .await
+                .map_err(map_store_error)?;
+            if !credential_active(&agent, Timestamp::now()) {
+                return Err(ApiError::forbidden(
+                    "on_behalf_of must identify an active agent",
+                ));
+            }
+            ActorRef::LocalAdminOnBehalfOf {
+                agent: board_core::AgentRef::from(&agent),
+            }
+        } else {
+            actor.clone()
+        };
+        if request.meta.idempotency_key.is_some()
+            && (matches!(
+                request.body,
+                RequestBody::RegisterAgent(_)
+                    | RequestBody::RotateAgentToken(_)
+                    | RequestBody::TestDelivery(_)
+            ) || actor.is_local_admin())
+        {
+            return Err(ApiError::invalid_request(
+                "token issuance, delivery probes and local administration cannot use idempotency keys",
+            ));
+        }
+        let is_mutating = request.body.mutates();
+        let keyed_create = matches!(
+            &request.body,
+            RequestBody::CreateItem(params) if params.key.is_some()
+        );
+        let fingerprint = (is_mutating && (request.meta.idempotency_key.is_some() || keyed_create))
+            .then(|| request.fingerprint());
+        let method = request.body.name().to_owned();
+        // A keyed replay of a comment, item or board delete finishes that
+        // delete's own erasures too. A number, key
+        // or slug no longer resolves after the delete: the replay reads the
+        // deleted item or board from the delete's own event.
+        let deleted = match &request.body {
+            RequestBody::DeleteComment(params) => Some(ReplayedDelete::Named(
+                board_store::ErasureSource::Comment(params.comment),
+            )),
+            RequestBody::DeleteItem(params) => Some(match params.item {
+                board_core::ItemRef::Id(item) => {
+                    ReplayedDelete::Named(board_store::ErasureSource::Item(item))
+                }
+                _ => ReplayedDelete::FromEvent(board_store::DeletedKind::Item),
+            }),
+            RequestBody::DeleteBoard(params) => Some(match params.board {
+                board_core::BoardRef::Id(board) => {
+                    ReplayedDelete::Named(board_store::ErasureSource::Board(board))
+                }
+                board_core::BoardRef::Slug(_) => {
+                    ReplayedDelete::FromEvent(board_store::DeletedKind::Board)
+                }
+            }),
+            _ => None,
+        };
+        let rpc::Request { mut body, meta } = request;
+        let idempotency = if is_mutating {
+            meta.idempotency_key
+                .zip(fingerprint.clone())
+                .map(|(key, fingerprint)| Idempotency {
+                    key,
+                    method: method.clone(),
+                    fingerprint,
+                })
+        } else {
+            None
+        };
+        let key_fingerprint = keyed_create.then_some(fingerprint).flatten();
+        let ctx = WriteCtx {
+            actor: effective_actor,
+            now: Timestamp::now(),
+            idempotency,
+            surface,
+        };
+
+        if let Some(stored) = self.lookup(&ctx, again.is_some()).await? {
+            // A replay read again must read the row that the first replay read.
+            if again.is_some_and(|first| {
+                first.get("cursor") != serde_json::to_value(stored.cursor).ok().as_ref()
+            }) {
+                return Err(stored_result_gone());
+            }
+            tracing::debug!(method, actor = ctx.actor.name(), seq = %stored.cursor.seq, "daemon.dispatch.replayed");
+            // A replay read again only reads: the first replay ran the erasure.
+            if let Some(deleted) = deleted
+                && again.is_none()
+            {
+                self.erase_after_replayed_delete(deleted, &stored.cursor, true)
+                    .await?;
+            }
+            return replay_result(&method, stored);
+        }
+        if is_mutating {
+            // Sizes and counts first, with their usual errors: each text
+            // the guard reads is within its size limit.
+            body.check_stored_text_limits()
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+            refuse_token_text(&method, &body)?;
+        }
+        if let Some(first) = again {
+            return self
+                .replay_item_key_again(body, &ctx, key_fingerprint, first)
+                .await;
+        }
+        let started = std::time::Instant::now();
+        // Boxed: the method match is the largest state in this future, and
+        // every transport awaits `dispatch` (clippy::large_futures).
+        let result = Box::pin(self.dispatch_body(body, &ctx, key_fingerprint)).await;
+        let result = result.map(|mut value| {
+            if matches!(
+                method.as_str(),
+                "get_item"
+                    | "list_items"
+                    | "get_unified_column"
+                    | "query_items"
+                    | "get_board_view"
+                    | "list_comments"
+                    | "list_thread"
+                    | "list_inbox"
+                    | "read_messages"
+            ) {
+                enrich_agent_refs(&mut value, &self.presence, Timestamp::now());
+            }
+            value
+        });
+        // A keyed request that missed the ledger can fail because the original
+        // committed meanwhile: its reference is gone (`not_found`) or now names
+        // an item of the other kind (`invalid_request`). Either way the
+        // recorded result, if there is one now, is the answer.
+        let result = match result {
+            Err(error)
+                if matches!(
+                    error.code,
+                    board_protocol::ErrorCode::NotFound | board_protocol::ErrorCode::InvalidRequest
+                ) && ctx.idempotency.is_some() =>
+            {
+                match self.lookup(&ctx, false).await? {
+                    Some(stored) => {
+                        if let Some(deleted) = deleted {
+                            self.erase_after_replayed_delete(deleted, &stored.cursor, true)
+                                .await?;
+                        }
+                        replay_result(&method, stored)
+                    }
+                    None => Err(error),
+                }
+            }
+            result => result,
+        };
+        if is_mutating {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            tracing::debug!(
+                method,
+                actor = ctx.actor.name(),
+                elapsed_ms,
+                success = result.is_ok(),
+                "daemon.dispatch.finished"
+            );
+        }
+        result
+    }
+
+    /// [`Self::erase_after_delete`] for a delete or its keyed replay. A
+    /// replay that named the item or board by number, key or slug, or that
+    /// the writer answered after the reference was resolved again (R3-D05),
+    /// finds it from the delete's own event at the stored cursor:
+    /// the replay then fails while one of that delete's
+    /// erasures stays pending, as a replay by id does.
+    async fn erase_after_replayed_delete(
+        &self,
+        deleted: ReplayedDelete,
+        cursor: &board_core::Cursor,
+        keyed: bool,
+    ) -> Result<(), ApiError> {
+        if self.attachments.is_none() {
+            return Ok(());
+        }
+        let source = match deleted {
+            ReplayedDelete::Named(source) => Some(source),
+            ReplayedDelete::FromEvent(kind) => self
+                .store
+                .deleted_at(cursor, kind)
+                .await
+                .map_err(map_store_error)?,
+        };
+        self.erase_after_delete(source, keyed).await
+    }
+
+    /// Erases the files that only a deleted comment, item or board used,
+    /// before the delete answers; a keyed replay
+    /// of the delete runs it too. The pass also tries every other pending
+    /// erasure (an earlier delete's, a failed upload's), but only the
+    /// delete's own erasures decide the answer: a file of another delete
+    /// that keeps failing is logged by the pass and never blocks this one.
+    /// `None` (a replay whose stored cursor's event the log no longer
+    /// holds) runs the pass and checks nothing.
+    /// The pass and the check run in their own task, so a client that drops
+    /// the request after the commit does not stop them. While an erasure of
+    /// this delete stays pending, the answer is `unavailable`: the delete
+    /// itself committed, and the daemon also erases a pending file at its
+    /// next start and at each collector pass. It is retryable when a retry
+    /// runs the erase again on the same deleted object: a `keyed` delete
+    /// (the key replays its result) or a comment delete (a second delete of
+    /// the comment id changes nothing). An unkeyed item or board delete
+    /// would resolve its number, key or slug again, which can now name
+    /// another item or board, so its answer is not retryable and says that
+    /// the delete committed (R4-D03).
+    async fn erase_after_delete(
+        &self,
+        source: Option<board_store::ErasureSource>,
+        keyed: bool,
+    ) -> Result<(), ApiError> {
+        let Some(attachments) = self.attachments.as_ref() else {
+            return Ok(());
+        };
+        let service = Arc::clone(attachments);
+        let store = Arc::clone(&self.store);
+        let finished = tokio::spawn(async move {
+            match service.erase_pending_blobs().await {
+                Ok(report) if report.failed > 0 => {
+                    tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+            }
+            match source {
+                Some(source) => store.delete_blob_erasures(source).await,
+                None => Ok(Vec::new()),
+            }
+        })
+        .await;
+        let what = match source {
+            Some(board_store::ErasureSource::Comment(_)) | None => "comment",
+            Some(board_store::ErasureSource::Item(_)) => "item",
+            Some(board_store::ErasureSource::Board(_)) => "board",
+        };
+        let retry = keyed || matches!(source, Some(board_store::ErasureSource::Comment(_)) | None);
+        let next = if retry {
+            "retry the delete".to_owned()
+        } else {
+            format!(
+                "the daemon erases it at its next collector pass; do not repeat the delete \
+                 without an idempotency key, because the reference can now name another {what}"
+            )
+        };
+        match finished {
+            Ok(Ok(own)) if own.is_empty() => Ok(()),
+            Ok(Ok(_)) | Err(_) => Err(ApiError::unavailable(
+                format!(
+                    "the {what} is deleted, but a file that only it used could not be erased \
+                     yet; {next}"
+                ),
+                retry,
+            )),
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "attachment.erase.check_failed");
+                Err(ApiError::unavailable(
+                    format!(
+                        "the {what} is deleted, but its file erase could not be checked; {next}"
+                    ),
+                    retry,
+                ))
+            }
+        }
+    }
+
+    /// The stored result of `ctx`'s key. `again`: a replay read again, for
+    /// which a row that another request with the key replaced (after the
+    /// first row expired) is a stored result that is gone, not a key reuse.
+    async fn lookup(&self, ctx: &WriteCtx, again: bool) -> Result<Option<StoredResult>, ApiError> {
+        let Some(identity) = &ctx.idempotency else {
+            return Ok(None);
+        };
+        self.store
+            .lookup_idempotency(
+                ctx.actor.id().ok_or_else(|| {
+                    ApiError::invalid_request("an agent is required for idempotency")
+                })?,
+                &identity.key,
+                &identity.method,
+                &identity.fingerprint,
+                ctx.now,
+            )
+            .await
+            .map_err(|error| match error {
+                StoreError::Conflict(board_core::ConflictReason::IdempotencyKeyReused) if again => {
+                    stored_result_gone()
+                }
+                error => map_store_error(error),
+            })
+    }
+
+    /// [`Self::replay_stored`] for a request with no live ledger row: only a
+    /// `create_item` that `first` replayed by its `key` (and no idempotency
+    /// key) reads its item again, by the key and fingerprint, and only while
+    /// the key still names the item that `first` returned. The store's key
+    /// replay never inserts.
+    async fn replay_item_key_again(
+        &self,
+        body: RequestBody,
+        ctx: &WriteCtx,
+        key_fingerprint: Option<Fingerprint>,
+        first: &Value,
+    ) -> Result<Value, ApiError> {
+        let (RequestBody::CreateItem(params), Some(fingerprint), None) =
+            (body, key_fingerprint, &ctx.idempotency)
+        else {
+            return Err(stored_result_gone());
+        };
+        let Some(key) = params.key else {
+            return Err(stored_result_gone());
+        };
+        let board = match self.store.resolve_board(&params.board).await {
+            Ok(board) => board,
+            Err(StoreError::NotFound { .. }) => return Err(stored_result_gone()),
+            Err(error) => return Err(map_store_error(error)),
+        };
+        let written = match self
+            .store
+            .replay_item_key(ctx, board, key, fingerprint)
+            .await
+        {
+            Ok(written) => written,
+            Err(StoreError::NotFound { .. } | StoreError::Conflict(_)) => {
+                return Err(stored_result_gone());
+            }
+            Err(error) => return Err(map_store_error(error)),
+        };
+        if first.pointer("/item/id") != serde_json::to_value(written.value.item.id).ok().as_ref() {
+            return Err(stored_result_gone());
+        }
+        value(&ItemWritten {
+            item: written.value.item,
+            created: written.value.created,
+            cursor: written.cursor,
+            inbox_cursor: written.inbox_cursor,
+            replayed: written.replayed,
+            mentions: written.value.mentions,
+            cleared_relation: None,
+        })
+    }
+
+    async fn target_agent(
+        &self,
+        reference: Option<&AgentLookup>,
+        actor: &ActorRef,
+    ) -> Result<Agent, ApiError> {
+        let reference = match reference {
+            Some(r) => r.clone(),
+            None => AgentLookup::Id(actor.id().ok_or_else(|| {
+                ApiError::invalid_request("agent is required for local administration")
+            })?),
+        };
+        self.store
+            .get_agent(&reference)
+            .await
+            .map_err(map_store_error)
+    }
+
+    /// Who `actor` is as a reader of `delivery` summaries.
+    fn delivery_reader(actor: &ActorRef) -> DeliveryReader {
+        if actor.is_local_admin() {
+            DeliveryReader::All
+        } else {
+            actor
+                .id()
+                .map_or(DeliveryReader::Nobody, DeliveryReader::SharedWith)
+        }
+    }
+
+    /// The `targets` whose `delivery` summary `actor` may read:
+    /// all of them for the local administrator; else the
+    /// caller itself and every target that shares a board with the caller.
+    async fn delivery_readable(
+        &self,
+        actor: &ActorRef,
+        targets: &[AgentId],
+    ) -> Result<HashSet<AgentId>, ApiError> {
+        if actor.is_local_admin() {
+            return Ok(targets.iter().copied().collect());
+        }
+        let Some(caller) = actor.id() else {
+            return Ok(HashSet::new());
+        };
+        let mut readable = self
+            .store
+            .agents_sharing_a_board(caller, targets)
+            .await
+            .map_err(map_store_error)?;
+        if targets.contains(&caller) {
+            readable.insert(caller);
+        }
+        Ok(readable)
+    }
+
+    async fn authorize(&self, body: &RequestBody, actor: &ActorRef) -> Result<(), ApiError> {
+        if actor.is_local_admin() {
+            if matches!(body.name(), "get_settings" | "set_settings") {
+                return Ok(());
+            }
+            return if matches!(
+                body,
+                RequestBody::DaemonStatus(_)
+                    | RequestBody::Shutdown(_)
+                    | RequestBody::RegisterAgent(_)
+                    | RequestBody::GetAgent(_)
+                    | RequestBody::GetPresence(_)
+                    | RequestBody::ListAgents(_)
+                    | RequestBody::UpdateAgent(_)
+                    | RequestBody::RepointFleetChannel(_)
+                    | RequestBody::RotateAgentToken(_)
+                    | RequestBody::DisableAgent(_)
+                    | RequestBody::TestDelivery(_)
+                    | RequestBody::DeliveryReport(_)
+                    | RequestBody::Backup(_)
+                    | RequestBody::SetMemberRole(_)
+                    | RequestBody::AddMember(_)
+                    | RequestBody::RemoveMember(_)
+                    // A pasted secret must be removable by the local
+                    // administrator. An edit reaches the store only
+                    // to be refused there with `author_required`.
+                    | RequestBody::DeleteComment(_)
+                    | RequestBody::PurgeCommentRevisions(_)
+                    | RequestBody::EditComment(_)
+            ) {
+                Ok(())
+            } else {
+                Err(ApiError::unauthorized("an agent token is required"))
+            };
+        }
+        if body.name() == "set_settings" {
+            let agent = self.target_agent(None, actor).await?;
+            if agent.kind != AgentKind::Human {
+                return Err(ApiError::forbidden(
+                    "set_settings requires a human or local administrator",
+                ));
+            }
+        }
+        match body {
+            RequestBody::Backup(_) => Err(ApiError::forbidden(
+                "backup requires the local administrator",
+            )),
+            RequestBody::DeliveryReport(_) => Err(ApiError::forbidden(
+                "delivery_report requires the local administrator",
+            )),
+            // The urgent allowlist grants a delivery privilege:
+            // a human may not grant it to itself.
+            RequestBody::SetSettings(p) if p.settings.delivery.urgent_senders.is_some() => {
+                Err(ApiError::with_details(
+                    board_protocol::ErrorCode::Forbidden,
+                    "delivery.urgent_senders requires the local administrator",
+                    Some(serde_json::json!({"reason":"admin_required"})),
+                    false,
+                ))
+            }
+            RequestBody::RegisterAgent(_) | RequestBody::DisableAgent(_) => Err(admin_required()),
+            RequestBody::UpdateAgent(p) => {
+                let target = self.target_agent(p.agent.as_ref(), actor).await?;
+                if Some(target.id) != actor.id() {
+                    return Err(admin_required());
+                }
+                if p.harness.is_some() || p.delivery_channels.is_some() {
+                    return Err(admin_required());
+                }
+                if p.harness_ref.is_some()
+                    && target.delivery_channels.iter().any(|channel| {
+                        matches!(
+                            &channel.registration,
+                            DeliveryChannelRegistration::Exec { argv, .. }
+                                if argv.iter().any(|arg| arg.contains("{session}"))
+                        )
+                    })
+                {
+                    return Err(admin_required());
+                }
+                Ok(())
+            }
+            RequestBody::RepointFleetChannel(p) => {
+                let target = self.target_agent(p.agent.as_ref(), actor).await?;
+                if Some(target.id) != actor.id() {
+                    return Err(admin_required());
+                }
+                Ok(())
+            }
+            RequestBody::TestDelivery(p) => {
+                let target = self.target_agent(p.agent.as_ref(), actor).await?;
+                if Some(target.id) != actor.id() {
+                    return Err(ApiError::forbidden("cannot test another agent channel"));
+                }
+                Ok(())
+            }
+            RequestBody::RotateAgentToken(p) => {
+                let target = self.target_agent(p.agent.as_ref(), actor).await?;
+                if Some(target.id) != actor.id() {
+                    return Err(admin_required());
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `react` (`add`) or `unreact`.
+    async fn reaction(
+        &self,
+        ctx: &WriteCtx,
+        params: rpc::ReactParams,
+        add: bool,
+    ) -> Result<Value, ApiError> {
+        let name = known_reaction(params.name)?;
+        let target = board_store::ReactionTarget {
+            item: self
+                .store
+                .resolve_item(&params.item)
+                .await
+                .map_err(map_store_error)?,
+            comment: params.comment,
+        };
+        let written = if add {
+            self.store.react(ctx, target, name).await
+        } else {
+            self.store.unreact(ctx, target, name).await
+        }
+        .map_err(map_store_error)?;
+        value(&rpc::ReactionsWritten {
+            reactions: written.value,
+            cursor: written.cursor,
+            replayed: written.replayed,
+        })
+    }
+
+    async fn dispatch_body(
+        &self,
+        body: RequestBody,
+        ctx: &WriteCtx,
+        key_fingerprint: Option<Fingerprint>,
+    ) -> Result<Value, ApiError> {
+        if let Some(value) = self.dispatch_inbox(&body, ctx).await? {
+            return Ok(value);
+        }
+        let kind = match &body {
+            RequestBody::CreateItem(p) => Some(p.kind),
+            RequestBody::ListItems(p) => Some(p.kind),
+            RequestBody::GetBoardView(p) => Some(p.kind),
+            RequestBody::ListStatuses(p) => Some(p.kind),
+            RequestBody::CreateStatus(p) => Some(p.kind),
+            RequestBody::UpdateStatus(p) => Some(p.kind),
+            RequestBody::ReorderStatuses(p) => Some(p.kind),
+            RequestBody::DeleteStatus(p) => Some(p.kind),
+            RequestBody::UpdateItem(p) => p.kind,
+            RequestBody::MoveItem(p) => p.kind,
+            RequestBody::SetOwner(p) => p.kind,
+            RequestBody::SetWaiting(p) => p.kind,
+            RequestBody::ClearWaiting(p) => p.kind,
+            RequestBody::AnswerWait(p) => p.kind,
+            RequestBody::AddSubscribers(p) => p.kind,
+            RequestBody::SetSubscriptionLevel(p) => p.kind,
+            RequestBody::RemoveSubscribers(p) => p.kind,
+            RequestBody::ClaimItem(p) => p.kind,
+            RequestBody::ReleaseItem(p) => p.kind,
+            RequestBody::HeartbeatItem(p) => p.kind,
+            RequestBody::DeleteItem(p) => p.kind,
+            _ => None,
+        };
+        if kind == Some(ItemKind::Unknown) {
+            return Err(ApiError::invalid_request("kind must be task or project"));
+        }
+        match body {
+            RequestBody::RegisterAgent(p) => {
+                refuse_scrubbed_env(&p.delivery_channels)?;
+                let new = NewAgent {
+                    name: p.name,
+                    parent: p.parent,
+                    ttl_secs: p.ttl_secs,
+                    kind: p.kind.unwrap_or(AgentKind::Agent),
+                    display_name: p.display_name,
+                    harness: p.harness,
+                    harness_ref: p.harness_ref,
+                    delivery_channels: p.delivery_channels,
+                };
+                let new = new
+                    .validate()
+                    .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+                let (token, digest) = issue_token();
+                let written = self
+                    .store
+                    .register_agent(ctx, new, digest)
+                    .await
+                    .map_err(map_store_error)?;
+                self.presence.update_agent(&written.value, Timestamp::now());
+                value(&rpc::AgentRegistered {
+                    agent: written.value,
+                    token,
+                    cursor: written.cursor,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::Whoami(_) => {
+                let agent = self.target_agent(None, &ctx.actor).await?;
+                value(&rpc::AgentView { agent })
+            }
+            RequestBody::GetAgent(p) => {
+                let mut agent = self
+                    .store
+                    .get_agent(&p.agent)
+                    .await
+                    .map_err(map_store_error)?;
+                // One request time for the whole read.
+                let now = Timestamp::now();
+                // The summary comes from the channels, so it is computed
+                // before a non-owner's channels are cleared.
+                agent.delivery = self
+                    .delivery_readable(&ctx.actor, &[agent.id])
+                    .await?
+                    .contains(&agent.id)
+                    .then(|| DeliveryReach::for_agent(&agent, now));
+                if !ctx.actor.is_local_admin() && ctx.actor.id().is_some_and(|id| id != agent.id) {
+                    agent.delivery_channels.clear();
+                }
+                value(&rpc::AgentView { agent })
+            }
+            RequestBody::GetPresence(p) => {
+                if p.agents.is_empty() || p.agents.len() > limits::MAX_GET_PRESENCE_AGENTS {
+                    return Err(ApiError::invalid_request(format!(
+                        "get_presence requires 1–{} distinct agent ids",
+                        limits::MAX_GET_PRESENCE_AGENTS
+                    )));
+                }
+                let mut distinct = HashSet::with_capacity(p.agents.len());
+                if p.agents.iter().any(|agent| !distinct.insert(*agent)) {
+                    return Err(ApiError::invalid_request(
+                        "get_presence requires distinct agent ids",
+                    ));
+                }
+                let now = Timestamp::now();
+                let (snapshot, presence_rev) = self.presence.snapshot(&p.agents, now);
+                let items = snapshot
+                    .into_iter()
+                    .map(|(agent, presence)| rpc::PresenceItem { agent, presence })
+                    .collect();
+                value(&rpc::GetPresenceResult {
+                    items,
+                    presence_rev,
+                })
+            }
+            RequestBody::ListAgents(p) => {
+                let presence = p.presence.map(normalize_presence_filters).transpose()?;
+                let board = match p.board.as_ref() {
+                    Some(board) => Some(
+                        self.store
+                            .resolve_board(board)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let page = page_request(p.limit, p.after)?;
+                let now = Timestamp::now();
+                let (connected_agents, recent_agents) = if presence.is_some() {
+                    self.presence_query_parts(now)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let mut page = self
+                    .store
+                    .list_agents_filtered(AgentListQuery {
+                        page,
+                        parent: p.parent,
+                        presence,
+                        board,
+                        connected_agents,
+                        recent_agents,
+                        now,
+                    })
+                    .await
+                    .map_err(map_store_error)?;
+                let ids: Vec<AgentId> = page.items.iter().map(|agent| agent.id).collect();
+                let readable = self.delivery_readable(&ctx.actor, &ids).await?;
+                for agent in &mut page.items {
+                    agent.delivery = readable
+                        .contains(&agent.id)
+                        .then(|| DeliveryReach::for_agent(agent, now));
+                    if !ctx.actor.is_local_admin()
+                        && ctx.actor.id().is_some_and(|id| id != agent.id)
+                    {
+                        agent.delivery_channels.clear();
+                    }
+                }
+                let items = page
+                    .items
+                    .into_iter()
+                    .map(|agent| {
+                        let presence = self.presence.get(agent.id, now).unwrap_or(Presence {
+                            state: PresenceState::Inactive,
+                            last_seen_at: None,
+                        });
+                        rpc::AgentListRow {
+                            agent,
+                            presence: Some(presence),
+                        }
+                    })
+                    .collect();
+                value(&board_core::Page {
+                    items,
+                    next: page.next,
+                    cursor: page.cursor,
+                })
+            }
+            RequestBody::UpdateAgent(p) => {
+                if let Some(channels) = &p.delivery_channels {
+                    refuse_scrubbed_env(channels)?;
+                }
+                let agent = self.target_agent(p.agent.as_ref(), &ctx.actor).await?;
+                let written = self
+                    .store
+                    .update_agent(
+                        ctx,
+                        agent.id,
+                        AgentPatch {
+                            display_name: p.display_name,
+                            harness: p.harness,
+                            harness_ref: p.harness_ref,
+                            delivery_channels: p.delivery_channels,
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                self.presence.update_agent(&written.value, Timestamp::now());
+                value(&rpc::AgentWritten {
+                    agent: written.value,
+                    cursor: written.cursor,
+                    inbox_cursor: written.inbox_cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::RepointFleetChannel(p) => {
+                // The same check and error as `check_stored_text_limits`.
+                if !board_core::delivery::valid_session(&p.session) {
+                    return Err(ApiError::invalid_request(
+                        "invalid session: must be a valid fleet session reference",
+                    ));
+                }
+                let agent = self.target_agent(p.agent.as_ref(), &ctx.actor).await?;
+                let written = self
+                    .store
+                    .repoint_fleet_channel(ctx, agent.id, p.channel, p.session)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::AgentWritten {
+                    agent: written.value,
+                    cursor: written.cursor,
+                    inbox_cursor: written.inbox_cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::RotateAgentToken(p) => {
+                let agent = self.target_agent(p.agent.as_ref(), &ctx.actor).await?;
+                let (token, digest) = issue_token();
+                let written = self
+                    .change_credential(ctx, agent.id, CredentialChange::Rotate(digest))
+                    .await?;
+                value(&rpc::TokenIssued {
+                    agent: written.value,
+                    token,
+                    cursor: written.cursor,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::DisableAgent(p) => {
+                let agent = self
+                    .store
+                    .get_agent(&p.agent)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .change_credential(ctx, agent.id, CredentialChange::Disable)
+                    .await?;
+                value(&rpc::AgentWritten {
+                    agent: written.value,
+                    cursor: written.cursor,
+                    inbox_cursor: written.inbox_cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::DaemonStatus(_) => self.daemon_status().await,
+            RequestBody::Shutdown(_) => value(&ShutdownAck::default()),
+            RequestBody::CreateBoard(params) => {
+                let name = params
+                    .name
+                    .unwrap_or_else(|| params.slug.as_str().to_owned());
+                let board = NewBoard {
+                    slug: params.slug,
+                    name,
+                    description: params.description.unwrap_or_default(),
+                    task_statuses: status_inputs(params.task_statuses)?,
+                    project_statuses: status_inputs(params.project_statuses)?,
+                    instructions: params.instructions.unwrap_or_default(),
+                };
+                board
+                    .validate()
+                    .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+                let written = self
+                    .store
+                    .create_board(ctx, board)
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: created,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&BoardWritten {
+                    board: created.board,
+                    task_statuses: created.task_statuses,
+                    project_statuses: created.project_statuses,
+                    aliases: created.aliases,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::ListBoards(params) => {
+                let page = page_request(params.limit, params.after)?;
+                // Only an authenticated agent reaches here (the local-admin
+                // transport may not list boards), so the filter is its own.
+                let member = if params.member.unwrap_or(false) {
+                    Some(
+                        ctx.actor
+                            .id()
+                            .ok_or_else(|| ApiError::unauthorized("an agent token is required"))?,
+                    )
+                } else {
+                    None
+                };
+                value(
+                    &self
+                        .store
+                        .list_boards(page, member)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::GetBoard(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let snapshot = self.store.get_board(board).await.map_err(map_store_error)?;
+                value(&rpc::BoardInfo {
+                    board: snapshot.value.board,
+                    task_statuses: snapshot.value.task_statuses,
+                    project_statuses: snapshot.value.project_statuses,
+                    aliases: snapshot.value.aliases,
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::UpdateBoard(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let patch = BoardPatch {
+                    estimate_scale: params.estimate_scale,
+                    slug: params.slug,
+                    name: params.name,
+                    description: params.description,
+                    instructions: params.instructions,
+                    move_policy: params.move_policy,
+                    append_instructions: params.append_instructions,
+                    if_instructions_version: params.if_instructions_version,
+                };
+                let written = self
+                    .store
+                    .update_board(ctx, board, patch)
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: board,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&BoardWritten {
+                    board: board.board,
+                    task_statuses: board.task_statuses,
+                    project_statuses: board.project_statuses,
+                    aliases: board.aliases,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::ReleaseBoardAlias(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .release_board_alias(ctx, board, params.alias)
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: board,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&BoardWritten {
+                    board: board.board,
+                    task_statuses: board.task_statuses,
+                    project_statuses: board.project_statuses,
+                    aliases: board.aliases,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::DeleteBoard(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .delete_board(ctx, board)
+                    .await
+                    .map_err(map_store_error)?;
+                // The board's attachment files go before the answer (#112).
+                // A writer-level replay finds its board from the delete's own
+                // event, never from the slug resolved again (R3-D05).
+                let deleted = if written.replayed {
+                    ReplayedDelete::FromEvent(board_store::DeletedKind::Board)
+                } else {
+                    ReplayedDelete::Named(board_store::ErasureSource::Board(board))
+                };
+                self.erase_after_replayed_delete(
+                    deleted,
+                    &written.cursor,
+                    ctx.idempotency.is_some(),
+                )
+                .await?;
+                let Written {
+                    value: deleted,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&Deleted {
+                    deleted,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::JoinBoard(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                board_written(
+                    self.store
+                        .join_board(ctx, board)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::LeaveBoard(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .leave_board(ctx, board)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&serde_json::json!({"cursor":written.cursor,"replayed":written.replayed}))
+            }
+            RequestBody::AddMember(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .add_member(ctx, board, params.agent, params.role)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::BoardMemberWritten {
+                    member: written.value,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::RemoveMember(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .remove_member(ctx, board, params.agent, params.release.unwrap_or(false))
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::MutationAck {
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::WatchBoard(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let level = params.level.unwrap_or_default();
+                if level == BoardWatchLevel::Unknown {
+                    return Err(ApiError::invalid_request(
+                        "board watch level must be new, all or none",
+                    ));
+                }
+                let written = self
+                    .store
+                    .watch_board(ctx, board, level)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::BoardWatchWritten {
+                    watch: written.value,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::UnwatchBoard(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .unwatch_board(ctx, board)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::MutationAck {
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::ListBoardWatches(params) => {
+                let agent = ctx
+                    .actor
+                    .id()
+                    .ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
+                let page = page_request(params.limit, params.after)?;
+                value(
+                    &self
+                        .store
+                        .list_board_watches(agent, page)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::ListMembers(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let page = page_request(params.limit, params.after)?;
+                let now = Timestamp::now();
+                let (connected_agents, recent_agents) = self.presence_query_parts(now);
+                // The store decides in the page read which members' `delivery`
+                // the caller may read: no second filter here.
+                let delivery_reader = Self::delivery_reader(&ctx.actor);
+                let mut page = self
+                    .store
+                    .list_members_with_presence(MemberListQuery {
+                        board,
+                        page,
+                        connected_agents,
+                        recent_agents,
+                        now,
+                        delivery_reader,
+                    })
+                    .await
+                    .map_err(map_store_error)?;
+                debug_assert!(
+                    delivery_reader != DeliveryReader::Nobody
+                        || page.items.iter().all(|member| member.delivery.is_none()),
+                    "a member page read by nobody carries a delivery summary"
+                );
+                for member in &mut page.items {
+                    member.agent.presence =
+                        Some(self.presence.get(member.agent.id, now).unwrap_or(Presence {
+                            state: PresenceState::Inactive,
+                            last_seen_at: None,
+                        }));
+                }
+                value(&page)
+            }
+            RequestBody::SetMemberRole(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .set_member_role(ctx, board, params.agent, params.role)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::BoardMemberWritten {
+                    member: written.value,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::CreateLabel(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let group = match params.group.as_ref() {
+                    Some(reference) => Some(
+                        self.store
+                            .resolve_label(board, reference)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let written = self
+                    .store
+                    .create_label(
+                        ctx,
+                        board,
+                        board_core::NewLabel {
+                            name: params.name,
+                            color: params.color,
+                            description: params.description,
+                            group,
+                            applies_to: params.applies_to.unwrap_or_default(),
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                label_written(written)
+            }
+            RequestBody::ListLabels(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                value(
+                    &self
+                        .store
+                        .list_labels(board, page_request(params.limit, params.after)?)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::UpdateLabel(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let label = self
+                    .store
+                    .resolve_label(board, &params.label)
+                    .await
+                    .map_err(map_store_error)?;
+                let group = match params.group {
+                    Some(Some(reference)) => Some(Some(
+                        self.store
+                            .resolve_label(board, &reference)
+                            .await
+                            .map_err(map_store_error)?,
+                    )),
+                    Some(None) => Some(None),
+                    None => None,
+                };
+                label_written(
+                    self.store
+                        .update_label(
+                            ctx,
+                            label,
+                            board_core::LabelPatch {
+                                name: params.name,
+                                color: params.color,
+                                description: params.description,
+                                group,
+                                applies_to: params.applies_to,
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::DeleteLabel(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let label = self
+                    .store
+                    .resolve_label(board, &params.label)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .delete_label(ctx, label)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&serde_json::json!({"cursor":written.cursor,"replayed":written.replayed}))
+            }
+            RequestBody::SetOwner(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let owner = match params.owner.as_ref() {
+                    Some(reference) => {
+                        Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                    }
+                    None => None,
+                };
+                item_written(
+                    self.store
+                        .set_owner(
+                            ctx,
+                            item,
+                            SetOwner {
+                                owner,
+                                steal: params.steal,
+                                message: params.message,
+                            },
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::SetWaiting(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let agent = self.target_agent(Some(&params.agent), &ctx.actor).await?.id;
+                item_written(
+                    self.store
+                        .set_waiting(
+                            ctx,
+                            item,
+                            SetWaiting {
+                                agent,
+                                question: params.question,
+                                questions: params.questions,
+                            },
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::ClearWaiting(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                item_written(
+                    self.store
+                        .clear_waiting(
+                            ctx,
+                            item,
+                            params.wait,
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::AnswerWait(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let written = self
+                    .store
+                    .answer_wait(
+                        ctx,
+                        item,
+                        board_core::AnswerWait {
+                            wait: params.wait,
+                            answers: params.answers,
+                        },
+                        Precondition {
+                            if_version: params.if_version,
+                            if_status: None,
+                            if_owner: None,
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::AnswerWaitWritten {
+                    item: written.value.item,
+                    comment: written.value.comment,
+                    comment_count: written.value.comment_count,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::AddSubscribers(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let agents = self.subscriber_refs(&params.agents).await?;
+                if params.level == Some(board_core::SubscriptionLevel::Unknown) {
+                    return Err(ApiError::invalid_request(
+                        "level must be all, status or none",
+                    ));
+                }
+                item_written(
+                    self.store
+                        .add_subscribers(
+                            ctx,
+                            item,
+                            agents,
+                            params.level,
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::SetSubscriptionLevel(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let agent = match params.agent.as_ref() {
+                    Some(reference) => self.target_agent(Some(reference), &ctx.actor).await?.id,
+                    None => ctx
+                        .actor
+                        .id()
+                        .ok_or_else(|| ApiError::unauthorized("agent identity is required"))?,
+                };
+                let input = SetSubscriptionLevel {
+                    agent,
+                    level: params.level,
+                }
+                .validate()
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+                item_written(
+                    self.store
+                        .set_subscription_level(
+                            ctx,
+                            item,
+                            input.agent,
+                            input.level,
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::RemoveSubscribers(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let agents = self.subscriber_refs(&params.agents).await?;
+                item_written(
+                    self.store
+                        .remove_subscribers(
+                            ctx,
+                            item,
+                            agents,
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::ListStatuses(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let snapshot = self
+                    .store
+                    .list_statuses(board, params.kind)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&StatusList {
+                    statuses: snapshot.value,
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::CreateStatus(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let after = match params.after.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(board, params.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let written = self
+                    .store
+                    .create_status(
+                        ctx,
+                        board,
+                        params.kind,
+                        NewStatus {
+                            name: params.name,
+                            category: known_category(params.category)?,
+                            color: params.color,
+                        },
+                        after,
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: status,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&StatusWritten {
+                    status,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::UpdateStatus(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let status = self
+                    .store
+                    .resolve_status(board, params.kind, &params.status)
+                    .await
+                    .map_err(map_store_error)?;
+                let patch = StatusPatch {
+                    name: params.name,
+                    category: params.category.map(known_category).transpose()?,
+                    color: params.color,
+                };
+                let written = self
+                    .store
+                    .update_status(ctx, status, patch)
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: status,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&StatusWritten {
+                    status,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::ReorderStatuses(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let mut statuses = Vec::with_capacity(params.order.len());
+                for status in &params.order {
+                    statuses.push(
+                        self.store
+                            .resolve_status(board, params.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    );
+                }
+                let written = self
+                    .store
+                    .reorder_statuses(ctx, board, params.kind, statuses)
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: statuses,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&StatusesWritten {
+                    statuses,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::DeleteStatus(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let status = self
+                    .store
+                    .resolve_status(board, params.kind, &params.status)
+                    .await
+                    .map_err(map_store_error)?;
+                let move_to = match params.move_to.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(board, params.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let written = self
+                    .store
+                    .delete_status(ctx, status, move_to)
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: moved,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&StatusDeleted {
+                    moved,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::CreateItem(params) => {
+                if params.kind == ItemKind::Project
+                    && (params.project.is_some()
+                        || params.parent.is_some()
+                        || !params.pull_requests.is_empty()
+                        || !params.dependencies.is_empty())
+                {
+                    return Err(ApiError::invalid_request(
+                        "project, parent, pull_requests and dependencies are task-only parameters",
+                    ));
+                }
+
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let retry = params.key.clone().zip(key_fingerprint.clone());
+                let result: Result<Value, ApiError> = async {
+                    let existing = if let Some(key) = params.key.as_ref() {
+                        let reference = ItemRef::Key(BoardRef::Id(board), key.clone());
+                        match self.store.resolve_item(&reference).await {
+                            Ok(item) => Some(item),
+                            Err(StoreError::NotFound { .. }) => None,
+                            Err(error) => return Err(map_store_error(error)),
+                        }
+                    } else {
+                        None
+                    };
+                    let (status, position, parent, dependencies) = if let Some(item) = existing {
+                        // The store checks key/fingerprint before these refs. An
+                        // existing item is also a safe insertion anchor: if its key
+                        // vanishes before the transaction, the missing anchor
+                        // refuses an accidental create with unresolved defaults.
+                        (None, Position::Before(item), None, Vec::new())
+                    } else {
+                        let status = match params.status.as_ref() {
+                            Some(status) => Some(
+                                self.store
+                                    .resolve_status(board, params.kind, status)
+                                    .await
+                                    .map_err(map_store_error)?,
+                            ),
+                            None => None,
+                        };
+                        let position = self.position(params.position).await?;
+                        let parent = match params.parent.as_ref() {
+                            Some(item) => Some(self.task_ref(item).await?),
+                            None => None,
+                        };
+                        let mut dependencies = Vec::with_capacity(params.dependencies.len());
+                        for dependency in &params.dependencies {
+                            dependencies.push(self.task_ref(dependency).await?);
+                        }
+                        (status, position, parent, dependencies)
+                    };
+                    let item = NewItem {
+                        estimate: params.estimate,
+                        due: params.due,
+                        creator_level: params.creator_level,
+                        pull_requests: params
+                            .pull_requests
+                            .iter()
+                            .map(|raw| board_core::PullRequestRef::parse(raw))
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                        board,
+                        title: params.title,
+                        description: params.description.unwrap_or_else(Description::empty),
+                        status,
+                        position,
+                        owner: match params.owner.as_ref() {
+                            Some(reference) => {
+                                Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                            }
+                            None => None,
+                        },
+                        subscribers: self.subscriber_refs(&params.subscribers).await?,
+                        kind: params.kind,
+                        project: if existing.is_some() {
+                            None
+                        } else {
+                            match params.project.as_ref() {
+                                Some(reference) => Some(self.project_ref(reference).await?),
+                                None => None,
+                            }
+                        },
+                        create_missing: params.create_missing,
+                        priority: known_priority(params.priority.unwrap_or_default())?,
+                        labels: params.labels,
+                        links: known_links(params.links)?,
+                        fields: params.fields,
+                        parent,
+                        dependencies,
+                        key: params.key,
+                    }
+                    .validate()
+                    .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+                    let written = self
+                        .store
+                        .create_item(ctx, item, key_fingerprint)
+                        .await
+                        .map_err(map_store_error)?;
+                    let Written {
+                        value: created,
+                        cursor,
+                        inbox_cursor,
+                        replayed,
+                        ..
+                    } = written;
+                    value(&ItemWritten {
+                        item: created.item,
+                        created: created.created,
+                        cursor,
+                        inbox_cursor,
+                        replayed,
+                        mentions: created.mentions,
+                        cleared_relation: None,
+                    })
+                }
+                .await;
+                // A retry that missed its key can fail because the original
+                // committed and then a reference changed: it is gone
+                // (`not_found`) or names an item of the other kind
+                // (`invalid_request`). The key's recorded item answers either.
+                match result {
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            board_protocol::ErrorCode::NotFound
+                                | board_protocol::ErrorCode::InvalidRequest
+                        ) =>
+                    {
+                        if let Some((key, fingerprint)) = retry {
+                            match self
+                                .store
+                                .replay_item_key(ctx, board, key, fingerprint)
+                                .await
+                            {
+                                Ok(written) => value(&ItemWritten {
+                                    item: written.value.item,
+                                    created: written.value.created,
+                                    cursor: written.cursor,
+                                    inbox_cursor: written.inbox_cursor,
+                                    replayed: written.replayed,
+                                    mentions: written.value.mentions,
+                                    cleared_relation: None,
+                                }),
+                                Err(StoreError::NotFound { .. }) => Err(error),
+                                Err(other) => Err(map_store_error(other)),
+                            }
+                        } else {
+                            Err(error)
+                        }
+                    }
+                    result => result,
+                }
+            }
+            RequestBody::GetItem(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let snapshot = self.store.get_item(item).await.map_err(map_store_error)?;
+                value(&ItemInfo {
+                    item: snapshot.value,
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::ListItems(params) => {
+                if params.kind == ItemKind::Project
+                    && (params.project.is_some()
+                        || params.parent.is_some()
+                        || params.blocked.is_some())
+                {
+                    return Err(ApiError::invalid_request(
+                        "project, parent and blocked are task-only filters",
+                    ));
+                }
+                if params.unowned && params.owner.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "owner and unowned cannot be used together",
+                    ));
+                }
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let status = match params.status.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(board, params.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let parent = match params.parent.as_ref() {
+                    Some(item) => Some(self.task_ref(item).await?),
+                    None => None,
+                };
+                let active_before = stale_cutoff(ctx.now, params.stale_for_secs)?;
+                let query = ItemQuery {
+                    pull_request: params
+                        .pull_request
+                        .as_deref()
+                        .map(board_core::PullRequestRef::parse)
+                        .transpose()
+                        .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                    repo: params
+                        .repo
+                        .as_deref()
+                        .map(board_core::RepoRef::parse)
+                        .transpose()
+                        .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                    board,
+                    kind: params.kind,
+                    project: match params.project.as_ref() {
+                        Some(reference) => Some(self.project_ref(reference).await?),
+                        None => None,
+                    },
+                    subscriber: match params.subscriber.as_ref() {
+                        Some(reference) => {
+                            Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                        }
+                        None => None,
+                    },
+                    status,
+                    blocked: params.blocked,
+                    owner: if params.unowned {
+                        OwnerFilter::Unowned
+                    } else if let Some(owner) = params.owner {
+                        OwnerFilter::Is(self.target_agent(Some(&owner), &ctx.actor).await?.id)
+                    } else {
+                        OwnerFilter::Any
+                    },
+                    label: params.label,
+                    parent,
+                    fields: params.field,
+                    active_before,
+                    owner_state: params.owner_state,
+                    sort: params.sort,
+                };
+                let page = page_request(params.limit, params.after)?;
+                value(
+                    &self
+                        .store
+                        .list_items(query, page)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::FindItems(params) => {
+                let active_before = stale_cutoff(ctx.now, params.stale_for_secs)?;
+                let selector = match (params.pull_request.as_deref(), params.repo.as_deref()) {
+                    (Some(raw), None) => Some(board_store::FindItemsSelector::PullRequest(
+                        board_core::PullRequestRef::parse(raw)
+                            .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                    )),
+                    (None, Some(raw)) => Some(board_store::FindItemsSelector::Repo(
+                        board_core::RepoRef::parse(raw)
+                            .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                    )),
+                    (None, None) => None,
+                    _ => {
+                        return Err(ApiError::invalid_request(
+                            "find_items takes at most one of pull_request and repo",
+                        ));
+                    }
+                };
+                let search = board_store::ItemSearch {
+                    fields: params.field,
+                    link: params.link,
+                    owner: match params.owner.as_ref() {
+                        Some(reference) => {
+                            Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                        }
+                        None => None,
+                    },
+                    subscriber: match params.subscriber.as_ref() {
+                        Some(reference) => {
+                            Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                        }
+                        None => None,
+                    },
+                    waiting_on: match params.waiting_on.as_ref() {
+                        Some(reference) => {
+                            Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                        }
+                        None => None,
+                    },
+                    category: params.category,
+                    title: params
+                        .title
+                        .as_deref()
+                        .map(board_core::TitleQuery::parse)
+                        .transpose()
+                        .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                    mentioned: match params.mentioned.as_ref() {
+                        Some(reference) => Some(
+                            self.store
+                                .get_agent(reference)
+                                .await
+                                .map_err(map_store_error)?
+                                .id,
+                        ),
+                        None => None,
+                    },
+                };
+                let query = board_store::FindItemsQuery {
+                    selector,
+                    active_before,
+                    owner_state: params.owner_state,
+                    search,
+                    sort: params.sort,
+                    kind: params.kind,
+                    prefer_board: match params.prefer_board.as_ref() {
+                        Some(reference) => Some(
+                            self.store
+                                .resolve_board(reference)
+                                .await
+                                .map_err(map_store_error)?,
+                        ),
+                        None => None,
+                    },
+                };
+                value(
+                    &self
+                        .store
+                        .find_items(query, page_request(params.limit, params.after)?)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::MentionsOf(params) => {
+                let agent = match params.agent.as_ref() {
+                    Some(reference) => {
+                        self.store
+                            .get_agent(reference)
+                            .await
+                            .map_err(map_store_error)?
+                            .id
+                    }
+                    None => ctx.actor.id().ok_or_else(|| {
+                        ApiError::invalid_request("agent is required for local administration")
+                    })?,
+                };
+                let page = page_request(params.limit, params.after)?;
+                value(
+                    &self
+                        .store
+                        .mentions_of(agent, page)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::GetUnifiedColumn(params) => {
+                if params.boards.len() > limits::MAX_UNIFIED_BOARDS {
+                    return Err(ApiError::invalid_request(format!(
+                        "boards: at most {}",
+                        limits::MAX_UNIFIED_BOARDS
+                    )));
+                }
+                let limit = params.limit.unwrap_or(limits::DEFAULT_BOARD_PER_STATUS);
+                if !(1..=limits::MAX_BOARD_PER_STATUS).contains(&limit) {
+                    return Err(ApiError::invalid_request(format!(
+                        "limit must be between 1 and {}",
+                        limits::MAX_BOARD_PER_STATUS
+                    )));
+                }
+                let mut boards = Vec::with_capacity(params.boards.len());
+                for reference in &params.boards {
+                    boards.push(
+                        self.store
+                            .resolve_board(reference)
+                            .await
+                            .map_err(map_store_error)?,
+                    );
+                }
+                let shape = QueryShape {
+                    method: "get_unified_column",
+                    order: Some(board_core::filter::QueryOrder::Unified),
+                    group_by: None,
+                    sub_group_by: None,
+                    group_page: false,
+                    boards: boards.len(),
+                    // An empty list means every board.
+                    all_boards: boards.is_empty(),
+                    filter: String::new(),
+                };
+                let query = board_store::UnifiedColumnQuery {
+                    category: params.category,
+                    boards,
+                };
+                value(
+                    &self
+                        .store
+                        .unified_column(
+                            query,
+                            PageRequest {
+                                limit,
+                                after: params.after,
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            shape.log_stop(&error);
+                            map_store_error(error)
+                        })?,
+                )
+            }
+            // Boxed: the parse's future stays out of the dispatch future's size.
+            RequestBody::ParseFilter(params) => Box::pin(self.parse_filter(ctx, params)).await,
+            // Boxed: the query's future stays out of the dispatch future's size.
+            RequestBody::QueryItems(params) => Box::pin(self.query_items(ctx, params)).await,
+            RequestBody::FacetCounts(params) => Box::pin(self.facet_counts(ctx, params)).await,
+            RequestBody::GetBoardView(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let per_status = params
+                    .per_status
+                    .unwrap_or(limits::DEFAULT_BOARD_PER_STATUS);
+                if !(1..=limits::MAX_BOARD_PER_STATUS).contains(&per_status) {
+                    return Err(ApiError::invalid_request(format!(
+                        "per_status must be between 1 and {}",
+                        limits::MAX_BOARD_PER_STATUS
+                    )));
+                }
+                let snapshot = self
+                    .store
+                    .get_board_view(board, params.kind, per_status)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&BoardView {
+                    board: snapshot.board,
+                    labels: snapshot.labels,
+                    columns: snapshot
+                        .columns
+                        .into_iter()
+                        .map(|column| BoardColumn {
+                            status: column.status,
+                            items: column.items,
+                            total: column.total,
+                            next: column.next,
+                        })
+                        .collect(),
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::UpdateItem(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                if item.kind() == ItemKind::Project
+                    && (params.project.is_some()
+                        || params.parent.is_some()
+                        || !params.add_pull_requests.is_empty()
+                        || !params.remove_pull_requests.is_empty()
+                        || !params.add_dependencies.is_empty()
+                        || !params.remove_dependencies.is_empty())
+                {
+                    return Err(ApiError::invalid_request(
+                        "project, parent, pull_requests and dependencies are task-only parameters",
+                    ));
+                }
+                let parent = match params.parent {
+                    Some(Some(parent)) => Some(Some(self.task_ref(&parent).await?)),
+                    Some(None) => Some(None),
+                    None => None,
+                };
+                let mut add_dependencies = Vec::with_capacity(params.add_dependencies.len());
+                for dependency in &params.add_dependencies {
+                    add_dependencies.push(self.task_ref(dependency).await?);
+                }
+                let mut remove_dependencies = Vec::with_capacity(params.remove_dependencies.len());
+                for dependency in &params.remove_dependencies {
+                    remove_dependencies.push(self.task_ref(dependency).await?);
+                }
+                let patch = ItemPatch {
+                    estimate: params.estimate,
+                    due: params.due,
+                    title: params.title,
+                    description: params.description,
+                    priority: params.priority.map(known_priority).transpose()?,
+                    add_pull_requests: params
+                        .add_pull_requests
+                        .iter()
+                        .map(|raw| board_core::PullRequestRef::parse(raw))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                    remove_pull_requests: params
+                        .remove_pull_requests
+                        .iter()
+                        .map(|raw| board_core::PullRequestRef::parse(raw))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| ApiError::invalid_request(error.to_string()))?,
+                    add_dependencies,
+                    remove_dependencies,
+                    add_labels: params.add_labels,
+                    remove_labels: params.remove_labels,
+                    add_links: known_links(params.add_links)?,
+                    remove_links: known_links(params.remove_links)?,
+                    set_fields: params.set_fields,
+                    unset_fields: params.unset_fields,
+                    parent,
+                    project: match params.project {
+                        Some(Some(reference)) => Some(Some(self.project_ref(&reference).await?)),
+                        Some(None) => Some(None),
+                        None => None,
+                    },
+                    create_missing: params.create_missing,
+                };
+                let written = self
+                    .store
+                    .update_item(
+                        ctx,
+                        item,
+                        patch,
+                        Precondition {
+                            if_version: params.if_version,
+                            if_status: None,
+                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                item_updated_written(written)
+            }
+            RequestBody::MoveItem(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let detail = self
+                    .store
+                    .get_item(item)
+                    .await
+                    .map_err(map_store_error)?
+                    .value;
+                let status = self
+                    .store
+                    .resolve_status(detail.card.board_id, detail.card.kind, &params.to.status)
+                    .await
+                    .map_err(map_store_error)?;
+                let if_status = match params.if_status.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(detail.card.board_id, detail.card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let position = self.position(params.to.position).await?;
+                let written = self
+                    .store
+                    .move_item(
+                        ctx,
+                        item,
+                        MoveTo { status, position },
+                        params.message,
+                        Precondition {
+                            if_version: params.if_version,
+                            if_status,
+                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                item_transition_written(written)
+            }
+            RequestBody::MoveItemBoard(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let to_board = self
+                    .store
+                    .resolve_board(&params.to_board)
+                    .await
+                    .map_err(map_store_error)?;
+                let project = match params.project.as_ref() {
+                    Some(reference) => Some(self.project_ref(reference).await?),
+                    None => None,
+                };
+                let attachment_quota_bytes = self
+                    .attachments
+                    .as_ref()
+                    .map_or(u64::MAX, |attachments| attachments.limits().quota_bytes);
+                let written = self
+                    .store
+                    .move_item_board(
+                        ctx,
+                        item,
+                        to_board,
+                        params.status,
+                        project,
+                        params.message,
+                        Precondition {
+                            if_version: params.if_version,
+                            if_status: None,
+                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        },
+                        attachment_quota_bytes,
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                item_board_written(written)
+            }
+            RequestBody::MarkDuplicate(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let canonical = self
+                    .store
+                    .resolve_item(&params.of)
+                    .await
+                    .map_err(map_store_error)?;
+                let detail = self
+                    .store
+                    .get_item(item)
+                    .await
+                    .map_err(map_store_error)?
+                    .value;
+                let if_status = match params.if_status.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(detail.card.board_id, detail.card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let written = self
+                    .store
+                    .mark_duplicate(
+                        ctx,
+                        item,
+                        canonical,
+                        MarkDuplicate {
+                            repoint_deps: params.repoint_deps,
+                            message: params.message,
+                            precondition: Precondition {
+                                if_version: params.if_version,
+                                if_status,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                value(&DuplicateWritten {
+                    item: written.value.item,
+                    canonical: written.value.canonical,
+                    repointed: written.value.repointed,
+                    not_repointed: written.value.not_repointed,
+                    subscribed: written.value.subscribed,
+                    not_subscribed: written.value.not_subscribed,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::RelateItems(params) => {
+                let a = self
+                    .store
+                    .resolve_item(&params.a)
+                    .await
+                    .map_err(map_store_error)?;
+                let b = self
+                    .store
+                    .resolve_item(&params.b)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .relate_items(ctx, a, b)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&RelationWritten {
+                    relation: Some(written.value),
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::UnrelateItems(params) => {
+                let a = self
+                    .store
+                    .resolve_item(&params.a)
+                    .await
+                    .map_err(map_store_error)?;
+                let b = self
+                    .store
+                    .resolve_item(&params.b)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .unrelate_items(ctx, a, b)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&RelationWritten {
+                    relation: written.value,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::ClaimItem(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let detail = self
+                    .store
+                    .get_item(item)
+                    .await
+                    .map_err(map_store_error)?
+                    .value;
+                let to_status = match params.to_status.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(detail.card.board_id, detail.card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let if_status = match params.if_status.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(detail.card.board_id, detail.card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let owner = self
+                    .target_agent(params.owner.as_ref(), &ctx.actor)
+                    .await?
+                    .id;
+                let claim = ClaimItem {
+                    owner,
+                    to_status,
+                    message: params.message,
+                    steal: params.steal,
+                    reopen: params.reopen,
+                };
+                let written = self
+                    .store
+                    .claim_item(
+                        ctx,
+                        item,
+                        claim,
+                        Precondition {
+                            if_version: params.if_version,
+                            if_status,
+                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                item_transition_written(written)
+            }
+            RequestBody::ClaimNextTask(params) => {
+                let board = self
+                    .store
+                    .resolve_board(&params.board)
+                    .await
+                    .map_err(map_store_error)?;
+                let mut from = Vec::with_capacity(params.from.len());
+                for status in &params.from {
+                    from.push(
+                        self.store
+                            .resolve_status(board, ItemKind::Task, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    );
+                }
+                let to_status = match params.to_status.as_ref() {
+                    Some(status) => Some(
+                        self.store
+                            .resolve_status(board, ItemKind::Task, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let mut labels = Vec::with_capacity(params.labels.len());
+                for label in &params.labels {
+                    labels.push(
+                        self.store
+                            .resolve_label(board, label)
+                            .await
+                            .map_err(map_store_error)?,
+                    );
+                }
+                let project = match params.project.as_ref() {
+                    Some(reference) => Some(self.project_ref(reference).await?),
+                    None => None,
+                };
+                let owner = self
+                    .target_agent(params.owner.as_ref(), &ctx.actor)
+                    .await?
+                    .id;
+                let written = self
+                    .store
+                    .claim_next_task(
+                        ctx,
+                        ClaimNext {
+                            board,
+                            owner,
+                            from,
+                            to_status,
+                            project,
+                            labels,
+                            min_priority: params.min_priority.map(known_priority).transpose()?,
+                            message: params.message,
+                            reopen: params.reopen,
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                let cleared_relation = written
+                    .value
+                    .as_ref()
+                    .and_then(|transition| transition.cleared_relation.clone());
+                value(&Claimed {
+                    task: written.value.map(|transition| transition.item),
+                    cleared_relation,
+                    cursor: written.cursor,
+                    inbox_cursor: written.inbox_cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::ReleaseItem(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let card = if params.to_status.is_some() || params.if_status.is_some() {
+                    Some(
+                        self.store
+                            .get_item(item)
+                            .await
+                            .map_err(map_store_error)?
+                            .value
+                            .card,
+                    )
+                } else {
+                    None
+                };
+                let to_status = match (card.as_ref(), params.to_status.as_ref()) {
+                    (Some(card), Some(status)) => Some(
+                        self.store
+                            .resolve_status(card.board_id, card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    _ => None,
+                };
+                let if_status = match (card.as_ref(), params.if_status.as_ref()) {
+                    (Some(card), Some(status)) => Some(
+                        self.store
+                            .resolve_status(card.board_id, card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    _ => None,
+                };
+                item_transition_written(
+                    self.store
+                        .release_item(
+                            ctx,
+                            item,
+                            ReleaseItem {
+                                to_status,
+                                message: params.message,
+                                steal: params.steal,
+                            },
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::HeartbeatItem(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let written = self
+                    .store
+                    .heartbeat_item(ctx, item)
+                    .await
+                    .map_err(map_store_error)?;
+                item_written(written, false)
+            }
+            RequestBody::DeleteItem(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                let written = self
+                    .store
+                    .delete_item(
+                        ctx,
+                        item,
+                        params.cascade,
+                        params.detach,
+                        Precondition {
+                            if_version: params.if_version,
+                            if_status: None,
+                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                // The attachment files of the item and of its deleted
+                // descendants go before the answer (#112). A writer-level
+                // replay finds its item from the delete's own event (R3-D05).
+                let deleted = if written.replayed {
+                    ReplayedDelete::FromEvent(board_store::DeletedKind::Item)
+                } else {
+                    ReplayedDelete::Named(board_store::ErasureSource::Item(item))
+                };
+                self.erase_after_replayed_delete(
+                    deleted,
+                    &written.cursor,
+                    ctx.idempotency.is_some(),
+                )
+                .await?;
+                let Written {
+                    value: deleted,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&Deleted {
+                    deleted,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                })
+            }
+            RequestBody::ItemHistory(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let page = page_request(params.limit, params.after)?;
+                let events = match params.since {
+                    Some(since) => self
+                        .store
+                        .item_history_since(item, Some(since), page)
+                        .await
+                        .map_err(map_store_error)?,
+                    None => self
+                        .store
+                        .item_history(item, page)
+                        .await
+                        .map_err(map_store_error)?,
+                };
+                let board = self.store.store_id();
+                value(&EventPage {
+                    items: events
+                        .items
+                        .iter()
+                        .map(|event| EventEnvelope::from_event(board, event))
+                        .collect(),
+                    next: events.next,
+                    cursor: events.cursor,
+                })
+            }
+            RequestBody::Activity(params) => {
+                let scope_count = usize::from(params.board.is_some())
+                    + usize::from(params.project.is_some())
+                    + usize::from(params.item.is_some());
+                if scope_count != 1 {
+                    return Err(ApiError::invalid_request(
+                        "exactly one of board, project or item is required",
+                    ));
+                }
+                let scope = match (params.board, params.project, params.item) {
+                    (Some(board), None, None) => ActivityScope::Board(
+                        self.store
+                            .resolve_board(&board)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    (None, Some(project), None) => {
+                        ActivityScope::Project(self.project_ref(&project).await?)
+                    }
+                    (None, None, Some(item)) => ActivityScope::Item(
+                        self.store
+                            .resolve_item(&item)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    _ => {
+                        return Err(ApiError::invalid_request(
+                            "exactly one of board, project or item is required",
+                        ));
+                    }
+                };
+                let page = page_request(params.limit, params.after)?;
+                let events = self
+                    .store
+                    .activity(
+                        ActivityQuery {
+                            scope,
+                            kinds: params.kinds.unwrap_or_default(),
+                            since: params.since,
+                        },
+                        page,
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                let board = self.store.store_id();
+                value(&EventPage {
+                    items: events
+                        .items
+                        .iter()
+                        .map(|event| EventEnvelope::from_event(board, event))
+                        .collect(),
+                    next: events.next,
+                    cursor: events.cursor,
+                })
+            }
+            RequestBody::GetDescriptionRevision(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let revision = self
+                    .store
+                    .get_description_revision(item, params.revision)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&revision.value)
+            }
+            RequestBody::PurgeDescriptionRevisions(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .purge_description_revisions(ctx, item)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::MutationAck {
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::AddComment(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let written = self
+                    .store
+                    .add_comment(
+                        ctx,
+                        item,
+                        params.body,
+                        known_comment_kind(params.kind.unwrap_or(CommentKind::Comment))?,
+                        params.reply_to,
+                        Precondition {
+                            if_version: params.if_version,
+                            if_status: None,
+                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        },
+                    )
+                    .await
+                    .map_err(map_store_error)?;
+                let Written {
+                    value: comment,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    ..
+                } = written;
+                value(&CommentWritten {
+                    comment: comment.comment,
+                    comment_count: comment.comment_count,
+                    cursor,
+                    inbox_cursor,
+                    replayed,
+                    mentions: comment.mentions,
+                })
+            }
+            RequestBody::ListComments(params) => {
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let page = page_request(params.limit, params.after)?;
+                value(
+                    &self
+                        .store
+                        .list_comments(item, page)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::ListThread(params) => {
+                let page = page_request(params.limit, params.after)?;
+                value(
+                    &self
+                        .store
+                        .list_thread(params.root, page)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::ResolveThread(params) => {
+                let written = self
+                    .store
+                    .resolve_thread(ctx, params.root, params.answer)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::ThreadWritten {
+                    root: Some(written.value.root),
+                    changed: written.value.changed,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::ReopenThread(params) => {
+                let written = self
+                    .store
+                    .reopen_thread(ctx, params.root)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::ThreadWritten {
+                    root: Some(written.value.root),
+                    changed: written.value.changed,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                    inbox_cursor: written.inbox_cursor,
+                })
+            }
+            RequestBody::EditComment(params) => {
+                let written = self
+                    .store
+                    .edit_comment(ctx, params.comment, params.body, params.if_revision)
+                    .await
+                    .map_err(map_store_error)?;
+                comment_edit_result(written)
+            }
+            RequestBody::ListCommentRevisions(params) => {
+                let snapshot = self
+                    .store
+                    .list_comment_revisions(params.comment)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::CommentRevisions {
+                    revisions: snapshot.value,
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::DeleteComment(params) => {
+                let written = self
+                    .store
+                    .delete_comment(ctx, params.comment)
+                    .await
+                    .map_err(map_store_error)?;
+                if !written.replayed
+                    && let Some(attachments) = self.attachments.as_ref()
+                {
+                    let released = written
+                        .value
+                        .removed_attachments
+                        .iter()
+                        .map(|attachment| attachment.size)
+                        .fold(0_u64, u64::saturating_add);
+                    if released > 0 {
+                        attachments.note_released(released);
+                    }
+                }
+                self.erase_after_delete(
+                    Some(board_store::ErasureSource::Comment(params.comment)),
+                    ctx.idempotency.is_some(),
+                )
+                .await?;
+                comment_delete_result(written)
+            }
+            RequestBody::PurgeCommentRevisions(params) => {
+                let written = self
+                    .store
+                    .purge_comment_revisions(ctx, params.comment)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::RevisionsPurged {
+                    purged: written.value,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::React(params) => self.reaction(ctx, params, true).await,
+            RequestBody::Unreact(params) => self.reaction(ctx, params, false).await,
+            RequestBody::ListReactions(params) => {
+                let target = board_store::ReactionTarget {
+                    item: self
+                        .store
+                        .resolve_item(&params.item)
+                        .await
+                        .map_err(map_store_error)?,
+                    comment: params.comment,
+                };
+                let snapshot = self
+                    .store
+                    .list_reactions(target)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::Reactions {
+                    reactions: snapshot.value,
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::EventsAfter(params) => {
+                let mut boards = Vec::with_capacity(params.boards.len());
+                for board in &params.boards {
+                    boards.push(match board {
+                        BoardRef::Id(id) => *id,
+                        BoardRef::Slug(_) => self
+                            .store
+                            .resolve_board(board)
+                            .await
+                            .map_err(map_store_error)?,
+                    });
+                }
+                boards.sort_unstable();
+                boards.dedup();
+                let item = match params.item.as_ref() {
+                    Some(ItemRef::Id(id)) => Some(*id),
+                    Some(item) => Some(
+                        self.store
+                            .resolve_item(item)
+                            .await
+                            .map_err(map_store_error)?,
+                    ),
+                    None => None,
+                };
+                let filter = EventFilter { boards, item };
+                let limit = page_request(params.limit, None)?.limit;
+                #[cfg(feature = "test-support")]
+                let injected = self.hooks().take_events_after_error();
+                #[cfg(not(feature = "test-support"))]
+                let injected: Option<StoreError> = None;
+                let events = if let Some(error) = injected {
+                    Err(error)
+                } else if params.budgeted {
+                    let read = self
+                        .store
+                        .events_after_budgeted(&params.after, &filter, limit)
+                        .await;
+                    if let Err(StoreError::QueryBudget(_) | StoreError::QueryBusy(_)) = &read {
+                        // The stop and the read's shape, never its ids.
+                        tracing::info!(
+                            operation = "events_after",
+                            boards = filter.boards.len(),
+                            item = filter.item.is_some(),
+                            limit,
+                            outcome = if matches!(read, Err(StoreError::QueryBusy(_))) {
+                                "query_busy"
+                            } else {
+                                "query_budget"
+                            },
+                            "budgeted read stopped"
+                        );
+                    }
+                    read
+                } else {
+                    self.store.events_after(&params.after, &filter, limit).await
+                }
+                .map_err(events_read_error)?;
+                let board = self.store.store_id();
+                let cursor = events.last().map_or(params.after, |event| Cursor {
+                    store_id: board,
+                    seq: event.seq,
+                    tag: event.tag,
+                });
+                value(&EventBatch {
+                    events: events
+                        .iter()
+                        .map(|event| EventEnvelope::from_event(board, event))
+                        .collect(),
+                    cursor,
+                })
+            }
+            RequestBody::ListAttachments(params) => {
+                self.attachments
+                    .as_ref()
+                    .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
+                let item = self
+                    .store
+                    .resolve_item(&params.item)
+                    .await
+                    .map_err(map_store_error)?;
+                let page = page_request(params.limit, params.after)?;
+                value(
+                    &self
+                        .store
+                        .list_attachments(item, params.comment, page)
+                        .await
+                        .map_err(map_store_error)?,
+                )
+            }
+            RequestBody::GetAttachment(params) => {
+                self.attachments
+                    .as_ref()
+                    .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
+                let snapshot = self
+                    .store
+                    .get_attachment(params.attachment)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&AttachmentResult {
+                    attachment: snapshot.value,
+                    cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::DeleteAttachment(params) => {
+                let attachments = self
+                    .attachments
+                    .as_ref()
+                    .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
+                let written = attachments
+                    .delete(
+                        ctx,
+                        params.attachment,
+                        params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                    )
+                    .await?;
+                value(&AttachmentDeleted {
+                    attachment: written.value,
+                    cursor: written.cursor,
+                    replayed: written.replayed,
+                })
+            }
+            RequestBody::Backup(params) => {
+                let attachments = self
+                    .attachments
+                    .as_ref()
+                    .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
+                let backup: BackupResult = attachments
+                    .backup(std::path::Path::new(&params.dir))
+                    .await?;
+                value(&backup)
+            }
+            RequestBody::SendMessage(_)
+            | RequestBody::ListInbox(_)
+            | RequestBody::ReadMessages(_)
+            | RequestBody::MarkRead(_)
+            | RequestBody::InboxCounts(_)
+            | RequestBody::InboxAfter(_)
+            | RequestBody::GetSettings(_)
+            | RequestBody::SetSettings(_)
+            | RequestBody::TestDelivery(_)
+            | RequestBody::DeliveryReport(_)
+            | RequestBody::InboxHook(_)
+            | RequestBody::AckInboxHook(_) => {
+                Err(ApiError::internal("inbox request was not dispatched"))
+            }
+        }
+    }
+
+    /// `query_items`: parse the text (or check the
+    /// structure through the same grammar), resolve names against the scope,
+    /// then run the store's query: one list, the groups' first pages, or one
+    /// page of one group. Each is one scoped store read: the catalog, the
+    /// resolution and the query read one snapshot, under one time budget.
+    async fn query_items(
+        &self,
+        ctx: &WriteCtx,
+        mut params: rpc::QueryItemsParams,
+    ) -> Result<Value, ApiError> {
+        use board_core::filter::GroupBy;
+        let filter_expr = params.filter_expr.take();
+        let expr = query_filter(
+            &params.boards,
+            params.all_boards,
+            params.filter.as_deref(),
+            filter_expr,
+        )?;
+        let limit = params.limit.unwrap_or(limits::DEFAULT_BOARD_PER_STATUS);
+        if !(1..=limits::MAX_BOARD_PER_STATUS).contains(&limit) {
+            return Err(ApiError::invalid_request(format!(
+                "limit must be between 1 and {}",
+                limits::MAX_BOARD_PER_STATUS
+            )));
+        }
+        check_grouping(&params)?;
+        // Names only, for the log of a budget or busy stop.
+        let shape = QueryShape {
+            method: "query_items",
+            order: params.order,
+            group_by: params.group_by.as_ref().map(QueryShape::grouping),
+            sub_group_by: params.sub_group_by.as_ref().map(QueryShape::grouping),
+            group_page: params.group.is_some(),
+            boards: params.boards.len(),
+            all_boards: params.all_boards,
+            filter: QueryShape::filter(&expr),
+        };
+        let stopped = |error: board_store::ScopedQueryError| {
+            shape.log_scoped_stop(&error);
+            map_scoped_error(error)
+        };
+        let label_group = |g: &Option<GroupBy>| matches!(g, Some(GroupBy::LabelGroup(_)));
+        let mut scope = catalog_query(
+            &params.boards,
+            params.all_boards,
+            &expr,
+            label_group(&params.group_by) || label_group(&params.sub_group_by),
+        );
+        let named = self
+            .scope_names(&params.boards, params.all_boards, &expr)
+            .await?;
+        let now = board_core::Timestamp::now();
+        // A later page keeps the first page's `today`: its
+        // token carries the date, so a walk that crosses the daemon's UTC
+        // midnight resolves `due:soon` and `due:overdue` the same way.
+        let (today, after) = match params.after.take() {
+            Some(token) => {
+                let (today, inner) = unbind_today_token(&token, params.today, now)?;
+                (today, Some(inner))
+            }
+            None => (query_today(params.today, now)?, None),
+        };
+        let filter = ScopedFilter {
+            named,
+            me: ctx.actor.id(),
+            now,
+            today,
+            expr,
+            all_boards: params.all_boards,
+            kind: params.kind,
+            order: params.order,
+        };
+        let Some(group_by) = params.group_by.take() else {
+            // The store reads the catalog, calls this and runs the page in
+            // one read transaction: the names resolve against the page's
+            // snapshot.
+            let resolve: board_store::ScopeResolver =
+                Box::new(move |scope| Ok(filter.resolve(scope)?.0));
+            let mut page = self
+                .store
+                .query_items_in_scope(scope, resolve, PageRequest { limit, after })
+                .await
+                .map_err(stopped)?;
+            page.next = page.next.map(|token| bind_today_token(today, &token));
+            return value(&rpc::QueryItemsResult {
+                today: Some(today),
+                ..rpc::QueryItemsResult::from(page)
+            });
+        };
+        let sub_group_by = params.sub_group_by.take();
+        let Some(key) = params.group.take() else {
+            // The groups' totals and first pages, from the same snapshot as
+            // the catalog that the groupings resolve against.
+            let resolve: board_store::GroupResolver = Box::new(move |scope| {
+                let (query, catalog) = filter.resolve(scope)?;
+                let resolve = |g| board_core::filter::resolve_group_by(g, &catalog);
+                Ok(board_store::GroupQuery {
+                    query,
+                    group_by: resolve(&group_by)?,
+                    sub_group_by: sub_group_by.as_ref().map(resolve).transpose()?,
+                })
+            });
+            let mut grouped = self
+                .store
+                .query_groups_in_scope(scope, resolve, PageRequest { limit, after: None })
+                .await
+                .map_err(stopped)?;
+            bind_group_tokens(&mut grouped.groups, today);
+            return value(&rpc::QueryItemsResult {
+                today: Some(today),
+                ..rpc::QueryItemsResult::from(grouped)
+            });
+        };
+        // One group's page: the query with the group's condition added.
+        let sub_key = params.sub_group.take();
+        // A group that does not exist is refused, not an empty page. Agents
+        // and items are checked here; statuses and boards in the snapshot.
+        self.check_group_exists(&group_by, &key).await?;
+        if let (Some(sub_group_by), Some(sub_key)) = (&sub_group_by, &sub_key) {
+            self.check_group_exists(sub_group_by, sub_key).await?;
+        }
+        if matches!(group_by, GroupBy::Status) || matches!(sub_group_by, Some(GroupBy::Status)) {
+            scope.statuses = true;
+        }
+        let after = after
+            .as_ref()
+            .map(|token| unbind_group_token(token, &key, sub_key.as_deref()))
+            .transpose()?;
+        let (group_key, sub_group_key) = (key.clone(), sub_key.clone());
+        let resolve: board_store::ScopeResolver = Box::new(move |scope| {
+            use board_core::filter::ResolvedTerm;
+            let (mut query, catalog) = filter.resolve(scope)?;
+            let group_by = board_core::filter::resolve_group_by(&group_by, &catalog)?;
+            // The same rule as the first pages (`GroupQuery::validate`): manual
+            // order exists only within one status column.
+            let only_status =
+                matches!(group_by, board_core::filter::Grouping::Status) && sub_group_by.is_none();
+            if query.order.needs_one_board() && !only_status {
+                return Err(board_store::ScopedQueryError::Store(StoreError::Invalid(
+                    "rank order needs a grouping by status only: manual order exists only within one status column".into(),
+                )));
+            }
+            group_in_scope(&group_by, &group_key, &catalog)?;
+            query
+                .filter
+                .all
+                .push(ResolvedTerm::Condition(group_by.key_condition(&group_key)?));
+            if let (Some(sub_group_by), Some(sub_key)) = (&sub_group_by, &sub_group_key) {
+                let sub_group_by = board_core::filter::resolve_group_by(sub_group_by, &catalog)?;
+                group_in_scope(&sub_group_by, sub_key, &catalog)?;
+                query.filter.all.push(ResolvedTerm::Condition(
+                    sub_group_by.key_condition(sub_key)?,
+                ));
+            }
+            Ok(query)
+        });
+        let mut page = self
+            .store
+            .query_items_in_scope(scope, resolve, PageRequest { limit, after })
+            .await
+            .map_err(stopped)?;
+        page.next = page.next.map(|token| {
+            bind_today_token(today, &bind_group_token(&key, sub_key.as_deref(), &token))
+        });
+        value(&rpc::QueryItemsResult {
+            today: Some(today),
+            ..rpc::QueryItemsResult::from(page)
+        })
+    }
+
+    /// Refuses a later page of a group whose agent or item does not exist
+    /// (an owner, a project or a parent), with `invalid_request` and
+    /// `details.group`, as for a key of another kind. A key that does not
+    /// parse is left to [`board_core::filter::Grouping::key_condition`].
+    async fn check_group_exists(
+        &self,
+        group_by: &board_core::filter::GroupBy,
+        key: &str,
+    ) -> Result<(), ApiError> {
+        use board_core::filter::GroupBy;
+        if key == board_core::filter::NONE_KEY {
+            return Ok(());
+        }
+        let found = match group_by {
+            GroupBy::Owner => match key.parse::<board_core::AgentId>() {
+                Ok(id) => self
+                    .store
+                    .get_agent(&board_core::AgentLookup::Id(id))
+                    .await
+                    .map(|_| ()),
+                Err(_) => return Ok(()),
+            },
+            GroupBy::Project | GroupBy::Parent => match key.parse::<ItemId>() {
+                // Only the item record: `get_item` would also load its
+                // dependency graph on each grouped page.
+                Ok(id) => self
+                    .store
+                    .resolve_item(&board_core::ItemRef::Id(id))
+                    .await
+                    .map(|_| ()),
+                Err(_) => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        match found {
+            Ok(()) => Ok(()),
+            Err(StoreError::NotFound { .. }) => Err(map_scoped_error(
+                board_store::ScopedQueryError::Group(board_core::filter::UnknownGroupKey {
+                    key: key.to_owned(),
+                }),
+            )),
+            Err(error) => Err(map_store_error(error)),
+        }
+    }
+
+    /// `facet_counts`: the counts for each value of one
+    /// property under the other filters, with the filter's hidden total.
+    /// One scoped store read, as for `query_items`.
+    async fn facet_counts(
+        &self,
+        ctx: &WriteCtx,
+        params: rpc::FacetCountsParams,
+    ) -> Result<Value, ApiError> {
+        let expr = query_filter(
+            &params.boards,
+            params.all_boards,
+            params.filter.as_deref(),
+            params.filter_expr,
+        )?;
+        let shape = QueryShape {
+            method: "facet_counts",
+            order: None,
+            group_by: Some(QueryShape::grouping(&params.property)),
+            sub_group_by: None,
+            group_page: false,
+            boards: params.boards.len(),
+            all_boards: params.all_boards,
+            filter: QueryShape::filter(&expr),
+        };
+        let scope = catalog_query(
+            &params.boards,
+            params.all_boards,
+            &expr,
+            matches!(params.property, board_core::filter::GroupBy::LabelGroup(_)),
+        );
+        let named = self
+            .scope_names(&params.boards, params.all_boards, &expr)
+            .await?;
+        let now = board_core::Timestamp::now();
+        let filter = ScopedFilter {
+            named,
+            me: ctx.actor.id(),
+            now,
+            // The list's `today`, so the counts describe the same cards.
+            today: query_today(params.today, now)?,
+            expr,
+            all_boards: params.all_boards,
+            kind: params.kind,
+            // Counts have no order. `unified` is valid for every scope.
+            order: Some(board_core::filter::QueryOrder::Unified),
+        };
+        let property = params.property;
+        let resolve: board_store::FacetResolver = Box::new(move |scope| {
+            let (query, catalog) = filter.resolve(scope)?;
+            Ok(board_store::FacetQuery {
+                property: board_core::filter::resolve_group_by(&property, &catalog)?,
+                query,
+            })
+        });
+        value(
+            &self
+                .store
+                .facet_counts_in_scope(scope, resolve)
+                .await
+                .map_err(|error| {
+                    shape.log_scoped_stop(&error);
+                    map_scoped_error(error)
+                })?,
+        )
+    }
+
+    /// Checks the scope's size, then looks up the agents and the items that
+    /// a filter names, before the scoped read. `#12` is relative to the one
+    /// board in scope. Only a filter that names an item reads the scope
+    /// first.
+    async fn scope_names(
+        &self,
+        boards: &[board_core::BoardRef],
+        all_boards: bool,
+        expr: &board_core::filter::FilterExpr,
+    ) -> Result<FilterNames, ApiError> {
+        use board_core::filter::FilterField;
+        if boards.len() > limits::MAX_UNIFIED_BOARDS {
+            return Err(ApiError::invalid_request(format!(
+                "boards: at most {}",
+                limits::MAX_UNIFIED_BOARDS
+            )));
+        }
+        let names_items = expr.conditions().any(|c| {
+            matches!(c.field, FilterField::Project | FilterField::Parent) && !c.values.is_empty()
+        });
+        let default_board = if names_items {
+            let scope = self
+                .store
+                .filter_catalog(board_store::CatalogQuery {
+                    boards: (!all_boards).then(|| boards.to_vec()),
+                    statuses: false,
+                    labels: false,
+                })
+                .await
+                .map_err(map_store_error)?;
+            only_board(&scope)
+        } else {
+            None
+        };
+        self.filter_names(expr, default_board.as_ref()).await
+    }
+
+    /// `parse_filter`: the filter language's one parser.
+    async fn parse_filter(
+        &self,
+        ctx: &WriteCtx,
+        params: rpc::ParseFilterParams,
+    ) -> Result<Value, ApiError> {
+        // Syntax first, then (with a scope) names resolved against the
+        // scope's catalog.
+        let expr = board_core::filter::parse(&params.text).map_err(filter_parse_error)?;
+        let resolved = if params.all_boards || !params.boards.is_empty() {
+            let catalog = self
+                .filter_catalog(ctx, &params.boards, params.all_boards, &expr)
+                .await?;
+            Some(board_core::filter::resolve(&expr, &catalog).map_err(filter_resolve_error)?)
+        } else {
+            None
+        };
+        value(&rpc::ParseFilterResult {
+            canonical: board_core::filter::print(&expr),
+            classes: expr
+                .conditions()
+                .map(board_core::filter::Condition::class)
+                .collect(),
+            filter: expr,
+            resolved,
+        })
+    }
+
+    /// The catalog a filter resolves against: the scope's
+    /// boards, and only what the filter names among their statuses and labels,
+    /// the agents it names and the items it references.
+    async fn filter_catalog(
+        &self,
+        ctx: &WriteCtx,
+        boards: &[board_core::BoardRef],
+        all_boards: bool,
+        expr: &board_core::filter::FilterExpr,
+    ) -> Result<board_core::filter::Catalog, ApiError> {
+        if boards.len() > limits::MAX_UNIFIED_BOARDS {
+            return Err(ApiError::invalid_request(format!(
+                "boards: at most {}",
+                limits::MAX_UNIFIED_BOARDS
+            )));
+        }
+        // One store read gives the boards, and the statuses and labels only
+        // when the filter names some (one snapshot, one pooled connection).
+        let scope = self
+            .store
+            .filter_catalog(catalog_query(boards, all_boards, expr, false))
+            .await
+            .map_err(map_store_error)?;
+        let named = self.filter_names(expr, only_board(&scope).as_ref()).await?;
+        Ok(named.catalog(ctx.actor.id(), board_core::Timestamp::now(), scope))
+    }
+
+    /// Looks up the agents and the items that a filter names. `#12` is
+    /// relative to `default_board`.
+    async fn filter_names(
+        &self,
+        expr: &board_core::filter::FilterExpr,
+        default_board: Option<&board_core::BoardRef>,
+    ) -> Result<FilterNames, ApiError> {
+        use board_core::filter::FilterField;
+        let mut named = FilterNames::default();
+        for condition in expr.conditions() {
+            for value in &condition.values {
+                match condition.field {
+                    FilterField::Owner
+                    | FilterField::Creator
+                    | FilterField::Subscriber
+                    | FilterField::WaitingOn
+                    | FilterField::Mentioned => {
+                        if value == "@me" || named.agents.contains_key(value) {
+                            continue;
+                        }
+                        let Ok(lookup) = value.parse::<board_core::AgentLookup>() else {
+                            continue;
+                        };
+                        match self.store.get_agent(&lookup).await {
+                            Ok(agent) => {
+                                named.agents.insert(value.clone(), agent.id);
+                            }
+                            Err(StoreError::NotFound { .. }) => {}
+                            Err(error) => return Err(map_store_error(error)),
+                        }
+                    }
+                    FilterField::Project | FilterField::Parent => {
+                        if named.items.contains_key(value) {
+                            continue;
+                        }
+                        let Ok(reference) =
+                            board_core::ItemRef::parse_with_default(value, default_board)
+                        else {
+                            continue;
+                        };
+                        match self.store.resolve_item(&reference).await {
+                            Ok(item) => {
+                                named.items.insert(value.clone(), item);
+                            }
+                            Err(StoreError::NotFound { .. }) => {}
+                            Err(error) => return Err(map_store_error(error)),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(named)
+    }
+
+    async fn daemon_status(&self) -> Result<Value, ApiError> {
+        value(&DaemonStatus {
+            version: self.meta.version.clone(),
+            build: self.meta.build.clone(),
+            pid: self.meta.pid,
+            started_at: self.meta.started_at,
+            store_id: self.store.store_id(),
+            cursor: self.store.head().await.map_err(map_store_error)?,
+            http_url: self.meta.http_url.clone(),
+            subscribers: self.hub.subscribers(),
+            fleet_bin: self.meta.fleet_bin.clone(),
+        })
+    }
+
+    /// Resolves an item reference and, when the caller states one, checks its
+    /// kind. Dispatch has already consulted the idempotency ledger, so a
+    /// keyed retry replays even after its key was reused by the other kind.
+    async fn item_of_kind(
+        &self,
+        reference: &board_core::ItemRef,
+        expected: Option<ItemKind>,
+    ) -> Result<ItemId, ApiError> {
+        let item = self
+            .store
+            .resolve_item(reference)
+            .await
+            .map_err(map_store_error)?;
+        match expected {
+            Some(kind) if item.kind() != kind => Err(ApiError::invalid_request(format!(
+                "expected a {} item",
+                kind.as_str()
+            ))),
+            _ => Ok(item),
+        }
+    }
+
+    async fn task_ref(&self, reference: &board_core::ItemRef) -> Result<TaskId, ApiError> {
+        match self
+            .store
+            .resolve_item(reference)
+            .await
+            .map_err(map_store_error)?
+        {
+            ItemId::Task(id) => Ok(id),
+            ItemId::Project(_) => Err(ApiError::invalid_request("expected a task reference")),
+        }
+    }
+
+    async fn project_ref(&self, reference: &board_core::ItemRef) -> Result<ProjectId, ApiError> {
+        match self
+            .store
+            .resolve_item(reference)
+            .await
+            .map_err(map_store_error)?
+        {
+            ItemId::Project(id) => Ok(id),
+            ItemId::Task(_) => Err(ApiError::invalid_request(
+                "expected a project item reference",
+            )),
+        }
+    }
+
+    async fn subscriber_refs(&self, references: &[AgentLookup]) -> Result<Vec<AgentId>, ApiError> {
+        let mut ids = Vec::with_capacity(references.len());
+        for reference in references {
+            ids.push(
+                self.store
+                    .get_agent(reference)
+                    .await
+                    .map_err(map_store_error)?
+                    .id,
+            );
+        }
+        Ok(ids)
+    }
+
+    async fn position(&self, position: Option<rpc::PositionParam>) -> Result<Position, ApiError> {
+        match position.unwrap_or(rpc::PositionParam::Bottom) {
+            rpc::PositionParam::Top => Ok(Position::Top),
+            rpc::PositionParam::Bottom => Ok(Position::Bottom),
+            rpc::PositionParam::Before(item) => Ok(Position::Before(
+                self.store
+                    .resolve_item(&item)
+                    .await
+                    .map_err(map_store_error)?,
+            )),
+            rpc::PositionParam::After(item) => Ok(Position::After(
+                self.store
+                    .resolve_item(&item)
+                    .await
+                    .map_err(map_store_error)?,
+            )),
+        }
+    }
+}
+
+/// The agents and the items that a filter names, looked up before the
+/// catalog read.
+#[derive(Debug, Default)]
+struct FilterNames {
+    agents: std::collections::BTreeMap<String, board_core::AgentId>,
+    items: std::collections::BTreeMap<String, ItemId>,
+}
+
+impl FilterNames {
+    /// The catalog of `scope`, with these names, for `me` at `now`.
+    fn catalog(
+        self,
+        me: Option<board_core::AgentId>,
+        now: board_core::Timestamp,
+        scope: board_store::ScopeCatalog,
+    ) -> board_core::filter::Catalog {
+        let mut catalog = board_core::filter::Catalog::new(me, now);
+        catalog.boards = scope.boards;
+        catalog.statuses = scope.statuses;
+        catalog.labels = scope.labels;
+        catalog.agents = self.agents;
+        catalog.items = self.items;
+        catalog
+    }
+}
+
+/// The reference date of a query: the caller's `today`, which must
+/// be the daemon's UTC date or one day before or after it (every real time
+/// zone is in that range, so a client cannot ask for a far date by mistake),
+/// or the daemon's UTC date.
+fn query_today(
+    sent: Option<board_core::DueDate>,
+    now: board_core::Timestamp,
+) -> Result<board_core::DueDate, ApiError> {
+    let utc = board_core::DueDate::utc_date(now);
+    match sent {
+        None => Ok(utc),
+        Some(day) if (day.days() - utc.days()).abs() <= 1 => Ok(day),
+        Some(day) => Err(ApiError::invalid_request(format!(
+            "today {day} must be the daemon's UTC date {utc} or one day before or after it"
+        ))),
+    }
+}
+
+/// The part of a `query_items` or `facet_counts` request that resolves
+/// inside the scoped read, against the catalog of the read's own snapshot.
+struct ScopedFilter {
+    /// The agents and items that the filter names, looked up before the read.
+    named: FilterNames,
+    me: Option<board_core::AgentId>,
+    now: board_core::Timestamp,
+    /// The reference date for `due:overdue` and `due:soon`.
+    today: board_core::DueDate,
+    expr: board_core::filter::FilterExpr,
+    all_boards: bool,
+    kind: board_core::ItemKind,
+    /// The order the client chose, if any.
+    order: Option<board_core::filter::QueryOrder>,
+}
+
+impl ScopedFilter {
+    /// The store query of the request, and the catalog it resolved against.
+    fn resolve(
+        self,
+        scope: board_store::ScopeCatalog,
+    ) -> Result<
+        (board_store::FilterQuery, board_core::filter::Catalog),
+        board_store::ScopedQueryError,
+    > {
+        use board_core::filter::QueryOrder;
+        let mut catalog = self.named.catalog(self.me, self.now, scope);
+        catalog.today = self.today;
+        // One board after resolution: a board named twice (or by slug and
+        // id) is one.
+        let one_board = !self.all_boards && catalog.boards.len() == 1;
+        let order = self.order.unwrap_or(if one_board {
+            QueryOrder::Rank
+        } else {
+            QueryOrder::Unified
+        });
+        if order.needs_one_board() && !one_board {
+            return Err(StoreError::Invalid(
+                "rank order needs exactly one board: manual order exists only within one status column of one board".into(),
+            )
+            .into());
+        }
+        let filter = board_core::filter::resolve(&self.expr, &catalog)?;
+        // The store's empty scope is every board. A `board:` term resolved
+        // only among the scope's boards, so it narrows and never widens.
+        let boards = if self.all_boards {
+            Vec::new()
+        } else {
+            catalog.boards.iter().map(|board| board.id).collect()
+        };
+        let query = board_store::FilterQuery {
+            boards,
+            kind: self.kind,
+            filter,
+            order,
+            now: catalog.now,
+        };
+        Ok((query, catalog))
+    }
+}
+
+/// A status or board group key must be a status or board of the scope's
+/// catalog (the snapshot of the page). Other keys pass here.
+fn group_in_scope(
+    grouping: &board_core::filter::Grouping,
+    key: &str,
+    catalog: &board_core::filter::Catalog,
+) -> Result<(), board_store::ScopedQueryError> {
+    use board_core::filter::Grouping;
+    let known = match grouping {
+        Grouping::Status => catalog
+            .statuses
+            .iter()
+            .any(|status| status.id.to_string() == key),
+        Grouping::Board => catalog
+            .boards
+            .iter()
+            .any(|board| board.id.to_string() == key),
+        _ => true,
+    };
+    if known {
+        Ok(())
+    } else {
+        Err(board_store::ScopedQueryError::Group(
+            board_core::filter::UnknownGroupKey {
+                key: key.to_owned(),
+            },
+        ))
+    }
+}
+
+/// The rate limit of the `query.stopped` log: at
+/// most one warning in each interval. A burst of stops would otherwise write
+/// one line each, and the daemon log has no size limit. The next warning
+/// carries the count of the stops that the limit skipped.
+struct StopLogLimit {
+    /// The time of the last warning, in milliseconds on a clock that starts
+    /// at 1 ms (0: no warning yet).
+    last_ms: std::sync::atomic::AtomicU64,
+    /// The stops since the last warning that wrote no line.
+    skipped: std::sync::atomic::AtomicU64,
+}
+
+/// The interval of [`StopLogLimit`].
+const STOP_LOG_INTERVAL_MS: u64 = 10_000;
+
+impl StopLogLimit {
+    const fn new() -> Self {
+        Self {
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+            skipped: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// `Some(skipped)` when a stop at `now_ms` may write a line: the stops
+    /// that the limit skipped since the last line. `None` counts this stop
+    /// as skipped. The first stop always writes a line.
+    fn permit(&self, now_ms: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let last = self.last_ms.load(Relaxed);
+        let due = last == 0 || now_ms.saturating_sub(last) >= STOP_LOG_INTERVAL_MS;
+        if due
+            && self
+                .last_ms
+                .compare_exchange(last, now_ms, Relaxed, Relaxed)
+                .is_ok()
+        {
+            Some(self.skipped.swap(0, Relaxed))
+        } else {
+            self.skipped.fetch_add(1, Relaxed);
+            None
+        }
+    }
+}
+
+/// The daemon's one [`StopLogLimit`], and the clock it reads.
+static STOP_LOG: StopLogLimit = StopLogLimit::new();
+static STOP_LOG_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The shape of a `query_items` or `facet_counts` request, for the log of a
+/// budget or busy stop. It holds names only: the method,
+/// the order, the groupings, the filter's fields and operators, and the scope
+/// size. It never holds a filter value, a label group name or a free-form
+/// field key: these are untrusted text from the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryShape {
+    method: &'static str,
+    order: Option<board_core::filter::QueryOrder>,
+    group_by: Option<&'static str>,
+    sub_group_by: Option<&'static str>,
+    group_page: bool,
+    boards: usize,
+    all_boards: bool,
+    filter: String,
+}
+
+impl QueryShape {
+    /// A grouping's kind: `label_group` without the group's name.
+    fn grouping(group_by: &board_core::filter::GroupBy) -> &'static str {
+        use board_core::filter::GroupBy;
+        match group_by {
+            GroupBy::Status => "status",
+            GroupBy::StatusCategory => "status_category",
+            GroupBy::Owner => "owner",
+            GroupBy::Priority => "priority",
+            GroupBy::LabelGroup(_) => "label_group",
+            GroupBy::Project => "project",
+            GroupBy::Parent => "parent",
+            GroupBy::Board => "board",
+        }
+    }
+
+    /// The filter as `field:op` names, AND-ed with `,` and OR-ed with `|`.
+    fn filter(expr: &board_core::filter::FilterExpr) -> String {
+        use board_core::filter::{Condition, Term};
+        let name = |condition: &Condition| {
+            let text = |value: serde_json::Result<Value>| match value {
+                Ok(Value::String(text)) => text,
+                _ => "?".to_owned(),
+            };
+            format!(
+                "{}:{}",
+                text(serde_json::to_value(condition.field)),
+                text(serde_json::to_value(condition.op))
+            )
+        };
+        expr.all
+            .iter()
+            .map(|term| match term {
+                Term::Condition(condition) => name(condition),
+                Term::Any { any } => any.iter().map(name).collect::<Vec<_>>().join("|"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Logs the stop of a scoped read when it is `query_budget` or
+    /// `query_busy`.
+    fn log_scoped_stop(&self, error: &board_store::ScopedQueryError) {
+        if let board_store::ScopedQueryError::Store(error) = error {
+            self.log_stop(error);
+        }
+    }
+
+    /// Logs the stop when `error` is `query_budget` or `query_busy`.
+    fn log_stop(&self, error: &StoreError) {
+        let reason = match error {
+            StoreError::QueryBudget(_) => "query_budget",
+            StoreError::QueryBusy(_) => "query_busy",
+            _ => return,
+        };
+        // Milliseconds since the first stop, from 1 (0 means "no line yet").
+        let now_ms = u64::try_from(
+            STOP_LOG_CLOCK
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+        let Some(skipped) = STOP_LOG.permit(now_ms) else {
+            return;
+        };
+        tracing::warn!(
+            method = self.method,
+            reason,
+            skipped,
+            order = self.order.map(|order| order.to_string()),
+            group_by = self.group_by,
+            sub_group_by = self.sub_group_by,
+            group_page = self.group_page,
+            boards = self.boards,
+            all_boards = self.all_boards,
+            filter = %self.filter,
+            "query.stopped"
+        );
+    }
+}
+
+/// Maps the failure of a scoped read. A group key that the
+/// grouping does not have is `invalid_request` with `details.group`.
+fn map_scoped_error(error: board_store::ScopedQueryError) -> ApiError {
+    use board_store::ScopedQueryError;
+    match error {
+        ScopedQueryError::Store(error) => map_store_error(error),
+        ScopedQueryError::Resolve(error) => filter_resolve_error(error),
+        ScopedQueryError::Group(error) => ApiError::with_details(
+            board_protocol::ErrorCode::InvalidRequest,
+            error.to_string(),
+            Some(serde_json::json!({ "group": error.key })),
+            false,
+        ),
+    }
+}
+
+/// The catalog read of a filter's scope: the statuses and the labels only
+/// when the filter names some. A grouping on a label group (`group_labels`)
+/// also reads the labels.
+fn catalog_query(
+    boards: &[board_core::BoardRef],
+    all_boards: bool,
+    expr: &board_core::filter::FilterExpr,
+    group_labels: bool,
+) -> board_store::CatalogQuery {
+    use board_core::filter::FilterField;
+    let wants = |field: FilterField| {
+        expr.conditions()
+            .any(|c| c.field == field && !c.values.is_empty())
+    };
+    board_store::CatalogQuery {
+        boards: (!all_boards).then(|| boards.to_vec()),
+        statuses: wants(FilterField::Status),
+        labels: group_labels || wants(FilterField::Label),
+    }
+}
+
+/// The one board of a scope, when it has exactly one: `#12` is relative to it.
+fn only_board(scope: &board_store::ScopeCatalog) -> Option<board_core::BoardRef> {
+    match scope.boards.as_slice() {
+        [board] => Some(board_core::BoardRef::Id(board.id)),
+        _ => None,
+    }
+}
+
+/// A store error of `events_after` (each event stream page, and the stdio
+/// stream's wake): `Unavailable` keeps a fixed text and stays retryable,
+/// and the server logs its detail; the other errors map as every store read
+/// (#174 gate, Table S, S3).
+fn events_read_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::Unavailable(detail) => {
+            tracing::warn!(error = %detail, "daemon.events_after.unavailable");
+            ApiError::unavailable("the board store is unavailable; retry", true)
+        }
+        other => map_store_error(other),
+    }
+}
+
+/// Maps a storage failure to the stable protocol error taxonomy.
+pub fn map_store_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::Unauthorized => ApiError::unauthorized("agent credential is no longer valid"),
+        StoreError::NotFound { what } => ApiError::not_found(format!("{what} not found")),
+        StoreError::Conflict(reason) => ApiError::conflict(reason),
+        StoreError::Forbidden(reason) => ApiError::with_details(
+            board_protocol::ErrorCode::Forbidden,
+            reason.to_string(),
+            serde_json::to_value(reason).ok(),
+            false,
+        ),
+        StoreError::LocalAdminRequired => admin_required(),
+        StoreError::Invalid(message) => ApiError::invalid_request(message),
+        StoreError::SnapshotRequired => {
+            ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
+        }
+        StoreError::Unavailable(message) => ApiError::unavailable(message, true),
+        StoreError::QueryBudget(message) => ApiError::query_budget(message),
+        StoreError::QueryBusy(message) => ApiError::query_busy(message),
+        StoreError::Internal(message) => {
+            tracing::error!(error = %message, "daemon.store.failed");
+            ApiError::internal("internal store error")
+        }
+    }
+}
+
+// Leaf enums deserialize unknown names to `Unknown` so a newer peer's
+// *output* stays readable (ARCHITECTURE §4). Requests are *input*: an unknown
+// name there is a typo or a newer client, and storing it would silently change
+// behaviour (an `unknown` category is never claimed from), so it is refused.
+fn status_inputs(
+    values: Option<Vec<rpc::NewStatusParam>>,
+) -> Result<Option<Vec<NewStatus>>, ApiError> {
+    values
+        .map(|values| {
+            values
+                .into_iter()
+                .map(|s| {
+                    Ok(NewStatus {
+                        name: s.name,
+                        category: known_category(s.category)?,
+                        color: s.color,
+                    })
+                })
+                .collect()
+        })
+        .transpose()
+}
+
+fn known_category(category: StatusCategory) -> Result<StatusCategory, ApiError> {
+    if category == StatusCategory::Unknown {
+        return Err(ApiError::invalid_request(
+            "invalid category: expected one of backlog, queued, active, review, blocked, done",
+        ));
+    }
+    Ok(category)
+}
+
+fn known_priority(priority: Priority) -> Result<Priority, ApiError> {
+    if priority == Priority::Unknown {
+        return Err(ApiError::invalid_request(
+            "invalid priority: expected one of none, low, medium, high, urgent",
+        ));
+    }
+    Ok(priority)
+}
+
+fn known_links(links: Vec<Link>) -> Result<Vec<Link>, ApiError> {
+    if links.iter().any(|link| link.kind == LinkKind::Unknown) {
+        return Err(ApiError::invalid_request(
+            "invalid link kind: expected one of pr, issue, branch, commit, worktree, session, url, other",
+        ));
+    }
+    Ok(links)
+}
+
+fn known_comment_kind(kind: CommentKind) -> Result<CommentKind, ApiError> {
+    if kind == CommentKind::Unknown {
+        return Err(ApiError::invalid_request(
+            "invalid comment kind: expected comment or progress",
+        ));
+    }
+    Ok(kind)
+}
+
+fn normalize_presence_filters(states: Vec<PresenceState>) -> Result<Vec<PresenceState>, ApiError> {
+    if states.len() > limits::MAX_PRESENCE_FILTER_STATES {
+        return Err(ApiError::invalid_request(format!(
+            "presence accepts at most {} values",
+            limits::MAX_PRESENCE_FILTER_STATES
+        )));
+    }
+    if states.contains(&PresenceState::Unknown) {
+        return Err(ApiError::invalid_request(
+            "presence contains an unknown state",
+        ));
+    }
+    let mut distinct = Vec::with_capacity(states.len());
+    for state in states {
+        if !distinct.contains(&state) {
+            distinct.push(state);
+        }
+    }
+    Ok(distinct)
+}
+
+fn page_request(
+    limit: Option<u32>,
+    after: Option<board_core::PageToken>,
+) -> Result<PageRequest, ApiError> {
+    PageRequest::new(limit, after).map_err(|error| ApiError::invalid_request(error.to_string()))
+}
+
+fn stale_cutoff(
+    now: Timestamp,
+    stale_for_secs: Option<u64>,
+) -> Result<Option<Timestamp>, ApiError> {
+    let Some(stale_for_secs) = stale_for_secs else {
+        return Ok(None);
+    };
+    let stale_millis = stale_for_secs
+        .checked_mul(1_000)
+        .and_then(|millis| i64::try_from(millis).ok())
+        .ok_or_else(|| ApiError::invalid_request("stale_for_secs is too large"))?;
+    let cutoff = now
+        .0
+        .checked_sub(stale_millis)
+        .ok_or_else(|| ApiError::invalid_request("stale_for_secs is too large"))?;
+    Ok(Some(Timestamp(cutoff)))
+}
+
+/// The scope check and the filter of `query_items` and `facet_counts`:
+/// exactly one of `boards` and `all_boards`, and exactly one of `filter`
+/// (text) and `filter_expr` (structure). A structure goes through the one
+/// grammar ([`board_core::filter::from_structure`]): it obeys the same rules
+/// and limits as text, and keeps its shape.
+fn query_filter(
+    boards: &[board_core::BoardRef],
+    all_boards: bool,
+    filter: Option<&str>,
+    filter_expr: Option<board_core::filter::FilterExpr>,
+) -> Result<board_core::filter::FilterExpr, ApiError> {
+    if all_boards != boards.is_empty() {
+        return Err(ApiError::invalid_request(
+            "give boards or all_boards, exactly one of them",
+        ));
+    }
+    match (filter, filter_expr) {
+        (Some(text), None) => board_core::filter::parse(text).map_err(filter_parse_error),
+        (None, Some(expr)) => board_core::filter::from_structure(&expr).map_err(filter_parse_error),
+        _ => Err(ApiError::invalid_request(
+            "give filter or filter_expr, exactly one of them",
+        )),
+    }
+}
+
+/// A group page's token: `["group", group, sub_group, token]`, where
+/// `token` is the store's token of the query's order. Naming the group binds
+/// the token to it, so a token sent with another group (or sub-group) is
+/// refused rather than read as a sort key in that group.
+fn bind_group_token(
+    group: &str,
+    sub_group: Option<&str>,
+    token: &board_core::PageToken,
+) -> board_core::PageToken {
+    board_core::PageToken(serde_json::json!(["group", group, sub_group, token.0]).to_string())
+}
+
+/// Binds the next token of every group and sub-group of a grouped result,
+/// with the result's `today`.
+fn bind_group_tokens(groups: &mut [board_core::filter::ItemGroup], today: board_core::DueDate) {
+    for group in groups {
+        group.next = group
+            .next
+            .take()
+            .map(|token| bind_today_token(today, &bind_group_token(&group.key, None, &token)));
+        for sub in &mut group.sub_groups {
+            sub.next = sub.next.take().map(|token| {
+                bind_today_token(today, &bind_group_token(&group.key, Some(&sub.key), &token))
+            });
+        }
+    }
+}
+
+/// A `query_items` next token that carries the page's `today`.
+fn bind_today_token(
+    today: board_core::DueDate,
+    token: &board_core::PageToken,
+) -> board_core::PageToken {
+    board_core::PageToken(serde_json::json!(["today", today, token.0]).to_string())
+}
+
+/// The `today` and the inner token of a later `query_items` page.
+/// The page uses the first page's `today`, which the token
+/// carries. A `today` sent with the token must be that date. The date must
+/// still be within one day of the daemon's UTC date; after that, the walk
+/// starts again from the first page. A token without the date is from a
+/// daemon before this change (#189 review run 2): it goes on as before, with
+/// the sent `today` or the UTC date, and the store checks it.
+fn unbind_today_token(
+    token: &board_core::PageToken,
+    sent: Option<board_core::DueDate>,
+    now: board_core::Timestamp,
+) -> Result<(board_core::DueDate, board_core::PageToken), ApiError> {
+    let (today, inner) =
+        match serde_json::from_str::<(String, board_core::DueDate, String)>(&token.0) {
+            Ok((tag, today, inner)) if tag == "today" => (today, inner),
+            _ => return Ok((query_today(sent, now)?, token.clone())),
+        };
+    if let Some(sent) = sent
+        && sent != today
+    {
+        return Err(ApiError::invalid_request(format!(
+            "today {sent} is not the page token's today {today}: a later page uses the first page's today, so send that date or none"
+        )));
+    }
+    let today = query_today(Some(today), now).map_err(|_| {
+        ApiError::invalid_request(format!(
+            "the page token's today {today} is no longer within one day of the daemon's UTC date: start again from the first page"
+        ))
+    })?;
+    Ok((today, board_core::PageToken(inner)))
+}
+
+/// The store's token inside a group page's token, when the token names this
+/// group and sub-group. Any other token is `invalid_request`.
+fn unbind_group_token(
+    token: &board_core::PageToken,
+    group: &str,
+    sub_group: Option<&str>,
+) -> Result<board_core::PageToken, ApiError> {
+    match serde_json::from_str::<(String, String, Option<String>, String)>(&token.0) {
+        Ok((tag, token_group, token_sub, inner))
+            if tag == "group" && token_group == group && token_sub.as_deref() == sub_group =>
+        {
+            Ok(board_core::PageToken(inner))
+        }
+        _ => Err(ApiError::invalid_request(
+            "the page token belongs to another group: page each group with its own next token",
+        )),
+    }
+}
+
+/// Checks the grouping params of `query_items` against each other.
+/// The store checks the order against the grouping
+/// ([`board_store::GroupQuery::validate`]).
+fn check_grouping(params: &rpc::QueryItemsParams) -> Result<(), ApiError> {
+    let invalid = |message: &str| Err(ApiError::invalid_request(message.to_owned()));
+    let grouped = params.group_by.is_some();
+    if params.sub_group_by.is_some() && !grouped {
+        return invalid("sub_group_by needs group_by");
+    }
+    if params.group.is_some() && !grouped {
+        return invalid("group needs group_by");
+    }
+    if params.sub_group.is_some() && (params.sub_group_by.is_none() || params.group.is_none()) {
+        return invalid("sub_group needs sub_group_by and group");
+    }
+    if params.sub_group_by.is_some() && params.group.is_some() && params.sub_group.is_none() {
+        return invalid("a page of a sub-grouped query names its group and its sub_group");
+    }
+    if grouped && params.group.is_none() && params.after.is_some() {
+        return invalid("after needs group: a grouped request lists the first pages");
+    }
+    if grouped && params.sub_group_by == params.group_by {
+        return invalid("sub_group_by must differ from group_by");
+    }
+    Ok(())
+}
+
+/// A filter syntax error: `invalid_request` with `details.position` (a byte
+/// offset) and `details.expected` (`parse_filter` and `query_items`).
+fn filter_parse_error(error: board_core::filter::FilterParseError) -> ApiError {
+    ApiError::with_details(
+        board_protocol::ErrorCode::InvalidRequest,
+        error.message,
+        Some(serde_json::json!({ "position": error.position, "expected": error.expected })),
+        false,
+    )
+}
+
+/// A name the scope does not have: `invalid_request` with `details.field`
+/// and `details.value` (`parse_filter` and `query_items`).
+fn filter_resolve_error(error: board_core::filter::ResolveError) -> ApiError {
+    ApiError::with_details(
+        board_protocol::ErrorCode::InvalidRequest,
+        error.message,
+        Some(serde_json::json!({ "field": error.field, "value": error.value })),
+        false,
+    )
+}
+
+fn value<T: Serialize>(result: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(result)
+        .map_err(|error| ApiError::internal(format!("response encoding failed: {error}")))
+}
+
+fn board_written(written: Written<board_store::BoardWithStatuses>) -> Result<Value, ApiError> {
+    value(&BoardWritten {
+        board: written.value.board,
+        task_statuses: written.value.task_statuses,
+        project_statuses: written.value.project_statuses,
+        aliases: written.value.aliases,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+    })
+}
+
+fn label_written(written: Written<board_core::Label>) -> Result<Value, ApiError> {
+    value(&rpc::LabelWritten {
+        label: written.value,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+    })
+}
+
+fn item_written(written: Written<board_core::ItemCard>, created: bool) -> Result<Value, ApiError> {
+    value(&ItemWritten {
+        item: written.value,
+        created,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+        mentions: board_core::MentionOutcome::default(),
+        cleared_relation: None,
+    })
+}
+
+fn item_transition_written(
+    written: Written<board_store::ItemTransition>,
+) -> Result<Value, ApiError> {
+    value(&ItemWritten {
+        item: written.value.item,
+        created: false,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+        mentions: board_core::MentionOutcome::default(),
+        cleared_relation: written.value.cleared_relation,
+    })
+}
+
+fn item_board_written(written: Written<board_core::ItemBoardMoved>) -> Result<Value, ApiError> {
+    value(&rpc::ItemBoardWritten {
+        moved: written.value,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+    })
+}
+
+fn item_updated_written(written: Written<board_store::ItemUpdated>) -> Result<Value, ApiError> {
+    value(&ItemWritten {
+        item: written.value.item,
+        created: false,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+        mentions: written.value.mentions,
+        cleared_relation: None,
+    })
+}
+
+fn comment_edit_result(written: Written<board_store::CommentEdited>) -> Result<Value, ApiError> {
+    value(&rpc::CommentEditWritten {
+        comment: written.value.comment,
+        cursor: written.cursor,
+        replayed: written.replayed,
+        inbox_cursor: written.inbox_cursor,
+        mentions: written.value.mentions,
+    })
+}
+
+fn comment_delete_result(written: Written<board_store::CommentDeleted>) -> Result<Value, ApiError> {
+    value(&rpc::CommentDeleteWritten {
+        comment: written.value.comment,
+        comment_count: written.value.comment_count,
+        removed_attachments: written
+            .value
+            .removed_attachments
+            .iter()
+            .map(|attachment| attachment.id)
+            .collect(),
+        cursor: written.cursor,
+        replayed: written.replayed,
+    })
+}
+
+/// A request names a reaction this build knows; an unknown name is refused
+/// (see `status_inputs`: requests are input).
+fn known_reaction(name: board_core::ReactionName) -> Result<board_core::ReactionName, ApiError> {
+    if name == board_core::ReactionName::Unknown {
+        Err(ApiError::invalid_request(
+            "name must be one of +1, -1, eyes, check, heart, tada, rocket, thinking",
+        ))
+    } else {
+        Ok(name)
+    }
+}
+
+fn restored<T: serde::de::DeserializeOwned>(stored: StoredResult) -> Result<Written<T>, ApiError> {
+    let decoded = serde_json::from_value(stored.value).map_err(|error| {
+        tracing::error!(%error, "daemon.replay.decode_failed");
+        ApiError::internal("stored result could not be decoded")
+    })?;
+    Ok(Written {
+        value: decoded,
+        events: Vec::new(),
+        cursor: stored.cursor,
+        inbox_cursor: stored.inbox_cursor,
+        replayed: true,
+    })
+}
+
+/// The delete that a keyed replay finishes the erasures of.
+#[derive(Debug, Clone, Copy)]
+enum ReplayedDelete {
+    /// The request named the comment, item or board by id.
+    Named(board_store::ErasureSource),
+    /// The request named the item or board by number, key or slug: the
+    /// delete's own event names it.
+    FromEvent(board_store::DeletedKind),
+}
+
+/// [`Board::replay_stored`]'s answer when the stored result is gone or
+/// replaced, and a transport's answer when a keyed replay's last check
+/// fails. Not retryable as it is (`details.read_first`): the client reads
+/// the state first, because a resend could create again what a delete
+/// removed.
+pub fn stored_result_gone() -> ApiError {
+    ApiError::read_first(
+        "a delete committed while the reply was prepared, and the stored result is gone; \
+         read the current state before you send this request again",
+    )
+}
+
+/// A transport's answer when a delete or purge committed after a first-run
+/// mutation's commit and before its reply was sent: the reply can hold the
+/// removed text, so it is not sent. Not retryable as it is
+/// (`details.read_first`): the change committed, and a resend could apply it
+/// again or create again what the delete removed.
+pub fn first_run_reply_withheld() -> ApiError {
+    ApiError::read_first(
+        "the change committed, but a delete committed before the reply was sent; \
+         read the current state, and do not send this request again as it is",
+    )
+}
+
+fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> {
+    if matches!(
+        method,
+        "send_message" | "read_messages" | "mark_read" | "set_settings" | "ack_inbox_hook"
+    ) {
+        let cursor = stored.cursor;
+        let inbox_cursor = stored.inbox_cursor;
+        let value = match method {
+            "send_message" => {
+                let sent: board_store::MessageSent = serde_json::from_value(stored.value)
+                    .map_err(|_| ApiError::internal("stored message result invalid"))?;
+                serde_json::json!({"thread":sent.thread,"ids":sent.ids,"cursor":cursor,"replayed":true})
+            }
+            "read_messages" => {
+                serde_json::json!({"messages":stored.value,"cursor":cursor,"replayed":true})
+            }
+            "ack_inbox_hook" => {
+                serde_json::json!({"through":stored.value,"cursor":cursor,"replayed":true})
+            }
+            "mark_read" => serde_json::json!({"ids":stored.value,"cursor":cursor,"replayed":true}),
+            "set_settings" => {
+                serde_json::json!({"settings":stored.value,"cursor":cursor,"replayed":true})
+            }
+            _ => return Err(ApiError::internal("unexpected inbox replay method")),
+        };
+        let mut value = value;
+        if let Some(inbox_cursor) = inbox_cursor {
+            value["inbox_cursor"] = serde_json::json!(inbox_cursor);
+        }
+        return Ok(value);
+    }
+    match method {
+        "update_agent" | "repoint_fleet_channel" | "disable_agent" => {
+            let written = restored::<Agent>(stored)?;
+            value(&rpc::AgentWritten {
+                agent: written.value,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+            })
+        }
+        "create_board" | "update_board" | "release_board_alias" | "join_board" => {
+            let written = restored::<board_store::BoardWithStatuses>(stored)?;
+            value(&BoardWritten {
+                board: written.value.board,
+                task_statuses: written.value.task_statuses,
+                project_statuses: written.value.project_statuses,
+                aliases: written.value.aliases,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+            })
+        }
+        "set_member_role" | "add_member" => {
+            let written = restored::<board_core::BoardMember>(stored)?;
+            value(&rpc::BoardMemberWritten {
+                member: written.value,
+                cursor: written.cursor,
+                replayed: true,
+            })
+        }
+        "create_label" | "update_label" => label_written(restored(stored)?),
+        "delete_label" | "leave_board" => {
+            let written = restored::<()>(stored)?;
+            value(&serde_json::json!({"cursor":written.cursor,"replayed":true}))
+        }
+        "remove_member" | "unwatch_board" | "purge_description_revisions" => {
+            let written = restored::<()>(stored)?;
+            value(&rpc::MutationAck {
+                cursor: written.cursor,
+                replayed: true,
+                inbox_cursor: written.inbox_cursor,
+            })
+        }
+        "watch_board" => {
+            let written = restored::<board_core::BoardWatch>(stored)?;
+            value(&rpc::BoardWatchWritten {
+                watch: written.value,
+                cursor: written.cursor,
+                replayed: true,
+                inbox_cursor: written.inbox_cursor,
+            })
+        }
+        "delete_board" | "delete_item" => {
+            let written = restored::<u64>(stored)?;
+            value(&Deleted {
+                deleted: written.value,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+            })
+        }
+        "create_status" | "update_status" => {
+            let written = restored::<board_core::Status>(stored)?;
+            value(&StatusWritten {
+                status: written.value,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+            })
+        }
+        "reorder_statuses" => {
+            let written = restored::<Vec<board_core::Status>>(stored)?;
+            value(&StatusesWritten {
+                statuses: written.value,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+            })
+        }
+        "delete_status" => {
+            let written = restored::<u64>(stored)?;
+            value(&StatusDeleted {
+                moved: written.value,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+            })
+        }
+        "create_item" => {
+            let written = restored::<board_store::ItemCreated>(stored)?;
+            value(&ItemWritten {
+                item: written.value.item,
+                created: written.value.created,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+                mentions: written.value.mentions,
+                cleared_relation: None,
+            })
+        }
+        "update_item" => {
+            let written = restored::<board_store::ItemUpdated>(stored)?;
+            value(&ItemWritten {
+                item: written.value.item,
+                created: false,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+                mentions: written.value.mentions,
+                cleared_relation: None,
+            })
+        }
+        "move_item" | "claim_item" | "release_item" => {
+            item_transition_written(restored::<board_store::ItemTransition>(stored)?)
+        }
+        "move_item_board" => item_board_written(restored::<board_core::ItemBoardMoved>(stored)?),
+        "set_owner"
+        | "set_waiting"
+        | "clear_waiting"
+        | "add_subscribers"
+        | "set_subscription_level"
+        | "remove_subscribers"
+        | "heartbeat_item" => item_written(restored(stored)?, false),
+        "claim_next_task" => {
+            let written = restored::<Option<board_store::ItemTransition>>(stored)?;
+            let cleared_relation = written
+                .value
+                .as_ref()
+                .and_then(|transition| transition.cleared_relation.clone());
+            value(&Claimed {
+                task: written.value.map(|transition| transition.item),
+                cleared_relation,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+            })
+        }
+        "mark_duplicate" => {
+            let written = restored::<board_store::MarkDuplicateResult>(stored)?;
+            value(&DuplicateWritten {
+                item: written.value.item,
+                canonical: written.value.canonical,
+                repointed: written.value.repointed,
+                not_repointed: written.value.not_repointed,
+                subscribed: written.value.subscribed,
+                not_subscribed: written.value.not_subscribed,
+                cursor: written.cursor,
+                replayed: true,
+                inbox_cursor: written.inbox_cursor,
+            })
+        }
+        "relate_items" => {
+            let written = restored::<board_core::RelationRecord>(stored)?;
+            value(&RelationWritten {
+                relation: Some(written.value),
+                cursor: written.cursor,
+                replayed: true,
+            })
+        }
+        "unrelate_items" => {
+            let written = restored::<Option<board_core::RelationRecord>>(stored)?;
+            value(&RelationWritten {
+                relation: written.value,
+                cursor: written.cursor,
+                replayed: true,
+            })
+        }
+        "add_comment" => {
+            let written = restored::<board_store::CommentAdded>(stored)?;
+            value(&CommentWritten {
+                comment: written.value.comment,
+                comment_count: written.value.comment_count,
+                cursor: written.cursor,
+                inbox_cursor: written.inbox_cursor,
+                replayed: true,
+                mentions: written.value.mentions,
+            })
+        }
+        "edit_comment" => comment_edit_result(restored::<board_store::CommentEdited>(stored)?),
+        "delete_comment" => comment_delete_result(restored::<board_store::CommentDeleted>(stored)?),
+        "purge_comment_revisions" => {
+            let written = restored::<u64>(stored)?;
+            value(&rpc::RevisionsPurged {
+                purged: written.value,
+                cursor: written.cursor,
+                replayed: true,
+            })
+        }
+        "react" | "unreact" => {
+            let written = restored::<Vec<board_core::ReactionSummary>>(stored)?;
+            value(&rpc::ReactionsWritten {
+                reactions: written.value,
+                cursor: written.cursor,
+                replayed: true,
+            })
+        }
+        "resolve_thread" | "reopen_thread" => {
+            let written = restored::<board_store::ThreadChanged>(stored)?;
+            value(&rpc::ThreadWritten {
+                root: Some(written.value.root),
+                changed: written.value.changed,
+                cursor: written.cursor,
+                replayed: true,
+                inbox_cursor: written.inbox_cursor,
+            })
+        }
+        "answer_wait" => {
+            let written = restored::<board_store::WaitAnswered>(stored)?;
+            value(&rpc::AnswerWaitWritten {
+                item: written.value.item,
+                comment: written.value.comment,
+                comment_count: written.value.comment_count,
+                cursor: written.cursor,
+                replayed: true,
+                inbox_cursor: written.inbox_cursor,
+            })
+        }
+        "delete_attachment" => {
+            let written = restored::<board_core::Attachment>(stored)?;
+            value(&AttachmentDeleted {
+                attachment: written.value,
+                cursor: written.cursor,
+                replayed: true,
+            })
+        }
+        _ => Err(ApiError::internal("unexpected stored result method")),
+    }
+}
+
+fn enrich_agent_refs(value: &mut Value, presence: &PresenceRegistry, now: Timestamp) {
+    let mut agent_ids = HashSet::new();
+    board_core::visit_agent_refs_mut(value, |object| {
+        if let Some(id) = object
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<AgentId>().ok())
+        {
+            agent_ids.insert(id);
+        }
+    });
+    let ids = agent_ids.into_iter().collect::<Vec<_>>();
+    let presences = presence
+        .snapshot(&ids, now)
+        .0
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    board_core::visit_agent_refs_mut(value, |object| {
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<AgentId>().ok());
+        if let Some(id) = id
+            && let Some(agent_presence) = presences.get(&id)
+            && let Ok(serialized) = serde_json::to_value(agent_presence)
+        {
+            object.insert("presence".to_owned(), serialized);
+        }
+    });
+}
+
+fn issue_token() -> (String, TokenDigest) {
+    let bytes: [u8; 32] = rand::random();
+    let token = format!(
+        "bat_{}",
+        data_encoding::BASE32_NOPAD
+            .encode(&bytes)
+            .to_ascii_lowercase()
+    );
+    let digest = TokenDigest::new(Sha256::digest(token.as_bytes()).into());
+    (token, digest)
+}
+
+fn admin_required() -> ApiError {
+    ApiError::with_details(
+        board_protocol::ErrorCode::Forbidden,
+        "this agent change requires the local administrator",
+        Some(serde_json::json!({"reason":"admin_required"})),
+        false,
+    )
+}
+
+/// The write-time token guard (ARCHITECTURE §9): refuses
+/// a request that would store an agent token in any of its stored text
+/// fields, before any store call, for every caller (the local administrator
+/// too). It logs the method and the field path only, never the text.
+fn refuse_token_text(method: &str, body: &RequestBody) -> Result<(), ApiError> {
+    let mut found = None;
+    body.visit_stored_text(&mut |path, text| {
+        // Whitespace at the ends is never part of a token, and a field
+        // whose check trims it can hold any amount of it.
+        if found.is_none() && board_core::holds_token(text.trim()) {
+            found = Some(path);
+        }
+    });
+    found.map_or(Ok(()), |field| {
+        Err(token_refused(method, &field.to_string()))
+    })
+}
+
+/// The refusal of a token in caller text, with its log event.
+pub(crate) fn token_refused(method: &str, field: &str) -> ApiError {
+    tracing::warn!(method, field, "write.token_refused");
+    ApiError::token_in_text(field)
+}
+
+/// Refuses exec channels whose `env` names `FLEET_*` or `CLAUDE_*` variables
+/// in a new registration or update (the orchestrator's
+/// decision): boardd never passes them, so naming one is a mistake to report,
+/// not to drop without a word.
+fn refuse_scrubbed_env(
+    channels: &[board_core::DeliveryChannelRegistration],
+) -> Result<(), ApiError> {
+    let names: Vec<&str> = channels
+        .iter()
+        .flat_map(board_core::delivery::scrubbed_env_names)
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::invalid_request(format!(
+        "exec channel env names {}: boardd never passes FLEET_* or CLAUDE_* variables to a \
+         delivery process; remove them (give a relay fleet settings in a wrapper script)",
+        names.join(", ")
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use board_store::{Store, StoreError};
+    use board_store_sqlite::SqliteStore;
+
+    use super::*;
+
+    /// `query_items`' `today` is the daemon's UTC
+    /// date or one day before or after it; anything else is refused, and no
+    /// `today` means the UTC date. The bounds hold at both ends of a UTC day.
+    #[test]
+    fn query_today_is_the_utc_date_or_one_day_around_it() {
+        let date = |raw: &str| board_core::DueDate::parse(raw).unwrap();
+        let day = date("2026-11-16").days() * 86_400_000;
+        for now in [Timestamp(day), Timestamp(day + 86_399_999)] {
+            assert_eq!(query_today(None, now).unwrap(), date("2026-11-16"));
+            for near in ["2026-11-15", "2026-11-16", "2026-11-17"] {
+                assert_eq!(query_today(Some(date(near)), now).unwrap(), date(near));
+            }
+            for far in ["2026-11-14", "2026-11-18", "1970-01-01", "9999-12-31"] {
+                let error = query_today(Some(date(far)), now).unwrap_err();
+                assert_eq!(
+                    error.code,
+                    board_protocol::ErrorCode::InvalidRequest,
+                    "{far}"
+                );
+            }
+        }
+    }
+
+    /// The shape of a stopped query names fields, operators and groupings
+    /// only: filter values, a label group's name and a
+    /// free-form field's key are untrusted text and never reach the log.
+    #[test]
+    fn a_query_stop_logs_names_and_never_values() {
+        use board_core::filter::{Condition, FilterExpr, FilterField, FilterOp, GroupBy, Term};
+        let condition = |field, key: Option<&str>, op, values: &[&str]| Condition {
+            field,
+            key: key.map(str::to_owned),
+            op,
+            values: values.iter().map(|value| (*value).to_owned()).collect(),
+        };
+        let expr = FilterExpr {
+            all: vec![
+                Term::Condition(condition(
+                    FilterField::Owner,
+                    None,
+                    FilterOp::Is,
+                    &["@secret-agent"],
+                )),
+                Term::Any {
+                    any: vec![
+                        condition(
+                            FilterField::Title,
+                            None,
+                            FilterOp::Contains,
+                            &["hidden title"],
+                        ),
+                        condition(
+                            FilterField::Label,
+                            None,
+                            FilterOp::AnyOf,
+                            &["private-label"],
+                        ),
+                    ],
+                },
+                Term::Condition(condition(
+                    FilterField::Field,
+                    Some("secret-key"),
+                    FilterOp::Is,
+                    &["secret-value"],
+                )),
+                Term::Condition(condition(
+                    FilterField::Priority,
+                    None,
+                    FilterOp::AtLeast,
+                    &["high"],
+                )),
+            ],
+        };
+        let filter = QueryShape::filter(&expr);
+        assert_eq!(
+            filter,
+            "owner:is,title:contains|label:any_of,field:is,priority:at_least"
+        );
+        let grouping = QueryShape::grouping(&GroupBy::LabelGroup("secret-group".to_owned()));
+        assert_eq!(grouping, "label_group");
+        for secret in [
+            "secret-agent",
+            "hidden title",
+            "private-label",
+            "secret-key",
+            "secret-value",
+            "high",
+            "secret-group",
+        ] {
+            assert!(!filter.contains(secret), "{secret} reached the shape");
+            assert!(!grouping.contains(secret), "{secret} reached the shape");
+        }
+    }
+
+    /// The stop log writes at most one line in each interval, and the next
+    /// line counts the stops it skipped.
+    #[test]
+    fn the_stop_log_is_rate_limited_and_counts_what_it_skips() {
+        let limit = StopLogLimit::new();
+        // The clock starts at 1 ms: 0 means "no line yet".
+        assert_eq!(limit.permit(1), Some(0), "the first stop writes a line");
+        assert_eq!(limit.permit(2), None);
+        assert_eq!(limit.permit(STOP_LOG_INTERVAL_MS), None);
+        assert_eq!(limit.permit(STOP_LOG_INTERVAL_MS + 1), Some(2));
+        assert_eq!(limit.permit(STOP_LOG_INTERVAL_MS + 2), None);
+        assert_eq!(limit.permit(3 * STOP_LOG_INTERVAL_MS), Some(1));
+    }
+
+    fn metadata() -> DaemonMeta {
+        DaemonMeta {
+            version: "test".to_owned(),
+            build: "test-build".to_owned(),
+            pid: 1,
+            started_at: Timestamp(1),
+            http_url: None,
+            fleet_bin: None,
+        }
+    }
+
+    /// #174 Table S, S3: a store `Unavailable` in `events_after` (the read
+    /// of every event stream page and of the stdio wake) never carries the
+    /// store's own text to the client, and stays retryable.
+    #[tokio::test]
+    async fn events_after_unavailable_has_a_fixed_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.db");
+        let store: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(Arc::clone(&store), metadata());
+        // `events_after` needs an agent (the event streams read as one).
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(0),
+            idempotency: None,
+            surface: None,
+        };
+        store
+            .register_agent(
+                &admin,
+                NewAgent {
+                    name: board_core::AgentName::parse("reader").unwrap(),
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                TokenDigest::new(Sha256::digest(b"bat_reader").into()),
+            )
+            .await
+            .unwrap();
+        let reader = board.authenticate("bat_reader").await.unwrap();
+        let marker = "sqlite-diagnostic-marker-9c1e";
+        for budgeted in [true, false] {
+            crate::test_support::fail_next_events_after(
+                &board,
+                StoreError::Unavailable(format!("database is locked: {marker}")),
+            );
+            let body: Request = serde_json::from_value(serde_json::json!({
+                "method": "events_after",
+                "params": {
+                    "after": board_core::Cursor::start(store.store_id()),
+                    "limit": 1,
+                    "budgeted": budgeted,
+                },
+            }))
+            .unwrap();
+            let error = board.dispatch(body, &reader.actor()).await.unwrap_err();
+            let wire = serde_json::to_string(&error).unwrap();
+            assert!(
+                !wire.contains(marker),
+                "the store's text reached the wire: {wire}"
+            );
+            assert_eq!(error.code, board_protocol::ErrorCode::Unavailable, "{wire}");
+            assert!(error.retryable, "{wire}");
+        }
+    }
+
+    /// A credential authenticated before a rotation or a disable is no longer
+    /// valid afterwards, so the HTTP layer refuses to answer under it.
+    #[tokio::test]
+    async fn still_valid_rejects_a_credential_revoked_after_authentication() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.db");
+        let store: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(Arc::clone(&store), metadata());
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(0),
+            idempotency: None,
+            surface: None,
+        };
+        let digest = |token: &str| TokenDigest::new(Sha256::digest(token.as_bytes()).into());
+        let mut ids = Vec::new();
+        for name in ["rotated", "disabled"] {
+            let agent = store
+                .register_agent(
+                    &admin,
+                    NewAgent {
+                        name: board_core::AgentName::parse(name).unwrap(),
+                        parent: None,
+                        ttl_secs: None,
+                        kind: AgentKind::Agent,
+                        display_name: None,
+                        harness: None,
+                        harness_ref: None,
+                        delivery_channels: Vec::new(),
+                    },
+                    digest(&format!("bat_{name}")),
+                )
+                .await
+                .unwrap()
+                .value;
+            ids.push(agent.id);
+        }
+
+        let rotated = board.authenticate("bat_rotated").await.unwrap();
+        let disabled = board.authenticate("bat_disabled").await.unwrap();
+        board.still_valid(&rotated).await.unwrap();
+        board.still_valid(&disabled).await.unwrap();
+
+        store
+            .rotate_agent_token(&admin, ids[0], digest("bat_rotated_2"))
+            .await
+            .unwrap();
+        store.disable_agent(&admin, ids[1]).await.unwrap();
+
+        for auth in [&rotated, &disabled] {
+            let error = board.still_valid(auth).await.unwrap_err();
+            assert_eq!(error.code, board_protocol::ErrorCode::Unauthorized);
+        }
+    }
+
+    /// Two rotations finishing out of commit order must not revoke the newer
+    /// token: revocation follows the committed state, per credential.
+    #[tokio::test]
+    async fn late_revocation_never_trips_the_current_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.db");
+        let store: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(Arc::clone(&store), metadata());
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(0),
+            idempotency: None,
+            surface: None,
+        };
+        let digest = |token: &str| TokenDigest::new(Sha256::digest(token.as_bytes()).into());
+        let agent = store
+            .register_agent(
+                &admin,
+                NewAgent {
+                    name: board_core::AgentName::parse("rotating").unwrap(),
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                digest("bat_first"),
+            )
+            .await
+            .unwrap()
+            .value;
+        let first = board.authenticate("bat_first").await.unwrap();
+        store
+            .rotate_agent_token(&admin, agent.id, digest("bat_second"))
+            .await
+            .unwrap();
+        let second = board.authenticate("bat_second").await.unwrap();
+
+        // The revocation of the first rotation runs late, after the second
+        // token is already current and in use.
+        board.revoke_stale(agent.id).await.unwrap();
+        board.revoke_stale(agent.id).await.unwrap();
+        assert!(*first.revoked.borrow(), "the replaced token is revoked");
+        assert!(!*second.revoked.borrow(), "the current token stays live");
+        board.still_valid(&second).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn last_seen_updates_once_per_minute_without_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telemetry.db");
+        let store = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(store.clone(), metadata());
+        let (token, digest) = issue_token();
+        let registered = store
+            .register_agent(
+                &WriteCtx {
+                    actor: ActorRef::LocalAdmin,
+                    now: Timestamp(0),
+                    idempotency: None,
+                    surface: None,
+                },
+                NewAgent {
+                    name: board_core::AgentName::parse("telemetry").unwrap(),
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                digest,
+            )
+            .await
+            .unwrap();
+        let first = board.authenticate(&token).await.unwrap();
+        let seen = first.agent.last_seen_at.unwrap();
+        assert!(seen.0 > 0);
+        assert_eq!(
+            board.authenticate(&token).await.unwrap().agent.last_seen_at,
+            Some(seen)
+        );
+        {
+            let mut identities = board.identities.lock().unwrap();
+            identities.get_mut(&registered.value.id).unwrap().last_touch =
+                Instant::now().checked_sub(Duration::from_secs(61));
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let refreshed = board.authenticate(&token).await.unwrap();
+        assert!(refreshed.agent.last_seen_at.unwrap() > seen);
+        assert_eq!(store.head().await.unwrap(), registered.cursor);
+        drop(board);
+        Arc::try_unwrap(store).unwrap().close().await.unwrap();
+    }
+
+    #[test]
+    fn store_errors_keep_protocol_codes_and_conflict_details() {
+        let cases = [
+            (
+                StoreError::Unauthorized,
+                board_protocol::ErrorCode::Unauthorized,
+            ),
+            (
+                StoreError::NotFound { what: "item" },
+                board_protocol::ErrorCode::NotFound,
+            ),
+            (
+                StoreError::Invalid("bad input".to_owned()),
+                board_protocol::ErrorCode::InvalidRequest,
+            ),
+            (
+                StoreError::SnapshotRequired,
+                board_protocol::ErrorCode::SnapshotRequired,
+            ),
+            (
+                StoreError::Unavailable("writer closed".to_owned()),
+                board_protocol::ErrorCode::Unavailable,
+            ),
+        ];
+        for (store_error, expected_code) in cases {
+            assert_eq!(map_store_error(store_error).code, expected_code);
+        }
+
+        let conflict =
+            map_store_error(StoreError::Conflict(board_core::ConflictReason::LastStatus));
+        assert_eq!(conflict.code, board_protocol::ErrorCode::Conflict);
+        assert_eq!(
+            conflict.conflict_reason(),
+            Some(board_core::ConflictReason::LastStatus)
+        );
+    }
+}

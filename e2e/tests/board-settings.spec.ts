@@ -1,0 +1,580 @@
+// The board settings page (`#/b/<slug>/settings[/<section>]`): one smoke per
+// section group, and the read-only view a non-admin member gets.
+import { type Page } from "@playwright/test";
+import { test, expect } from "../backstop";
+import { authorize, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc, type E2EState } from "../helpers";
+import type { Credential } from "../rpc";
+
+const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
+/** The settings page's writes: a page that unmounted sends none of them. */
+const SETTINGS_WRITES = new Set(["update_board", "create_status", "update_status", "reorder_statuses", "delete_status", "create_label", "update_label", "delete_label", "set_member_role", "add_member", "remove_member", "delete_board"]);
+
+async function openSettings(page: Page, state: E2EState, board: string, section = "", as?: Credential): Promise<void> {
+  await authorize(page, state, as);
+  await page.goto(`${state.httpUrl}/#/b/${encodeURIComponent(board)}/settings${section ? `/${section}` : ""}`);
+  await expect(page.locator('[data-testid="board-settings"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+}
+
+const rows = (page: Page) => page.locator('[data-testid="status-row"]');
+const row = (page: Page, name: string) => page.locator(`[data-testid="status-row"][data-name="${name}"]`);
+const names = (page: Page) => rows(page).evaluateAll((els) => els.map((el) => el.getAttribute("data-name")));
+const taskStatuses = async (state: E2EState, board: string): Promise<Array<{ id: string; name: string; category: string; color?: string }>> =>
+  (await rpc(state, "get_board", { board })).task_statuses;
+
+test("general: name, description and move policy save; a slug rename is confirmed by typing it, the address follows, and the old slug keeps resolving", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-general");
+  const target = await createTask(state, board, "Alias target");
+  // The gear in the board header opens the page.
+  await authorize(page, state);
+  await page.goto(`${state.httpUrl}/#/b/${board}`);
+  await page.locator('[data-testid="board-settings-open"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
+  const settings = page.locator('[data-testid="board-settings"]');
+  await expect(settings).toHaveAttribute("data-editable", "true");
+  await expect(page.locator("main.board")).toBeHidden();
+
+  await page.locator('[data-testid="general-name"]').fill("Release train");
+  await page.locator('[data-testid="general-description"]').fill("Ships every Tuesday.");
+  await page.locator('[data-testid="general-move-policy"]').selectOption("owner");
+  await page.locator('[data-testid="general-save"]').click();
+  await expect(page.locator('[data-testid="general-saved"]')).toBeVisible();
+  await expect(page.locator("h1.board-name")).toHaveText("Release train");
+  const saved = (await rpc(state, "get_board", { board })).board;
+  expect([saved.name, saved.description, saved.move_policy]).toEqual(["Release train", "Ships every Tuesday.", "owner"]);
+
+  // Another client's rename shows in the untouched field (board_updated).
+  await rpc(state, "update_board", { board, name: "Release train 2" });
+  await expect(page.locator('[data-testid="general-name"]')).toHaveValue("Release train 2");
+
+  // A second live tab, and the view's element, to tell a remount (a new
+  // controller, stream and snapshot) from a kept view after the rename.
+  const other = await page.context().newPage();
+  await other.goto(`${state.httpUrl}/#/b/${board}/settings`);
+  await expect(other.locator('[data-testid="board-settings"]')).toHaveAttribute("data-access", "edit", { timeout: 15_000 });
+  await expect(other.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+  await page.locator("main.board").evaluate((el) => el.setAttribute("data-kept", "yes"));
+
+  // The slug: a confirmation that says what changes, and the new slug typed.
+  const renamed = `${board}-v2`;
+  await page.locator('[data-testid="slug-input"]').fill(renamed);
+  await page.locator('[data-testid="slug-rename"]').click();
+  const dialog = page.locator('[data-testid="confirm"]');
+  await expect(dialog).toContainText("Old links and references keep working");
+  await expect(dialog).toContainText("no other board can take");
+  await expect(dialog.locator('[data-testid="confirm-input"]')).toBeFocused();
+  await expect(dialog.locator('[data-testid="confirm-ok"]')).toBeDisabled();
+  await dialog.locator('[data-testid="confirm-input"]').fill(board);
+  await expect(dialog.locator('[data-testid="confirm-ok"]')).toBeDisabled();
+  await dialog.locator('[data-testid="confirm-input"]').fill(renamed);
+  await dialog.locator('[data-testid="confirm-ok"]').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('[data-testid="general-slug-current"]')).toHaveText(renamed);
+  await expect(page).toHaveURL(new RegExp(`#/b/${renamed}/settings$`));
+  expect((await rpc(state, "get_board", { board: renamed })).board.name).toBe("Release train 2");
+  // The old slug is an alias: it still names the same board.
+  const byAlias = (await rpc(state, "get_board", { board })).board;
+  expect([byAlias.slug, byAlias.name]).toEqual([renamed, "Release train 2"]);
+
+  // Former slugs: the old slug is listed, in both tabs (released at the end).
+  await expect(page.locator(`[data-testid="former-slug"][data-slug="${board}"]`)).toBeVisible();
+  await expect(other.locator(`[data-testid="former-slug"][data-slug="${board}"]`)).toBeVisible();
+
+  // The second tab follows the rename live, and its next write (by id) lands.
+  await expect(other).toHaveURL(new RegExp(`#/b/${renamed}/settings$`));
+  await expect(other.locator('[data-testid="general-slug-current"]')).toHaveText(renamed);
+  await other.locator('[data-testid="general-name"]').fill("Release train 3");
+  await other.locator('[data-testid="general-save"]').click();
+  await expect(other.locator('[data-testid="general-saved"]')).toBeVisible();
+  expect((await rpc(state, "get_board", { board: renamed })).board.name).toBe("Release train 3");
+  await other.close();
+
+  // Sections have their own addresses; Back returns to the renamed board,
+  // and none of it remounts the view.
+  await page.locator('[data-testid="settings-nav"][data-section="labels"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${renamed}/settings/labels$`));
+  await page.locator('[data-testid="settings-back"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${renamed}$`));
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible();
+  await expect(page.locator("main.board")).toHaveAttribute("data-kept", "yes");
+
+  // An address with the old slug opens the board and is rewritten to the new one.
+  const fresh = await page.context().newPage();
+  await fresh.goto(`${state.httpUrl}/#/b/${board}/settings/labels`);
+  await expect(fresh.locator('[data-testid="board-settings"]')).toHaveAttribute("data-section", "labels", { timeout: 15_000 });
+  await expect(fresh).toHaveURL(new RegExp(`#/b/${renamed}/settings/labels$`));
+  // So does a unified item link: the same panel as the current slug's, the address rewritten.
+  await fresh.goto(`${state.httpUrl}/#/unified/b/${board}/i/${target.item.number}`);
+  await fresh.reload();
+  await expect(fresh.locator('[data-testid="item-panel"]')).toContainText("Alias target", { timeout: 15_000 });
+  await expect(fresh).toHaveURL(new RegExp(`#/unified/b/${renamed}/i/${target.item.number}$`));
+
+  // An admin releases the old slug behind the page's confirmation: it leaves both open lists live
+  // (board_updated), and the old slug stops resolving.
+  await fresh.goto(`${state.httpUrl}/#/b/${renamed}/settings`);
+  await page.goto(`${state.httpUrl}/#/b/${renamed}/settings`);
+  const former = page.locator(`[data-testid="former-slug"][data-slug="${board}"]`);
+  await expect(fresh.locator(`[data-testid="former-slug"][data-slug="${board}"]`)).toBeVisible({ timeout: 15_000 });
+  await former.locator('[data-testid="former-slug-release"]').click();
+  const release = page.locator('[data-testid="confirm"]');
+  await expect(release).toContainText(`Release ${board}?`);
+  await expect(release).toContainText("Links using it stop working, and any board can take the slug.");
+  await release.locator('[data-testid="confirm-ok"]').click();
+  await expect(former).toHaveCount(0);
+  await expect(fresh.locator(`[data-testid="former-slug"][data-slug="${board}"]`)).toHaveCount(0);
+  await expect(rpc(state, "get_board", { board })).rejects.toThrow(/not_found/);
+  await fresh.close();
+});
+
+test("statuses: create, edit with the category warning, reorder by keyboard and pointer, delete with a move; Duplicate is protected", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-status");
+  const blocked = await createTask(state, board, "Waiting on vendor", { status: "Blocked" });
+  // The first duplicate mark creates the board's Duplicate status.
+  await createTask(state, board, "Canonical");
+  await createTask(state, board, "Copy");
+  await rpc(state, "mark_duplicate", { item: `${board}#3`, of: `${board}#2` });
+  await openSettings(page, state, board, "statuses");
+  await expect.poll(() => names(page)).toEqual([...TASK_COLUMNS, "Duplicate"]);
+
+  // The Duplicate status: no delete, and its category cannot change.
+  const duplicate = page.locator('[data-testid="status-row"][data-role="duplicate"]');
+  await expect(duplicate.locator('[data-testid="status-protected"]')).toBeVisible();
+  await expect(duplicate.locator('[data-testid="status-delete"]')).toHaveCount(0);
+  await duplicate.locator('[data-testid="status-edit"]').click();
+  await expect(page.locator('[data-testid="status-edit-category"]')).toBeDisabled();
+  await page.locator('[data-testid="status-edit-form"]').getByRole("button", { name: "Cancel" }).click();
+
+  // Create.
+  await page.locator('[data-testid="status-new-name"]').fill("QA");
+  await page.locator('[data-testid="status-new-category"]').selectOption("review");
+  await page.locator('[data-testid="status-new-color-on"]').check();
+  await page.locator('[data-testid="status-new-color"]').fill("#ff8800");
+  await page.locator('[data-testid="status-create"]').click();
+  await expect(row(page, "QA")).toHaveAttribute("data-category", "review");
+  expect((await taskStatuses(state, board)).find((s) => s.name === "QA")).toMatchObject({ category: "review", color: "#ff8800" });
+
+  // Rename and recategorise: the warning names what agents see change.
+  await row(page, "QA").locator('[data-testid="status-edit"]').click();
+  await page.locator('[data-testid="status-edit-name"]').fill("Quality");
+  await page.locator('[data-testid="status-edit-category"]').selectOption("active");
+  await expect(page.locator('[data-testid="status-category-warning"]')).toContainText("task next");
+  // The save's status_updated reloads the board, and the page reads the sets
+  // again: wait for that re-read so it cannot land mid-sequence.
+  const reread = page.waitForResponse((response) => response.url().endsWith("/api/v1/rpc") && (response.request().postData() ?? "").includes('"get_board"'));
+  await page.locator('[data-testid="status-save"]').click();
+  await expect(row(page, "Quality")).toHaveAttribute("data-category", "active");
+  await expect(page.locator('[data-testid="status-edit-form"]')).toHaveCount(0);
+  await expect.poll(async () => (await taskStatuses(state, board)).find((s) => s.name === "Quality")?.category).toBe("active");
+  await reread;
+
+  // Keyboard reorder: Shift+Space lifts, arrows move, Space drops.
+  await row(page, "Quality").focus();
+  await expect(row(page, "Quality")).toBeFocused();
+  await page.keyboard.press("Shift+Space");
+  await expect(row(page, "Quality")).toHaveClass(/lifted/);
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Space");
+  const keyboardOrder = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Quality", "Done", "Duplicate"];
+  await expect.poll(() => names(page)).toEqual(keyboardOrder);
+  await expect.poll(async () => (await taskStatuses(state, board)).map((s) => s.name)).toEqual(keyboardOrder);
+
+  // Pointer reorder: Backlog dragged below Queued. A drag can't start while
+  // the keyboard reorder is still pending on the page (its answer can land
+  // after the daemon already shows the order): wait for it to settle.
+  await expect(page.locator('[data-testid="status-list"]')).not.toHaveAttribute("aria-busy", "true");
+  // Measure until both boxes come from attached rows.
+  type Box = { x: number; y: number; width: number; height: number };
+  const boxes: { from: Box | null; to: Box | null } = { from: null, to: null };
+  await expect
+    .poll(async () => {
+      boxes.from = await row(page, "Backlog").boundingBox();
+      boxes.to = await row(page, "Queued").boundingBox();
+      return boxes.from !== null && boxes.to !== null;
+    })
+    .toBe(true);
+  const { from, to } = boxes;
+  if (!from || !to) throw new Error("Could not measure the status rows.");
+  await page.mouse.move(from.x + 40, from.y + from.height / 2);
+  await page.mouse.down();
+  for (let step = 1; step <= 8; step += 1) await page.mouse.move(from.x + 40, from.y + from.height / 2 + ((to.y + to.height - from.y) * step) / 8);
+  await page.mouse.up();
+  const pointerOrder = ["Queued", "Backlog", "In Progress", "In Review", "Blocked", "Quality", "Done", "Duplicate"];
+  await expect.poll(() => names(page)).toEqual(pointerOrder);
+  await expect.poll(async () => (await taskStatuses(state, board)).map((s) => s.name)).toEqual(pointerOrder);
+
+  // Another client's rename arrives live.
+  await rpc(state, "update_status", { board, kind: "task", status: "In Review", name: "Review" });
+  await expect(row(page, "Review")).toBeVisible();
+
+  // Delete with a required destination for its items (never the Duplicate status).
+  await row(page, "Blocked").locator('[data-testid="status-delete"]').click();
+  const dialog = page.locator('[data-testid="confirm"]');
+  await expect(dialog.locator('[data-testid="confirm-ok"]')).toBeDisabled();
+  await expect(dialog.locator('[data-testid="status-move-to"] option', { hasText: "Duplicate" })).toHaveCount(0);
+  await dialog.locator('[data-testid="status-move-to"]').selectOption({ label: "Backlog" });
+  await dialog.locator('[data-testid="confirm-ok"]').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(row(page, "Blocked")).toHaveCount(0);
+  const moved = (await getItem(state, `${board}#${blocked.item.number}`)).item;
+  expect((await taskStatuses(state, board)).find((s) => s.id === moved.status_id)?.name).toBe("Backlog");
+
+  // The cap of 32 ordinary statuses: the daemon's refusal shows.
+  const ordinary = (await taskStatuses(state, board)).filter((s) => s.name !== "Duplicate").length;
+  for (let n = ordinary; n < 32; n += 1) await rpc(state, "create_status", { board, kind: "task", name: `Extra ${n}`, category: "active" });
+  await page.locator('[data-testid="status-new-name"]').fill("One too many");
+  await page.locator('[data-testid="status-create"]').click();
+  await expect(page.locator('[data-testid="statuses-error"]')).toContainText("32");
+
+  // The projects' set is its own tab.
+  await page.locator('[data-testid="status-tab"][data-kind="project"]').click();
+  await expect(page.locator('[data-testid="status-tab"][data-kind="project"]')).toHaveAttribute("aria-selected", "true");
+  const projectNames = (await rpc(state, "get_board", { board })).project_statuses.map((s: { name: string }) => s.name);
+  await expect.poll(() => names(page)).toEqual(projectNames);
+});
+
+test("labels: create in a group with applies-to and a colour, rename and ungroup, delete with the warning", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-labels");
+  await openSettings(page, state, board, "labels");
+  const label = (name: string) => page.locator(`[data-testid="label-row"][data-name="${name}"]`);
+
+  await page.locator('[data-testid="label-new-name"]').fill("Priority");
+  await page.locator('[data-testid="label-create"]').click();
+  await expect(label("Priority")).toBeVisible();
+  await page.locator('[data-testid="label-new-name"]').fill("P1");
+  await page.locator('[data-testid="label-new-group"]').selectOption({ label: "Priority" });
+  await page.locator('[data-testid="label-new-applies"]').selectOption("task");
+  await page.locator('[data-testid="label-new-color-on"]').check();
+  await page.locator('[data-testid="label-new-color"]').fill("#d64545");
+  await page.locator('[data-testid="label-create"]').click();
+  await expect(label("P1")).toHaveAttribute("data-group", "Priority");
+  await expect(label("P1")).toHaveAttribute("data-applies", "task");
+  await expect(label("P1")).toContainText("Priority › P1");
+  const listed = (await rpc(state, "list_labels", { board })).items.find((l: { name: string }) => l.name === "P1");
+  expect(listed).toMatchObject({ applies_to: "task", color: "#d64545" });
+
+  // Rename and leave the group.
+  await label("P1").locator('[data-testid="label-edit"]').click();
+  await page.locator('[data-testid="label-edit-name"]').fill("Urgent");
+  await page.locator('[data-testid="label-edit-group"]').selectOption("");
+  await page.locator('[data-testid="label-save"]').click();
+  await expect(label("Urgent")).toBeVisible();
+  await expect(label("Urgent")).not.toHaveAttribute("data-group", /.+/);
+
+  // Delete: it leaves every item that carried it.
+  const task = await createTask(state, board, "Hot fix", { labels: ["Urgent"] });
+  await label("Urgent").locator('[data-testid="label-delete"]').click();
+  const dialog = page.locator('[data-testid="confirm"]');
+  await expect(dialog).toContainText("removed from every task and project");
+  await dialog.locator('[data-testid="confirm-ok"]').click();
+  await expect(label("Urgent")).toHaveCount(0);
+  expect((await getItem(state, `${board}#${task.item.number}`)).item.labels ?? []).toEqual([]);
+});
+
+test("members: a role change applies, another admin's arrives live, the last admin's demotion and removal are refused, and an agent is added and removed", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-members");
+  const other = await newAgent(state, "set-member");
+  await joinBoard(state, board, other);
+  // Registered before the page opens: the add picker reads the agents once.
+  const newcomer = await newAgent(state, "set-newcomer");
+  await openSettings(page, state, board, "members");
+  const member = (name: string) => page.locator(`[data-testid="settings-member"][data-name="${name}"]`);
+  await expect(member(other.agent.name)).toHaveAttribute("data-role", "member");
+  await expect(member(state.agent.name)).toHaveAttribute("data-role", "admin");
+
+  await member(other.agent.name).locator('[data-testid="member-role-select"]').selectOption("admin");
+  await expect(member(other.agent.name)).toHaveAttribute("data-role", "admin");
+  const role = async (name: string): Promise<string> =>
+    (await rpc(state, "list_members", { board })).items.find((m: { agent: { name: string } }) => m.agent.name === name).role;
+  expect(await role(other.agent.name)).toBe("admin");
+
+  // Another client demotes them again: member_role_changed patches the row.
+  await rpc(state, "set_member_role", { board, agent: other.agent.name, role: "member" });
+  await expect(member(other.agent.name)).toHaveAttribute("data-role", "member");
+
+  // Demoting yourself asks first; Cancel puts the picker back and sends nothing.
+  const own = member(state.agent.name).locator('[data-testid="member-role-select"]');
+  const dialog = page.locator('[data-testid="confirm"]');
+  await own.selectOption("member");
+  await expect(dialog).toContainText("You will lose admin rights on this board");
+  await dialog.locator('[data-testid="confirm-cancel"]').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(own).toHaveValue("admin");
+  // Confirmed, the only admin still cannot step down: the daemon's message, the role unchanged.
+  await own.selectOption("member");
+  await dialog.locator('[data-testid="confirm-ok"]').click();
+  await expect(page.locator('[data-testid="settings-members-error"]')).toContainText("last admin");
+  await expect(own).toHaveValue("admin");
+  expect(await role(state.agent.name)).toBe("admin");
+
+  // Add an agent through the picker: a member by default.
+  const members = async (): Promise<string[]> => (await rpc(state, "list_members", { board })).items.map((m: { agent: { name: string } }) => m.agent.name);
+  await page.locator('[data-testid="member-add-agent"]').selectOption(newcomer.agent.id);
+  await page.locator('[data-testid="member-add"]').click();
+  await expect(member(newcomer.agent.name)).toHaveAttribute("data-role", "member");
+  expect(await role(newcomer.agent.name)).toBe("member");
+  await expect(page.locator(`[data-testid="member-add-agent"] option[value="${newcomer.agent.id}"]`)).toHaveCount(0);
+
+  // Remove them, behind a confirmation that says their claims stay.
+  await member(newcomer.agent.name).locator('[data-testid="member-remove"]').click();
+  await expect(dialog).toContainText("claims");
+  await dialog.locator('[data-testid="confirm-ok"]').click();
+  await expect(member(newcomer.agent.name)).toHaveCount(0);
+  expect(await members()).not.toContain(newcomer.agent.name);
+
+  // Removing yourself is worded as leaving; the last admin cannot: the daemon's message, the row kept.
+  await member(state.agent.name).locator('[data-testid="member-remove"]').click();
+  await expect(dialog.locator("h2")).toHaveText("Leave this board?");
+  await dialog.locator('[data-testid="confirm-ok"]').click();
+  await expect(dialog.locator('[data-testid="confirm-error"]')).toContainText("last admin");
+  await dialog.locator('[data-testid="confirm-cancel"]').click();
+  await expect(member(state.agent.name)).toBeVisible();
+
+  // Another admin's add arrives live (member_joined), with its role.
+  await rpc(state, "add_member", { board, agent: newcomer.agent.name, role: "admin" });
+  await expect(member(newcomer.agent.name)).toHaveAttribute("data-role", "admin");
+});
+
+test("danger zone: deleting the board needs its slug typed, then goes to the board picker", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-delete");
+  await openSettings(page, state, board);
+  await page.locator('[data-testid="board-delete"]').click();
+  const dialog = page.locator('[data-testid="confirm"]');
+  await expect(dialog).toHaveAttribute("role", "dialog");
+  await expect(dialog.locator('[data-testid="confirm-ok"]')).toBeDisabled();
+  // Escape cancels, focus goes back to the button, and nothing is deleted.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('[data-testid="board-delete"]')).toBeFocused();
+  expect((await rpc(state, "get_board", { board })).board.slug).toBe(board);
+
+  // A second tab has settings open with an unsaved draft when the board goes.
+  const other = await page.context().newPage();
+  await other.goto(`${state.httpUrl}/#/b/${board}/settings`);
+  await expect(other.locator('[data-testid="board-settings"]')).toHaveAttribute("data-access", "edit", { timeout: 15_000 });
+  await expect(other.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+  await other.locator('[data-testid="general-name"]').fill("Unsaved draft");
+  const writes: string[] = [];
+  other.on("request", (request) => {
+    const method = /"method":"([a-z_]+)"/.exec(request.postData() ?? "")?.[1];
+    if (request.url().endsWith("/api/v1/rpc") && method !== undefined && SETTINGS_WRITES.has(method)) writes.push(method);
+  });
+
+  await page.locator('[data-testid="board-delete"]').click();
+  await dialog.locator('[data-testid="confirm-input"]').fill(board);
+  await dialog.locator('[data-testid="confirm-ok"]').click();
+  await expect(page.locator("main.picker")).toBeVisible();
+  await expect(page).toHaveURL(/#\/$/);
+  await expect(rpc(state, "get_board", { board })).rejects.toThrow(/not_found/);
+
+  // The other tab's page unmounts (no dialog, no write), and says the board is gone.
+  await expect(other.locator('[data-testid="board-deleted"]')).toBeVisible();
+  await expect(other.locator('[data-testid="board-settings"]')).toHaveCount(0);
+  await expect(other.locator('[data-testid="confirm"]')).toHaveCount(0);
+  await other.locator('[data-testid="board-deleted"] a').click();
+  await expect(other.locator("main.picker")).toBeVisible();
+  expect(writes).toEqual([]);
+  await other.close();
+});
+
+test("a member who is not an admin sees the settings read-only, and a promotion makes them editable live", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-readonly");
+  await rpc(state, "create_label", { board, name: "bug" });
+  const viewer = await newAgent(state, "set-viewer", "human");
+  await joinBoard(state, board, viewer);
+  await openSettings(page, state, board, "", viewer);
+  const settings = page.locator('[data-testid="board-settings"]');
+  await expect(settings).toHaveAttribute("data-editable", "false");
+  await expect(page.locator('[data-testid="settings-readonly"]')).toHaveText("Only board admins can change settings.");
+  await expect(page.locator('[data-testid="general-name"]')).toBeDisabled();
+  await expect(page.locator('[data-testid="general-save"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="slug-input"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="board-delete"]')).toHaveCount(0);
+
+  await page.locator('[data-testid="settings-nav"][data-section="statuses"]').click();
+  await expect(rows(page)).toHaveCount(TASK_COLUMNS.length);
+  await expect(page.locator('[data-testid="status-edit"], [data-testid="status-delete"], [data-testid="status-create-form"]')).toHaveCount(0);
+  await expect(rows(page).first()).not.toHaveAttribute("tabindex", /.*/);
+
+  await page.locator('[data-testid="settings-nav"][data-section="labels"]').click();
+  await expect(page.locator('[data-testid="label-row"]')).toHaveCount(1);
+  await expect(page.locator('[data-testid="label-edit"], [data-testid="label-delete"], [data-testid="label-create-form"]')).toHaveCount(0);
+
+  await page.locator('[data-testid="settings-nav"][data-section="members"]').click();
+  await expect(page.locator('[data-testid="member-role"]')).toHaveCount(2);
+  await expect(page.locator('[data-testid="member-role-select"]')).toHaveCount(0);
+
+  await page.locator('[data-testid="settings-nav"][data-section="instructions"]').click();
+  await expect(page.locator('[data-testid="settings-instructions-edit"]')).toHaveCount(0);
+
+  // Promoted by an admin: the page turns editable without a reload.
+  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
+  await expect(settings).toHaveAttribute("data-editable", "true");
+  await expect(page.locator('[data-testid="settings-instructions-edit"]')).toBeVisible();
+});
+
+// An unknown role never leaves the page
+// editable. A failed membership read says so with Retry (the board view and
+// the settings page); once the role is known the admin edits. A stream reset
+// keeps that role while it is read again, but a failed re-read leaves it
+// unconfirmed: read-only with Retry again (PR #72 review run 3). A write
+// refused with `admin_required` (a demotion the stream has not delivered
+// yet, stubbed here) turns the page read-only.
+test("an unknown role is read-only with Retry, a reset's failed role re-read too, and a write refused as not an admin turns the page read-only", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-role-gate");
+  let failMembers = true;
+  let refuseUpdate = false;
+  let snapshots = 0;
+  // The board's first event stream is held, then answered 410 (a reset, the
+  // same store) when `reset()` is called; later connections pass.
+  let reset: () => void = () => undefined;
+  const resetting = new Promise<void>((resolve) => (reset = resolve));
+  let firstStream = true;
+  await page.route(
+    (url) => url.pathname === "/api/v1/events",
+    async (route) => {
+      if (!firstStream) return route.continue();
+      firstStream = false;
+      await resetting;
+      await route.fulfill({ status: 410, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "snapshot_required", message: "cursor expired", retryable: true } }) });
+    },
+  );
+  await page.route("**/api/v1/rpc", async (route) => {
+    const body = route.request().postData() ?? "";
+    if (body.includes('"get_board_view"')) snapshots += 1;
+    if (failMembers && body.includes('"list_members"')) {
+      await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "unavailable", message: "busy", retryable: true } }) });
+    } else if (refuseUpdate && body.includes('"update_board"')) {
+      await route.fulfill({
+        status: 403,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: false, error: { code: "forbidden", message: "only a board admin can do that", details: { reason: "admin_required", board }, retryable: false } }),
+      });
+    } else await route.fallback();
+  });
+  await authorize(page, state);
+  await page.goto(`${state.httpUrl}/#/b/${board}`);
+  await expect(page.locator('[data-testid="membership-error"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator("main.board")).toHaveAttribute("data-admin", "unknown");
+
+  await page.locator('[data-testid="board-settings-open"]').click();
+  const settings = page.locator('[data-testid="board-settings"]');
+  await expect(settings).toHaveAttribute("data-access", "failed");
+  await expect(settings).toHaveAttribute("data-editable", "false");
+  await expect(page.locator('[data-testid="settings-role-error"]')).toBeVisible();
+  await expect(page.locator('[data-testid="membership-error"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="general-name"]')).toBeDisabled();
+  await expect(page.locator('[data-testid="general-save"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="slug-input"]')).toHaveCount(0);
+
+  failMembers = false;
+  await page.locator('[data-testid="settings-role-retry"]').click();
+  await expect(settings).toHaveAttribute("data-access", "edit");
+  await expect(page.locator('[data-testid="settings-role-error"]')).toHaveCount(0);
+
+  // A stream reset whose role re-read fails: the admin role it carried is
+  // unconfirmed, so nothing can be saved (Retry offered), but that is not a
+  // loss of access: an open editor and its draft stay, and leaving still asks
+  // (PR #72 review run 4).
+  await page.locator('[data-testid="settings-nav"][data-section="instructions"]').click();
+  await page.locator('[data-testid="settings-instructions-edit"]').click();
+  const editor = page.locator('[data-testid="instructions-editor"]');
+  const draft = "Kept through a failed role re-read.";
+  await editor.fill(draft);
+  failMembers = true;
+  const before = snapshots;
+  reset();
+  await expect.poll(() => snapshots).toBe(before + 1);
+  await expect(settings).toHaveAttribute("data-access", "failed");
+  await expect(settings).toHaveAttribute("data-editable", "false");
+  await expect(page.locator('[data-testid="settings-role-error"]')).toBeVisible();
+  await expect(editor).toHaveValue(draft);
+  await expect(page.locator('[data-testid="instructions-save"]')).toBeDisabled();
+  await page.locator('[data-testid="settings-nav"][data-section="general"]').click();
+  await expect(page.locator('[data-testid="unsaved-sections"]')).toContainText("Instructions");
+  await page.locator('[data-testid="confirm-cancel"]').click();
+  await expect(page).toHaveURL(/settings\/instructions$/);
+  await expect(editor).toHaveValue(draft);
+  failMembers = false;
+  await page.locator('[data-testid="settings-role-retry"]').click();
+  await expect(settings).toHaveAttribute("data-access", "edit");
+  await expect(page.locator('[data-testid="settings-role-error"]')).toHaveCount(0);
+  // Retry restores saving, and the draft is still the one typed.
+  await expect(editor).toHaveValue(draft);
+  await page.locator('[data-testid="instructions-save"]').click();
+  await expect(editor).toHaveCount(0);
+  expect((await rpc(state, "get_board", { board })).board.instructions).toBe(draft);
+  await page.locator('[data-testid="settings-nav"][data-section="general"]').click();
+  await expect(page.locator('[data-testid="confirm"]')).toHaveCount(0);
+
+  refuseUpdate = true;
+  await page.locator('[data-testid="general-name"]').fill("Never saved");
+  await page.locator('[data-testid="general-save"]').click();
+  await expect(settings).toHaveAttribute("data-access", "read-only");
+  await expect(page.locator('[data-testid="settings-readonly"]')).toHaveText("Only board admins can change settings.");
+  await expect(page.locator('[data-testid="general-save"]')).toHaveCount(0);
+  expect((await rpc(state, "get_board", { board })).board.name).not.toBe("Never saved");
+});
+
+// `hashchange` fires after the browser has moved, so a
+// refused Back or Forward must undo the move, not overwrite the entry it
+// moved to. Keep editing, then save: the history is the one before.
+test("a refused Back or Forward keeps the history: after Keep editing and a save, Back and Forward go where they would have", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-history");
+  await openBoard(page, state, board);
+  await page.locator('[data-testid="board-settings-open"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
+  const settings = page.locator('[data-testid="board-settings"]');
+  await expect(settings).toHaveAttribute("data-access", "edit");
+  const name = page.locator('[data-testid="general-name"]');
+  const confirm = page.locator('[data-testid="confirm"]');
+
+  // Back refused: still on settings, the draft kept.
+  await name.fill("Kept through Back");
+  await page.goBack();
+  await expect(confirm).toBeVisible();
+  await expect(page.locator('[data-testid="unsaved-sections"]')).toContainText("General");
+  await page.locator('[data-testid="confirm-cancel"]').click();
+  await expect(confirm).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
+  await expect(name).toHaveValue("Kept through Back");
+  // Saved: Back now goes to the board view it came from.
+  await page.locator('[data-testid="general-save"]').click();
+  await expect(page.locator('[data-testid="general-saved"]')).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}$`));
+  await expect(settings).toHaveCount(0);
+  await expect(page.locator("main.board")).toBeVisible();
+
+  // Forward refused the same way: settings (General), then Instructions, Back to General with a draft.
+  await page.goForward();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
+  await page.locator('[data-testid="settings-nav"][data-section="instructions"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings/instructions$`));
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
+  await name.fill("Kept through Forward");
+  await page.goForward();
+  await expect(confirm).toBeVisible();
+  await page.locator('[data-testid="confirm-cancel"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
+  await expect(name).toHaveValue("Kept through Forward");
+  await page.locator('[data-testid="general-save"]').click();
+  await expect(page.locator('[data-testid="general-saved"]')).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings/instructions$`));
+  await expect(settings).toHaveAttribute("data-section", "instructions");
+  // And Back twice from there: General, then the board view.
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}$`));
+});

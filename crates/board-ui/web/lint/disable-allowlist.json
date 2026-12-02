@@ -1,0 +1,4 @@
+{
+  "$comment": "Design-rule disable comments that are agreed, each with a reason. A disable not listed here fails `node lint/check-disables.mjs`; an entry whose comment is gone fails too, so the list only shrinks (docs/design/lint.md).",
+  "allowed": []
+}

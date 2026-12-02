@@ -1,0 +1,24 @@
+/* The push-reach mark (views/DeliveryMark.tsx): a quiet bell
+   in --fg-quaternary when push reaches the agent, a warning triangle in
+   --fg-warning when it fails. Shape and color differ; the words are the
+   title. A 12 px glyph (docs/design/icons.md), loaded with its lazy chunk. */
+.delivery-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  line-height: 1;
+  color: var(--fg-quaternary);
+  vertical-align: middle;
+}
+
+.delivery-mark[data-mark="failing"] {
+  color: var(--fg-warning);
+}
+
+.delivery-mark .ui-icon {
+  width: 12px;
+  height: 12px;
+}

@@ -1,0 +1,50 @@
+[package]
+name = "board-daemon"
+description = "fleet-board daemon kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples, so no doctest run (docs/agents/rust.md, "Test binaries").
+[lib]
+doctest = false
+
+# `test-support` builds `test_support`, one-shot fault hooks for the
+# workspace's tests. Only dev-dependencies enable it, so no release build
+# of `boardd` has them (#174 gate).
+[features]
+test-support = []
+
+[dependencies]
+async-trait.workspace = true
+reqwest.workspace = true
+bytes.workspace = true
+http-body.workspace = true
+url.workspace = true
+hmac.workspace = true
+httpdate.workspace = true
+nix.workspace = true
+board-core.workspace = true
+board-blob.workspace = true
+board-protocol.workspace = true
+board-store.workspace = true
+futures.workspace = true
+rand.workspace = true
+sha2.workspace = true
+data-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+board-daemon = { path = ".", features = ["test-support"] }
+board-store-sqlite = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

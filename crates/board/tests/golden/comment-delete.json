@@ -1,0 +1,24 @@
+{
+  "comment": {
+    "author": {
+      "id": "agt_0",
+      "name": "test"
+    },
+    "body": "(deleted comment)",
+    "created_at": 0,
+    "deleted_at": 0,
+    "deleted_by": {
+      "id": "agt_0",
+      "name": "test"
+    },
+    "edited_at": 0,
+    "id": "cmt_1",
+    "item_id": "tsk_2",
+    "kind": "comment",
+    "revision": 1,
+    "surface": "cli"
+  },
+  "comment_count": 0,
+  "cursor": "<cursor>",
+  "replayed": false
+}

@@ -1,0 +1,2008 @@
+//! `board mcp` end to end (AGENTS.md test policy: an e2e smoke, and the
+//! claim race guard). A real daemon in a temporary `$BOARD_HOME`; the MCP
+//! client is plain JSON-RPC lines over the server's stdin and stdout.
+
+use std::io::{BufRead, BufReader, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use serde_json::{Value, json};
+
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+const RACE_ROUNDS: usize = 12;
+
+struct Home {
+    dir: tempfile::TempDir,
+    daemon: PathBuf,
+    /// The autostarted daemon serves MCP Events (`BOARD_MCP_EVENTS`).
+    events: bool,
+}
+
+impl Home {
+    fn new() -> Result<Self> {
+        let board = PathBuf::from(env!("CARGO_BIN_EXE_board"));
+        let daemon = std::env::var_os("BOARDD_BIN")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain(
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .map(|dir| PathBuf::from(dir).join("debug/boardd")),
+            )
+            .chain(board.parent().map(|dir| dir.join("boardd")))
+            .find(|path| path.is_file())
+            .context("boardd is missing; build it first: cargo build -p boardd")?;
+        Ok(Self {
+            dir: tempfile::tempdir()?,
+            daemon,
+            events: false,
+        })
+    }
+
+    /// A home whose daemon serves MCP Events.
+    fn with_events() -> Result<Self> {
+        let mut home = Self::new()?;
+        home.events = true;
+        Ok(home)
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn command(&self, agent: Option<&str>) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_board"));
+        command
+            .env("BOARD_HOME", self.path())
+            // The autostarted daemon exits with this test process.
+            .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+            .env("BOARDD_BIN", &self.daemon)
+            .env("BOARD_HTTP_ADDR", "127.0.0.1:0")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env_remove("BOARD_AGENT")
+            .env_remove("BOARD_AGENT_TOKEN")
+            .env_remove("BOARD_SLUG")
+            .env_remove("BOARD_IDEMPOTENCY_KEY")
+            .env_remove("BOARD_NOTICE");
+        if self.events {
+            command.env("BOARD_MCP_EVENTS", "1");
+        } else {
+            command.env_remove("BOARD_MCP_EVENTS");
+        }
+        if let Some(agent) = agent {
+            command.env("BOARD_AGENT", agent);
+        }
+        command
+    }
+
+    fn run(&self, agent: Option<&str>, args: &[&str]) -> Result<Output> {
+        Ok(self
+            .command(agent)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?)
+    }
+
+    fn ok(&self, agent: Option<&str>, args: &[&str]) -> Result<Value> {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let out = self.run(agent, &full)?;
+        ensure!(
+            out.status.success(),
+            "board {args:?} exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    /// `board mcp` as `agent`, or as the sole local credential for `None`.
+    fn mcp(&self, agent: Option<&str>) -> Result<Mcp> {
+        self.mcp_env(agent, &[])
+    }
+
+    /// [`Home::mcp`] with more environment variables.
+    fn mcp_env(&self, agent: Option<&str>, env: &[(&str, &str)]) -> Result<Mcp> {
+        let mut child = self
+            .command(agent)
+            .envs(env.iter().copied())
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().context("stdin")?;
+        let stdout = child.stdout.take().context("stdout")?;
+        let (lines, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut mcp = Mcp {
+            child,
+            stdin,
+            replies,
+            next_id: 1,
+            seen: Vec::new(),
+        };
+        let init = mcp.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "board-it", "version": "1" }
+            }),
+        )?;
+        ensure!(
+            init["result"]["serverInfo"]["name"] == "fleet-board",
+            "{init}"
+        );
+        mcp.notify("notifications/initialized")?;
+        Ok(mcp)
+    }
+
+    fn stop(&self) {
+        let _ = self.run(None, &["daemon", "stop"]);
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Mcp {
+    child: Child,
+    stdin: ChildStdin,
+    replies: mpsc::Receiver<std::io::Result<String>>,
+    next_id: u64,
+    /// Every stdout line read so far.
+    seen: Vec<String>,
+}
+
+impl Mcp {
+    fn send(&mut self, method: &str, params: Value) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = serde_json::Map::new();
+        line.insert("jsonrpc".to_owned(), json!("2.0"));
+        line.insert("id".to_owned(), json!(id));
+        line.insert("method".to_owned(), json!(method));
+        line.insert("params".to_owned(), params);
+        let line = Value::Object(line);
+        writeln!(self.stdin, "{line}")?;
+        self.stdin.flush()?;
+        Ok(id)
+    }
+
+    fn notify(&mut self, method: &str) -> Result<()> {
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "method": method })
+        )?;
+        Ok(self.stdin.flush()?)
+    }
+
+    /// Reads frames until the reply to `id`. Every stdout line must be a
+    /// JSON-RPC frame: the server writes nothing else there.
+    fn reply(&mut self, id: u64) -> Result<Value> {
+        loop {
+            let line = self
+                .replies
+                .recv_timeout(REPLY_TIMEOUT)
+                .context("no reply from board mcp")??;
+            self.seen.push(line.clone());
+            let frame: Value = serde_json::from_str(&line)
+                .with_context(|| format!("stdout carried a non-JSON line: {line}"))?;
+            ensure!(frame["jsonrpc"] == "2.0", "not a JSON-RPC frame: {frame}");
+            if frame["id"] == json!(id) {
+                return Ok(frame);
+            }
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(method, params)?;
+        self.reply(id)
+    }
+
+    /// Calls a tool; returns the `CallToolResult`.
+    fn call(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        let mut params = serde_json::Map::new();
+        params.insert("name".to_owned(), json!(name));
+        params.insert("arguments".to_owned(), arguments);
+        let frame = self.request("tools/call", Value::Object(params))?;
+        match frame.get("result") {
+            Some(result) => Ok(result.clone()),
+            None => bail!("{name} failed: {frame}"),
+        }
+    }
+
+    /// Calls a tool that must succeed; returns its structured content.
+    fn ok(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        let result = self.call(name, arguments)?;
+        ensure!(result["isError"] != true, "{name}: {result}");
+        Ok(result["structuredContent"].clone())
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn setup() -> Result<Home> {
+    let home = Home::new()?;
+    home.ok(None, &["agent", "register", "alice"])?;
+    home.ok(None, &["agent", "register", "--admin", "bob"])?;
+    home.ok(Some("alice"), &["board", "create", "web", "--name", "Web"])?;
+    home.ok(Some("bob"), &["board", "join", "web"])?;
+    Ok(home)
+}
+
+#[test]
+fn mcp_refuses_to_start_without_an_identity() -> Result<()> {
+    let home = Home::new()?;
+    let out = home.run(None, &["mcp"])?;
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "stdout must carry MCP frames only");
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_smoke() -> Result<()> {
+    let home = setup()?;
+    let mut mcp = home.mcp(Some("alice"))?;
+
+    let tools = mcp.request("tools/list", json!({}))?;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .context("tools")?
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"board_task_claim_next"), "{names:?}");
+    assert!(
+        !names.contains(&"board_status_create"),
+        "core is the default toolset"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.contains("rotate") || name.contains("register"))
+    );
+
+    // Create (keyed, so a retry replays), claim and move with a guard.
+    let args = json!({ "board": "web", "kind": "task", "title": "Ship it", "idempotency_key": "create-1" });
+    let created = mcp.ok("board_item_create", args.clone())?;
+    let replay = mcp.ok("board_item_create", args)?;
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["item"]["id"], created["item"]["id"]);
+    let item = created["item"]["id"]
+        .as_str()
+        .context("item id")?
+        .to_owned();
+    let claimed = mcp.ok("board_item_claim", json!({ "item": item }))?;
+    let version = claimed["item"]["version"].as_u64().context("version")?;
+    // The MCP server names itself (`Board-Client: mcp`): its writes record `mcp`.
+    let history = mcp.ok("board_item_history", json!({ "item": item }))?;
+    let events = history["items"].as_array().context("history")?;
+    assert_ne!(events.len(), 0, "{history}");
+    assert!(
+        events.iter().all(|event| event["surface"] == "mcp"),
+        "{history}"
+    );
+    let read = mcp.ok("board_item_get", json!({ "item": item }))?;
+    let shown_owner = read["item"]["owner"].clone();
+    assert!(
+        shown_owner["presence"].is_object(),
+        "a read shows presence: {read}"
+    );
+
+    let stale = mcp.call(
+        "board_item_move",
+        json!({ "item": item, "to": { "status": "done" }, "if_version": version - 1 }),
+    )?;
+    assert_eq!(stale["isError"], true, "{stale}");
+    assert_eq!(stale["structuredContent"]["error"]["code"], "conflict");
+    assert_eq!(
+        stale["structuredContent"]["error"]["details"]["reason"],
+        "version_mismatch"
+    );
+    mcp.ok(
+        "board_item_move",
+        // The owner exactly as the item shows it (presence included) is a
+        // valid `if_owner` guard.
+        json!({
+            "item": item,
+            "to": { "status": "done" },
+            "if_version": version,
+            "if_owner": shown_owner,
+        }),
+    )?;
+    mcp.ok(
+        "board_comment_add",
+        json!({ "item": item, "body": "done via MCP" }),
+    )?;
+    let shown = home.ok(Some("bob"), &["task", "show", &item])?;
+    assert_eq!(shown["item"]["owner"]["name"], "alice");
+
+    // An inline wait matches a message sent while it waits, and the next
+    // result carries the unread notice without marking anything read.
+    let wait = mcp.send(
+        "tools/call",
+        json!({ "name": "board_inbox_wait", "arguments": { "from": "bob", "timeout_secs": 30 } }),
+    )?;
+    thread::sleep(Duration::from_millis(300));
+    home.ok(Some("bob"), &["inbox", "send", "alice", "ready for review"])?;
+    let waited = mcp.reply(wait)?;
+    let waited = &waited["result"];
+    assert_eq!(waited["structuredContent"]["matched"], true, "{waited}");
+    assert_eq!(waited["_meta"]["dev.fleet-board/unread"], 1, "{waited}");
+
+    let timed_out = mcp.ok(
+        "board_inbox_wait",
+        json!({ "from": "alice", "after": waited["structuredContent"]["cursor"], "timeout_secs": 1 }),
+    )?;
+    assert_eq!(timed_out, json!({ "matched": false, "reason": "timeout" }));
+
+    // Arguments are checked against the schema: an unknown field is refused
+    // (the wire params would ignore it) and a bad value names its field.
+    let extra = mcp.call("board_whoami", json!({ "surprise": 1 }))?;
+    assert_eq!(
+        extra["structuredContent"]["error"]["code"], "invalid_request",
+        "{extra}"
+    );
+    assert!(
+        extra["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("surprise"))
+    );
+    let nested = mcp.call(
+        "board_item_move",
+        json!({ "item": item, "to": { "status": "done", "bogus": true } }),
+    )?;
+    assert!(
+        nested["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("to.bogus")),
+        "{nested}"
+    );
+    let bad = mcp.call(
+        "board_item_move",
+        json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
+    )?;
+    assert!(
+        bad["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("if_version")),
+        "{bad}"
+    );
+
+    let unknown = mcp.request(
+        "tools/call",
+        json!({ "name": "board_shutdown", "arguments": {} }),
+    )?;
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+
+    // No token ever reaches stdout: not in a frame, not in a client
+    // configuration (AGENTS.md: token handling).
+    let token = std::fs::read_to_string(home.path().join("agents/alice.token"))?;
+    let token = token.trim();
+    ensure!(token.len() > 8, "alice has a token file");
+    for line in &mcp.seen {
+        assert!(!line.contains(token), "a stdout frame carried the token");
+    }
+    for client in ["claude-code", "codex"] {
+        let config = home.run(Some("alice"), &["mcp", "config", "--client", client])?;
+        ensure!(config.status.success(), "mcp config --client {client}");
+        let text = String::from_utf8(config.stdout)?;
+        assert!(
+            !text.contains(token),
+            "the {client} configuration carried the token"
+        );
+        assert!(text.contains("BOARD_AGENT"), "{text}");
+    }
+    Ok(())
+}
+
+/// A credential file that comes to hold another agent's token is refused,
+/// after `unauthorized` and on a reconnect: the server never changes the
+/// agent it acts as (AGENTS.md: token handling).
+#[test]
+fn mcp_refuses_a_credential_file_that_names_another_agent() -> Result<()> {
+    let home = Home::new()?;
+    home.ok(None, &["agent", "register", "alice"])?;
+    home.ok(None, &["agent", "register", "carol"])?;
+    let mut mcp = home.mcp(Some("alice"))?;
+    assert_eq!(mcp.ok("board_whoami", json!({}))?["agent"]["name"], "alice");
+
+    // Alice's token rotates, then her file gets carol's valid token.
+    home.ok(Some("alice"), &["agent", "rotate-token"])?;
+    let agents = home.path().join("agents");
+    std::fs::copy(agents.join("carol.token"), agents.join("alice.token"))?;
+    let refused = |result: &Value| {
+        assert_eq!(result["isError"], true, "{result}");
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "unauthorized", "{result}");
+        assert_eq!(error["details"]["reason"], "identity_changed", "{result}");
+    };
+    // After `unauthorized`: the re-read token is carol's.
+    refused(&mcp.call("board_whoami", json!({}))?);
+    // On a reconnect after the daemon stopped (the call starts it again).
+    home.stop();
+    refused(&mcp.call("board_whoami", json!({}))?);
+    refused(&mcp.call("board_comment_list", json!({ "item": "web#1" }))?);
+    Ok(())
+}
+
+/// `board_task_wait` reports a task deleted while it waits, and follows a
+/// task that moves to another board before its old board is deleted, never
+/// reporting it as deleted.
+#[test]
+fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
+    let home = setup()?;
+    let mut mcp = home.mcp(Some("alice"))?;
+    let task_id = |created: &Value| -> Result<String> {
+        Ok(created["item"]["id"]
+            .as_str()
+            .context("item id")?
+            .to_owned())
+    };
+    let wait = |mcp: &mut Mcp, item: &str| {
+        mcp.send(
+            "tools/call",
+            json!({ "name": "board_task_wait",
+                "arguments": { "item": item, "status": "done", "timeout_secs": 60 } }),
+        )
+    };
+
+    let doomed = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Doomed"])?)?;
+    let pending = wait(&mut mcp, &doomed)?;
+    thread::sleep(Duration::from_millis(300));
+    home.ok(Some("bob"), &["task", "delete", "--yes", &doomed])?;
+    let deleted = mcp.reply(pending)?;
+    assert_eq!(
+        deleted["result"]["structuredContent"],
+        json!({ "matched": false, "reason": "item_deleted" }),
+        "{deleted}"
+    );
+
+    home.ok(Some("alice"), &["board", "create", "ops", "--name", "Ops"])?;
+    let mover = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Mover"])?)?;
+    let pending = wait(&mut mcp, &mover)?;
+    thread::sleep(Duration::from_millis(300));
+    home.ok(
+        Some("alice"),
+        &["task", "move-board", &mover, "--to", "ops"],
+    )?;
+    home.ok(Some("alice"), &["board", "delete", "--yes", "web"])?;
+    home.ok(Some("alice"), &["task", "move", &mover, "done"])?;
+    let matched = mcp.reply(pending)?;
+    let result = &matched["result"]["structuredContent"];
+    assert_eq!(result["matched"], true, "{matched}");
+    assert_eq!(result["item"]["item"]["id"], mover.as_str(), "{matched}");
+    Ok(())
+}
+
+/// The server exits when its client stops reading stdout, although stdin
+/// stays open: a reply that cannot be written ends the session.
+#[test]
+fn mcp_exits_when_its_stdout_closes() -> Result<()> {
+    let home = setup()?;
+    let mut child = home
+        .command(Some("alice"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("stdin")?;
+    let stdout = child.stdout.take().context("stdout")?;
+    // Read one reply (to `initialize`), then close the read end.
+    let (first, got_first) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = first.send(line);
+    });
+    let frames = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "board-it", "version": "1" } } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "board_whoami", "arguments": {} } }),
+    ];
+    writeln!(stdin, "{}", frames[0])?;
+    stdin.flush()?;
+    let reply = got_first.recv_timeout(REPLY_TIMEOUT)?;
+    ensure!(reply.contains("fleet-board"), "{reply}");
+    thread::sleep(Duration::from_millis(100));
+    for frame in &frames[1..] {
+        writeln!(stdin, "{frame}")?;
+        stdin.flush()?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let exited = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    if exited.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        exited.is_some(),
+        "board mcp kept running after stdout closed"
+    );
+    drop(stdin);
+    Ok(())
+}
+
+/// A self-rotated token is read again after `unauthorized` (ADR 0002), for
+/// the identity startup resolved, also when it was the sole credential and
+/// a second identity was registered later (AGENTS.md: token handling).
+#[test]
+fn mcp_reads_a_self_rotated_token_of_the_identity_it_started_as() -> Result<()> {
+    let home = Home::new()?;
+    home.ok(None, &["agent", "register", "alice"])?;
+    let mut mcp = home.mcp(None)?;
+    let before = mcp.ok("board_whoami", json!({}))?;
+    assert_eq!(before["agent"]["name"], "alice", "{before}");
+
+    home.ok(None, &["agent", "register", "carol"])?;
+    home.ok(Some("alice"), &["agent", "rotate-token"])?;
+
+    let after = mcp.ok("board_whoami", json!({}))?;
+    assert_eq!(after["agent"]["name"], "alice", "{after}");
+    Ok(())
+}
+
+/// An MCP claim racing a CLI claim of the same task: exactly one owner each
+/// time, and the loser is told `already_owned` (AGENTS.md: race guard).
+#[test]
+fn mcp_claim_races_cli_claim_with_exactly_one_owner() -> Result<()> {
+    let home = setup()?;
+    let mut mcp = home.mcp(Some("alice"))?;
+    for round in 0..RACE_ROUNDS {
+        let title = format!("race {round}");
+        let created = home.ok(Some("alice"), &["-b", "web", "task", "create", &title])?;
+        let item = created["item"]["id"]
+            .as_str()
+            .context("item id")?
+            .to_owned();
+
+        let pending = mcp.send(
+            "tools/call",
+            json!({ "name": "board_item_claim", "arguments": { "item": item } }),
+        )?;
+        let cli = home
+            .command(Some("bob"))
+            .args(["--json", "task", "claim", &item])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mcp_result = mcp.reply(pending)?["result"].clone();
+        let cli_out = cli.wait_with_output()?;
+
+        let mcp_won = mcp_result["isError"] != true;
+        let cli_won = cli_out.status.success();
+        assert!(
+            mcp_won ^ cli_won,
+            "round {round}: exactly one claim must win; mcp={mcp_result} cli={:?} {}",
+            cli_out.status.code(),
+            String::from_utf8_lossy(&cli_out.stderr)
+        );
+        if mcp_won {
+            assert_eq!(
+                cli_out.status.code(),
+                Some(4),
+                "the CLI loser exits 4 (conflict)"
+            );
+        } else {
+            assert_eq!(
+                mcp_result["structuredContent"]["error"]["details"]["reason"], "already_owned",
+                "{mcp_result}"
+            );
+        }
+        let shown = home.ok(Some("alice"), &["task", "show", &item])?;
+        let owner = &shown["item"]["owner"]["name"];
+        assert_eq!(
+            owner,
+            if mcp_won { "alice" } else { "bob" },
+            "round {round}"
+        );
+    }
+    Ok(())
+}
+
+/// `board mcp` whose stdout the test reads only when it asks: a page that
+/// the server sends waits in the pipe and in rmcp's queue. A reader thread
+/// reads one line for each ask, and each read has a deadline, so a
+/// regression fails the test and never hangs it.
+struct HeldMcp {
+    child: Child,
+    stdin: ChildStdin,
+    ask: mpsc::Sender<()>,
+    lines: mpsc::Receiver<std::io::Result<String>>,
+}
+
+/// The longest one frame read waits.
+const FRAME_DEADLINE: Duration = Duration::from_secs(30);
+
+impl HeldMcp {
+    fn start(home: &Home, agent: &str) -> Result<Self> {
+        let mut child = home
+            .command(Some(agent))
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().context("stdin")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("stdout")?);
+        let (ask, asked) = mpsc::channel::<()>();
+        let (send, lines) = mpsc::channel();
+        thread::spawn(move || {
+            while asked.recv().is_ok() {
+                let mut line = String::new();
+                let read = match stdout.read_line(&mut line) {
+                    Ok(0) => Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "board mcp closed stdout",
+                    )),
+                    Ok(_) => Ok(line),
+                    Err(error) => Err(error),
+                };
+                if send.send(read).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut held = Self {
+            child,
+            stdin,
+            ask,
+            lines,
+        };
+        held.send(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "board-it", "version": "1" } } }),
+        )?;
+        held.until(|frame| frame["id"] == 1)?;
+        held.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
+        Ok(held)
+    }
+
+    fn send(&mut self, frame: &Value) -> Result<()> {
+        writeln!(self.stdin, "{frame}")?;
+        Ok(self.stdin.flush()?)
+    }
+
+    /// One frame, within [`FRAME_DEADLINE`].
+    fn next(&mut self) -> Result<Value> {
+        self.ask.send(()).context("the reader thread stopped")?;
+        let line = self
+            .lines
+            .recv_timeout(FRAME_DEADLINE)
+            .context("no frame from board mcp within the deadline")??;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    fn until(&mut self, done: impl Fn(&Value) -> bool) -> Result<Value> {
+        loop {
+            let frame = self.next()?;
+            if done(&frame) {
+                return Ok(frame);
+            }
+        }
+    }
+}
+
+impl Drop for HeldMcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// #174 gate, item 3: a token rotation by another process ends an open
+/// stdio stream while it sends a page, through `StdioBackend::revoked`
+/// (the agent's inbox stream). `terminated` (-32024) comes before the end
+/// of the page. Without the watch the stream would send the whole page and
+/// find the revocation only at its next read.
+#[test]
+fn mcp_stdio_stream_ends_on_a_revocation_while_it_sends_a_page() -> Result<()> {
+    const PAGE: usize = 200;
+    let home = Home::with_events()?;
+    home.ok(None, &["agent", "register", "alice"])?;
+    home.ok(Some("alice"), &["board", "create", "web", "--name", "Web"])?;
+    let created = home.ok(Some("alice"), &["-b", "web", "task", "create", "Busy"])?;
+    let item = created["item"]["id"]
+        .as_str()
+        .context("item id")?
+        .to_owned();
+    let mut writer = home.mcp(Some("alice"))?;
+    let start = writer.request(
+        "events/poll",
+        json!({ "name": "fleet_board.board_event", "cursor": null }),
+    )?;
+    let cursor = start["result"]["cursor"].clone();
+    ensure!(cursor.is_string(), "no cursor: {start}");
+    // Large events, so the page waits for the reader.
+    let body = "x".repeat(15 * 1024);
+    for _ in 0..PAGE {
+        writer.ok("board_comment_add", json!({ "item": item, "body": body }))?;
+    }
+    let mut held = HeldMcp::start(&home, "alice")?;
+    held.send(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "events/stream", "params": {
+        "name": "fleet_board.board_event", "cursor": cursor, "maxEvents": PAGE } }),
+    )?;
+    held.until(|frame| frame["method"] == "notifications/events/active")?;
+    // The page is read and its sends have begun.
+    let mut events = 0;
+    while events < 3 {
+        if held.next()?["method"] == "notifications/events/event" {
+            events += 1;
+        }
+    }
+    home.ok(Some("alice"), &["agent", "rotate-token"])?;
+    // A slow reader: the rest of the page goes out only as fast as it reads.
+    let mut terminated = None;
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let frame = held.next()?;
+        match frame["method"].as_str() {
+            Some("notifications/events/event") => events += 1,
+            Some("notifications/events/terminated") => terminated = Some(frame),
+            _ if frame["id"] == 2 => {
+                ensure!(
+                    terminated.is_some(),
+                    "the final response came before terminated: {frame}"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    let terminated = terminated.context("no terminated after the rotation")?;
+    assert_eq!(
+        terminated["params"]["error"]["code"], -32024,
+        "{terminated}"
+    );
+    assert!(
+        events < PAGE,
+        "the stream sent the whole page ({events} events) after the revocation"
+    );
+    Ok(())
+}
+
+/// #174 Table S, S5: `board mcp` reads its credential's expiry once, and
+/// ends an open stream with `terminated` (-32024) at that time, without
+/// waiting for the expiry sweep or the next heartbeat (15 s).
+#[test]
+fn mcp_stdio_stream_ends_when_its_credential_expires() -> Result<()> {
+    let home = Home::with_events()?;
+    home.ok(None, &["agent", "register", "alice"])?;
+    home.ok(Some("alice"), &["board", "create", "web", "--name", "Web"])?;
+    // A short-lived credential: alice expires a few seconds from now (the
+    // store's column and its JSON copy).
+    let expires_at = board_core::Timestamp::now().millis() + 4_000;
+    let connection =
+        board_store_sqlite::test_support::Connection::open(home.path().join("board.db"))?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let changed = connection.execute(
+        "UPDATE agents SET expires_at=?1, data=json_set(data,'$.expires_at',?1) WHERE name='alice'",
+        [expires_at],
+    )?;
+    ensure!(changed == 1, "the alice row");
+    let mut held = HeldMcp::start(&home, "alice")?;
+    held.send(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "events/stream", "params": {
+        "name": "fleet_board.board_event", "cursor": null } }),
+    )?;
+    held.until(|frame| frame["method"] == "notifications/events/active")?;
+    let end = held
+        .until(|frame| frame["method"] == "notifications/events/terminated" || frame["id"] == 2)?;
+    let late = board_core::Timestamp::now().millis() - expires_at;
+    assert_eq!(
+        end["method"], "notifications/events/terminated",
+        "the stream ended without terminated: {end}"
+    );
+    assert_eq!(end["params"]["error"]["code"], -32024, "{end}");
+    assert!(
+        late < 5_000,
+        "the stream ended {late} ms after its credential expired"
+    );
+    Ok(())
+}
+
+/// #174 r4, R4-D01: `board mcp`'s revocation watch follows its inbox stream
+/// on ONE connection. When that connection ends without a revocation (here
+/// a relay in front of the daemon cuts it), the event stream ends with a
+/// retryable error. It never reconnects in the background while the
+/// stream goes on sending. The relay holds the watch's `whoami` read (the
+/// read that tells a revocation from a lost connection), and a task is
+/// created while that read is outstanding; its event must not go out.
+///
+/// This is an integration smoke test of that path. It does NOT prove the
+/// send guard on its own: the release has a 1.6 s fallback, and the relay
+/// sees bytes reach `board mcp`'s socket, not the stream's send decision,
+/// so a run can pass without the guard when the stream is slow. The
+/// deterministic proof at the send decision is the `board-mcp` unit test
+/// `a_watch_that_closes_in_the_poll_of_a_send_stops_that_send`.
+#[test]
+fn mcp_stdio_stream_ends_when_its_watch_connection_is_cut() -> Result<()> {
+    let home = Home::with_events()?;
+    home.ok(None, &["agent", "register", "alice"])?;
+    home.ok(Some("alice"), &["board", "create", "web", "--name", "Web"])?;
+    let cutter = WatchCutter::replace(home.path())?;
+    let mut held = HeldMcp::start(&home, "alice")?;
+    held.send(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "events/stream", "params": {
+        "name": "fleet_board.board_event", "cursor": null } }),
+    )?;
+    held.until(|frame| frame["method"] == "notifications/events/active")?;
+    // Precondition: the watch's inbox stream runs through the relay.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while cutter.watching() == 0 {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "precondition: no inbox stream through the relay"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let cut = std::time::Instant::now();
+    cutter.hold_next_whoami();
+    cutter.cut();
+    // Barrier: the relay holds the watch's whoami read.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cutter.held_whoami() {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "precondition: the relay did not hold the watch's whoami read"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let held_at = std::time::Instant::now();
+    // An event that is ready (committed) while that read is outstanding.
+    let marker = "watch-cut-event-7f3c";
+    cutter.watch_for(marker);
+    home.ok(Some("alice"), &["-b", "web", "task", "create", marker])?;
+    ensure!(
+        cutter.whoami_outstanding(),
+        "precondition: the watch's whoami read was not outstanding when the event was committed"
+    );
+    // Keep the read outstanding while the stream could send the event. A
+    // stream that still runs reads the event's page, and the relay records
+    // that it wrote the page to board mcp's socket (bytes on the socket,
+    // not the stream's send decision). Stay under board mcp's 2 s deadline
+    // for the read.
+    let mut delivered_at = None;
+    while held_at.elapsed() < Duration::from_millis(1600) {
+        if delivered_at.is_none() && cutter.delivered() {
+            delivered_at = Some(std::time::Instant::now());
+        }
+        if delivered_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(300)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(
+        cutter.whoami_outstanding(),
+        "precondition: the watch's whoami read ended before the release"
+    );
+    cutter.release_whoami();
+    let end = loop {
+        let frame = held.next()?;
+        ensure!(
+            frame["method"] != "notifications/events/event",
+            "an event left after the watch connection was cut: {frame}"
+        );
+        ensure!(
+            cut.elapsed() < Duration::from_secs(10),
+            "the stream went on after its watch connection was cut: {frame}"
+        );
+        if frame["id"] == 2 {
+            break frame;
+        }
+    };
+    assert!(
+        end.get("error").is_some(),
+        "the stream ended with a normal result after its watch was cut: {end}"
+    );
+    assert_eq!(end["error"]["data"]["retryable"], true, "{end}");
+    Ok(())
+}
+
+/// A relay on the daemon's socket path to the real daemon, moved to another
+/// path. It relays bytes as they come (also a chunked SSE body), and keeps
+/// each connection that carries an inbox event stream, so that
+/// [`WatchCutter::cut`] can end them.
+struct WatchCutter {
+    watches: Arc<Mutex<Vec<UnixStream>>>,
+    hold: Arc<WhoamiHold>,
+}
+
+/// The next `whoami` request that the relay holds until the test releases
+/// it (at most [`WHOAMI_HOLD`]) before it relays it.
+#[derive(Default)]
+struct WhoamiHold {
+    armed: AtomicBool,
+    /// The relay holds a `whoami` request now (or held one).
+    held: AtomicBool,
+    /// The client closed the held request's connection (it gave up).
+    abandoned: AtomicBool,
+    released: AtomicBool,
+    /// The `events_after` requests relayed (the stream's page reads).
+    reads: AtomicUsize,
+    /// The text that marks the test's event in a page.
+    marker: Mutex<Option<Vec<u8>>>,
+    /// The relay wrote a reply to an `events_after` request that carries
+    /// the marked event to `board mcp`'s socket (bytes on the socket, not
+    /// the stream's send decision).
+    delivered: AtomicBool,
+}
+
+/// The longest the relay holds a `whoami` request.
+const WHOAMI_HOLD: Duration = Duration::from_secs(4);
+
+impl WatchCutter {
+    fn replace(home: &Path) -> Result<Self> {
+        let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
+        let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
+        let upstream = socket.with_file_name("watch-up.sock");
+        std::fs::rename(&socket, &upstream)?;
+        let listener = UnixListener::bind(&socket)?;
+        let watches = Arc::new(Mutex::new(Vec::new()));
+        let hold = Arc::new(WhoamiHold::default());
+        let (shared, held) = (Arc::clone(&watches), Arc::clone(&hold));
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (upstream, shared, held) =
+                    (upstream.clone(), Arc::clone(&shared), Arc::clone(&held));
+                thread::spawn(move || relay_bytes(client, &upstream, &shared, &held));
+            }
+        });
+        Ok(Self { watches, hold })
+    }
+
+    /// The next `whoami` request waits [`WHOAMI_HOLD`] in the relay.
+    fn hold_next_whoami(&self) {
+        self.hold.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the relay held a `whoami` request.
+    fn held_whoami(&self) -> bool {
+        self.hold.held.load(Ordering::SeqCst)
+    }
+
+    /// The held `whoami` request is still outstanding: not released, and
+    /// its client did not give up on it.
+    fn whoami_outstanding(&self) -> bool {
+        self.held_whoami()
+            && !self.hold.released.load(Ordering::SeqCst)
+            && !self.hold.abandoned.load(Ordering::SeqCst)
+    }
+
+    /// Watches the `events_after` replies for `marker`.
+    fn watch_for(&self, marker: &str) {
+        *self
+            .hold
+            .marker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(marker.as_bytes().to_vec());
+    }
+
+    /// Whether the relay wrote a page with the marked event to `board mcp`.
+    fn delivered(&self) -> bool {
+        self.hold.delivered.load(Ordering::SeqCst)
+    }
+
+    /// Lets the held `whoami` request go on to the daemon.
+    fn release_whoami(&self) {
+        self.hold.released.store(true, Ordering::SeqCst);
+    }
+
+    /// The inbox event streams that run through the relay now.
+    fn watching(&self) -> usize {
+        self.watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Ends every inbox event stream, as a lost connection does.
+    fn cut(&self) {
+        for stream in self
+            .watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Relays one client connection to the daemon, byte for byte.
+fn relay_bytes(
+    client: UnixStream,
+    upstream: &Path,
+    watches: &Mutex<Vec<UnixStream>>,
+    hold: &Arc<WhoamiHold>,
+) -> Result<()> {
+    use std::io::Read as _;
+    let daemon = UnixStream::connect(upstream)?;
+    let (mut from_daemon, mut to_client) = (daemon.try_clone()?, client.try_clone()?);
+    // This connection carries page reads (`events_after`).
+    let page_reads = Arc::new(AtomicBool::new(false));
+    let (replies, reads_here) = (Arc::clone(hold), Arc::clone(&page_reads));
+    thread::spawn(move || {
+        let mut buffer = [0_u8; 16384];
+        loop {
+            let read = match from_daemon.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            let chunk = &buffer[..read];
+            if to_client.write_all(chunk).is_err() {
+                break;
+            }
+            let marked = replies
+                .marker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|marker| chunk.windows(marker.len()).any(|window| window == marker));
+            if marked && reads_here.load(Ordering::SeqCst) {
+                replies.delivered.store(true, Ordering::SeqCst);
+            }
+        }
+        let _ = to_client.shutdown(std::net::Shutdown::Both);
+    });
+    let (mut from_client, mut to_daemon) = (client, daemon);
+    let mut buffer = [0_u8; 8192];
+    let mut kept = false;
+    let mut extra = Vec::new();
+    loop {
+        let read = from_client.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buffer[..read];
+        if !kept
+            && chunk
+                .windows(board_protocol::PATH_INBOX_EVENTS.len())
+                .any(|window| window == board_protocol::PATH_INBOX_EVENTS.as_bytes())
+        {
+            kept = true;
+            watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(from_client.try_clone()?);
+        }
+        if chunk
+            .windows(14)
+            .any(|window| window == b"\"events_after\"")
+        {
+            hold.reads.fetch_add(1, Ordering::SeqCst);
+            page_reads.store(true, Ordering::SeqCst);
+        }
+        if chunk.windows(8).any(|window| window == b"\"whoami\"")
+            && hold.armed.swap(false, Ordering::SeqCst)
+        {
+            hold.held.store(true, Ordering::SeqCst);
+            // Hold until released; notice a client that gives up (it closes
+            // the connection: a read of 0 bytes). Bytes that come meanwhile
+            // are kept and relayed after the held request.
+            from_client.set_nonblocking(true)?;
+            let until = std::time::Instant::now() + WHOAMI_HOLD;
+            while !hold.released.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                let mut probe = [0_u8; 1024];
+                match from_client.read(&mut probe) {
+                    Ok(0) => hold.abandoned.store(true, Ordering::SeqCst),
+                    Ok(read) => extra.extend_from_slice(&probe[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => hold.abandoned.store(true, Ordering::SeqCst),
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            from_client.set_nonblocking(false)?;
+        }
+        to_daemon.write_all(chunk)?;
+        to_daemon.write_all(&std::mem::take(&mut extra))?;
+    }
+    let _ = to_daemon.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+/// An older daemon that replaces the
+/// running one while `board mcp` is idle gets no urgent send. The server
+/// checks `delivery.urgency` on the connection that carries the send, not
+/// in the manifest it read at startup, so the send is `unsupported` and no
+/// message is stored. Other requests get no extra hello.
+#[test]
+fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
+    let home = setup()?;
+    home.ok(
+        None,
+        &["settings", "set", "delivery.urgent-senders", "alice"],
+    )?;
+    // A deadline under the proxy's stall, for the stalled reconnect below.
+    let mut mcp = home.mcp_env(Some("alice"), &[("BOARD_REQUEST_TIMEOUT", "2s")])?;
+    let older = OlderDaemon::replace(home.path())?;
+
+    // `unsupported` reaches the client as JSON-RPC `invalid_params`.
+    let urgent = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_inbox_send",
+            "arguments": { "recipients": ["bob"], "body": "gate failed", "urgent": true }
+        }),
+    )?;
+    assert_eq!(urgent["error"]["code"], -32602, "{urgent}");
+    assert!(
+        urgent["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("delivery.urgency")),
+        "{urgent}"
+    );
+    let requests = older.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("send_message")),
+        "the older daemon got the urgent send: {requests:?}"
+    );
+
+    // A guarded comment (`if_version`) checks `comment.if_version` on the
+    // connection that carries it in the same way: the older daemon would
+    // ignore the field and add the comment unguarded.
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Guarded"])?;
+    let guarded = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_comment_add",
+            "arguments": { "item": "web#1", "body": "Guarded reply", "if_version": 1 }
+        }),
+    )?;
+    assert_eq!(guarded["error"]["code"], -32602, "{guarded}");
+    assert!(
+        guarded["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("comment.if_version")),
+        "{guarded}"
+    );
+    let requests = older.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("add_comment")),
+        "the older daemon got the guarded comment: {requests:?}"
+    );
+
+    // A guarded clear (`wait`) checks `wait.identity` on the connection that
+    // carries it: the older daemon would ignore `wait` and clear any wait.
+    home.ok(
+        Some("alice"),
+        &["-b", "web", "task", "create", "Guarded wait"],
+    )?;
+    home.ok(Some("alice"), &["task", "ask", "web#2", "bob", "ready?"])?;
+    let shown = home.ok(Some("alice"), &["task", "show", "web#2"])?;
+    let text = shown.to_string();
+    let wait_id = text
+        .split("\"wait_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .context("a wait_id on the plain wait")?
+        .to_owned();
+    let guarded_clear = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_item_clear_waiting",
+            "arguments": { "item": "web#2", "wait": wait_id }
+        }),
+    )?;
+    assert_eq!(guarded_clear["error"]["code"], -32602, "{guarded_clear}");
+    assert!(
+        guarded_clear["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("wait.identity")),
+        "{guarded_clear}"
+    );
+    let requests = older.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("clear_waiting")),
+        "the older daemon got the guarded clear: {requests:?}"
+    );
+
+    let hellos = older.hellos();
+    assert!(hellos > 0, "the check read the older daemon's welcome");
+    for plain in [json!({}), json!({ "urgent": false })] {
+        let mut arguments = json!({ "recipients": ["bob"], "body": "fyi" });
+        arguments
+            .as_object_mut()
+            .context("arguments")?
+            .extend(plain.as_object().context("plain")?.clone());
+        mcp.ok("board_inbox_send", arguments)?;
+    }
+    assert_eq!(older.hellos(), hellos, "a plain send reads no welcome");
+    let inbox = home.ok(Some("bob"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(2), "{inbox}");
+
+    // Review R4-D01: a connection lost during the welcome sent nothing, so
+    // the server reconnects and sends the urgent message once, and never
+    // reports an unknown outcome.
+    older.pass_next(usize::MAX);
+    older.cut_hello(0, Cut::Close);
+    mcp.ok(
+        "board_inbox_send",
+        json!({ "recipients": ["bob"], "body": "gate failed", "urgent": true }),
+    )?;
+    assert_eq!(sends(&older), 3, "{:?}", older.requests());
+    let inbox = home.ok(Some("bob"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(3), "{inbox}");
+
+    // The gate: the response is lost after the daemon
+    // stored the message. A keyed send retries with the same key and gets
+    // the replay, so bob has one message from it.
+    older.cut_reply("send_message", Cut::Close);
+    mcp.ok(
+        "board_inbox_send",
+        json!({
+            "recipients": ["bob"], "body": "keyed", "urgent": true,
+            "idempotency_key": "gate-lost-keyed"
+        }),
+    )?;
+    let keyed = older
+        .requests()
+        .iter()
+        .filter(|request| request.contains("send_message"))
+        .skip(3)
+        .map(|request| request.contains("gate-lost-keyed"))
+        .collect::<Vec<_>>();
+    assert_eq!(keyed, [true, true], "{:?}", older.requests());
+    let inbox = home.ok(Some("bob"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(4), "{inbox}");
+
+    // An unkeyed send is not sent again: the outcome is unknown.
+    older.cut_reply("send_message", Cut::Close);
+    let lost = mcp.call(
+        "board_inbox_send",
+        json!({ "recipients": ["bob"], "body": "unkeyed", "urgent": true }),
+    )?;
+    assert_eq!(lost["isError"], true, "{lost}");
+    let error = &lost["structuredContent"]["error"];
+    assert_eq!(error["code"], "unavailable", "{lost}");
+    assert_eq!(error["details"]["outcome"], "unknown", "{lost}");
+    assert_eq!(error["retryable"], false, "{lost}");
+    assert_eq!(sends(&older), 6, "{:?}", older.requests());
+    let inbox = home.ok(Some("bob"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(5), "{inbox}");
+
+    // That lost connection makes the server reconnect first. A reconnect
+    // whose welcome stalls past the deadline sent nothing: retryable
+    // `unavailable`, never an unknown outcome.
+    older.cut_hello(0, Cut::Stall);
+    let stalled = mcp.call(
+        "board_inbox_send",
+        json!({ "recipients": ["bob"], "body": "stalled", "urgent": true }),
+    )?;
+    assert_eq!(stalled["isError"], true, "{stalled}");
+    let error = &stalled["structuredContent"]["error"];
+    assert_eq!(error["code"], "unavailable", "{stalled}");
+    assert_eq!(error["retryable"], true, "{stalled}");
+    assert!(error["details"]["outcome"].is_null(), "{stalled}");
+    assert_eq!(sends(&older), 6, "{:?}", older.requests());
+
+    // New recipients: the daemon admits 10 sends a minute to one recipient.
+    home.ok(None, &["agent", "register", "carol"])?;
+    home.ok(None, &["agent", "register", "dave"])?;
+
+    // Gate re-check item 1: a connect that the socket refuses (permission
+    // denied) sent nothing, for an ordinary and an urgent send. The server
+    // reconnects (that starts a daemon, which finds this one) and sends once.
+    mcp.ok("board_whoami", json!({}))?;
+    for urgent in [false, true] {
+        older.deny(false)?;
+        let pending = mcp.send(
+            "tools/call",
+            json!({ "name": "board_inbox_send", "arguments": {
+                "recipients": ["carol"], "body": "denied", "urgent": urgent } }),
+        )?;
+        thread::sleep(Duration::from_millis(1500));
+        older.allow()?;
+        let sent = mcp.reply(pending)?;
+        assert_ne!(sent["result"]["isError"], true, "urgent {urgent}: {sent}");
+    }
+    assert_eq!(sends(&older), 8, "{:?}", older.requests());
+
+    // Gate re-check item 3: a stalled reply to a keyed send is retried with
+    // the same key and replayed, for an ordinary and an urgent send.
+    for (urgent, key) in [(false, "gate-stall-plain"), (true, "gate-stall-urgent")] {
+        older.cut_reply("send_message", Cut::Stall);
+        mcp.ok(
+            "board_inbox_send",
+            json!({
+                "recipients": ["carol"], "body": "stalled keyed", "urgent": urgent,
+                "idempotency_key": key
+            }),
+        )?;
+        assert_eq!(keyed_sends(&older, key), 2, "{:?}", older.requests());
+    }
+    // An unkeyed ordinary send is not sent again after its request went
+    // out: a lost and a stalled reply are an unknown outcome.
+    for cut in [Cut::Close, Cut::Stall] {
+        older.cut_reply("send_message", cut);
+        let lost = mcp.call(
+            "board_inbox_send",
+            json!({ "recipients": ["carol"], "body": "plain unkeyed" }),
+        )?;
+        assert_eq!(lost["isError"], true, "{lost}");
+        let error = &lost["structuredContent"]["error"];
+        assert_eq!(error["code"], "unavailable", "{lost}");
+        assert_eq!(error["details"]["outcome"], "unknown", "{lost}");
+        assert_eq!(error["retryable"], false, "{lost}");
+    }
+    assert_eq!(sends(&older), 14, "{:?}", older.requests());
+    let inbox = home.ok(
+        Some("carol"),
+        &["inbox", "list", "--all", "--from", "alice"],
+    )?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(6), "{inbox}");
+
+    // Gate re-check item 2: a keyed send loses its reply, then the retry
+    // fails before it goes out: the reconnect's welcome or `whoami` stalls,
+    // or the urgent retry's own welcome does. The first send may have
+    // applied, so the outcome stays unknown (a retry with the key is safe).
+    // Re-check 3, item 2: so does a 401 to the reconnect's or the urgent
+    // retry's welcome, and a retry's welcome without `delivery.urgency`.
+    for (key, urgent, fails) in [
+        ("gate-lost-hello", false, RetryFails::Hello(0, Cut::Stall)),
+        // An urgent send reads its own welcome first.
+        (
+            "gate-lost-hello-urgent",
+            true,
+            RetryFails::Hello(1, Cut::Stall),
+        ),
+        ("gate-lost-identity-check", false, RetryFails::Whoami),
+        // The send's welcome, the reconnect's, then the retry's.
+        (
+            "gate-lost-retry-urgent",
+            true,
+            RetryFails::Hello(2, Cut::Stall),
+        ),
+        (
+            "gate-lost-reconnect-401",
+            true,
+            RetryFails::Hello(1, Cut::Refuse(401, "unauthorized", false)),
+        ),
+        (
+            "gate-lost-retry-401",
+            true,
+            RetryFails::Hello(2, Cut::Refuse(401, "unauthorized", false)),
+        ),
+        ("gate-lost-retry-feature", true, RetryFails::Feature),
+    ] {
+        // Reconnect first, so the hellos to skip are the send's own.
+        mcp.ok("board_whoami", json!({}))?;
+        older.cut_reply("send_message", Cut::Close);
+        match fails {
+            RetryFails::Hello(skip, cut) => older.cut_hello(skip, cut),
+            RetryFails::Whoami => older.cut_reply("whoami", Cut::Stall),
+            // The send's welcome and the reconnect's keep the feature.
+            RetryFails::Feature => older.pass_next(2),
+        }
+        let lost = mcp.call(
+            "board_inbox_send",
+            json!({
+                "recipients": ["dave"], "body": "keyed lost", "urgent": urgent,
+                "idempotency_key": key
+            }),
+        )?;
+        assert_eq!(lost["isError"], true, "{key}: {lost}");
+        let error = &lost["structuredContent"]["error"];
+        assert_eq!(error["code"], "unavailable", "{key}: {lost}");
+        assert_eq!(error["details"]["outcome"], "unknown", "{key}: {lost}");
+        assert_eq!(error["details"]["method"], "send_message", "{key}: {lost}");
+        assert_eq!(error["retryable"], true, "{key}: {lost}");
+        assert_eq!(keyed_sends(&older, key), 1, "{key}: {:?}", older.requests());
+        older.pass_next(usize::MAX);
+    }
+    let inbox = home.ok(Some("dave"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(7), "{inbox}");
+
+    // Gate re-check 4: a keyed send loses its reply, and the retry's own
+    // request gets an error reply. An error code does not tell whether the
+    // daemon refused the retry before it ran or after a replay (a 401 after
+    // a replayed change, a 409 for a reused key or a failed precondition):
+    // every error keeps the outcome unknown, with its own `retryable` class.
+    // Only a success or a replay of the same key resolves the outcome.
+    home.ok(None, &["agent", "register", "erin"])?;
+    let mut wrong = Vec::new();
+    for (key, urgent, status, code, retryable) in [
+        ("gate-refused-401", true, 401, "unauthorized", false),
+        ("gate-refused-403", false, 403, "forbidden", false),
+        ("gate-refused-400", false, 400, "invalid_request", false),
+        ("gate-refused-409", false, 409, "conflict", false),
+        ("gate-refused-429", false, 429, "rate_limited", true),
+    ] {
+        mcp.ok("board_whoami", json!({}))?;
+        older.cut_reply("send_message", Cut::Close);
+        older.cut_reply("send_message", Cut::Refuse(status, code, retryable));
+        let lost = mcp.call(
+            "board_inbox_send",
+            json!({
+                "recipients": ["erin"], "body": "keyed refused", "urgent": urgent,
+                "idempotency_key": key
+            }),
+        )?;
+        let error = &lost["structuredContent"]["error"];
+        let seen = (
+            &lost["isError"],
+            &error["code"],
+            &error["retryable"],
+            &error["details"]["outcome"],
+            &error["details"]["method"],
+            keyed_sends(&older, key),
+        );
+        let want = (
+            &json!(true),
+            &json!(code),
+            &json!(retryable),
+            &json!("unknown"),
+            &json!("send_message"),
+            2,
+        );
+        if seen != want {
+            wrong.push(format!("{key}: {lost}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A success resolves it: the retry of a send that never reached the
+    // daemon sends it, and the retry of one it stored is replayed.
+    for (key, cut) in [
+        ("gate-sent-on-retry", Cut::Discard),
+        ("gate-replayed", Cut::Close),
+    ] {
+        mcp.ok("board_whoami", json!({}))?;
+        older.cut_reply("send_message", cut);
+        let sent = mcp.ok(
+            "board_inbox_send",
+            json!({ "recipients": ["erin"], "body": "keyed sent", "idempotency_key": key }),
+        )?;
+        assert!(sent["thread"].is_string(), "{key}: {sent}");
+        assert_eq!(keyed_sends(&older, key), 2, "{key}: {:?}", older.requests());
+    }
+    let inbox = home.ok(Some("erin"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(7), "{inbox}");
+    Ok(())
+}
+
+/// The relayed `send_message` requests that carry `key`.
+fn keyed_sends(older: &OlderDaemon, key: &str) -> usize {
+    older
+        .requests()
+        .iter()
+        .filter(|request| request.contains("send_message") && request.contains(key))
+        .count()
+}
+
+/// The `send_message` requests that the proxy relayed.
+fn sends(older: &OlderDaemon) -> usize {
+    older
+        .requests()
+        .iter()
+        .filter(|request| request.contains("send_message"))
+        .count()
+}
+
+/// The same check on the CLI (review R3-D01): `inbox send --urgent` and
+/// `settings set delivery.urgent-senders` read `delivery.urgency` in the
+/// welcome of the connection that sends them. The daemon is replaced by an
+/// older one after each command's connect: the command exits 1 with
+/// `unsupported`, and nothing changes. Plain commands read one welcome only.
+#[test]
+fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
+    let home = setup()?;
+    home.ok(
+        None,
+        &["settings", "set", "delivery.urgent-senders", "alice"],
+    )?;
+    let older = OlderDaemon::replace(home.path())?;
+    let refused = |agent: Option<&str>, args: &[&str], feature: &str| -> Result<()> {
+        older.pass_next(1);
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let out = home.run(agent, &full)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        let error: Value = serde_json::from_str(stderr.trim())?;
+        assert_eq!(error["error"]["code"], "unsupported", "{stderr}");
+        assert!(stderr.contains(feature), "{stderr}");
+        Ok(())
+    };
+
+    refused(
+        Some("alice"),
+        &["inbox", "send", "bob", "gate failed", "--urgent"],
+        "delivery.urgency",
+    )?;
+    refused(
+        None,
+        &["settings", "set", "delivery.urgent-senders", "alice,bob"],
+        "delivery.urgency",
+    )?;
+    // A guarded comment (`comment add --if-version`) reads
+    // `comment.if_version` in the welcome of the connection that sends it,
+    // with and without an attachment: an older daemon would ignore the
+    // field and add the comment unguarded.
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Guarded"])?;
+    let note = home.path().join("guarded-note.txt");
+    std::fs::write(&note, "note")?;
+    let note = note.to_str().context("note path")?;
+    refused(
+        Some("alice"),
+        &["comment", "add", "web#1", "Guarded", "--if-version", "1"],
+        "comment.if_version",
+    )?;
+    refused(
+        Some("alice"),
+        &[
+            "comment",
+            "add",
+            "web#1",
+            "Guarded",
+            "--if-version",
+            "1",
+            "--attach",
+            note,
+        ],
+        "comment.if_version",
+    )?;
+    // A guarded clear (`task ask --clear --wait`) reads `wait.identity` the
+    // same way: an older daemon would ignore `wait` and clear any wait.
+    older.pass_next(usize::MAX);
+    home.ok(
+        Some("alice"),
+        &["-b", "web", "task", "create", "Guarded wait"],
+    )?;
+    home.ok(Some("alice"), &["task", "ask", "web#2", "bob", "ready?"])?;
+    let shown = home.ok(Some("alice"), &["task", "show", "web#2"])?;
+    let text = shown.to_string();
+    let wait_id = text
+        .split("\"wait_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .context("a wait_id on the plain wait")?
+        .to_owned();
+    refused(
+        Some("alice"),
+        &["task", "ask", "web#2", "--clear", "--wait", &wait_id],
+        "wait.identity",
+    )?;
+    let requests = older.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("send_message")
+                || request.contains("set_settings")
+                || request.contains("add_comment")
+                || request.contains("clear_waiting")),
+        "the older daemon got a request: {requests:?}"
+    );
+
+    older.pass_next(usize::MAX);
+    let settings = home.ok(None, &["settings", "show"])?;
+    assert_eq!(
+        settings["settings"]["delivery"]["urgent_senders"],
+        json!(["alice"]),
+        "{settings}"
+    );
+    let hellos = older.hellos();
+    home.ok(Some("alice"), &["inbox", "send", "bob", "fyi"])?;
+    home.ok(None, &["settings", "set", "inbox.notify-self", "true"])?;
+    assert_eq!(
+        older.hellos(),
+        hellos + 2,
+        "a plain command reads one welcome"
+    );
+    let inbox = home.ok(Some("bob"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(1), "{inbox}");
+
+    // Review R4-D01: no welcome before the deadline means nothing was sent:
+    // `unavailable` (exit 1), not an unknown outcome (exit 9).
+    older.cut_hello(1, Cut::Stall);
+    let out = home
+        .command(Some("alice"))
+        .env("BOARD_REQUEST_TIMEOUT", "1s")
+        .args(["--json", "inbox", "send", "bob", "gate failed", "--urgent"])
+        .stdin(Stdio::null())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let error: Value = serde_json::from_str(stderr.trim())?;
+    assert_eq!(error["error"]["code"], "unavailable", "{stderr}");
+    assert!(stderr.contains("not sent"), "{stderr}");
+    assert_eq!(error["error"]["retryable"], true, "{stderr}");
+    assert_eq!(sends(&older), 1, "{:?}", older.requests());
+
+    // Gate re-check item 1: the socket refuses the connection that would
+    // carry the send (permission denied, after the connect's welcome):
+    // nothing went out, so `unavailable`, retryable, exit 1.
+    let send = |urgent: bool| {
+        let mut args = vec!["--json", "inbox", "send", "bob", "gate failed"];
+        if urgent {
+            args.push("--urgent");
+        }
+        home.command(Some("alice"))
+            .env("BOARD_REQUEST_TIMEOUT", "1s")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+    };
+    for urgent in [false, true] {
+        older.deny(true)?;
+        let out = send(urgent);
+        older.allow()?;
+        let out = out?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "urgent {urgent}: {stderr}");
+        let error: Value = serde_json::from_str(stderr.trim())?;
+        assert_eq!(error["error"]["code"], "unavailable", "{stderr}");
+        assert_eq!(error["error"]["retryable"], true, "{stderr}");
+        assert!(error["error"]["details"].is_null(), "{stderr}");
+        assert!(stderr.contains("not sent"), "{stderr}");
+    }
+    assert_eq!(sends(&older), 1, "{:?}", older.requests());
+
+    // The gate and its re-check (item 1, ordinary sends):
+    // after the daemon stored the message, a lost or a stalled response is
+    // an unknown outcome (exit 9), with its warning.
+    for (urgent, cut, code) in [
+        (true, Cut::Close, "unavailable"),
+        (true, Cut::Stall, "timeout"),
+        (false, Cut::Close, "unavailable"),
+        (false, Cut::Stall, "timeout"),
+    ] {
+        older.cut_reply("send_message", cut);
+        let out = send(urgent)?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(9), "{stderr}");
+        let error: Value = serde_json::from_str(stderr.trim())?;
+        assert_eq!(error["error"]["code"], code, "{stderr}");
+        assert_eq!(error["error"]["details"]["outcome"], "unknown", "{stderr}");
+        assert_eq!(
+            error["error"]["details"]["method"], "send_message",
+            "{stderr}"
+        );
+        assert!(stderr.contains("outcome is unknown"), "{stderr}");
+    }
+    assert_eq!(sends(&older), 5, "{:?}", older.requests());
+    let inbox = home.ok(Some("bob"), &["inbox", "list", "--all", "--from", "alice"])?;
+    assert_eq!(inbox["items"].as_array().map(Vec::len), Some(5), "{inbox}");
+    Ok(())
+}
+
+/// A daemon without `delivery.urgency` on the running daemon's socket path:
+/// a proxy to the real daemon, moved to another path, that drops the
+/// feature from each hello ([`OlderDaemon::pass_next`] lets hellos through
+/// unchanged). It logs the request line and body of each request it relays.
+struct OlderDaemon {
+    shared: Arc<Relayed>,
+}
+
+struct Relayed {
+    log: Mutex<Vec<String>>,
+    /// Hellos still to relay unchanged.
+    pass: AtomicUsize,
+    /// The hello to cut: how many hellos to let through first, and how.
+    cut: Mutex<Option<(usize, Cut)>>,
+    /// Replies to fail after the daemon got the request: the next request
+    /// whose body names the method loses its reply, as the cut says.
+    reply_cuts: Mutex<Vec<(&'static str, Cut)>>,
+    /// Refuse connections after the next hello reply ([`OlderDaemon::deny`]).
+    deny_after_hello: AtomicBool,
+    /// The proxy's socket, and its mode to restore after a deny.
+    socket: PathBuf,
+    mode: std::fs::Permissions,
+}
+
+/// How [`OlderDaemon::cut_hello`] fails a hello (the daemon gets nothing),
+/// or [`OlderDaemon::cut_reply`] a reply.
+#[derive(Clone, Copy)]
+enum Cut {
+    /// Close the connection without a reply.
+    Close,
+    /// Send no reply for [`STALL`], then close the connection.
+    Stall,
+    /// Answer with this status and error code (and `retryable`), and relay
+    /// nothing to the daemon.
+    Refuse(u16, &'static str, bool),
+    /// Close the connection without relaying the request: the client sent
+    /// it, but the daemon never got it.
+    Discard,
+}
+
+/// How the retry of a lost keyed send fails before its request goes out.
+enum RetryFails {
+    /// Cut the hello after `n` hellos, as the cut says.
+    Hello(usize, Cut),
+    /// Stall the reconnect's `whoami`.
+    Whoami,
+    /// The retry's welcome lacks `delivery.urgency`.
+    Feature,
+}
+
+/// Longer than the `BOARD_REQUEST_TIMEOUT` of a stalled command.
+const STALL: Duration = Duration::from_secs(3);
+
+impl OlderDaemon {
+    fn replace(home: &Path) -> Result<Self> {
+        let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
+        let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
+        let upstream = socket.with_file_name("up.sock");
+        std::fs::rename(&socket, &upstream)?;
+        let listener = UnixListener::bind(&socket)?;
+        let shared = Arc::new(Relayed {
+            log: Mutex::default(),
+            pass: AtomicUsize::default(),
+            cut: Mutex::default(),
+            reply_cuts: Mutex::default(),
+            deny_after_hello: AtomicBool::default(),
+            mode: std::fs::metadata(&socket)?.permissions(),
+            socket,
+        });
+        let relayed = Arc::clone(&shared);
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (upstream, relayed) = (upstream.clone(), Arc::clone(&relayed));
+                thread::spawn(move || relay(client, &upstream, &relayed));
+            }
+        });
+        Ok(Self { shared })
+    }
+
+    /// The next `count` hellos keep the feature: a CLI command's connect
+    /// sees the newer daemon, its later requests the older one.
+    fn pass_next(&self, count: usize) {
+        self.shared.pass.store(count, Ordering::SeqCst);
+    }
+
+    /// Fails the hello after the next `skip` hellos, as `cut` says.
+    fn cut_hello(&self, skip: usize, cut: Cut) {
+        *self
+            .shared
+            .cut
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((skip, cut));
+    }
+
+    /// Relays the next request for `method` to the daemon, then fails its
+    /// reply, as `cut` says. [`Cut::Refuse`] and [`Cut::Discard`] do not relay it.
+    fn cut_reply(&self, method: &'static str, cut: Cut) {
+        self.shared
+            .reply_cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((method, cut));
+    }
+
+    /// The socket refuses every connection (permission denied) until
+    /// [`OlderDaemon::allow`]: a connect fails before any request goes out.
+    /// With `after_hello`, only after the next hello reply.
+    fn deny(&self, after_hello: bool) -> Result<()> {
+        if after_hello {
+            self.shared.deny_after_hello.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.shared.deny_now()
+    }
+
+    fn allow(&self) -> Result<()> {
+        self.shared.deny_after_hello.store(false, Ordering::SeqCst);
+        Ok(std::fs::set_permissions(
+            &self.shared.socket,
+            self.shared.mode.clone(),
+        )?)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.shared
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn hellos(&self) -> usize {
+        self.requests()
+            .iter()
+            .filter(|request| is_hello(request))
+            .count()
+    }
+}
+
+/// Relays the requests of one client connection on one daemon connection.
+fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
+    let mut from_client = BufReader::new(client.try_clone()?);
+    let mut to_client = client;
+    let mut to_daemon = UnixStream::connect(upstream)?;
+    let mut from_daemon = BufReader::new(to_daemon.try_clone()?);
+    while let Some((head, body)) = read_http(&mut from_client)? {
+        let line = head.lines().next().unwrap_or_default().to_owned();
+        relayed
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(format!("{line} {}", String::from_utf8_lossy(&body)));
+        if is_hello(&line)
+            && let Some(cut) = relayed.next_cut()
+        {
+            match cut {
+                Cut::Close | Cut::Discard => {}
+                Cut::Stall => thread::sleep(STALL),
+                Cut::Refuse(status, code, retryable) => {
+                    refuse(&mut to_client, status, code, retryable)?;
+                }
+            }
+            return Ok(());
+        }
+        let reply_cut = relayed.reply_cut(&body);
+        match reply_cut {
+            Some(Cut::Refuse(status, code, retryable)) => {
+                return refuse(&mut to_client, status, code, retryable);
+            }
+            Some(Cut::Discard) => return Ok(()),
+            _ => {}
+        }
+        to_daemon.write_all(head.as_bytes())?;
+        to_daemon.write_all(&body)?;
+        let (mut reply_head, mut reply) = read_http(&mut from_daemon)?.context("no reply")?;
+        if let Some(cut) = reply_cut {
+            if matches!(cut, Cut::Stall) {
+                thread::sleep(STALL);
+            }
+            return Ok(());
+        }
+        let passed = || {
+            relayed
+                .pass
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        };
+        if is_hello(&line) && !passed() {
+            let mut welcome: Value = serde_json::from_slice(&reply)?;
+            welcome["manifest"]["features"]
+                .as_array_mut()
+                .context("manifest features")?
+                .retain(|feature| {
+                    !["delivery.urgency", "comment.if_version", "wait.identity"]
+                        .contains(&feature.as_str().unwrap_or_default())
+                });
+            reply = serde_json::to_vec(&welcome)?;
+            reply_head = reply_head
+                .split_inclusive("\r\n")
+                .map(|header| match header.split_once(':') {
+                    Some((name, _)) if name.eq_ignore_ascii_case("content-length") => {
+                        format!("{name}: {}\r\n", reply.len())
+                    }
+                    _ => header.to_owned(),
+                })
+                .collect();
+        }
+        if is_hello(&line) && relayed.deny_after_hello.swap(false, Ordering::SeqCst) {
+            relayed.deny_now()?;
+        }
+        to_client.write_all(reply_head.as_bytes())?;
+        to_client.write_all(&reply)?;
+    }
+    Ok(())
+}
+
+/// Writes an error reply with `status`, as the daemon refuses a request.
+fn refuse(to: &mut UnixStream, status: u16, code: &str, retryable: bool) -> Result<()> {
+    let body = json!({
+        "ok": false,
+        "error": { "code": code, "message": "refused by the test proxy", "retryable": retryable }
+    })
+    .to_string();
+    write!(
+        to,
+        "HTTP/1.1 {status} Refused\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(())
+}
+
+impl Relayed {
+    /// The cut for the reply to `body`, if one names its method.
+    fn reply_cut(&self, body: &[u8]) -> Option<Cut> {
+        let body = String::from_utf8_lossy(body);
+        let mut cuts = self
+            .reply_cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = cuts.iter().position(|(method, _)| body.contains(method))?;
+        Some(cuts.remove(index).1)
+    }
+
+    fn deny_now(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        Ok(std::fs::set_permissions(
+            &self.socket,
+            std::fs::Permissions::from_mode(0o000),
+        )?)
+    }
+
+    /// The cut for this hello, if it is the one to cut.
+    fn next_cut(&self) -> Option<Cut> {
+        let mut cut = self.cut.lock().unwrap_or_else(PoisonError::into_inner);
+        match cut.as_mut()? {
+            (0, _) => cut.take().map(|(_, how)| how),
+            (skip, _) => {
+                *skip -= 1;
+                None
+            }
+        }
+    }
+}
+
+/// A hello request line. The client sends the absolute form
+/// (`GET http://localhost/api/v1/hello HTTP/1.1`).
+fn is_hello(line: &str) -> bool {
+    line.starts_with("GET ") && line.contains("/api/v1/hello ")
+}
+
+/// One HTTP/1 message whose body has a `content-length` (or no body), or
+/// `None` when the peer closed the connection.
+fn read_http(reader: &mut impl BufRead) -> Result<Option<(String, Vec<u8>)>> {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if reader.read_line(&mut head)? == 0 {
+            return Ok(None);
+        }
+    }
+    let header = |wanted: &str| {
+        head.lines().find_map(|header| {
+            let (name, value) = header.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted).then(|| value.trim())
+        })
+    };
+    ensure!(header("transfer-encoding").is_none(), "chunked: {head}");
+    let length = header("content-length").map_or(Ok(0), str::parse::<usize>)?;
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    Ok(Some((head, body)))
+}

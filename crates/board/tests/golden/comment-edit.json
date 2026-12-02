@@ -1,0 +1,18 @@
+{
+  "comment": {
+    "author": {
+      "id": "agt_0",
+      "name": "test"
+    },
+    "body": "Second text",
+    "created_at": 0,
+    "edited_at": 0,
+    "id": "cmt_1",
+    "item_id": "tsk_2",
+    "kind": "comment",
+    "revision": 1,
+    "surface": "cli"
+  },
+  "cursor": "<cursor>",
+  "replayed": false
+}

@@ -1,0 +1,43 @@
+/* Notice: one neutral surface; the glyph's ink is the intent
+   (docs/design/feedback.md). Never a tinted box. */
+.ui-notice {
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-inline);
+  padding: var(--space-inline) var(--space-item);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-surface-xs);
+  color: var(--fg-primary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.ui-notice-glyph {
+  display: inline-flex;
+  margin-top: var(--space-tight);
+  color: var(--fg-info);
+}
+
+.ui-notice-glyph .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.ui-notice[data-intent="success"] .ui-notice-glyph { color: var(--fg-success); }
+.ui-notice[data-intent="warning"] .ui-notice-glyph { color: var(--fg-warning); }
+.ui-notice[data-intent="danger"] .ui-notice-glyph { color: var(--fg-destructive); }
+
+.ui-notice-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ui-notice-actions {
+  display: flex;
+  gap: var(--space-inline);
+  margin-left: auto;
+}

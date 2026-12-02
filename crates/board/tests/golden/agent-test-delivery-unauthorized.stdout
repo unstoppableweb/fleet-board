@@ -1,0 +1,3 @@
+<channel> dead fleet-bin=<fleet>
+  error unauthorized_caller exit=1: fleet refused the caller: session ses_0abcdefghijklmnopqrstuv999, target mode full_access, caller floor plan
+  hint: fleetd refused boardd as an unverified caller. Run boardd under launchd, not from a fleet session (docs/macos-launchd.md), then run `board agent test-delivery` again.

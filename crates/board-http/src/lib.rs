@@ -1,0 +1,2279 @@
+//! Shared HTTP/JSON and SSE transport for Unix sockets and loopback TCP.
+
+mod assets;
+mod deadline;
+// Some `mcp` items are `pub` only so `test_support` can re-export them; a
+// build without `test-support` does not reach them.
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(unreachable_pub, reason = "pub for test_support's re-exports")
+)]
+mod mcp;
+
+use std::{
+    convert::Infallible,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Extension, Json, Router,
+    body::{Body, Bytes},
+    extract::{Path as AxumPath, Query, State, rejection::BytesRejection},
+    http::{self, HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{any, get, post, put},
+};
+use board_core::{
+    ActorRef, AgentLookup, AttachmentId, BoardRef, CommentId, Cursor, IdempotencyKey, ItemRef,
+};
+use board_daemon::{Authenticated, Board, HubItem, map_store_error};
+use board_protocol::{
+    ApiError, EventEnvelope, HEADER_X_BOARD_ATTACHMENT_NAME, HEADER_X_BOARD_COMMENT,
+    HEADER_X_BOARD_IDEMPOTENCY_KEY, HEADER_X_BOARD_IF_OWNER, HEADER_X_BOARD_ITEM,
+    PATH_ATTACHMENT_CONTENT, PATH_ATTACHMENTS, PATH_EVENTS, PATH_HELLO, PATH_INBOX_EVENTS,
+    PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request, RequestBody,
+    Response as RpcResponse, Welcome, sse,
+};
+use board_store::EventFilter;
+use futures::{StreamExt, TryStreamExt, stream};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    sync::watch,
+};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::io::{ReaderStream, StreamReader};
+
+/// Bound listeners, ready for discovery publication before serving.
+#[derive(Debug)]
+pub struct Listeners {
+    unix: UnixListener,
+    tcp: TcpListener,
+    address: SocketAddr,
+}
+
+impl Listeners {
+    /// Binds a private Unix socket and a loopback-only TCP listener.
+    pub async fn bind(socket: &Path, address: SocketAddr) -> std::io::Result<Self> {
+        if ![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]
+        .contains(&address.ip())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--http-addr must use loopback address 127.0.0.1 or ::1",
+            ));
+        }
+        match tokio::fs::remove_file(socket).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let unix = UnixListener::bind(socket)?;
+        tokio::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).await?;
+        let tcp = TcpListener::bind(address).await?;
+        let address = tcp.local_addr()?;
+        Ok(Self { unix, tcp, address })
+    }
+
+    /// Actual TCP address (including the assigned port when binding port zero).
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The listener's canonical URL (`http://127.0.0.1:4740`, or
+    /// `http://[::1]:P` for an IPv6 listener): what discovery publishes, what
+    /// `board web` prints, and the origin every alias redirect points at.
+    pub fn http_url(&self) -> String {
+        http_url(self.address)
+    }
+}
+
+/// The one place a listener's address becomes its URL, so discovery and the
+/// alias redirect can never disagree.
+fn http_url(address: SocketAddr) -> String {
+    format!("http://{address}")
+}
+
+/// Per-listener security policy.
+#[derive(Debug, Clone, Copy)]
+pub enum Transport {
+    /// Local file permissions authenticate the caller.
+    Unix,
+    /// Validate browser origins and authenticate API requests as agents.
+    Tcp {
+        /// The bound listener's address. Its `host:port` (`127.0.0.1:4740`) is
+        /// the only host the web UI is served on (ARCHITECTURE §9); the API
+        /// also accepts the loopback aliases on its port (`localhost`,
+        /// `[::1]`, `127.0.0.1`) for the CLI.
+        address: SocketAddr,
+    },
+}
+
+/// A listener's policy with the strings it compares against derived once from
+/// its address, so a request allocates none of them.
+#[derive(Debug)]
+enum Policy {
+    Unix,
+    Tcp(TcpHosts),
+}
+
+/// The loopback hosts a TCP listener answers to, all derived from its address.
+#[derive(Debug)]
+struct TcpHosts {
+    /// The listener's own `host:port`, where the web UI is served.
+    canonical: String,
+    /// `http://` plus `canonical`: the alias redirects' origin.
+    url: String,
+    /// Every accepted `Host` value with the `Origin` that must match it.
+    allowed: [(String, String); 3],
+}
+
+impl TcpHosts {
+    fn new(address: SocketAddr) -> Self {
+        let port = address.port();
+        let allowed = [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ]
+        .map(|host| {
+            let origin = format!("http://{host}");
+            (host, origin)
+        });
+        Self {
+            canonical: address.to_string(),
+            url: http_url(address),
+            allowed,
+        }
+    }
+}
+
+impl From<Transport> for Policy {
+    fn from(transport: Transport) -> Self {
+        match transport {
+            Transport::Unix => Self::Unix,
+            Transport::Tcp { address } => Self::Tcp(TcpHosts::new(address)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HttpState {
+    board: Arc<Board>,
+    policy: Policy,
+    /// Present when `/mcp` is served (`boardd --mcp-http`): one set of
+    /// per-agent caps shared by both listeners.
+    mcp: Option<Arc<mcp::McpLimits>>,
+    /// A test's hold on the SSE egress queues (`test_support::EgressGate`);
+    /// `None` in production.
+    egress: Option<test_support::Hold>,
+}
+
+/// Whether the daemon's log may record an event or span: from rmcp, only
+/// `error`. rmcp logs whole MCP requests and results at `debug` (tool
+/// arguments, message and comment text), a handler's whole error at `warn`
+/// (it can repeat what the client sent) and the client's own description at
+/// `info`; its `error` events carry transport errors only. Message text and
+/// tokens are never logged (AGENTS.md; ADR 0002). boardd adds this to its
+/// subscriber next to the `--log` filter, so no `--log` directive can turn
+/// those events on.
+pub fn log_allowed(metadata: &tracing::Metadata<'_>) -> bool {
+    let rmcp = metadata.target() == "rmcp" || metadata.target().starts_with("rmcp::");
+    !rmcp || *metadata.level() <= tracing::Level::ERROR
+}
+
+/// How long one reply waits, in all, for the agent's unread count. The
+/// count is advisory: a reply never waits longer for it.
+const UNREAD_COUNT_DEADLINE: Duration = Duration::from_millis(250);
+
+/// The time one request may still wait for the agent's unread count. Every
+/// read of the request (an MCP tool result, then `X-Board-Unread`) takes its
+/// time from this one budget, so a reply never waits twice (#221 review run
+/// 1, R1-D01). The guard puts it in the request extensions.
+#[derive(Clone)]
+pub(crate) struct UnreadBudget(Arc<std::sync::Mutex<Duration>>);
+
+impl UnreadBudget {
+    /// A full budget ([`UNREAD_COUNT_DEADLINE`]).
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(UNREAD_COUNT_DEADLINE)))
+    }
+
+    /// The agent's unread count, or `None` when the read fails or does not
+    /// end within the time left. Then the reply goes out without the count,
+    /// and a later reply carries it.
+    pub(crate) async fn read(&self, board: &Board, agent: board_core::AgentId) -> Option<u64> {
+        let left = *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if left.is_zero() {
+            note_unread_miss(UnreadMiss::Timeout);
+            return None;
+        }
+        let start = tokio::time::Instant::now();
+        let read = tokio::time::timeout(left, board.store().unread_count(agent)).await;
+        {
+            let mut left = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *left = left.saturating_sub(start.elapsed());
+        }
+        match read {
+            Ok(Ok(count)) => Some(count),
+            Ok(Err(_)) => {
+                note_unread_miss(UnreadMiss::StoreError);
+                None
+            }
+            Err(_) => {
+                note_unread_miss(UnreadMiss::Timeout);
+                None
+            }
+        }
+    }
+}
+
+/// Why a reply went out without its unread count.
+#[derive(Clone, Copy)]
+enum UnreadMiss {
+    Timeout,
+    StoreError,
+}
+
+/// Unread-count misses since the last summary line.
+static UNREAD_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNREAD_STORE_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the last summary line went out (milliseconds since
+/// [`UNREAD_LOG_EPOCH`]); `u64::MAX` before the first one.
+static UNREAD_LAST_LOG_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+static UNREAD_LOG_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// Whether a summary line is being written now. At most one write is in
+/// flight; misses meanwhile only add to the counters (#221 review run 2,
+/// R2-D01).
+static UNREAD_LOG_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Clears [`UNREAD_LOG_IN_FLIGHT`] when the write ends, or when its job is
+/// dropped without running.
+struct UnreadLogInFlight;
+
+impl Drop for UnreadLogInFlight {
+    fn drop(&mut self) {
+        UNREAD_LOG_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Milliseconds since the first unread summary check ([`UNREAD_LOG_EPOCH`]).
+fn unread_log_now_ms() -> u64 {
+    u64::try_from(
+        UNREAD_LOG_EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX - 1)
+}
+
+/// Counts a miss and, at most once a second, hands one summary line to the
+/// blocking pool. The reply path never writes the log itself, so a blocked
+/// log writer cannot hold a reply (#221 review run 1, R1-D02). At most one
+/// write is in flight, so a stalled log holds at most one thread of the
+/// blocking pool (#221 review run 2, R2-D01). That one write can still hold
+/// boardd's exit when stderr stops draining, as every other log line of
+/// boardd can: a known limit until boardd has a non-blocking log writer
+/// (#221 review run 3, R3-D01). The line names the outcome counts only,
+/// never the store's text.
+fn note_unread_miss(miss: UnreadMiss) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match miss {
+        UnreadMiss::Timeout => UNREAD_TIMEOUTS.fetch_add(1, Relaxed),
+        UnreadMiss::StoreError => UNREAD_STORE_ERRORS.fetch_add(1, Relaxed),
+    };
+    // One admission step: claim the write first, then check and record the
+    // time under the claim. Only the holder of the claim reads or writes
+    // the time, so two lines are always at least a second apart (#221
+    // review run 3, R3-D03).
+    if UNREAD_LOG_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let in_flight = UnreadLogInFlight;
+    let now = unread_log_now_ms();
+    let last = UNREAD_LAST_LOG_MS.load(Relaxed);
+    if last != u64::MAX && now.saturating_sub(last) < 1_000 {
+        // Dropping the claim releases it.
+        return;
+    }
+    let timeouts = UNREAD_TIMEOUTS.swap(0, Relaxed);
+    let store_errors = UNREAD_STORE_ERRORS.swap(0, Relaxed);
+    drop(tokio::task::spawn_blocking(move || {
+        let _in_flight = in_flight;
+        tracing::warn!(
+            operation = "unread_count",
+            timeouts,
+            store_errors,
+            "unread counts omitted"
+        );
+        // The time of the line is when its write ends, recorded before the
+        // claim is released, so a late write cannot let the next line out
+        // less than a second after it (#221 review run 4, R4-D02).
+        UNREAD_LAST_LOG_MS.store(unread_log_now_ms(), Relaxed);
+    }));
+}
+
+/// Constructs the same routes for either listener with a listener-specific policy.
+pub fn router(board: Arc<Board>, transport: Transport) -> Router {
+    let mcp = board.mcp_http().then(|| Arc::new(mcp::McpLimits::new()));
+    #[cfg(feature = "test-support")]
+    if let Some(limits) = &mcp {
+        test_support::note_mcp_limits(limits);
+    }
+    router_with(board, transport, mcp, None)
+}
+
+/// [`router`] with the `/mcp` caps given, so both listeners share them.
+fn router_with(
+    board: Arc<Board>,
+    transport: Transport,
+    mcp: Option<Arc<mcp::McpLimits>>,
+    egress: Option<test_support::Hold>,
+) -> Router {
+    let serve_mcp = mcp.is_some();
+    let state = Arc::new(HttpState {
+        board,
+        policy: transport.into(),
+        mcp,
+        egress,
+    });
+    let router = Router::new();
+    let router = if serve_mcp {
+        router.route(PATH_MCP, any(mcp_route))
+    } else {
+        router
+    };
+    router
+        .route(PATH_HELLO, get(hello))
+        .route(PATH_RPC, post(rpc))
+        .route(PATH_ATTACHMENTS, put(upload_attachment))
+        .route(PATH_ATTACHMENT_CONTENT, get(download_attachment))
+        .route(PATH_EVENTS, get(events))
+        .route(PATH_INBOX_EVENTS, get(inbox_events))
+        .fallback(fallback)
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), guard))
+        .with_state(state)
+}
+
+/// Serves both bound listeners, ending SSE streams and draining responses on shutdown.
+pub async fn serve(
+    board: Arc<Board>,
+    listeners: Listeners,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve_with(
+        board,
+        listeners,
+        shutdown,
+        mcp::McpTuning::default(),
+        None,
+        deadline::WRITE_STALL_DEADLINE,
+    )
+    .await
+}
+
+/// [`serve`] with the `/mcp` settings given.
+async fn serve_with(
+    board: Arc<Board>,
+    listeners: Listeners,
+    shutdown: watch::Receiver<bool>,
+    mcp_tuning: mcp::McpTuning,
+    egress: Option<test_support::Hold>,
+    write_deadline: Duration,
+) -> std::io::Result<()> {
+    // One set of `/mcp` caps for the daemon: an agent's limits hold across
+    // both listeners.
+    let mcp = board
+        .mcp_http()
+        .then(|| Arc::new(mcp::McpLimits::with_tuning(mcp_tuning)));
+    #[cfg(feature = "test-support")]
+    if let Some(limits) = &mcp {
+        test_support::note_mcp_limits(limits);
+    }
+    let unix_router = router_with(
+        Arc::clone(&board),
+        Transport::Unix,
+        mcp.clone(),
+        egress.clone(),
+    );
+    let tcp_router = router_with(
+        board,
+        Transport::Tcp {
+            address: listeners.address,
+        },
+        mcp,
+        egress,
+    );
+    // A write that stalls past the deadline closes its connection: a client
+    // that stops reading cannot hold it open (deadline.rs).
+    let unix_listener = deadline::DeadlineListener::new(listeners.unix, write_deadline);
+    let tcp_listener = deadline::DeadlineListener::new(listeners.tcp, write_deadline);
+    let unix = axum::serve(unix_listener, unix_router)
+        .with_graceful_shutdown(wait_shutdown(shutdown.clone()));
+    let tcp = axum::serve(tcp_listener, tcp_router).with_graceful_shutdown(wait_shutdown(shutdown));
+    tokio::try_join!(async move { unix.await }, async move { tcp.await })?;
+    Ok(())
+}
+
+async fn wait_shutdown(mut shutdown: watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+fn api_error(error: ApiError) -> Response {
+    let status =
+        StatusCode::from_u16(error.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(RpcResponse::Err(error))).into_response()
+}
+
+async fn guard(
+    State(state): State<Arc<HttpState>>,
+    mut request: http::Request<Body>,
+    next: Next,
+) -> Response {
+    let api = request.uri().path().starts_with("/api/");
+    // `/mcp` is an API path for alias hosts and caching, but takes no
+    // `Board-Protocol` (MCP versions itself) and always needs a token.
+    let mcp = request.uri().path() == PATH_MCP;
+    let rejected = security_error(&state.policy, request.headers(), request.uri())
+        .or_else(|| protocol_error(request.headers(), request.uri(), api));
+    // A refusal is never cached, on the UI's paths as on the API's.
+    let refused = rejected.is_some();
+    let mut response = if let Some((status, error)) = rejected {
+        (status, Json(RpcResponse::Err(error))).into_response()
+    } else if mcp && state.mcp.is_none() {
+        api_error(ApiError::not_found(
+            "MCP over HTTP is off; start boardd with --mcp-http",
+        ))
+    } else if let Some(moved) = ui_on_alias(&state.policy, &request, api || mcp) {
+        moved
+    } else {
+        let attachment_download = request.method() == http::Method::GET
+            && request
+                .uri()
+                .path()
+                .strip_prefix("/api/v1/attachments/")
+                .is_some_and(|path| path.ends_with("/content"));
+        let supplied = request.headers().get(header::AUTHORIZATION);
+        let authentication = if let Some(header) = supplied {
+            match header
+                .to_str()
+                .ok()
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .filter(|s| !s.is_empty())
+            {
+                Some(token) => state.board.authenticate(token).await.map(Some),
+                None => Err(ApiError::unauthorized("a valid agent token is required")),
+            }
+        } else if mcp {
+            // On both listeners: a tokenless `/mcp` request is never the
+            // local administrator.
+            Err(ApiError::unauthorized("an agent token is required"))
+        } else if matches!(state.policy, Policy::Tcp(_))
+            && api
+            && !(request.uri().path() == PATH_HELLO && request.method() == http::Method::GET)
+        {
+            Err(ApiError::unauthorized("an agent token is required"))
+        } else {
+            Ok(None)
+        };
+        match authentication {
+            Err(error) => {
+                // A pending credential change is a retryable `unavailable`,
+                // not a challenge: the client keeps its token.
+                let challenge = mcp && error.code == board_protocol::ErrorCode::Unauthorized;
+                let mut response = api_error(error);
+                if challenge {
+                    response.headers_mut().insert(
+                        header::WWW_AUTHENTICATE,
+                        HeaderValue::from_static(mcp::CHALLENGE),
+                    );
+                }
+                response
+            }
+            Ok(auth) => {
+                let agent = auth.as_ref().map(|auth| auth.agent.id);
+                let request_identity = auth.clone();
+                request.extensions_mut().insert(Identity(auth));
+                let unread = UnreadBudget::new();
+                request.extensions_mut().insert(unread.clone());
+                let mut response = next.run(request).await;
+                if agent.is_some()
+                    && let Some(gate) = &state.egress
+                {
+                    gate.guard_held().await;
+                }
+                // The count is best effort: a read that fails or passes its
+                // budget leaves the header out, and the reply goes on. So a
+                // committed first-run write never answers with a store error
+                // here, and its last check below still decides its reply
+                // (#228). The test hook fails this read once, as a store
+                // error.
+                if let Some(agent) = agent {
+                    let count = match &state.egress {
+                        Some(gate) if gate.unread_fails() => {
+                            note_unread_miss(UnreadMiss::StoreError);
+                            None
+                        }
+                        _ => unread.read(&state.board, agent).await,
+                    };
+                    if let Some(count) = count
+                        && let Ok(value) = HeaderValue::from_str(&count.to_string())
+                    {
+                        response.headers_mut().insert("x-board-unread", value);
+                    }
+                }
+                if attachment_download
+                    && response.extensions().get::<LastCheck>().is_none()
+                    && let Some(authentication) = &request_identity
+                    && let Err(error) = state.board.still_valid(authentication).await
+                {
+                    return api_error(error);
+                }
+                // After the guard's last await: the response's last
+                // credential and redaction checks, with no await before the
+                // hand-off. A failed check replaces the response, which then
+                // gets the headers below.
+                if let Some(check) = response.extensions().get::<LastCheck>().copied()
+                    && let Err(error) = last_check(&state, request_identity.as_ref(), check).await
+                {
+                    response = api_error(error);
+                }
+                response
+            }
+        }
+    };
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if api || mcp || refused {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn security_error(
+    policy: &Policy,
+    headers: &HeaderMap,
+    uri: &http::Uri,
+) -> Option<(StatusCode, ApiError)> {
+    let Policy::Tcp(hosts) = policy else {
+        return None;
+    };
+    // One Host only: with two, a check of the first and a router or proxy
+    // reading another could disagree (HTTP/1.1 forbids more than one).
+    if headers.get_all(header::HOST).iter().count() > 1 {
+        return Some((
+            StatusCode::MISDIRECTED_REQUEST,
+            ApiError::unauthorized("one Host header is allowed"),
+        ));
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    let Some((host, origin)) = hosts.allowed.iter().find(|(allowed, _)| host == allowed) else {
+        return Some((
+            StatusCode::MISDIRECTED_REQUEST,
+            ApiError::unauthorized("Host must name this loopback listener"),
+        ));
+    };
+    // An absolute-form target (`GET http://host/x`) names the host the request
+    // is for (RFC 9112 §3.2.2): it must be the Host the checks above accepted.
+    if let Some(authority) = uri.authority()
+        && authority.as_str() != host
+    {
+        return Some((
+            StatusCode::MISDIRECTED_REQUEST,
+            ApiError::unauthorized("the request target must name this listener"),
+        ));
+    }
+    // Anything else must be origin-form (a path): an asterisk-form (`*`) or
+    // authority-form target names no resource here, and must never reach the
+    // alias redirect, whose `Location` is the listener's URL plus the path.
+    if !uri.path().starts_with('/') {
+        return Some((
+            StatusCode::MISDIRECTED_REQUEST,
+            ApiError::unauthorized("the request target must be a path on this listener"),
+        ));
+    }
+    if let Some(sent) = headers.get(header::ORIGIN)
+        && sent.to_str().ok() != Some(origin.as_str())
+    {
+        return Some((
+            StatusCode::FORBIDDEN,
+            ApiError::forbidden("Origin must match this listener"),
+        ));
+    }
+    None
+}
+
+/// The web UI (its document and assets) is served only on the listener's own
+/// host, never on a loopback alias: each alias is another
+/// browser origin with its own empty storage, where a `#token=` link would
+/// sign a human in without the confirmation their stored identity asks for on
+/// the listener's origin. A GET or HEAD for a UI path on an alias host is sent
+/// to the same path on the listener's host (307, so the fragment carries
+/// over and a stored identity gets its confirmation); any other method gets
+/// 421. The API (`/api/`) still accepts the aliases, for the CLI.
+fn ui_on_alias(policy: &Policy, request: &http::Request<Body>, api: bool) -> Option<Response> {
+    let Policy::Tcp(hosts) = policy else {
+        return None;
+    };
+    if api {
+        return None;
+    }
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    if host == hosts.canonical {
+        return None;
+    }
+    let mut response = if matches!(*request.method(), http::Method::GET | http::Method::HEAD) {
+        // The listener's URL, then the path and the query: every Location is
+        // the listener's URL followed by `/`, so no target can name another
+        // host. A path that doesn't start with `/` is refused here too, not
+        // only by `security_error`, so the redirect is safe on its own.
+        let uri = request.uri();
+        let path = uri.path();
+        let location = match uri.query() {
+            Some(query) => format!("{}{path}?{query}", hosts.url),
+            None => format!("{}{path}", hosts.url),
+        };
+        match HeaderValue::from_str(&location)
+            .ok()
+            .filter(|_| path.starts_with('/'))
+        {
+            Some(value) => {
+                let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
+                response.headers_mut().insert(header::LOCATION, value);
+                response
+            }
+            None => StatusCode::MISDIRECTED_REQUEST.into_response(),
+        }
+    } else {
+        (
+            StatusCode::MISDIRECTED_REQUEST,
+            Json(RpcResponse::Err(ApiError::unauthorized(format!(
+                "the web UI is served only on {}",
+                hosts.url
+            )))),
+        )
+            .into_response()
+    };
+    // Neither the redirect nor a refusal may be replayed from a cache.
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Some(response)
+}
+
+/// The `Board-Client` request header: the client surface that the
+/// writes of this request record. Only the known names count; anything else,
+/// nothing, or more than one header is `api` (a proxy or a client that adds
+/// a second value must not pick the first). The value is never logged.
+const BOARD_CLIENT: &str = "board-client";
+
+fn client_surface(headers: &HeaderMap) -> board_core::Surface {
+    let mut values = headers.get_all(BOARD_CLIENT).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => board_core::Surface::from_header(value.to_str().ok()),
+        _ => board_core::Surface::Api,
+    }
+}
+
+/// `/mcp` (only routed with `--mcp-http`). `guard` has authenticated the
+/// request as an agent; a request without one never reaches the server.
+async fn mcp_route(State(state): State<Arc<HttpState>>, request: http::Request<Body>) -> Response {
+    let auth = request
+        .extensions()
+        .get::<Identity>()
+        .and_then(|identity| identity.0.clone());
+    let (Some(auth), Some(limits)) = (auth, state.mcp.as_ref()) else {
+        let mut response = api_error(ApiError::unauthorized("an agent token is required"));
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(mcp::CHALLENGE),
+        );
+        return response;
+    };
+    mcp::serve(
+        Arc::clone(&state.board),
+        limits.as_ref(),
+        auth,
+        request,
+        state.egress.clone(),
+    )
+    .await
+}
+
+#[derive(Debug, Clone)]
+struct Identity(Option<Authenticated>);
+
+impl Identity {
+    fn actor(&self) -> ActorRef {
+        self.0
+            .as_ref()
+            .map_or(ActorRef::LocalAdmin, Authenticated::actor)
+    }
+}
+
+async fn wait_revoked(mut receiver: watch::Receiver<bool>) {
+    while !*receiver.borrow_and_update() {
+        if receiver.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+fn protocol_error(
+    headers: &HeaderMap,
+    uri: &http::Uri,
+    api: bool,
+) -> Option<(StatusCode, ApiError)> {
+    if !api {
+        return None;
+    }
+    let query = if matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
+        Query::<Vec<(String, String)>>::try_from_uri(uri)
+            .ok()
+            .and_then(|q| {
+                q.0.into_iter()
+                    .find(|(key, _)| key == "protocol")
+                    .map(|(_, value)| value)
+            })
+    } else {
+        None
+    };
+    let value = headers
+        .get("board-protocol")
+        .map(|value| value.to_str().unwrap_or_default())
+        .or(query.as_deref());
+    if let Some(value) = value
+        && !value
+            .parse::<u32>()
+            .is_ok_and(|v| (PROTOCOL_MIN..=PROTOCOL_MAX).contains(&v))
+    {
+        return Some((
+            StatusCode::UPGRADE_REQUIRED,
+            ApiError::unsupported(format!(
+                "supported protocol range is {PROTOCOL_MIN}..={PROTOCOL_MAX}"
+            )),
+        ));
+    }
+    None
+}
+
+async fn hello(
+    State(state): State<Arc<HttpState>>,
+    Extension(identity): Extension<Identity>,
+) -> Response {
+    let head = state.board.store().head().await;
+    if let Some(auth) = &identity.0
+        && let Err(error) = state.board.still_valid(auth).await
+    {
+        return api_error(error);
+    }
+    match head {
+        Ok(cursor) => Json(Welcome {
+            protocol: PROTOCOL_VERSION,
+            version: state.board.meta().version.clone(),
+            build: state.board.meta().build.clone(),
+            store_id: state.board.store().store_id(),
+            agent: identity.0.map(|a| a.agent),
+            manifest: state.board.manifest(),
+            cursor,
+        })
+        .into_response(),
+        Err(error) => api_error(map_store_error(error)),
+    }
+}
+
+/// The last redaction check of a response that holds stored text. The
+/// handler puts it on the response, and the request guard runs it after its
+/// own awaits, right before the response goes to hyper (ARCHITECTURE §5
+/// "Buffered copies").
+#[derive(Debug, Clone, Copy)]
+enum LastCheck {
+    /// A read's reply, read after `generation`.
+    Reply(u64),
+    /// A keyed replay's reply (an RPC mutation or an upload), read after
+    /// `generation`. A failed check tells the client to read the current
+    /// state first: a resend could create again what the delete removed.
+    Replay(u64),
+    /// A download's headers: the attachment row must still exist.
+    Download {
+        generation: u64,
+        attachment: AttachmentId,
+    },
+    /// A first-run mutation's reply (an RPC mutation or an upload):
+    /// `expected` is the generation at the request's own commit. The write
+    /// checked its credential in its own transaction (ARCHITECTURE §9), so
+    /// this check compares the generation only.
+    Committed { expected: u64, method: &'static str },
+}
+
+/// First-run replies that the request guard did not send because a delete
+/// or purge committed after their commit (all servers of this process).
+static FIRST_RUN_WITHHELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A first-run reply that holds no text that a delete or purge removes, and
+/// so gets no redaction check: a new token (withheld, it would lock the
+/// agent out), an agent row, the caller's settings, message ids or a hook
+/// cursor.
+const fn first_run_unchecked(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::RegisterAgent(_)
+            | RequestBody::RotateAgentToken(_)
+            | RequestBody::UpdateAgent(_)
+            | RequestBody::DisableAgent(_)
+            | RequestBody::RepointFleetChannel(_)
+            | RequestBody::SetSettings(_)
+            | RequestBody::MarkRead(_)
+            | RequestBody::AckInboxHook(_)
+    )
+}
+
+/// Runs `check`: an error when a delete or purge began after its generation
+/// was noted, when the downloaded attachment is gone, or when the caller's
+/// credential was revoked. A download reads its row first and checks the
+/// credential after that read; then the synchronous revocation and
+/// generation checks come last, with no await after them.
+async fn last_check(
+    state: &HttpState,
+    identity: Option<&Authenticated>,
+    check: LastCheck,
+) -> Result<(), ApiError> {
+    let store = state.board.store();
+    let generation = match check {
+        LastCheck::Download {
+            generation,
+            attachment,
+        } => {
+            store
+                .get_attachment(attachment)
+                .await
+                .map_err(map_store_error)?;
+            if let Some(gate) = &state.egress {
+                gate.row_held().await;
+            }
+            if let Some(authentication) = identity {
+                state.board.still_valid(authentication).await?;
+            }
+            generation
+        }
+        LastCheck::Reply(generation) | LastCheck::Replay(generation) => generation,
+        LastCheck::Committed { expected, method } => {
+            if store.redaction_generation().started == expected {
+                return Ok(());
+            }
+            let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // The method name and a count only: no text and no ids.
+            tracing::warn!(method, count, "rpc.first_run_reply_withheld");
+            if let Some(gate) = &state.egress {
+                gate.first_run_withheld();
+            }
+            return Err(board_daemon::board::first_run_reply_withheld());
+        }
+    };
+    if let Some(refusal) = identity.and_then(Authenticated::refusal) {
+        return Err(refusal);
+    }
+    if store.redaction_generation().started == generation {
+        return Ok(());
+    }
+    Err(match check {
+        LastCheck::Replay(_) => board_daemon::board::stored_result_gone(),
+        LastCheck::Reply(_) | LastCheck::Download { .. } | LastCheck::Committed { .. } => {
+            ApiError::unavailable(
+                "a delete committed while the reply was prepared; send the request again",
+                true,
+            )
+        }
+    })
+}
+
+/// How many times an RPC read runs when a delete or purge begins during
+/// each run, before the reply is an `unavailable` error that the client
+/// can retry.
+const RPC_REDACTION_RUNS: u32 = 3;
+
+async fn rpc(
+    State(state): State<Arc<HttpState>>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !content_type
+        .split(';')
+        .next()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+    {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(RpcResponse::Err(ApiError::invalid_request(
+                "Content-Type must be application/json",
+            ))),
+        )
+            .into_response();
+    }
+    let Ok(body) = body else {
+        return api_error(ApiError::invalid_request(
+            "request body could not be read or exceeds the size limit",
+        ));
+    };
+    let has_on_behalf_of = match request_has_on_behalf_of(&body) {
+        Ok(has_on_behalf_of) => has_on_behalf_of,
+        Err(error) => return api_error(error),
+    };
+    if has_on_behalf_of && (!matches!(state.policy, Policy::Unix) || identity.0.is_some()) {
+        return api_error(ApiError::forbidden(
+            "on_behalf_of is accepted only on the local-administrator Unix socket",
+        ));
+    }
+    let request = match decode_request(&body) {
+        Ok(request) => request,
+        Err(error) => return api_error(error),
+    };
+    let shutdown = matches!(request.body, RequestBody::Shutdown(_));
+    if matches!(request.body, RequestBody::Backup(_)) && matches!(state.policy, Policy::Tcp(_)) {
+        return api_error(ApiError::forbidden("backup requires the Unix socket"));
+    }
+    if shutdown && matches!(state.policy, Policy::Tcp(_)) {
+        return api_error(ApiError::forbidden("shutdown requires the Unix socket"));
+    }
+    // A probe waits on worker I/O and has no credential-bearing store write.
+    // Recheck its caller as for reads before returning the outcome.
+    let mutates = request.body.mutates() && !matches!(request.body, RequestBody::TestDelivery(_));
+    // A probe outcome and a shutdown acknowledgement hold no stored text,
+    // and running them again is not safe: they are never run again.
+    let rerun = !shutdown && !matches!(request.body, RequestBody::TestDelivery(_));
+    let store = state.board.store();
+    let mut runs = 0;
+    // The first reply of a keyed replay: a run again only reads its stored
+    // result (`replay_stored`), and never runs the mutation.
+    let mut replayed: Option<serde_json::Value> = None;
+    let (result, last) = loop {
+        let generation = store.redaction_generation().finished;
+        let actor = identity.actor();
+        let surface = Some(client_surface(&headers));
+        // The scope notes the generation at the request's own commits.
+        let (result, note) = board_store::commit_note::scope(async {
+            match &replayed {
+                Some(first) => {
+                    state
+                        .board
+                        .replay_stored(request.clone(), &actor, surface, first)
+                        .await
+                }
+                None => {
+                    state
+                        .board
+                        .dispatch_from(request.clone(), &actor, surface)
+                        .await
+                }
+            }
+        })
+        .await;
+        if let Some(gate) = &state.egress {
+            gate.dispatched_held().await;
+        }
+        let reread = needs_credential_recheck(mutates, &result);
+        // A first-run mutation's reply is checked against the generation at
+        // its own commit; with none noted, against the one noted before the
+        // dispatch (fail closed). ARCHITECTURE §5 "First-run mutation replies".
+        let last = match &result {
+            Ok(_) if rerun && reread && mutates => Some(LastCheck::Replay(generation)),
+            Ok(_) if rerun && reread => Some(LastCheck::Reply(generation)),
+            Ok(_) if rerun && mutates && !first_run_unchecked(&request.body) => {
+                Some(LastCheck::Committed {
+                    expected: note.expected().unwrap_or(generation),
+                    method: request.body.name(),
+                })
+            }
+            _ => None,
+        };
+        if reread && let Some(auth) = &identity.0 {
+            if let Some(gate) = &state.egress {
+                gate.reply_held().await;
+            }
+            if let Err(error) = state.board.still_valid(auth).await {
+                return api_error(error);
+            }
+        }
+        // A read that a delete or purge followed runs again; a keyed replay
+        // reads its stored result again, which the delete rewrote, and the
+        // mutation never runs again. The guard runs the last check after its
+        // own awaits. ARCHITECTURE §5 "Buffered copies".
+        if !reread || !rerun || store.redaction_generation().started == generation {
+            break (result, last);
+        }
+        if mutates
+            && replayed.is_none()
+            && let Ok(first) = result
+        {
+            replayed = Some(first);
+        }
+        runs += 1;
+        if runs == RPC_REDACTION_RUNS {
+            return api_error(if mutates {
+                board_daemon::board::stored_result_gone()
+            } else {
+                ApiError::unavailable(
+                    "a delete committed while the reply was prepared; send the request again",
+                    true,
+                )
+            });
+        }
+        board_daemon::hub::settled_generation(store.as_ref()).await;
+    };
+    let mut response = match result {
+        Err(error) => api_error(error),
+        Ok(value) if shutdown => {
+            let Ok(bytes) = serde_json::to_vec(&RpcResponse::Ok(value)) else {
+                return api_error(ApiError::internal("response encoding failed"));
+            };
+            // Hyper consumes the acknowledgement before polling the terminal
+            // step. Graceful shutdown then drains this response to the socket.
+            let payload = stream::once(async move { Ok::<_, Infallible>(Bytes::from(bytes)) });
+            let end = stream::once(async move {
+                state.board.request_shutdown();
+                Ok::<_, Infallible>(Bytes::new())
+            });
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(payload.chain(end)),
+            )
+                .into_response()
+        }
+        Ok(value) => Json(RpcResponse::Ok(value)).into_response(),
+    };
+    if let Some(last) = last {
+        response.extensions_mut().insert(last);
+    }
+    response
+}
+
+/// Attachment uploads return HTTP 200 with the standard RPC result envelope.
+async fn upload_attachment(
+    State(state): State<Arc<HttpState>>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(authentication) = identity.0 else {
+        return api_error(ApiError::unauthorized(
+            "an agent token is required to upload attachments",
+        ));
+    };
+    let Some(attachments) = state.board.attachments() else {
+        return api_error(ApiError::unsupported(
+            "attachment storage is not configured",
+        ));
+    };
+    let request = match upload_request(&headers) {
+        Ok(request) => request,
+        Err(error) => return api_error(error),
+    };
+    let actor = authentication.actor();
+    let stream = body.into_data_stream().map_err(io::Error::other);
+    let mut reader = StreamReader::new(stream);
+    let store = state.board.store();
+    let generation = store.redaction_generation().finished;
+    let (uploaded, note) = board_store::commit_note::scope(attachments.upload(
+        request,
+        &actor,
+        Some(client_surface(&headers)),
+        &mut reader,
+    ))
+    .await;
+    if let Some(gate) = &state.egress {
+        gate.dispatched_held().await;
+    }
+    match uploaded {
+        // A replay comes from the ledger, not from a credential-checked write:
+        // recheck the token, as the RPC path does, so one revoked during the
+        // request never receives the stored result.
+        Ok(uploaded) => {
+            let last = if uploaded.replayed {
+                if let Some(gate) = &state.egress {
+                    gate.reply_held().await;
+                }
+                if let Err(error) = state.board.still_valid(&authentication).await {
+                    return api_error(error);
+                }
+                Some(LastCheck::Replay(generation))
+            } else {
+                // A first-run upload is a first-run mutation.
+                Some(LastCheck::Committed {
+                    expected: note.expected().unwrap_or(generation),
+                    method: "upload_attachment",
+                })
+            };
+            let mut response = match serde_json::to_value(uploaded) {
+                Ok(value) => (StatusCode::OK, Json(RpcResponse::Ok(value))).into_response(),
+                Err(_) => return api_error(ApiError::internal("response encoding failed")),
+            };
+            if let Some(last) = last {
+                response.extensions_mut().insert(last);
+            }
+            response
+        }
+        Err(error) => attachment_upload_error(error),
+    }
+}
+
+async fn download_attachment(
+    State(state): State<Arc<HttpState>>,
+    Extension(identity): Extension<Identity>,
+    AxumPath(id): AxumPath<AttachmentId>,
+) -> Response {
+    let Some(attachments) = state.board.attachments() else {
+        return api_error(ApiError::unsupported(
+            "attachment storage is not configured",
+        ));
+    };
+    let store = state.board.store();
+    let mut runs = 0;
+    let (attachment, object, generation) = loop {
+        let generation = store.redaction_generation().finished;
+        let (attachment, object) = match attachments.download(id).await {
+            Ok(download) => download,
+            Err(error) => return api_error(error),
+        };
+        if let Some(gate) = &state.egress {
+            gate.reply_held().await;
+        }
+        if let Some(authentication) = &identity.0
+            && let Err(error) = state.board.still_valid(authentication).await
+        {
+            return api_error(error);
+        }
+        // A delete or purge since the open opens the download again. The
+        // guard checks the row and the generation last, after its awaits.
+        if store.redaction_generation().started == generation {
+            break (attachment, object, generation);
+        }
+        runs += 1;
+        if runs == RPC_REDACTION_RUNS {
+            return api_error(ApiError::unavailable(
+                "a delete committed while the download started; request it again",
+                true,
+            ));
+        }
+        board_daemon::hub::settled_generation(store.as_ref()).await;
+    };
+
+    let disposition = format!(
+        "attachment; filename*=UTF-8''{}",
+        encode_rfc5987_filename(attachment.name.as_str())
+    );
+    // Each chunk checks the generation after its read and before it goes to
+    // hyper: when a delete or purge began, the body ends short (the client
+    // sees less than `Content-Length`), and no later chunk leaves.
+    let chunks = {
+        let store = Arc::clone(store);
+        ReaderStream::new(object.reader).take_while(move |_| {
+            std::future::ready(store.redaction_generation().started == generation)
+        })
+    };
+    let mut response = Body::from_stream(chunks).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        match HeaderValue::from_str(attachment.content_type.as_str()) {
+            Ok(value) => value,
+            Err(_) => return api_error(ApiError::internal("stored content type was invalid")),
+        },
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        match HeaderValue::from_str(&attachment.size.to_string()) {
+            Ok(value) => value,
+            Err(_) => return api_error(ApiError::internal("stored content length was invalid")),
+        },
+    );
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        match HeaderValue::from_str(&disposition) {
+            Ok(value) => value,
+            Err(_) => return api_error(ApiError::internal("attachment name was invalid")),
+        },
+    );
+    response.extensions_mut().insert(LastCheck::Download {
+        generation,
+        attachment: id,
+    });
+    response
+}
+
+fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, ApiError> {
+    let item = required_header(headers, HEADER_X_BOARD_ITEM)?
+        .parse::<ItemRef>()
+        .map_err(|error| ApiError::invalid_request(format!("invalid item reference: {error}")))?;
+    let comment = optional_header(headers, HEADER_X_BOARD_COMMENT)?
+        .map(|value| {
+            value
+                .parse::<CommentId>()
+                .map_err(|error| ApiError::invalid_request(format!("invalid comment id: {error}")))
+        })
+        .transpose()?;
+    let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)?;
+    let content_type = optional_header(headers, header::CONTENT_TYPE.as_str())?.map(str::to_owned);
+    let content_length = optional_header(headers, header::CONTENT_LENGTH.as_str())?
+        .map(|value| {
+            value.parse::<u64>().map_err(|_| {
+                ApiError::invalid_request("Content-Length must be an unsigned byte count")
+            })
+        })
+        .transpose()?;
+    let idempotency_key = optional_header(headers, HEADER_X_BOARD_IDEMPOTENCY_KEY)?
+        .map(|value| {
+            IdempotencyKey::parse(value).map_err(|error| {
+                ApiError::invalid_request(format!("invalid idempotency key: {error}"))
+            })
+        })
+        .transpose()?;
+    let if_owner = optional_header(headers, HEADER_X_BOARD_IF_OWNER)?
+        .map(|value| {
+            if value == "none" {
+                Ok(None)
+            } else {
+                value.parse::<AgentLookup>().map(Some).map_err(|error| {
+                    ApiError::invalid_request(format!("invalid owner reference: {error}"))
+                })
+            }
+        })
+        .transpose()?;
+    Ok(board_daemon::UploadRequest {
+        item,
+        comment,
+        name,
+        content_type,
+        content_length,
+        idempotency_key,
+        if_owner,
+    })
+}
+
+fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
+    optional_header(headers, name)?
+        .ok_or_else(|| ApiError::invalid_request(format!("missing required {name} header")))
+}
+
+fn optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ApiError> {
+    let values = headers.get_all(name).iter().collect::<Vec<_>>();
+    if values.len() > 1 {
+        return Err(ApiError::invalid_request(format!(
+            "{name} header must not appear more than once"
+        )));
+    }
+    values
+        .first()
+        .map(|value| {
+            value.to_str().map_err(|_| {
+                ApiError::invalid_request(format!("{name} header must be valid ASCII"))
+            })
+        })
+        .transpose()
+}
+
+fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
+    let input = encoded.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            let high = input.get(index + 1).and_then(|byte| hex_nibble(*byte));
+            let low = input.get(index + 2).and_then(|byte| hex_nibble(*byte));
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err(ApiError::invalid_request(
+                    "attachment name contains an invalid percent escape",
+                ));
+            };
+            output.push(high << 4 | low);
+            index += 3;
+        } else {
+            output.push(input[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(output)
+        .map_err(|_| ApiError::invalid_request("attachment name is not valid UTF-8"))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_rfc5987_filename(name: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+fn attachment_upload_error(error: ApiError) -> Response {
+    let too_large = error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        == Some("too_large");
+    if too_large {
+        (StatusCode::PAYLOAD_TOO_LARGE, Json(RpcResponse::Err(error))).into_response()
+    } else {
+        api_error(error)
+    }
+}
+
+/// Whether an authenticated call's answer must re-check its credential first.
+///
+/// A read or an idempotent replay that raced a rotation or a disable must not
+/// answer under the revoked credential. An executed write needs no second
+/// check: it verified the credential inside its own transaction, which is its
+/// linearization point (and a self-rotation's answer carries the new token).
+/// An error answer reveals nothing, so it needs none either.
+#[doc(hidden)]
+pub fn needs_credential_recheck(
+    mutates: bool,
+    result: &Result<serde_json::Value, ApiError>,
+) -> bool {
+    match result {
+        Err(_) => false,
+        Ok(_) if !mutates => true,
+        Ok(value) => value.get("replayed") == Some(&serde_json::Value::Bool(true)),
+    }
+}
+
+fn decode_request(body: &[u8]) -> Result<Request, ApiError> {
+    let mut value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| ApiError::invalid_request(format!("malformed request: {error}")))?;
+    // Presence is response-only: a client echoing an agent ref must not change
+    // the request's fingerprint or reach the store.
+    board_core::strip_agent_presence(&mut value);
+    if let Some(method) = value.get("method").and_then(serde_json::Value::as_str)
+        && !board_protocol::rpc::METHOD_NAMES.contains(&method)
+    {
+        return Err(ApiError::unsupported(format!(
+            "unsupported method: {method}"
+        )));
+    }
+    // Schema 2 rotates the timeline and renames its prefix. A saved cursor
+    // from the reset timeline needs a fresh snapshot, even with a v2 client.
+    if value.get("method").and_then(serde_json::Value::as_str) == Some("events_after")
+        && value
+            .pointer("/params/after")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.starts_with("brd_"))
+    {
+        return Err(ApiError::snapshot_required(
+            "cursor predates the identity reset",
+        ));
+    }
+    serde_json::from_value(value)
+        .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))
+}
+
+fn request_has_on_behalf_of(body: &[u8]) -> Result<bool, ApiError> {
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| ApiError::invalid_request(format!("malformed request: {error}")))?;
+    Ok(value
+        .get("meta")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|meta| meta.contains_key("on_behalf_of")))
+}
+
+async fn events(
+    State(state): State<Arc<HttpState>>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    uri: http::Uri,
+) -> Response {
+    let Some(authentication) = identity.0 else {
+        return api_error(ApiError::unauthorized("an agent token is required"));
+    };
+    let revoked = authentication.revoked;
+    let stream_revoked = revoked.clone();
+    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
+        Ok(params) => params.0,
+        Err(_) => return api_error(ApiError::invalid_request("invalid event query")),
+    };
+    let presence_opt_in = params
+        .iter()
+        .any(|(key, value)| key == "presence" && value == "1");
+    let after = headers
+        .get("last-event-id")
+        .map(|v| v.to_str().unwrap_or_default())
+        .or_else(|| {
+            params
+                .iter()
+                .find(|(k, _)| k == "after")
+                .map(|(_, v)| v.as_str())
+        });
+    let resume = match after.map(str::parse::<Cursor>).transpose() {
+        Ok(cursor) => cursor,
+        // Syntactically invalid cursors need the same reset as stale cursors.
+        Err(_) => Some(Cursor::start(board_core::StoreId::new())),
+    };
+    // Sample the live-only boundary before returning HTTP headers. Passing it
+    // as a resume cursor lets the hub replay anything committed before its
+    // feed subscription, including writes while this handler is resolving refs.
+    let resume = match resume {
+        Some(cursor) => Some(cursor),
+        None => match state.board.store().head().await {
+            Ok(cursor) => Some(cursor),
+            Err(error) => return api_error(map_store_error(error)),
+        },
+    };
+    let mut filter = EventFilter::default();
+    for (key, value) in params {
+        let result = match key.as_str() {
+            "board" => match value.parse::<BoardRef>() {
+                Ok(BoardRef::Id(id)) => {
+                    filter.boards.push(id);
+                    Ok(())
+                }
+                Ok(board) => state
+                    .board
+                    .store()
+                    .resolve_board(&board)
+                    .await
+                    .map(|id| filter.boards.push(id))
+                    .map_err(map_store_error),
+                Err(error) => Err(ApiError::invalid_request(format!("board: {error}"))),
+            },
+            "item" => match value.parse::<ItemRef>() {
+                Ok(ItemRef::Id(id)) => {
+                    filter.item = Some(id);
+                    Ok(())
+                }
+                Ok(item) => state
+                    .board
+                    .store()
+                    .resolve_item(&item)
+                    .await
+                    .map(|id| filter.item = Some(id))
+                    .map_err(map_store_error),
+                Err(error) => Err(ApiError::invalid_request(format!("item: {error}"))),
+            },
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            return api_error(error);
+        }
+    }
+    filter.boards.sort_unstable();
+    filter.boards.dedup();
+    let subscription = state.board.hub().subscribe_tagged(filter, resume);
+    let (presence_guard, presence_receiver) = state
+        .board
+        .presence_stream(&authentication.agent, board_core::Timestamp::now());
+    let mut presence_receiver = presence_opt_in.then_some(presence_receiver);
+    let store_id = state.board.store().store_id();
+    let shutdown = state.board.shutdown_receiver();
+    let (sender, receiver) = tokio::sync::mpsc::channel::<EgressChunk>(256);
+    let gate = state.egress.clone();
+    tokio::spawn(async move {
+        let _presence_guard = presence_guard;
+        tokio::pin!(subscription);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        heartbeat.tick().await;
+        loop {
+            let (chunk, generation, end) = tokio::select! {
+                () = wait_revoked(revoked.clone()) => break,
+                () = sender.closed() => break,
+                () = wait_shutdown(shutdown.clone()) => break,
+                _ = heartbeat.tick() => (sse::HEARTBEAT.to_owned(), None, false),
+                presence = async {
+                    match presence_receiver.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if presence_opt_in => match presence {
+                    Ok(frame) => (sse::format_presence(&frame), None, false),
+                    Err(error) => match presence_error_chunk(&error) {
+                        Some(chunk) => (chunk, None, false),
+                        None => break,
+                    },
+                },
+                item = subscription.next() => match item {
+                    Some((generation, HubItem::Event(event))) => (sse::format_event(&EventEnvelope::from_event(store_id, &event)), Some(generation), false),
+                    Some((_, HubItem::Reset(cursor))) => (sse::format_reset("snapshot_required", &cursor), None, true),
+                    None => break,
+                },
+            };
+            let chunk = EgressChunk {
+                generation,
+                bytes: Bytes::from(chunk),
+            };
+            let queued = gate.as_ref().map(|_| chunk.bytes.clone());
+            tokio::select! {
+                () = wait_revoked(revoked.clone()) => break,
+                result = sender.send(chunk) => if result.is_err() { break; },
+                () = wait_shutdown(shutdown.clone()) => break,
+            }
+            if let (Some(gate), Some(bytes)) = (&gate, queued) {
+                gate.queued(bytes);
+            }
+            if end {
+                break;
+            }
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CONNECTION, "keep-alive"),
+        ],
+        Body::from_stream(
+            egress(
+                receiver,
+                Arc::clone(state.board.store()),
+                state.egress.clone(),
+            )
+            .take_until(wait_shutdown(state.board.shutdown_receiver()))
+            .take_until(wait_revoked(stream_revoked)),
+        ),
+    )
+        .into_response()
+}
+
+async fn inbox_events(
+    State(state): State<Arc<HttpState>>,
+    Extension(identity): Extension<Identity>,
+    headers: HeaderMap,
+    uri: http::Uri,
+) -> Response {
+    let Some(auth) = identity.0 else {
+        return api_error(ApiError::unauthorized("an agent token is required"));
+    };
+    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
+        Ok(p) => p.0,
+        Err(_) => return api_error(ApiError::invalid_request("invalid inbox query")),
+    };
+    let presence_opt_in = params
+        .iter()
+        .any(|(key, value)| key == "presence" && value == "1");
+    let after = headers
+        .get("last-event-id")
+        .map(|v| v.to_str().unwrap_or_default())
+        .or_else(|| {
+            params
+                .iter()
+                .find(|(k, _)| k == "after")
+                .map(|(_, v)| v.as_str())
+        });
+    let resume = match after.map(str::parse::<Cursor>).transpose() {
+        Ok(c) => c,
+        Err(_) => Some(Cursor::start(board_core::StoreId::new())),
+    };
+    let resume = match resume {
+        Some(cursor) => Some(cursor),
+        None => match state.board.store().inbox_head(auth.agent.id).await {
+            Ok(cursor) => Some(cursor),
+            Err(error) => return api_error(map_store_error(error)),
+        },
+    };
+    let subscription = state.board.inbox_stream_tagged(auth.agent.id, resume);
+    let (presence_guard, presence_receiver) = state
+        .board
+        .presence_stream(&auth.agent, board_core::Timestamp::now());
+    let mut presence_receiver = presence_opt_in.then_some(presence_receiver);
+    let store_id = state.board.store().store_id();
+    // A credential change whose outcome is unknown (its post-commit read
+    // failed, or it panicked before its signal) ends the stream, as a
+    // revocation does: `board mcp`'s revocation watch follows it (#174 r4,
+    // R4-D02).
+    let credential = Arc::clone(&auth.credential);
+    let unknowns = auth.unknowns;
+    let revoked = auth.revoked;
+    let stream_revoked = revoked.clone();
+    let shutdown = state.board.shutdown_receiver();
+    let (sender, receiver) = tokio::sync::mpsc::channel::<EgressChunk>(256);
+    let gate = state.egress.clone();
+    tokio::spawn(async move {
+        let _presence_guard = presence_guard;
+        tokio::pin!(subscription);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        heartbeat.tick().await;
+        loop {
+            let (chunk, generation, end) = tokio::select! {
+                ()=wait_revoked(revoked.clone())=>break,
+                ()=sender.closed()=>break,
+                ()=wait_shutdown(shutdown.clone())=>break,
+                _=heartbeat.tick()=>(sse::HEARTBEAT.to_owned(),None,false),
+                presence = async {
+                    match presence_receiver.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if presence_opt_in => match presence {
+                    Ok(frame) => (sse::format_presence(&frame), None, false),
+                    Err(error) => match presence_error_chunk(&error) {
+                        Some(chunk) => (chunk, None, false),
+                        None => break,
+                    },
+                },
+                item=subscription.next()=>match item {
+                    Some((generation, board_daemon::InboxHubItem::Event(event)))=>{
+                        let envelope=board_protocol::InboxEventEnvelope::from_event(store_id,&event);
+                        (sse::format_inbox_event(&envelope),Some(generation),false)
+                    }
+                    Some((_, board_daemon::InboxHubItem::Reset(cursor)))=>(sse::format_reset("snapshot_required",&cursor),None,true),
+                    None=>break,
+                }
+            };
+            let chunk = EgressChunk {
+                generation,
+                bytes: Bytes::from(chunk),
+            };
+            let queued = gate.as_ref().map(|_| chunk.bytes.clone());
+            tokio::select! {
+                ()=wait_revoked(revoked.clone())=>break,
+                ()=wait_shutdown(shutdown.clone())=>break,
+                result=sender.send(chunk)=>if result.is_err(){break;},
+            }
+            if let (Some(gate), Some(bytes)) = (&gate, queued) {
+                gate.queued(bytes);
+            }
+            if end {
+                break;
+            }
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CONNECTION, "keep-alive"),
+        ],
+        Body::from_stream(
+            egress(
+                receiver,
+                Arc::clone(state.board.store()),
+                state.egress.clone(),
+            )
+            .take_until(wait_shutdown(state.board.shutdown_receiver()))
+            .take_until(wait_revoked(stream_revoked))
+            .take_until(async move { credential.unknown_past(unknowns).await }),
+        ),
+    )
+        .into_response()
+}
+
+/// One SSE chunk in a stream's egress queue. `generation` is the redaction
+/// generation that the hub checked when it handed the payload off; `None`
+/// marks a chunk that holds no stored text (a heartbeat, presence, a reset).
+struct EgressChunk {
+    generation: Option<u64>,
+    bytes: Bytes,
+}
+
+/// The body of an SSE response: the chunks of the egress queue, in order,
+/// until a chunk's payload may be stale. A slow client lets up to
+/// 256 chunks (and one more in the producer) wait in boardd's memory. When a
+/// comment delete or purge began after the hub checked a queued payload,
+/// `redaction_generation().started` no longer equals the chunk's tag: the
+/// stream ends there and drops the queue, so no copy read before the delete
+/// leaves boardd after it. The client resumes with `Last-Event-ID`, and the
+/// hub replays the redacted payloads. Bytes already in hyper's write buffer
+/// or the socket are in flight (ARCHITECTURE §5 "Buffered copies").
+fn egress(
+    receiver: tokio::sync::mpsc::Receiver<EgressChunk>,
+    store: Arc<dyn board_store::Store>,
+    gate: Option<test_support::Hold>,
+) -> impl futures::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
+    ReceiverStream::new(receiver)
+        .then(move |chunk| {
+            let gate = gate.clone();
+            async move {
+                if let Some(gate) = gate {
+                    gate.wait_open().await;
+                }
+                chunk
+            }
+        })
+        .take_while(move |chunk| {
+            let current = chunk
+                .generation
+                .is_none_or(|generation| store.redaction_generation().started == generation);
+            if !current {
+                tracing::debug!("sse.egress.redacted: the stream ends for a reload");
+            }
+            std::future::ready(current)
+        })
+        .map(|chunk| Ok(chunk.bytes))
+}
+
+#[doc(hidden)]
+pub fn presence_error_chunk(error: &tokio::sync::broadcast::error::RecvError) -> Option<String> {
+    match error {
+        tokio::sync::broadcast::error::RecvError::Lagged(_) => Some(sse::format_presence_resync()),
+        tokio::sync::broadcast::error::RecvError::Closed => None,
+    }
+}
+
+async fn fallback(method: http::Method, uri: http::Uri, headers: HeaderMap) -> Response {
+    if uri.path().starts_with("/api/") {
+        api_error(ApiError::not_found("API route not found"))
+    } else {
+        assets::response(&method, uri.path(), &headers)
+    }
+}
+
+/// Crate internals for this crate's integration tests (`tests/http.rs`
+/// holds its unit tests, so the library links no test binary of its own;
+/// docs/agents/rust.md "Test binaries"). Not API. Built only with the
+/// `test-support` feature, which only this crate's dev-dependency enables.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    pub use super::mcp::recheck as mcp_wait_recheck;
+    pub use super::mcp::{
+        Observed as McpTaskWatch, ObservedStatus as McpStatus, SnapshotStep as McpSnapshotStep,
+        Step as McpStep, snapshot_step as mcp_snapshot_step,
+    };
+    pub use super::{needs_credential_recheck, presence_error_chunk};
+
+    /// [`crate::serve`] with its own `/mcp` body deadline, so a test checks
+    /// the deadline, the caps and the shutdown without racing real time.
+    pub async fn serve_with_mcp_body_timeout(
+        board: std::sync::Arc<board_daemon::Board>,
+        listeners: crate::Listeners,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        body_timeout: std::time::Duration,
+    ) -> std::io::Result<()> {
+        let tuning = McpTuning {
+            body_timeout,
+            ..McpTuning::default()
+        };
+        super::serve_with(
+            board,
+            listeners,
+            shutdown,
+            tuning,
+            None,
+            super::deadline::WRITE_STALL_DEADLINE,
+        )
+        .await
+    }
+
+    pub use super::mcp::McpTuning;
+
+    /// The `/mcp` `events/stream` egress gate, made as a request makes it
+    /// (it notes the redaction generation when it is made), so a test can
+    /// commit a delete between the start and the wrap (R3-D01).
+    pub struct McpStreamGate(super::mcp::EgressGate);
+
+    impl std::fmt::Debug for McpStreamGate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("McpStreamGate").finish_non_exhaustive()
+        }
+    }
+
+    impl McpStreamGate {
+        /// A gate for `store`, with the revocation signal `revoked`.
+        #[must_use]
+        pub fn new(
+            store: std::sync::Arc<dyn board_store::Store>,
+            revoked: tokio::sync::watch::Receiver<bool>,
+        ) -> Self {
+            Self(super::mcp::EgressGate::new(
+                revoked,
+                None,
+                std::sync::Arc::default(),
+                0,
+                super::mcp::McpTuning::default().credential_wait,
+                store,
+                None,
+            ))
+        }
+
+        /// The response body as the gate lets it out.
+        pub fn wrap(self, body: axum::body::Body) -> axum::body::Body {
+            self.0.wrap(body)
+        }
+    }
+
+    /// A store error of an `/mcp` stream's wake read, as the client gets
+    /// it (#174 gate, item 4).
+    pub fn mcp_wake_error(error: board_store::StoreError) -> board_protocol::ApiError {
+        super::mcp::wake_error(error)
+    }
+
+    /// `/mcp` stream frames dropped after a revocation, and streamed
+    /// responses ended after a redaction (all servers of this process).
+    pub fn mcp_egress_counts() -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            super::mcp::DROPPED_AFTER_REVOCATION.load(Ordering::Relaxed),
+            super::mcp::ENDED_BY_REDACTION.load(Ordering::Relaxed),
+        )
+    }
+
+    /// [`crate::serve`] with its own `/mcp` settings (deadlines and the
+    /// daemon stream cap).
+    pub async fn serve_with_mcp_tuning(
+        board: std::sync::Arc<board_daemon::Board>,
+        listeners: crate::Listeners,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        tuning: McpTuning,
+    ) -> std::io::Result<()> {
+        super::serve_with(
+            board,
+            listeners,
+            shutdown,
+            tuning,
+            None,
+            super::deadline::WRITE_STALL_DEADLINE,
+        )
+        .await
+    }
+
+    /// [`crate::serve`] with its own `/mcp` settings and a hold on the
+    /// egress queues.
+    pub async fn serve_with_mcp_tuning_gated(
+        board: std::sync::Arc<board_daemon::Board>,
+        listeners: crate::Listeners,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        tuning: McpTuning,
+        gate: std::sync::Arc<EgressGate>,
+    ) -> std::io::Result<()> {
+        super::serve_with(
+            board,
+            listeners,
+            shutdown,
+            tuning,
+            Some(gate),
+            super::deadline::WRITE_STALL_DEADLINE,
+        )
+        .await
+    }
+
+    /// [`crate::serve`] with a hold on the SSE egress queues, so a test
+    /// keeps a chunk queued across a write.
+    pub async fn serve_with_egress_gate(
+        board: std::sync::Arc<board_daemon::Board>,
+        listeners: crate::Listeners,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        gate: std::sync::Arc<EgressGate>,
+    ) -> std::io::Result<()> {
+        super::serve_with(
+            board,
+            listeners,
+            shutdown,
+            super::mcp::McpTuning::default(),
+            Some(gate),
+            super::deadline::WRITE_STALL_DEADLINE,
+        )
+        .await
+    }
+
+    /// [`crate::serve`] with its own connection write deadline, so a test
+    /// checks a stalled reader without waiting the default 60 s.
+    pub async fn serve_with_write_deadline(
+        board: std::sync::Arc<board_daemon::Board>,
+        listeners: crate::Listeners,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        write_deadline: std::time::Duration,
+    ) -> std::io::Result<()> {
+        super::serve_with(
+            board,
+            listeners,
+            shutdown,
+            super::mcp::McpTuning::default(),
+            None,
+            write_deadline,
+        )
+        .await
+    }
+
+    /// Connections closed so far because a write stalled past the deadline
+    /// (all servers of this process).
+    pub fn stalled_closes() -> u64 {
+        super::deadline::STALLED_CLOSES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The `/mcp` limits of every server that this process started (weak:
+    /// a finished server drops out).
+    static MCP_LIMITS: std::sync::Mutex<Vec<std::sync::Weak<super::mcp::McpLimits>>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// Notes a server's `/mcp` limits for [`mcp_open_waits`].
+    pub(crate) fn note_mcp_limits(limits: &std::sync::Arc<super::mcp::McpLimits>) {
+        MCP_LIMITS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::sync::Arc::downgrade(limits));
+    }
+
+    /// The `/mcp` waits that `agent` has open now, over every server of this
+    /// process (an agent id is unique to one test). A test waits on this
+    /// state, not on a fixed number of probes.
+    #[must_use]
+    pub fn mcp_open_waits(agent: board_core::AgentId) -> usize {
+        MCP_LIMITS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|limits| limits.open_waits(agent))
+            .sum()
+    }
+
+    /// Whether the server has a write pending now on its TCP connection to
+    /// `peer` (the client's local address): the client does not read, and
+    /// the socket is full (#174 re-check, item 3b).
+    #[must_use]
+    pub fn write_pending_to(peer: std::net::SocketAddr) -> bool {
+        super::deadline::PENDING_PEERS
+            .lock()
+            .is_ok_and(|pending| pending.contains(&peer))
+    }
+
+    /// How the server keeps a test's hold.
+    pub type Hold = std::sync::Arc<EgressGate>;
+
+    /// Holds every chunk of every SSE egress queue, and of every `/mcp`
+    /// `events/stream` response, until [`Self::open`], and reports each
+    /// chunk that the producer queued. Test only.
+    /// [`Self::hold_next_reply`] also holds the next RPC reply or download
+    /// at its credential check, an await after its result.
+    #[derive(Debug)]
+    pub struct EgressGate {
+        queued: tokio::sync::mpsc::UnboundedSender<axum::body::Bytes>,
+        open: tokio::sync::Semaphore,
+        reply: std::sync::Mutex<Option<ReplyHold>>,
+        guard: std::sync::Mutex<Option<ReplyHold>>,
+        row: std::sync::Mutex<Option<ReplyHold>>,
+        dispatched: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` frame at its credential decision.
+        decision: std::sync::Mutex<Option<ReplyHold>>,
+        /// Hears each `/mcp` stream frame that starts to wait at the
+        /// credential lock: `true` for a frame that ends the stream.
+        at_lock: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+        /// First-run replies that this server's request guard withheld.
+        withheld: std::sync::atomic::AtomicU64,
+        /// The next unread-count read in the request guard fails, once.
+        unread_fault: std::sync::atomic::AtomicBool,
+    }
+
+    /// Fires when a held step is reached; the step goes on when the test
+    /// sends (or drops) the other end.
+    type ReplyHold = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+
+    impl EgressGate {
+        /// A closed gate, and the receiver of the queued chunks.
+        #[must_use]
+        pub fn new() -> (
+            std::sync::Arc<Self>,
+            tokio::sync::mpsc::UnboundedReceiver<axum::body::Bytes>,
+        ) {
+            let (queued, receiver) = tokio::sync::mpsc::unbounded_channel();
+            (
+                std::sync::Arc::new(Self {
+                    queued,
+                    open: tokio::sync::Semaphore::new(0),
+                    reply: std::sync::Mutex::new(None),
+                    guard: std::sync::Mutex::new(None),
+                    row: std::sync::Mutex::new(None),
+                    dispatched: std::sync::Mutex::new(None),
+                    decision: std::sync::Mutex::new(None),
+                    at_lock: std::sync::Mutex::new(None),
+                    withheld: std::sync::atomic::AtomicU64::new(0),
+                    unread_fault: std::sync::atomic::AtomicBool::new(false),
+                }),
+                receiver,
+            )
+        }
+
+        /// Lets every held and later chunk leave its queue.
+        pub fn open(&self) {
+            self.open.close();
+        }
+
+        pub(crate) fn queued(&self, chunk: axum::body::Bytes) {
+            let _ = self.queued.send(chunk);
+        }
+
+        pub(crate) async fn wait_open(&self) {
+            // The semaphore never has a permit: `acquire` ends only when
+            // `open` closes it.
+            let _ = self.open.acquire().await;
+        }
+
+        /// Pauses the next `/mcp` stream frame at its credential decision
+        /// (#174 gate, E1). The first end fires when a frame reaches the
+        /// decision; the frame goes on when the second end sends or drops.
+        #[must_use]
+        pub fn pause_next_decision(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.decision)
+        }
+
+        pub(crate) async fn at_decision(&self) {
+            Self::held(&self.decision).await;
+        }
+
+        /// From now on, reports each `/mcp` stream frame that starts to wait
+        /// at the credential lock, in order: `true` for a frame that ends
+        /// the stream (`terminated` or the final JSON-RPC response).
+        #[must_use]
+        pub fn watch_lock(&self) -> tokio::sync::mpsc::UnboundedReceiver<bool> {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *self
+                .at_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+            receiver
+        }
+
+        pub(crate) fn waits_at_lock(&self, ends: bool) {
+            if let Some(sender) = self
+                .at_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = sender.send(ends);
+            }
+        }
+
+        /// Holds the next RPC reply or download that reaches its credential
+        /// check, once: the first receiver hears when one is held, and the
+        /// sender lets it go.
+        #[must_use]
+        pub fn hold_next_reply(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.reply)
+        }
+
+        pub(crate) async fn reply_held(&self) {
+            Self::held(&self.reply).await;
+        }
+
+        /// Holds the next authenticated response in the request guard,
+        /// once, before the guard's own awaits (the unread count, a
+        /// download's last check). As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_guard(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.guard)
+        }
+
+        pub(crate) async fn guard_held(&self) {
+            Self::held(&self.guard).await;
+        }
+
+        /// Holds the next download in the request guard's last check, once,
+        /// after its attachment-row read and before its credential check.
+        /// As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_row(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.row)
+        }
+
+        pub(crate) async fn row_held(&self) {
+            Self::held(&self.row).await;
+        }
+
+        /// Holds the next RPC or upload right after its dispatch or upload
+        /// returns, before its response is built, once: it stands for the
+        /// daemon's awaits after a commit. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_dispatched(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.dispatched)
+        }
+
+        pub(crate) async fn dispatched_held(&self) {
+            Self::held(&self.dispatched).await;
+        }
+
+        pub(crate) fn first_run_withheld(&self) {
+            self.withheld
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Makes the next unread-count read in the request guard fail, once.
+        pub fn fail_next_unread(&self) {
+            self.unread_fault
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        pub(crate) fn unread_fails(&self) -> bool {
+            self.unread_fault
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// First-run replies that the request guard of this gate's server
+        /// withheld (a count of this server only, not of the process).
+        #[must_use]
+        pub fn first_run_withheld_count(&self) -> u64 {
+            self.withheld.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn arm(
+            slot: &std::sync::Mutex<Option<ReplyHold>>,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (held, held_receiver) = tokio::sync::oneshot::channel();
+            let (release, release_receiver) = tokio::sync::oneshot::channel();
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some((held, release_receiver));
+            }
+            (held_receiver, release)
+        }
+
+        async fn held(slot: &std::sync::Mutex<Option<ReplyHold>>) {
+            let taken = slot.lock().ok().and_then(|mut slot| slot.take());
+            if let Some((held, release)) = taken {
+                let _ = held.send(());
+                let _ = release.await;
+            }
+        }
+    }
+}
+
+/// Without `test-support`, the egress hold has no value: no code can make
+/// one, so `Option<Hold>` is always `None`, every `Some(gate)` branch is
+/// dead, and a release `boardd` has no hold code (not even an `Arc` drop).
+#[cfg(not(feature = "test-support"))]
+mod test_support {
+    pub(crate) type Hold = EgressGate;
+
+    // `Clone`, not `Copy`: the code clones the test build's `Arc`.
+    #[derive(Debug, Clone)]
+    pub(crate) enum EgressGate {}
+
+    impl EgressGate {
+        pub(crate) fn queued(&self, _: axum::body::Bytes) {
+            match *self {}
+        }
+
+        pub(crate) fn wait_open(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn reply_held(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn guard_held(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn row_held(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn dispatched_held(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn first_run_withheld(&self) {
+            match *self {}
+        }
+
+        pub(crate) fn unread_fails(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn at_decision(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn waits_at_lock(&self, _: bool) {
+            match *self {}
+        }
+    }
+}

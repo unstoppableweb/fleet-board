@@ -1,0 +1,33 @@
+[package]
+name = "board-client"
+description = "fleet-board client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples, so no doctest run (docs/agents/rust.md, "Test binaries").
+[lib]
+doctest = false
+
+[dependencies]
+board-core.workspace = true
+board-protocol.workspace = true
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

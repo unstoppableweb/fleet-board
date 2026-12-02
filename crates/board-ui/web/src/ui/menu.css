@@ -1,0 +1,135 @@
+/* Menu rows (docs/design/overlays.md, interaction.md): one line each, the
+   label truncated, the current row on the hover wash (never the accent or
+   the focus ring), a check on chosen rows, the shortcut trailing in
+   --fg-quaternary. Rows sit inset on --radius-row inside the surface. */
+.ui-menu {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ui-menu-list {
+  display: flex;
+  flex-direction: column;
+  outline: none;
+}
+
+.ui-menu-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  height: 28px;
+  padding: 0 var(--space-inline);
+  border-radius: var(--radius-row);
+  color: var(--fg-primary);
+  cursor: default;
+  user-select: none;
+  outline: none;
+}
+
+/* The current row, and a row that Tab reached (a list's roving stop): the
+   hover wash is the row's focus indicator. */
+.ui-menu-row[data-active="true"],
+.ui-menu-row:focus-visible {
+  background: var(--overlay-hover);
+}
+
+.ui-menu-row[aria-disabled="true"] {
+  color: var(--fg-disabled);
+}
+
+.ui-menu-row[data-destructive="true"] {
+  color: var(--fg-destructive);
+}
+
+.ui-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ui-menu-match {
+  background: none;
+  color: inherit;
+  font-weight: var(--font-weight-bold);
+}
+
+.ui-menu-icon,
+.ui-menu-trailing {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-tertiary);
+}
+
+.ui-menu-count {
+  flex: none;
+  color: var(--fg-quaternary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-menu-shortcut {
+  flex: none;
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  line-height: var(--text-2xs--line-height);
+  color: var(--fg-quaternary);
+}
+
+/* A checkbox row's box: one left edge for every row. */
+.ui-menu-check {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--effect-ring-base);
+  background: var(--bg-secondary);
+  color: var(--fg-emphasis);
+}
+
+.ui-menu-check[data-checked="true"] {
+  background: var(--bg-accent);
+  box-shadow: none;
+}
+
+.ui-menu-check .ui-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.ui-menu-divider {
+  height: 1px;
+  margin: var(--space-tight) 0;
+  background: var(--line-primary);
+}
+
+.ui-menu-filter {
+  padding: var(--space-tight) var(--space-inline);
+  color: var(--fg-secondary);
+}
+
+.ui-menu-filter-label {
+  color: var(--fg-quaternary);
+}
+
+.ui-menu-state,
+.ui-menu-footer {
+  margin: 0;
+  padding: var(--space-inline);
+  color: var(--fg-tertiary);
+}
+
+.ui-menu-footer {
+  border-top: 1px solid var(--line-primary);
+  margin-top: var(--space-tight);
+}
+
+
+.ui-menu-trigger-chevron {
+  display: inline-flex;
+  color: var(--fg-tertiary);
+}

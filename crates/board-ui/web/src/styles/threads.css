@@ -1,0 +1,124 @@
+/* ---- Comment threads ------------------------------
+   A root comment as a card with its replies under it, Linear-style: the
+   replies indented on a rule, a quiet "Leave a reply…" trigger at the end,
+   and a resolved thread as one line with its answer kept in view. Loaded
+   with the thread card's lazy chunk (`Threads.tsx`); the root comment's
+   rules, which the light row uses too, are in thread-root.css. */
+
+.thread {
+  display: grid;
+  gap: var(--space-inline);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.thread-reply {
+  min-width: 0;
+  border-radius: var(--radius-sm);
+}
+
+.thread-reply > .comment-meta {
+  flex-wrap: wrap;
+}
+
+.thread-reply:focus-visible,
+.thread-resolved-line:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.thread-replies {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 var(--space-inline);
+  border-left: 2px solid var(--line-primary);
+  display: grid;
+  gap: var(--space-inline);
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.thread-reply[data-pending="true"] {
+  opacity: 0.7;
+}
+
+.thread-more {
+  display: flex;
+}
+
+/* The resolved thread's line: a quiet row button that expands it. */
+.thread-resolved-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--fg-secondary);
+  text-align: left;
+}
+
+.thread-resolved-line:hover {
+  color: var(--fg-primary);
+}
+
+.thread-resolved-mark {
+  display: inline-flex;
+  flex: none;
+  color: var(--fg-success);
+}
+
+.thread-resolved-text {
+  flex: none;
+  font-weight: var(--font-weight-medium);
+}
+
+.thread-excerpt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-resolved-line time {
+  flex: none;
+  color: var(--fg-quaternary);
+}
+
+/* The closed composer: a kit field (`ui-input`, as the kit Select's trigger), its placeholder
+   ink, the shortcut trailing. */
+.thread-reply-trigger {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  width: 100%;
+  color: var(--fg-quaternary);
+  text-align: left;
+  cursor: text;
+}
+
+.thread-reply-trigger:hover {
+  color: var(--fg-tertiary);
+}
+
+/* A reply in flight: no new draft until it settles; the trigger keeps the focus. */
+.thread-reply-trigger[aria-disabled="true"] {
+  color: var(--fg-disabled);
+  cursor: default;
+}
+
+.thread-reply-key {
+  margin-left: auto;
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  color: var(--fg-quaternary);
+}
+
+.thread-reply-form .editor-actions {
+  margin-top: var(--space-tight);
+}

@@ -1,0 +1,59 @@
+/* ---- Find PR menu (`FindPrMenu.tsx`, lazy; its CSS loads with it). The
+   popover frame, `.find-pr-menu`, stays in pull-requests.css: the toggle
+   draws it, with the loading placeholder, before this chunk arrives. ---- */
+
+.find-pr-form {
+  display: flex;
+  gap: var(--space-tight);
+}
+
+.find-pr-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--fg-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  padding: var(--space-tight) var(--space-tight);
+}
+
+.find-pr-results {
+  /* One shrinking track, like the menu's: a long result truncates instead of scrolling sideways. */
+  grid-template-columns: minmax(0, 1fr);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 360px;
+  overflow-y: auto;
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.find-pr-results a {
+  display: block;
+  padding: var(--space-tight) var(--space-tight);
+  border-radius: var(--radius-sm);
+  color: var(--fg-primary);
+  text-decoration: none;
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.find-pr-results a:hover,
+.find-pr-results a:focus-visible {
+  background: var(--chip-bg);
+  outline: none;
+}
+
+.find-status {
+  color: var(--fg-secondary);
+}
+
+.find-pr-form input:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}

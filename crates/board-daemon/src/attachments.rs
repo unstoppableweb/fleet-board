@@ -1,0 +1,1666 @@
+//! Attachment admission, blob publication, collection and snapshot backup.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant, SystemTime},
+};
+
+use crate::map_store_error;
+use board_blob::{BlobError, BlobKey, BlobLock, BlobObject, BlobStore, sniff};
+use board_core::{
+    AgentId, AgentLookup, Attachment, AttachmentId, AttachmentName, BlobDigest, CommentId,
+    ConflictReason, ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, Timestamp,
+};
+use board_protocol::{ApiError, ErrorCode, rpc::BackupResult};
+use board_store::{
+    BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx, Written,
+};
+use serde_json::json;
+use tokio::{
+    io::AsyncRead,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
+
+const MAX_PARALLEL_UPLOADS: usize = 4;
+const MAX_PARALLEL_UPLOADS_PER_AGENT: usize = 2;
+const UPLOAD_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+/// An upload whose body makes no progress for this long gives up its staging
+/// slot: four stalled uploads must not block uploads on every board.
+const UPLOAD_IDLE: Duration = Duration::from_secs(30);
+/// The longest one upload may stage for, however slowly its body arrives.
+const UPLOAD_DEADLINE: Duration = Duration::from_mins(15);
+const UPLOAD_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MIN_UPLOAD_BYTES_PER_SECOND: u64 = 64 * 1024;
+const COLLECT_PAGE_SIZE: u32 = 500;
+const COLLECT_PAGE_SIZE_USIZE: usize = 500;
+const COLLECTION_GRACE: Duration = Duration::from_mins(10);
+const COLLECTION_WAKE_AFTER_BYTES: u64 = 1 << 30;
+/// The free-space reserve's floor and cap: 5 % of the volume, at least
+/// 1 GiB and at most 10 GiB (ARCHITECTURE §3, "Attachments").
+const FREE_SPACE_RESERVE_MIN_BYTES: u64 = 1 << 30;
+const FREE_SPACE_RESERVE_MAX_BYTES: u64 = 10 << 30;
+/// Free-space samples an upload takes before giving up while reservations
+/// keep being released under it.
+const RESERVE_SAMPLE_ATTEMPTS: usize = 8;
+
+/// File and per-board limits advertised by this daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentLimits {
+    /// Maximum bytes in one uploaded file.
+    pub max_bytes: u64,
+    /// Maximum sum of attachment row sizes on one board.
+    pub quota_bytes: u64,
+    /// Maximum sum of attachment row sizes across every board.
+    pub total_quota_bytes: u64,
+}
+
+impl AttachmentLimits {
+    /// Builds limits with the default daemon-wide quota.
+    pub fn new(max_bytes: u64, quota_bytes: u64) -> Result<Self, String> {
+        Self::with_total_bytes(
+            max_bytes,
+            quota_bytes,
+            board_core::limits::ATTACHMENT_TOTAL_BYTES_DEFAULT,
+        )
+    }
+
+    /// Builds limits with an explicit daemon-wide quota.
+    pub fn with_total_bytes(
+        max_bytes: u64,
+        quota_bytes: u64,
+        total_quota_bytes: u64,
+    ) -> Result<Self, String> {
+        if !(board_core::limits::ATTACHMENT_MAX_BYTES_MIN
+            ..=board_core::limits::ATTACHMENT_MAX_BYTES_MAX)
+            .contains(&max_bytes)
+        {
+            return Err(format!(
+                "attachment max bytes must be between {} and {}",
+                board_core::limits::ATTACHMENT_MAX_BYTES_MIN,
+                board_core::limits::ATTACHMENT_MAX_BYTES_MAX
+            ));
+        }
+        if quota_bytes < max_bytes {
+            return Err("attachment quota bytes must be at least the max bytes".to_owned());
+        }
+        if total_quota_bytes < quota_bytes {
+            return Err("attachment total bytes must be at least the board quota".to_owned());
+        }
+        Ok(Self {
+            max_bytes,
+            quota_bytes,
+            total_quota_bytes,
+        })
+    }
+}
+
+/// Parsed metadata for an HTTP attachment upload.
+#[derive(Debug, Clone)]
+pub struct UploadRequest {
+    /// Task or project reference supplied by the HTTP header.
+    pub item: ItemRef,
+    /// Optional comment attachment target.
+    pub comment: Option<CommentId>,
+    /// Raw UTF-8 display name, sanitized by the daemon before storage.
+    pub name: String,
+    /// Optional declared MIME type from the request header.
+    pub content_type: Option<String>,
+    /// Optional HTTP body length.
+    pub content_length: Option<u64>,
+    /// Optional idempotency key.
+    pub idempotency_key: Option<IdempotencyKey>,
+    /// Optional owner guard; an inner `None` requires an unowned item.
+    pub if_owner: Option<Option<AgentLookup>>,
+}
+
+/// Successful attachment upload metadata and event cursor.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttachmentUploaded {
+    /// Stored attachment metadata.
+    pub attachment: Attachment,
+    /// Cursor at the committed write or replay.
+    pub cursor: Cursor,
+    /// Whether the idempotency ledger returned an earlier result.
+    pub replayed: bool,
+}
+
+/// Counts from one garbage collection pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CollectionStats {
+    /// Number of blob keys examined.
+    pub scanned: u64,
+    /// Number of unreferenced blobs removed.
+    pub deleted: u64,
+}
+
+/// The daemon's attachment service. Concrete blob backends stay in `boardd`.
+#[derive(Debug)]
+pub struct AttachmentService {
+    store: Arc<dyn Store>,
+    blobs: Arc<dyn BlobStore>,
+    lock: BlobLock,
+    limits: AttachmentLimits,
+    uploads: Arc<Semaphore>,
+    agent_uploads: Arc<Mutex<HashMap<AgentId, Weak<Semaphore>>>>,
+    quota_admission: Arc<Semaphore>,
+    deleted_since_pass: AtomicU64,
+    collection_wake: Arc<Notify>,
+    collector_pending: Mutex<HashMap<String, Instant>>,
+    collector_running: AtomicBool,
+    collection_grace_millis: AtomicU64,
+    /// Bytes reserved by uploads that are staging or not yet published, so
+    /// concurrent uploads can't all spend the same free space.
+    staging_reserved: Arc<Mutex<Reservations>>,
+    /// Whether the blob store is known to record this database's `store_id`.
+    store_id_recorded: AtomicBool,
+    /// A test's hold on an upload after its admission and before it takes
+    /// the publication lock; `None` in production.
+    admitted_hook: Option<HookSlot>,
+}
+
+/// An [`UploadHook`] in the service, shown by name only.
+struct HookSlot(UploadHook);
+
+impl std::fmt::Debug for HookSlot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("UploadHook")
+    }
+}
+
+/// A test hook that an upload awaits at one point (see
+/// `Board::with_upload_admitted_hook`).
+pub type UploadHook =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static>;
+
+/// What one pass over the pending blob erasures did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EraseReport {
+    /// Files deleted now.
+    pub erased: u64,
+    /// Files that the blob store could not delete: their records stay.
+    pub failed: u64,
+}
+
+impl AttachmentService {
+    /// Creates an attachment service over backend-neutral traits.
+    pub fn new(
+        store: Arc<dyn Store>,
+        blobs: Arc<dyn BlobStore>,
+        lock: BlobLock,
+        limits: AttachmentLimits,
+    ) -> Self {
+        Self {
+            store,
+            blobs,
+            lock,
+            limits,
+            uploads: Arc::new(Semaphore::new(MAX_PARALLEL_UPLOADS)),
+            agent_uploads: Arc::new(Mutex::new(HashMap::new())),
+            quota_admission: Arc::new(Semaphore::new(1)),
+            deleted_since_pass: AtomicU64::new(0),
+            collection_wake: Arc::new(Notify::new()),
+            collector_pending: Mutex::new(HashMap::new()),
+            collector_running: AtomicBool::new(false),
+            collection_grace_millis: AtomicU64::new(
+                u64::try_from(COLLECTION_GRACE.as_millis()).unwrap_or(u64::MAX),
+            ),
+            staging_reserved: Arc::new(Mutex::new(Reservations::default())),
+            store_id_recorded: AtomicBool::new(false),
+            admitted_hook: None,
+        }
+    }
+
+    pub(crate) fn set_admitted_hook(&mut self, hook: UploadHook) {
+        self.admitted_hook = Some(HookSlot(hook));
+    }
+
+    /// Returns the active limits for the handshake manifest.
+    pub fn limits(&self) -> AttachmentLimits {
+        self.limits
+    }
+
+    /// Waits until deleted bytes or low free space requests an early collection pass.
+    pub async fn wait_for_collection(&self) {
+        self.collection_wake.notified().await;
+    }
+
+    /// Sets a short collection grace period for integration tests.
+    #[doc(hidden)]
+    pub fn set_collection_grace_for_testing(&self, grace: Duration) {
+        let milliseconds = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self.collection_grace_millis
+            .store(milliseconds, Ordering::Release);
+    }
+
+    /// Streams a request into the blob store after read-only admission checks.
+    pub async fn upload(
+        &self,
+        request: UploadRequest,
+        actor: &board_core::ActorRef,
+        surface: Option<board_core::Surface>,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<AttachmentUploaded, ApiError> {
+        let uploader = actor
+            .id()
+            .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
+        let name = AttachmentName::sanitize(&request.name);
+        // The write-time token guard, before any store call
+        // or byte written: the name as sent and as it would be stored, the
+        // idempotency key (stored with the result) and the declared content
+        // type (stored when the bytes are text). Attachment contents are not
+        // scanned (ARCHITECTURE §9).
+        let refused =
+            if board_core::holds_token(&request.name) || board_core::holds_token(name.as_str()) {
+                Some("attachment.name")
+            } else if request
+                .idempotency_key
+                .as_ref()
+                .is_some_and(|key| board_core::holds_token(key.as_str()))
+            {
+                Some("idempotency_key")
+            } else if request
+                .content_type
+                .as_deref()
+                .is_some_and(board_core::holds_token)
+            {
+                Some("content_type")
+            } else {
+                None
+            };
+        if let Some(field) = refused {
+            return Err(crate::board::token_refused("attachment.add", field));
+        }
+        let declared_type = parse_declared_type(request.content_type.as_deref())?;
+        let item = self
+            .store
+            .resolve_item(&request.item)
+            .await
+            .map_err(map_store_error)?;
+        // A keyed retry of an upload that already committed must replay even
+        // where admission would now refuse it: the quota already counts its
+        // own bytes, or the owner changed, or the uploader left the board.
+        // Its fingerprint needs the bytes, so a key the ledger holds skips
+        // admission; staging (with the cap) and the ledger lookup below
+        // decide between a replay and `idempotency_key_reused`, and a row
+        // that expired meanwhile still meets `add_attachment`'s checks.
+        let known_key = match &request.idempotency_key {
+            Some(key) => self.key_in_ledger(uploader, key).await?,
+            None => false,
+        };
+        if request
+            .content_length
+            .is_some_and(|length| length > self.limits.max_bytes)
+        {
+            return Err(too_large(self.limits.max_bytes));
+        }
+        let if_owner = self.resolve_owner_guard(request.if_owner.as_ref()).await?;
+        if !known_key {
+            self.admit(
+                item,
+                &request,
+                uploader,
+                if_owner,
+                request.content_length.unwrap_or(0),
+            )
+            .await?;
+        }
+
+        let agent_permit = self.agent_upload_permit(uploader)?;
+        let upload_permit = self.upload_permit().await?;
+        // Reserve the most this body can stage (its `Content-Length`, else
+        // the file cap) against free space less every other upload's
+        // reservation, before reading a byte; released when the upload ends.
+        let space_reservation = self
+            .reserve_space(request.content_length.unwrap_or(self.limits.max_bytes))
+            .await?;
+        // The slot is held only while the body keeps arriving: a stall or the
+        // overall deadline cancels staging, whose guard removes the partial
+        // file, and returning releases the slot.
+        let mut body = IdleReader::new(body, UPLOAD_IDLE, UPLOAD_RATE_WINDOW);
+        let staged = match timeout(
+            UPLOAD_DEADLINE,
+            self.blobs.stage(&mut body, self.limits.max_bytes),
+        )
+        .await
+        {
+            Ok(Ok(staged)) => staged,
+            Ok(Err(BlobError::TooLarge { .. })) => return Err(too_large(self.limits.max_bytes)),
+            Ok(Err(error)) => return Err(map_blob_error(&error)),
+            Err(_) => {
+                return Err(ApiError::unavailable(
+                    "the upload body took too long to arrive",
+                    true,
+                ));
+            }
+        };
+        if request
+            .content_length
+            .is_some_and(|expected| expected != staged.size())
+        {
+            self.blobs.discard(staged).await;
+            return Err(ApiError::invalid_request(
+                "Content-Length does not match the request body",
+            ));
+        }
+
+        let stored_type = match sniffed_type(staged.head(), declared_type.as_ref()) {
+            Ok(stored_type) => stored_type,
+            Err(error) => {
+                self.blobs.discard(staged).await;
+                return Err(error);
+            }
+        };
+        let Ok(sha256) = Sha256Hex::parse(staged.sha256()) else {
+            self.blobs.discard(staged).await;
+            return Err(ApiError::internal("computed attachment digest was invalid"));
+        };
+        let fingerprint = board_store::attachment_add_fingerprint(
+            item,
+            request.comment,
+            &name,
+            declared_type.as_ref(),
+            &sha256,
+            staged.size(),
+        );
+        let idempotency = request.idempotency_key.clone().map(|key| Idempotency {
+            key,
+            method: "attachment.add".to_owned(),
+            fingerprint,
+        });
+        let now = Timestamp::now();
+        let ctx = WriteCtx {
+            actor: actor.clone(),
+            now,
+            idempotency: idempotency.clone(),
+            surface,
+        };
+        let quota_permit = Arc::clone(&self.quota_admission)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::internal("attachment admission gate closed"))?;
+        if let Some(identity) = &idempotency {
+            match self
+                .store
+                .lookup_idempotency(
+                    uploader,
+                    &identity.key,
+                    &identity.method,
+                    &identity.fingerprint,
+                    now,
+                )
+                .await
+            {
+                Ok(Some(stored)) => {
+                    self.blobs.discard(staged).await;
+                    return replayed_upload(stored);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.blobs.discard(staged).await;
+                    return Err(map_store_error(error));
+                }
+            }
+        }
+
+        if let Err(error) = self
+            .admit(item, &request, uploader, if_owner, staged.size())
+            .await
+        {
+            self.blobs.discard(staged).await;
+            return Err(error);
+        }
+
+        if let Some(HookSlot(hook)) = &self.admitted_hook {
+            hook().await;
+        }
+        let Ok(blob_guard) = timeout(Duration::from_secs(30), self.lock.shared()).await else {
+            self.blobs.discard(staged).await;
+            return Err(ApiError::unavailable(
+                "attachment storage is busy; retry the upload",
+                true,
+            ));
+        };
+        // Admitted again under the publication lock: a comment
+        // delete may have committed and erased this file since the first
+        // admission. The lock keeps its erase out until this upload ends.
+        if let Err(error) = self
+            .admit(item, &request, uploader, if_owner, staged.size())
+            .await
+        {
+            drop(blob_guard);
+            self.blobs.discard(staged).await;
+            return Err(error);
+        }
+        // The staged bytes are already on disk and reserved: only check that
+        // the reserve itself still holds (something else may have filled the
+        // volume), and that the blob store belongs to this database.
+        let checked = match self.ensure_free_space(0).await {
+            Ok(()) => self.ensure_store_id_recorded().await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = checked {
+            drop(blob_guard);
+            self.blobs.discard(staged).await;
+            return Err(error);
+        }
+        let blob = self
+            .blobs
+            .publish(staged)
+            .await
+            .map_err(|error| map_blob_error(&error))?;
+        let digest = Sha256Hex::parse(&blob.sha256)
+            .map_err(|_| ApiError::internal("published attachment digest was invalid"))?;
+        let store = Arc::clone(&self.store);
+        let new = NewAttachment {
+            item,
+            comment: request.comment,
+            blob: BlobDigest {
+                key: blob.key.to_string(),
+                size: blob.size,
+                sha256: digest,
+            },
+            name,
+            content_type: stored_type,
+            quota_bytes: self.limits.quota_bytes,
+            total_quota_bytes: self.limits.total_quota_bytes,
+            if_owner,
+        };
+        // Store writers may finish a queued transaction after the caller drops
+        // its future. Keep the publication lock with that work until it has
+        // actually committed or failed.
+        let key = blob.key.to_string();
+        // A spawned task is outside the caller's commit note scope: the
+        // write records its commit in a scope of its own, which goes back
+        // with the result.
+        let (written, note) = tokio::spawn(async move {
+            let (result, note) =
+                board_store::commit_note::scope(store.add_attachment(&ctx, new)).await;
+            if result.is_err()
+                && let Err(error) = store.record_blob_erasure(key).await
+            {
+                // The collector still removes an unused file later.
+                tracing::warn!(error = %error, "attachment.erase.record_failed");
+            }
+            drop(blob_guard);
+            drop(quota_permit);
+            drop(upload_permit);
+            drop(agent_permit);
+            drop(space_reservation);
+            (result, note)
+        })
+        .await
+        .map_err(|_| ApiError::internal("attachment commit task failed"))?;
+        // An attachment add raises no redaction generation.
+        if let Some(generation) = note.expected() {
+            board_store::commit_note::record(generation, false);
+        }
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                // The published file has no attachment row: erase it
+                // now, unless another attachment uses the same bytes.
+                match self.erase_pending_blobs().await {
+                    Ok(report) if report.failed == 0 => {}
+                    Ok(_) => tracing::warn!("attachment.erase.incomplete"),
+                    Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+                }
+                return Err(map_store_error(error));
+            }
+        };
+        Ok(AttachmentUploaded {
+            attachment: written.value,
+            cursor: written.cursor,
+            replayed: written.replayed,
+        })
+    }
+
+    /// Opens stored content after reading its metadata and private blob key.
+    pub async fn download(&self, id: AttachmentId) -> Result<(Attachment, BlobObject), ApiError> {
+        let snapshot = self
+            .store
+            .attachment_blob(id)
+            .await
+            .map_err(map_store_error)?;
+        let (attachment, key) = snapshot.value;
+        let key = key
+            .parse::<BlobKey>()
+            .map_err(|_| ApiError::internal("stored attachment blob key was invalid"))?;
+        let object = match self.blobs.get(&key).await {
+            Ok(object) if object.size == attachment.size => object,
+            Ok(_) => {
+                tracing::error!(attachment = %id, "attachment.blob.missing_or_mismatched");
+                return Err(ApiError::unavailable(
+                    "attachment content is unavailable",
+                    false,
+                ));
+            }
+            Err(BlobError::NotFound) => {
+                tracing::error!(attachment = %id, "attachment.blob.missing_or_mismatched");
+                return Err(ApiError::unavailable(
+                    "attachment content is unavailable",
+                    false,
+                ));
+            }
+            Err(error) => {
+                tracing::error!(attachment = %id, error = %blob_error_kind(&error), "attachment.blob.read_failed");
+                return Err(map_blob_error(&error));
+            }
+        };
+        Ok((attachment, object))
+    }
+
+    /// Deletes an attachment and counts the bytes it releases toward an
+    /// early collection pass.
+    #[expect(
+        clippy::option_option,
+        reason = "matches the Store's tri-state if_owner precondition"
+    )]
+    pub(crate) async fn delete(
+        &self,
+        ctx: &WriteCtx,
+        attachment: AttachmentId,
+        if_owner: Option<Option<AgentId>>,
+    ) -> Result<Written<Attachment>, ApiError> {
+        let written = self
+            .store
+            .delete_attachment(ctx, attachment, if_owner)
+            .await
+            .map_err(map_store_error)?;
+        if !written.replayed {
+            self.note_released(written.value.size);
+        }
+        Ok(written)
+    }
+
+    /// Counts bytes that a delete released (an attachment delete, or a
+    /// comment delete that removed attachments) toward an early collection
+    /// pass.
+    pub(crate) fn note_released(&self, bytes: u64) {
+        let released = self
+            .deleted_since_pass
+            .fetch_add(bytes, Ordering::AcqRel)
+            .saturating_add(bytes);
+        if released >= COLLECTION_WAKE_AFTER_BYTES {
+            self.collection_wake.notify_one();
+        }
+    }
+
+    /// Erases the blob files left for erasure: files that no
+    /// attachment used any more when a comment delete committed, and files
+    /// that an upload published before its attachment commit failed. It
+    /// holds the exclusive blob lock (so no upload is publishing), checks the
+    /// references again (an upload of the same bytes may use the key once
+    /// more), deletes each file that is still unused, and then removes its
+    /// record; an in-use record goes only while the key is still used (see
+    /// `Store::finish_blob_erasures`). A file that it cannot delete keeps
+    /// its record and counts as failed. The daemon calls it before a comment
+    /// delete answers, after a failed upload commit, at start, and at the
+    /// start of each collector pass. Logs carry the error kind, never a key.
+    pub async fn erase_pending_blobs(&self) -> Result<EraseReport, ApiError> {
+        let _guard = self.lock.exclusive().await;
+        let keys = self
+            .store
+            .pending_blob_erasures()
+            .await
+            .map_err(map_store_error)?;
+        let mut report = EraseReport::default();
+        if keys.is_empty() {
+            return Ok(report);
+        }
+        let used = self
+            .store
+            .attachment_keys_referenced(&keys)
+            .await
+            .map_err(map_store_error)?;
+        let mut done = Vec::with_capacity(keys.len());
+        for key in keys {
+            if used.contains(key.as_str()) {
+                done.push(BlobErasure::InUse(key));
+                continue;
+            }
+            let Ok(blob) = key.parse::<BlobKey>() else {
+                tracing::error!("attachment.erase.invalid_key");
+                done.push(BlobErasure::Erased(key));
+                continue;
+            };
+            match self.blobs.delete(&blob).await {
+                Ok(()) => {
+                    report.erased = report.erased.saturating_add(1);
+                    done.push(BlobErasure::Erased(key));
+                }
+                Err(BlobError::NotFound) => done.push(BlobErasure::Erased(key)),
+                Err(error) => {
+                    report.failed = report.failed.saturating_add(1);
+                    tracing::error!(
+                        error = %blob_error_kind(&error),
+                        "attachment.erase.delete_failed"
+                    );
+                }
+            }
+        }
+        self.store
+            .finish_blob_erasures(done)
+            .await
+            .map_err(map_store_error)?;
+        Ok(report)
+    }
+
+    pub async fn collect_garbage(&self) -> Result<CollectionStats, ApiError> {
+        match self.erase_pending_blobs().await {
+            Ok(report) if report.failed > 0 => {
+                tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+        }
+        if self
+            .collector_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(CollectionStats::default());
+        }
+        let _pass = CollectorPass(&self.collector_running);
+        self.deleted_since_pass.swap(0, Ordering::AcqRel);
+        let store_id = self.store.store_id().to_string();
+        match self
+            .blobs
+            .read_store_id()
+            .await
+            .map_err(|error| map_blob_error(&error))?
+        {
+            Some(recorded) if recorded != store_id => {
+                tracing::error!(
+                    blob_store_id = %recorded,
+                    store_id = %store_id,
+                    "attachment.collector.store_id_mismatch"
+                );
+                return Ok(CollectionStats::default());
+            }
+            Some(_) => {}
+            None => {
+                // First pass over a blob store that records no owner: adopt
+                // it, unless blobs exist while this database references no
+                // attachment bytes. That is a fresh or wrong `board.db` (for
+                // example one an auto-started daemon created mid-restore),
+                // and the restored blobs must survive it. Once recorded, the
+                // id alone decides, so deleting every attachment of a live
+                // store still reclaims their blobs.
+                let total_used = self
+                    .store
+                    .attachment_bytes_total()
+                    .await
+                    .map_err(map_store_error)?;
+                let any_blob = !self
+                    .blobs
+                    .list(None, 1)
+                    .await
+                    .map_err(|error| map_blob_error(&error))?
+                    .is_empty();
+                if total_used == 0 && any_blob {
+                    tracing::error!(
+                        store_id = %store_id,
+                        "attachment.collector.blobs_without_attachment_rows"
+                    );
+                    return Ok(CollectionStats::default());
+                }
+                self.blobs
+                    .write_store_id(&store_id)
+                    .await
+                    .map_err(|error| map_blob_error(&error))?;
+            }
+        }
+
+        let mut stats = CollectionStats::default();
+        let mut seen = HashSet::new();
+        let mut after = None;
+        loop {
+            let _page_guard = self.lock.exclusive().await;
+            let keys = self
+                .blobs
+                .list(after.as_ref(), COLLECT_PAGE_SIZE)
+                .await
+                .map_err(|error| map_blob_error(&error))?;
+            if keys.is_empty() {
+                break;
+            }
+            let strings = keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let referenced = self
+                .store
+                .attachment_keys_referenced(&strings)
+                .await
+                .map_err(map_store_error)?;
+            let mut eligible = Vec::new();
+            let grace = self.collection_grace();
+            for key in &keys {
+                stats.scanned = stats.scanned.saturating_add(1);
+                let key_string = key.to_string();
+                seen.insert(key_string.clone());
+                if referenced.contains(key.as_str()) {
+                    self.forget_pending(&key_string)?;
+                    continue;
+                }
+
+                let first_unreferenced = {
+                    let mut pending = self
+                        .collector_pending
+                        .lock()
+                        .map_err(|_| ApiError::internal("attachment collector state poisoned"))?;
+                    *pending
+                        .entry(key_string.clone())
+                        .or_insert_with(Instant::now)
+                };
+                if first_unreferenced.elapsed() < grace {
+                    continue;
+                }
+                let stat = match self.blobs.stat(key).await {
+                    Ok(stat) => stat,
+                    Err(BlobError::NotFound) => {
+                        self.forget_pending(&key_string)?;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            blob = %key,
+                            error = %blob_error_kind(&error),
+                            "attachment.collector.stat_failed"
+                        );
+                        continue;
+                    }
+                };
+                let old_enough = stat.modified.is_some_and(|modified| {
+                    SystemTime::now()
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= grace)
+                });
+                if old_enough {
+                    eligible.push(key.clone());
+                }
+            }
+
+            if !eligible.is_empty() {
+                match self.blobs.delete_many(&eligible).await {
+                    Ok(deleted) => {
+                        stats.deleted = stats.deleted.saturating_add(deleted);
+                        for key in &eligible {
+                            self.forget_pending(&key.to_string())?;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            error = %blob_error_kind(&error),
+                            "attachment.collector.batch_delete_failed"
+                        );
+                        for key in &eligible {
+                            match self.blobs.delete(key).await {
+                                Ok(()) => {
+                                    stats.deleted = stats.deleted.saturating_add(1);
+                                    self.forget_pending(&key.to_string())?;
+                                }
+                                Err(BlobError::NotFound) => {
+                                    self.forget_pending(&key.to_string())?;
+                                }
+                                Err(error) => {
+                                    tracing::error!(
+                                        blob = %key,
+                                        error = %blob_error_kind(&error),
+                                        "attachment.collector.delete_failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            after = keys.last().cloned();
+            if keys.len() < COLLECT_PAGE_SIZE_USIZE {
+                break;
+            }
+        }
+        self.collector_pending
+            .lock()
+            .map_err(|_| ApiError::internal("attachment collector state poisoned"))?
+            .retain(|key, _| seen.contains(key));
+        tracing::info!(
+            scanned = stats.scanned,
+            deleted = stats.deleted,
+            "attachment.collector.finished"
+        );
+        Ok(stats)
+    }
+
+    fn collection_grace(&self) -> Duration {
+        Duration::from_millis(self.collection_grace_millis.load(Ordering::Acquire))
+    }
+
+    fn forget_pending(&self, key: &str) -> Result<(), ApiError> {
+        self.collector_pending
+            .lock()
+            .map_err(|_| ApiError::internal("attachment collector state poisoned"))?
+            .remove(key);
+        Ok(())
+    }
+
+    /// Writes a database-and-blob snapshot to a new or empty destination.
+    pub async fn backup(&self, dir: &Path) -> Result<BackupResult, ApiError> {
+        if !dir.is_absolute() {
+            return Err(ApiError::invalid_request(
+                "backup directory must be an absolute path",
+            ));
+        }
+        if dir.to_str().is_none() {
+            return Err(ApiError::invalid_request(
+                "backup directory path must be valid UTF-8",
+            ));
+        }
+        // Normalised (a trailing `/` or `.` dropped) so the partial copy is a
+        // sibling of the destination, never a directory inside it.
+        let destination: PathBuf = dir.components().collect();
+        let partial = partial_path(&destination).ok_or_else(|| {
+            ApiError::invalid_request("backup directory must name a directory, not `/` or `..`")
+        })?;
+        let _guard = self.lock.shared().await;
+        let partial_for_create = partial.clone();
+        let destination_for_check = destination.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare_backup_directory(&destination_for_check, &partial_for_create)
+        })
+        .await
+        .map_err(|error| ApiError::internal(format!("backup setup task failed: {error}")))??;
+        let mut cleanup = PartialDirectory::new(partial.clone());
+
+        let result = self.backup_into_partial(&partial).await;
+        match result {
+            Ok(backup) => {
+                let final_for_rename = destination.clone();
+                let partial_for_rename = partial.clone();
+                tokio::task::spawn_blocking(move || {
+                    finalize_backup_directory(&final_for_rename, &partial_for_rename)
+                })
+                .await
+                .map_err(|error| {
+                    ApiError::internal(format!("backup finalize task failed: {error}"))
+                })??;
+                cleanup.disarm();
+                Ok(BackupResult {
+                    dir: destination.to_str().map(str::to_owned).ok_or_else(|| {
+                        ApiError::invalid_request("backup directory path must be valid UTF-8")
+                    })?,
+                    attachments: backup.0,
+                    bytes: backup.1,
+                })
+            }
+            Err(error) => {
+                cleanup.remove_now().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn backup_into_partial(&self, partial: &Path) -> Result<(u64, u64), ApiError> {
+        let database = partial.join("board.db");
+        let blobs = self
+            .store
+            .backup(&database)
+            .await
+            .map_err(map_store_error)?;
+        let attachment_root = partial.join("attachments");
+        let create_root = attachment_root.clone();
+        tokio::task::spawn_blocking(move || create_private_directory(&create_root))
+            .await
+            .map_err(|error| ApiError::internal(format!("backup directory task failed: {error}")))?
+            .map_err(|_| ApiError::internal("could not create backup attachments directory"))?;
+        let count = u64::try_from(blobs.len())
+            .map_err(|_| ApiError::internal("backup attachment count overflow"))?;
+        let mut bytes = 0_u64;
+        for blob in blobs {
+            let key = blob
+                .key
+                .parse::<BlobKey>()
+                .map_err(|_| ApiError::internal("backup blob key was invalid"))?;
+            let copied = match self.blobs.copy_to_dir(&key, &attachment_root).await {
+                Ok(copied) => copied,
+                Err(BlobError::NotFound) => {
+                    tracing::error!(blob = %key, "attachment.backup.blob_missing");
+                    return Err(ApiError::unavailable(
+                        "backup attachment content is unavailable",
+                        false,
+                    ));
+                }
+                Err(error) => return Err(map_blob_error(&error)),
+            };
+            if copied != blob.size {
+                return Err(ApiError::unavailable(
+                    "backup attachment size did not match its snapshot",
+                    true,
+                ));
+            }
+            bytes = bytes
+                .checked_add(copied)
+                .ok_or_else(|| ApiError::internal("backup byte count overflow"))?;
+        }
+        // The backup's blobs carry the snapshot's database identity (the same
+        // `store_id` as this store), so a restore that pairs them with
+        // another `board.db` keeps the collector's mismatch refusal.
+        let marker = attachment_root.join("store_id");
+        let store_id = self.store.store_id().to_string();
+        tokio::task::spawn_blocking(move || write_private_file(&marker, store_id.as_bytes()))
+            .await
+            .map_err(|error| ApiError::internal(format!("backup marker task failed: {error}")))?
+            .map_err(|_| ApiError::internal("could not record the backup's store id"))?;
+        Ok((count, bytes))
+    }
+
+    /// Admission before any byte is read: membership, the comment's item,
+    /// the owner guard and quota headroom, from one store read.
+    #[expect(
+        clippy::option_option,
+        reason = "matches the Store's tri-state if_owner precondition"
+    )]
+    async fn admit(
+        &self,
+        item: ItemId,
+        request: &UploadRequest,
+        uploader: AgentId,
+        if_owner: Option<Option<AgentId>>,
+        requested_bytes: u64,
+    ) -> Result<(), ApiError> {
+        let admission = self
+            .store
+            .attachment_admission(item, request.comment, uploader)
+            .await
+            .map_err(map_store_error)?;
+        let board = admission.card.board_id;
+        if !admission.member {
+            return Err(ApiError::conflict(ConflictReason::NotAMember { board }));
+        }
+        if !admission.comment_on_item {
+            return Err(ApiError::invalid_request("comment must belong to the item"));
+        }
+        if admission.comment_deleted {
+            return Err(ApiError::conflict(ConflictReason::CommentDeleted));
+        }
+        if let Some(expected) = if_owner
+            && admission.card.owner.as_ref().map(|owner| owner.id) != expected
+        {
+            return Err(ApiError::conflict(ConflictReason::OwnerMismatch {
+                owner: admission.card.owner,
+            }));
+        }
+        let used = admission.used_bytes;
+        if used > self.limits.quota_bytes
+            || requested_bytes > self.limits.quota_bytes.saturating_sub(used)
+        {
+            return Err(ApiError::conflict(ConflictReason::QuotaExceeded {
+                used,
+                limit: self.limits.quota_bytes,
+            }));
+        }
+        let total_used = admission.total_used_bytes;
+        if total_used > self.limits.total_quota_bytes
+            || requested_bytes > self.limits.total_quota_bytes.saturating_sub(total_used)
+        {
+            return Err(ApiError::conflict(ConflictReason::StorageFull {
+                used: total_used,
+                limit: self.limits.total_quota_bytes,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Whether the ledger holds a live `attachment.add` row under this agent's key.
+    async fn key_in_ledger(&self, agent: AgentId, key: &IdempotencyKey) -> Result<bool, ApiError> {
+        self.store
+            .idempotency_method(agent, key, Timestamp::now())
+            .await
+            .map(|method| method.as_deref() == Some("attachment.add"))
+            .map_err(map_store_error)
+    }
+
+    fn agent_upload_permit(&self, agent: AgentId) -> Result<AgentUploadPermit, ApiError> {
+        let mut uploads = self
+            .agent_uploads
+            .lock()
+            .map_err(|_| ApiError::internal("attachment upload map poisoned"))?;
+        uploads.retain(|_, semaphore| semaphore.strong_count() > 0);
+        let semaphore = uploads
+            .get(&agent)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_UPLOADS_PER_AGENT));
+                uploads.insert(agent, Arc::downgrade(&semaphore));
+                semaphore
+            });
+        let permit = Arc::clone(&semaphore)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::rate_limited("this agent already has two active uploads"))?;
+        Ok(AgentUploadPermit {
+            agent,
+            semaphore,
+            permit: Some(permit),
+            uploads: Arc::clone(&self.agent_uploads),
+        })
+    }
+
+    /// Reserves `bytes` of free space for one upload: the volume must keep
+    /// the reserve after this and every other in-flight reservation.
+    async fn reserve_space(&self, bytes: u64) -> Result<SpaceReservation, ApiError> {
+        // Free space is sampled before the reservation lock is taken. A
+        // reservation released meanwhile has published bytes the sample may
+        // not show while it no longer counts them, so the sample is taken
+        // again until no release happened in between.
+        for _ in 0..RESERVE_SAMPLE_ATTEMPTS {
+            let releases_before = self
+                .staging_reserved
+                .lock()
+                .map_err(|_| ApiError::internal("attachment space reservations poisoned"))?
+                .releases;
+            let space = self
+                .blobs
+                .space()
+                .await
+                .map_err(|error| map_blob_error(&error))?;
+            let mut reservations = self
+                .staging_reserved
+                .lock()
+                .map_err(|_| ApiError::internal("attachment space reservations poisoned"))?;
+            if reservations.releases != releases_before {
+                continue;
+            }
+            if let Some(space) = space {
+                let reserve = free_space_reserve(space.total_bytes);
+                let required = reserve
+                    .checked_add(reservations.bytes)
+                    .and_then(|required| required.checked_add(bytes));
+                if required.is_none_or(|required| space.available_bytes < required) {
+                    drop(reservations);
+                    self.collection_wake.notify_one();
+                    return Err(low_free_space(space.available_bytes, required, reserve));
+                }
+            }
+            reservations.bytes = reservations.bytes.saturating_add(bytes);
+            return Ok(SpaceReservation {
+                bytes,
+                reserved: Arc::clone(&self.staging_reserved),
+            });
+        }
+        Err(ApiError::unavailable(
+            "attachment storage is busy; retry the upload",
+            true,
+        ))
+    }
+
+    /// Makes sure the blob store records this database's `store_id` before
+    /// anything is published to it. A fresh root (no id, no blobs) is
+    /// adopted here, so a store whose first attachments are deleted before
+    /// the first collection pass still collects them. A root that records
+    /// another database's id refuses uploads, and so does one with blobs but
+    /// no id while this database references no attachment bytes.
+    async fn ensure_store_id_recorded(&self) -> Result<(), ApiError> {
+        if self.store_id_recorded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let store_id = self.store.store_id().to_string();
+        match self
+            .blobs
+            .read_store_id()
+            .await
+            .map_err(|error| map_blob_error(&error))?
+        {
+            Some(recorded) if recorded != store_id => {
+                tracing::error!(
+                    blob_store_id = %recorded,
+                    store_id = %store_id,
+                    "attachment.upload.store_id_mismatch"
+                );
+                return Err(ApiError::unavailable(
+                    "attachment storage belongs to another database; see the daemon log",
+                    false,
+                ));
+            }
+            Some(_) => {}
+            None => {
+                // The collector's adoption rule: a root with blobs but no id
+                // is adopted only by a database that already references
+                // attachment bytes. Refusing the upload otherwise matters:
+                // its row would make an empty or wrong `board.db` look like
+                // the root's owner, and restored blobs it doesn't reference
+                // would then be collected.
+                let fresh = self
+                    .blobs
+                    .list(None, 1)
+                    .await
+                    .map_err(|error| map_blob_error(&error))?
+                    .is_empty();
+                if !fresh {
+                    let total_used = self
+                        .store
+                        .attachment_bytes_total()
+                        .await
+                        .map_err(map_store_error)?;
+                    if total_used == 0 {
+                        tracing::error!(
+                            store_id = %store_id,
+                            "attachment.upload.unadopted_blob_store"
+                        );
+                        return Err(ApiError::unavailable(
+                            "attachment storage holds blobs this database doesn't know; see the daemon log",
+                            false,
+                        ));
+                    }
+                }
+                self.blobs
+                    .write_store_id(&store_id)
+                    .await
+                    .map_err(|error| map_blob_error(&error))?;
+            }
+        }
+        self.store_id_recorded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn ensure_free_space(&self, requested_bytes: u64) -> Result<(), ApiError> {
+        let Some(space) = self
+            .blobs
+            .space()
+            .await
+            .map_err(|error| map_blob_error(&error))?
+        else {
+            return Ok(());
+        };
+        let reserve = free_space_reserve(space.total_bytes);
+        let required = reserve.checked_add(requested_bytes);
+        if required.is_none_or(|required| space.available_bytes < required) {
+            self.collection_wake.notify_one();
+            return Err(low_free_space(space.available_bytes, required, reserve));
+        }
+        Ok(())
+    }
+
+    async fn upload_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        match timeout(
+            UPLOAD_ADMISSION_WAIT,
+            Arc::clone(&self.uploads).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => Err(ApiError::unavailable(
+                "attachment upload capacity is unavailable; retry later",
+                true,
+            )),
+        }
+    }
+
+    async fn resolve_owner_guard(
+        &self,
+        guard: Option<&Option<AgentLookup>>,
+    ) -> Result<Option<Option<AgentId>>, ApiError> {
+        let Some(guard) = guard else {
+            return Ok(None);
+        };
+        let Some(lookup) = guard else {
+            return Ok(Some(None));
+        };
+        self.store
+            .get_agent(lookup)
+            .await
+            .map(|agent| Some(Some(agent.id)))
+            .map_err(map_store_error)
+    }
+}
+
+struct AgentUploadPermit {
+    agent: AgentId,
+    semaphore: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+    uploads: Arc<Mutex<HashMap<AgentId, Weak<Semaphore>>>>,
+}
+
+/// Free space promised to uploads in flight, and how many promises have
+/// been given back (a sample taken across a release is stale).
+#[derive(Debug, Default)]
+struct Reservations {
+    bytes: u64,
+    releases: u64,
+}
+
+/// One upload's share of free space, given back when the upload ends.
+struct SpaceReservation {
+    bytes: u64,
+    reserved: Arc<Mutex<Reservations>>,
+}
+
+impl Drop for SpaceReservation {
+    fn drop(&mut self) {
+        if let Ok(mut reservations) = self.reserved.lock() {
+            reservations.bytes = reservations.bytes.saturating_sub(self.bytes);
+            reservations.releases = reservations.releases.wrapping_add(1);
+        }
+    }
+}
+
+struct CollectorPass<'a>(&'a AtomicBool);
+
+impl Drop for CollectorPass<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for AgentUploadPermit {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if let Ok(mut uploads) = self.uploads.lock() {
+            // Recheck while holding the map lock: a concurrent upload may
+            // have upgraded this entry's weak reference since the guard was
+            // released, and removing it would let a third upload create a
+            // second semaphore for the same agent.
+            if Arc::strong_count(&self.semaphore) == 1 {
+                uploads.remove(&self.agent);
+            }
+        }
+    }
+}
+
+fn replayed_upload(stored: StoredResult) -> Result<AttachmentUploaded, ApiError> {
+    let attachment = serde_json::from_value(stored.value)
+        .map_err(|_| ApiError::internal("stored attachment result was invalid"))?;
+    Ok(AttachmentUploaded {
+        attachment,
+        cursor: stored.cursor,
+        replayed: true,
+    })
+}
+
+fn parse_declared_type(raw: Option<&str>) -> Result<Option<ContentType>, ApiError> {
+    raw.map(|raw| {
+        let essence = raw.split(';').next().unwrap_or_default().trim();
+        let normalized = essence.to_ascii_lowercase();
+        ContentType::parse(&normalized).map_err(|error| {
+            ApiError::invalid_request(format!("invalid Content-Type header: {error}"))
+        })
+    })
+    .transpose()
+}
+
+fn sniffed_type(head: &[u8], declared: Option<&ContentType>) -> Result<ContentType, ApiError> {
+    let sniffed = sniff::content_type(head, declared.map(ContentType::as_str));
+    let essence = sniffed.split(';').next().unwrap_or_default().trim();
+    ContentType::parse(&essence.to_ascii_lowercase())
+        .map_err(|_| ApiError::internal("sniffed attachment content type was invalid"))
+}
+
+/// The bytes kept free on the attachments volume (which also holds
+/// `board.db`): 5 % of the volume, at least 1 GiB, and at most 10 GiB. A
+/// plain 5 % would hold back hundreds of GiB on a multi-terabyte disk and
+/// refuse uploads long before the board itself could run short.
+const fn free_space_reserve(total_bytes: u64) -> u64 {
+    let proportional = total_bytes / 20;
+    if proportional < FREE_SPACE_RESERVE_MIN_BYTES {
+        FREE_SPACE_RESERVE_MIN_BYTES
+    } else if proportional > FREE_SPACE_RESERVE_MAX_BYTES {
+        FREE_SPACE_RESERVE_MAX_BYTES
+    } else {
+        proportional
+    }
+}
+
+/// The retryable refusal when an upload would eat into the reserve, with
+/// the numbers an operator needs (bytes only, no paths).
+fn low_free_space(
+    available_bytes: u64,
+    required_bytes: Option<u64>,
+    reserve_bytes: u64,
+) -> ApiError {
+    let required = required_bytes.map_or_else(
+        || "more than u64::MAX".to_owned(),
+        |bytes| bytes.to_string(),
+    );
+    ApiError::unavailable(
+        format!(
+            "attachment storage is low on free space: {available_bytes} bytes free, {required} bytes required (including a {reserve_bytes}-byte reserve); retry later"
+        ),
+        true,
+    )
+}
+
+fn too_large(limit: u64) -> ApiError {
+    ApiError::with_details(
+        ErrorCode::InvalidRequest,
+        "attachment exceeds the configured per-file limit",
+        Some(json!({ "reason": "too_large", "limit": limit })),
+        false,
+    )
+}
+
+fn map_blob_error(error: &BlobError) -> ApiError {
+    match error {
+        BlobError::NotFound => ApiError::unavailable("attachment content is unavailable", true),
+        BlobError::TooLarge { limit } => too_large(*limit),
+        BlobError::Unavailable(_) => {
+            ApiError::unavailable("attachment storage is unavailable", true)
+        }
+        BlobError::Corrupt(_) => ApiError::unavailable("attachment storage is unavailable", true),
+        BlobError::Internal(_) => ApiError::internal("attachment storage failed"),
+    }
+}
+
+fn blob_error_kind(error: &BlobError) -> &'static str {
+    match error {
+        BlobError::NotFound => "not_found",
+        BlobError::TooLarge { .. } => "too_large",
+        BlobError::Unavailable(_) => "unavailable",
+        BlobError::Corrupt(_) => "corrupt",
+        BlobError::Internal(_) => "internal",
+    }
+}
+
+/// `<dir>.partial`, beside `<dir>`: none for a path without a final name
+/// (`/`, or one ending in `..`).
+fn partial_path(destination: &Path) -> Option<PathBuf> {
+    let mut name = destination.file_name()?.to_os_string();
+    name.push(".partial");
+    Some(destination.with_file_name(name))
+}
+
+fn prepare_backup_directory(destination: &Path, partial: &Path) -> Result<(), ApiError> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            if fs::read_dir(destination)
+                .map_err(|_| ApiError::invalid_request("backup destination could not be read"))?
+                .next()
+                .is_some()
+            {
+                return Err(ApiError::invalid_request(
+                    "backup destination must not exist or must be an empty directory",
+                ));
+            }
+        }
+        Ok(_) => {
+            return Err(ApiError::invalid_request(
+                "backup destination must not exist or must be an empty directory",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(ApiError::invalid_request(
+                "backup destination is unavailable",
+            ));
+        }
+    }
+    match fs::symlink_metadata(partial) {
+        Ok(_) => {
+            return Err(ApiError::invalid_request(
+                "backup partial directory already exists",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(ApiError::invalid_request(
+                "backup partial path is unavailable",
+            ));
+        }
+    }
+    create_private_directory(partial)
+        .map_err(|_| ApiError::internal("could not create backup directory"))
+}
+
+/// Writes a new 0600 file and syncs it.
+fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn finalize_backup_directory(destination: &Path, partial: &Path) -> Result<(), ApiError> {
+    if let Ok(metadata) = fs::symlink_metadata(destination) {
+        if !metadata.file_type().is_dir() {
+            return Err(ApiError::invalid_request(
+                "backup destination must not exist or must be an empty directory",
+            ));
+        }
+        let mut entries = fs::read_dir(destination)
+            .map_err(|_| ApiError::internal("could not inspect backup destination"))?;
+        if entries.next().is_some() {
+            return Err(ApiError::invalid_request(
+                "backup destination must not exist or must be an empty directory",
+            ));
+        }
+        fs::remove_dir(destination)
+            .map_err(|_| ApiError::internal("could not replace empty backup destination"))?;
+    }
+    fs::rename(partial, destination)
+        .map_err(|_| ApiError::internal("could not publish backup directory"))
+}
+
+struct PartialDirectory {
+    path: Option<PathBuf>,
+}
+
+impl PartialDirectory {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    async fn remove_now(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(path)).await;
+    }
+}
+
+impl Drop for PartialDirectory {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || {
+                let _ = fs::remove_dir_all(path);
+            });
+        }
+    }
+}
+
+/// A request body with an idle timeout and minimum average transfer rate.
+/// A client that stops or trickles bytes cannot hold a staging slot.
+struct IdleReader<'a> {
+    inner: &'a mut (dyn AsyncRead + Send + Unpin),
+    idle: Duration,
+    rate_window: Duration,
+    started: tokio::time::Instant,
+    bytes_read: u64,
+    stall: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<'a> IdleReader<'a> {
+    fn new(
+        inner: &'a mut (dyn AsyncRead + Send + Unpin),
+        idle: Duration,
+        rate_window: Duration,
+    ) -> Self {
+        Self {
+            inner,
+            idle,
+            rate_window,
+            started: tokio::time::Instant::now(),
+            bytes_read: 0,
+            stall: Box::pin(tokio::time::sleep(idle)),
+        }
+    }
+}
+
+impl AsyncRead for IdleReader<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        match Pin::new(&mut *this.inner).poll_read(context, buffer) {
+            Poll::Ready(result) => {
+                if result.is_ok() {
+                    let read = buffer.filled().len().saturating_sub(before);
+                    this.bytes_read = this
+                        .bytes_read
+                        .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+                    let elapsed = this.started.elapsed();
+                    if elapsed >= this.rate_window {
+                        let required = u128::from(MIN_UPLOAD_BYTES_PER_SECOND)
+                            .saturating_mul(elapsed.as_nanos())
+                            / 1_000_000_000;
+                        if u128::from(this.bytes_read) < required {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "the upload body arrived too slowly",
+                            )));
+                        }
+                    }
+                }
+                let deadline = tokio::time::Instant::now() + this.idle;
+                this.stall.as_mut().reset(deadline);
+                Poll::Ready(result)
+            }
+            Poll::Pending => match this.stall.as_mut().poll(context) {
+                Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the upload body stalled",
+                ))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+    use super::{
+        FREE_SPACE_RESERVE_MAX_BYTES, FREE_SPACE_RESERVE_MIN_BYTES, IdleReader, free_space_reserve,
+        low_free_space,
+    };
+
+    const GIB: u64 = 1 << 30;
+
+    /// The free-space reserve is 5 % of the volume between a 1 GiB floor and
+    /// a 10 GiB cap, so a multi-terabyte disk with ample room still takes
+    /// uploads (the 3.6 TiB pilot volume refused them at 168 GiB free).
+    #[test]
+    fn the_free_space_reserve_is_five_percent_between_its_floor_and_cap() {
+        // The floor: a small volume keeps 1 GiB, more than its 5 %.
+        assert_eq!(free_space_reserve(0), FREE_SPACE_RESERVE_MIN_BYTES);
+        assert_eq!(free_space_reserve(8 * GIB), GIB);
+        // In between: 5 % of the volume.
+        assert_eq!(free_space_reserve(100 * GIB), 5 * GIB);
+        assert_eq!(free_space_reserve(200 * GIB), 10 * GIB);
+        // The cap: a large volume keeps 10 GiB, not 5 %.
+        assert_eq!(
+            free_space_reserve(3_686 * GIB),
+            FREE_SPACE_RESERVE_MAX_BYTES
+        );
+        assert_eq!(free_space_reserve(u64::MAX), 10 * GIB);
+        // The pilot's volume: 168 GiB free is far above the reserve.
+        assert!(168 * GIB > free_space_reserve(3_686 * GIB));
+        // The refusal names the free and required bytes, and no path.
+        let refusal = low_free_space(GIB, Some(2 * GIB + 7), 2 * GIB).message;
+        assert!(refusal.contains("1073741824 bytes free"), "{refusal}");
+        assert!(refusal.contains("2147483655 bytes required"), "{refusal}");
+        assert!(refusal.contains("2147483648-byte reserve"), "{refusal}");
+        assert!(!refusal.contains('/'), "{refusal}");
+    }
+
+    /// A body whose sender has gone quiet: it never yields a byte.
+    struct Stalled;
+
+    impl AsyncRead for Stalled {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// A stalled upload body gives up its staging slot after the idle time;
+    /// one that keeps arriving, however slowly, is never cut short.
+    #[tokio::test]
+    async fn a_stalled_upload_body_times_out_and_a_moving_one_does_not() {
+        let mut stalled = Stalled;
+        let mut reader = IdleReader::new(
+            &mut stalled,
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+        );
+        let mut buffer = [0_u8; 8];
+        let error = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut buffer))
+            .await
+            .expect("the idle timeout fires before the test's own")
+            .expect_err("a stalled body fails");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        // Fifteen chunks 20 ms apart take longer than the 200 ms idle time in
+        // total, but each arrives well within it (room for a loaded runner).
+        let (mut sender, mut receiver) = tokio::io::duplex(64);
+        let writer = tokio::spawn(async move {
+            for _ in 0..15 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::io::AsyncWriteExt::write_all(&mut sender, b"part").await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let mut reader = IdleReader::new(
+            &mut receiver,
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        );
+        let mut received = Vec::new();
+        reader
+            .read_to_end(&mut received)
+            .await
+            .expect("a moving body is read to the end");
+        assert_eq!(received, b"part".repeat(15));
+        writer.await.expect("writer task").expect("writer");
+    }
+}

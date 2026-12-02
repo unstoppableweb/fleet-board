@@ -1,0 +1,473 @@
+// "Move to board…" (phase 17, manifest feature `item.move_board`), after
+// Linear's "Move to team…": a lazy chunk opened from the item panel. A board
+// picker (the current board excluded, only boards the signed-in agent is a
+// member of), status and project pickers defaulting to the category mapping,
+// and a preview read from the target board (its statuses, labels, members,
+// projects and the task's key there): the board the task lands on (its number
+// is assigned on submit), the status or the "no status in this category"
+// refusal, labels kept and dropped, project and parent cleared, people
+// auto-joined or the member-limit refusal, a key clash, child tasks and the
+// attachment quota. Move is the confirmation: it sends `move_item_board`
+// under one idempotency key per choice, guarded by the card's version, and a
+// refusal from the daemon shows in the dialog with the choice kept. A modal
+// dialog built from the kit (`src/ui/`): ConfirmDialog's scrim and surface,
+// Select, TextArea, Notice and Button. Focus stays inside (Tab wraps; a
+// Select's menu is its own layer), Escape closes it (not while the move is in
+// flight; an open menu closes first), and focus goes back to what opened it.
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
+import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
+import type { Agent, AgentRef, BoardSummary, ItemCard, Label, LabelId, MoveItemBoardResult, Rpc, Status, StatusCategory } from "../api/types";
+import { allMembers, allProjects, hasMemberBoards, isMember, memberBoards, mapLabels, mapStatus, pickableStatuses, pool, previewJoins, previewQuota, sourceLabels, statusParam, type Person } from "../moveBoard";
+import { formatBytes } from "../store/attachments";
+import { conflictText } from "../store/itemController";
+import { redactText } from "../safeLinks";
+import { Button } from "../ui/Button";
+import { TextArea } from "../ui/Field";
+import { Notice } from "../ui/Notice";
+import { Select, type SelectOption } from "../ui/Select";
+// The kit's scrim and dialog surface (ConfirmDialog's rules): imported here too, since no other
+// surface may have brought ConfirmDialog into the build.
+import "../ui/dialog.css";
+import "../styles/move-board.css";
+
+export interface MoveBoardDialogProps {
+  rpc: Rpc;
+  /** The daemon's manifest features: with `MEMBER_BOARDS_FEATURE` the boards come from one member-filtered read. */
+  features?: readonly string[] | undefined;
+  /** The task as the panel holds it now (the preview follows it). */
+  card: Accessor<ItemCard>;
+  /** The board it is on (`brd_…`), and its ref there (`intake#3`). */
+  boardId: string;
+  itemRef: Accessor<string>;
+  /** Its status's category and role on its board; undefined until known. */
+  status: Accessor<{ category: StatusCategory; role?: string } | undefined>;
+  /** A label of its board, by id. */
+  label: (id: LabelId) => Label | undefined;
+  /** Registered agents (names and states of the people the move touches); undefined while loading. */
+  agents: Accessor<Agent[] | undefined>;
+  /** The signed-in agent. */
+  self: string | null;
+  /** The task's own files' sizes, when the panel has them all; undefined otherwise. */
+  attachmentSizes: Accessor<number[] | undefined>;
+  /** The per-board attachment quota (manifest `limits`), if announced. */
+  quota?: number | undefined;
+  /** Sends the move; `toSlug` names the target for the route the panel follows. */
+  move: (move: { toBoard: string; toSlug: string; status?: string; project?: string; message?: string; ifVersion: number }, key: string) => Promise<MoveItemBoardResult>;
+  /** The move succeeded: the panel follows the task to `slug#number`. */
+  onMoved: (result: MoveItemBoardResult, slug: string) => void;
+  onCancel: () => void;
+  onUnauthorized: () => void;
+}
+
+const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+/** Boards whose membership is read at once. */
+const MEMBERSHIP_WIDTH = 4;
+/** A choice that sends no `status`: the daemon's mapping (also a duplicate's Duplicate status). */
+const MAPPED = "";
+
+/** What the target board says, read once per choice of board. */
+interface Target {
+  board: BoardSummary;
+  statuses: Status[];
+  labels: Label[];
+  projects: ItemCard[];
+  /** Undefined when the member list could not be read (the daemon decides). */
+  members: Set<string> | undefined;
+  /** The task's key on the target: free, taken by `#number`, or not known. */
+  key: { taken: false } | { taken: true; number: number } | { taken: undefined } | null;
+}
+
+const CATEGORY: Record<string, string> = { backlog: "Backlog", queued: "Queued", active: "Active", review: "Review", blocked: "Blocked", done: "Done", unknown: "this" };
+
+export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
+  const abort = new AbortController();
+  onCleanup(() => abort.abort());
+  const [boards, setBoards] = createSignal<BoardSummary[] | null>(null);
+  const [boardsError, setBoardsError] = createSignal(false);
+  const [checking, setChecking] = createSignal(0);
+  const [choice, setChoice] = createSignal("");
+  const [target, setTarget] = createSignal<Target | null>(null);
+  const [targetError, setTargetError] = createSignal(false);
+  const [status, setStatus] = createSignal(MAPPED);
+  const [project, setProject] = createSignal("");
+  const [message, setMessage] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  // One key per choice: a retry of the same move replays it; another choice is another move.
+  let key = newIdempotencyKey();
+  let dialog: HTMLFormElement | undefined;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  // Focus starts on the board picker (the kit Select's trigger).
+  onMount(() => dialog?.querySelector<HTMLButtonElement>('[data-testid="move-board-target"]')?.focus());
+  onCleanup(() => opener?.focus());
+
+  /**
+   * The boards the signed-in agent is a member of: one member-filtered read
+   * when the daemon can filter (`list_boards { member: true }`), else the
+   * readable boards, then each board's membership (read a few at a time).
+   */
+  const loadBoards = async (): Promise<void> => {
+    setBoardsError(false);
+    try {
+      if (hasMemberBoards(props.features)) {
+        setBoards(await memberBoards(props.rpc, props.boardId, abort.signal));
+        return;
+      }
+      const all: BoardSummary[] = [];
+      let after: string | undefined;
+      for (let page = 0; page < 4; page += 1) {
+        const result = await props.rpc("list_boards", { limit: 500, ...(after !== undefined ? { after } : {}) }, abort.signal);
+        all.push(...result.items.filter((board) => board.id !== props.boardId));
+        if (result.next === undefined) break;
+        after = result.next;
+      }
+      const self = props.self;
+      if (self === null) {
+        setBoards(all);
+        return;
+      }
+      // Shown as their membership resolves, in the boards' order; a board
+      // whose membership cannot be read stays (the daemon decides).
+      const keep = new Set<string>();
+      setBoards([]);
+      setChecking(all.length);
+      await pool(all, MEMBERSHIP_WIDTH, async (board) => {
+        const member = await isMember(props.rpc, board.id, self, abort.signal);
+        if (abort.signal.aborted) return;
+        if (member !== false) keep.add(board.id);
+        setChecking((n) => n - 1);
+        setBoards(all.filter((b) => keep.has(b.id)));
+      });
+    } catch (e) {
+      if (abort.signal.aborted) return;
+      if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
+      setBoardsError(true);
+    }
+  };
+  void loadBoards();
+
+  /** Reads the chosen board: statuses and labels (one view read), members, projects, the key. */
+  const loadTarget = async (id: string): Promise<void> => {
+    const board = boards()?.find((b) => b.id === id);
+    if (board === undefined) return;
+    setTarget(null);
+    setTargetError(false);
+    const card = props.card();
+    try {
+      const [view, members, projects, keyState] = await Promise.all([
+        props.rpc("get_board_view", { board: id, kind: "task", per_status: 1 }, abort.signal),
+        allMembers(props.rpc, id, abort.signal),
+        allProjects(props.rpc, id, abort.signal),
+        card.key === undefined
+          ? Promise.resolve(null)
+          : props.rpc("get_item", { item: `${board.slug}/${card.key}` }, abort.signal).then(
+              (found) => (found.item.board_id === id ? { taken: true as const, number: found.item.number } : { taken: false as const }),
+              (e: unknown) => (errorCode(e) === "not_found" ? { taken: false as const } : { taken: undefined }),
+            ),
+      ]);
+      if (choice() !== id) return;
+      setTarget({ board, statuses: view.columns.map((column) => column.status), labels: view.labels ?? [], projects, members, key: keyState });
+    } catch (e) {
+      if (abort.signal.aborted || choice() !== id) return;
+      if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
+      setTargetError(true);
+    }
+  };
+  createEffect(
+    on(choice, (id) => {
+      setStatus(MAPPED);
+      setProject("");
+      setError(null);
+      key = newIdempotencyKey();
+      if (id !== "") void loadTarget(id);
+      else setTarget(null);
+    }, { defer: true }),
+  );
+  // Another status, project or message is another move.
+  createEffect(on([status, project, message], () => (key = newIdempotencyKey()), { defer: true }));
+
+  const statuses = createMemo(() => pickableStatuses(target()?.statuses ?? []));
+  const mapping = createMemo(() => {
+    const t = target();
+    const source = props.status();
+    return t === null || source === undefined ? undefined : mapStatus(source, t.statuses);
+  });
+  /** The status the move lands in: the picked one, else the mapping's. */
+  const mappedStatus = (): Status | undefined => {
+    const m = mapping();
+    return m === undefined || m.kind === "none" ? undefined : m.status;
+  };
+  const landing = (): Status | undefined => (status() !== MAPPED ? statuses().find((s) => s.id === status()) : mappedStatus());
+  const statusRefused = (): StatusCategory | undefined => {
+    const m = mapping();
+    return status() === MAPPED && m?.kind === "none" ? m.category : undefined;
+  };
+  const labels = createMemo(() => {
+    const t = target();
+    return t === null ? undefined : mapLabels(sourceLabels(props.card().labels, props.label), t.labels);
+  });
+  const agentById = createMemo(() => new Map((props.agents() ?? []).map((agent) => [agent.id, agent])));
+  const people = (): Person[] => {
+    const card = props.card();
+    const person = (ref: AgentRef): Person => {
+      const agent = agentById().get(ref.id);
+      return agent ? { agent: { id: ref.id, name: agent.name }, active: agent.state === "active" } : { agent: ref };
+    };
+    const refs: AgentRef[] = [];
+    if (card.owner) refs.push(card.owner);
+    for (const id of card.subscriber_ids ?? []) refs.push({ id, name: agentById().get(id)?.name ?? id });
+    if (card.waiting_on) refs.push(card.waiting_on);
+    return refs.map(person);
+  };
+  const joins = createMemo(() => {
+    const members = target()?.members;
+    return members === undefined ? undefined : previewJoins(people(), members, members.size);
+  });
+  const children = (): number => props.card().child_count ?? 0;
+  const quota = createMemo(() => {
+    const sizes = props.attachmentSizes();
+    return sizes === undefined ? undefined : previewQuota(sizes, props.quota);
+  });
+  const keyTaken = (): number | undefined => {
+    const k = target()?.key;
+    return k?.taken === true ? k.number : undefined;
+  };
+  /** Whether the preview shows a refusal (the move cannot be sent as chosen). */
+  const refused = (): boolean => children() > 0 || statusRefused() !== undefined || keyTaken() !== undefined || joins()?.overLimit === true || quota()?.over === true;
+  const slug = (): string => target()?.board.slug ?? boards()?.find((b) => b.id === choice())?.slug ?? "";
+  const canMove = (): boolean => target() !== null && !refused() && !busy();
+
+  const submit = (): void => {
+    const t = target();
+    if (t === null || !canMove()) return;
+    setBusy(true);
+    setError(null);
+    const picked = statusParam(mapping(), status());
+    void props
+      .move(
+        {
+          toBoard: t.board.id,
+          toSlug: t.board.slug,
+          ...(picked !== undefined ? { status: picked } : {}),
+          ...(project() !== "" ? { project: project() } : {}),
+          message: message(),
+          ifVersion: props.card().version,
+        },
+        key,
+      )
+      .then(
+        (result) => {
+          setBusy(false);
+          props.onMoved(result, t.board.slug);
+        },
+        (e: unknown) => {
+          if (abort.signal.aborted) return;
+          setBusy(false);
+          if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
+          // The next try is another request (the item or the board may have changed).
+          key = newIdempotencyKey();
+          setError(`Could not move ${props.itemRef()}: ${conflictText(e) ?? (e instanceof Error ? e.message : "error")}`);
+        },
+      );
+  };
+
+  const onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") {
+      // The panel closes on Escape; here it only closes the dialog (not while the move runs).
+      e.preventDefault();
+      e.stopPropagation();
+      if (!busy()) props.onCancel();
+    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      submit();
+    } else if (e.key === "Tab" && dialog !== undefined) {
+      const focusable = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (first === undefined || last === undefined) return;
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
+  const names = (agents: readonly AgentRef[]): string => redactText(agents.map((agent) => `@${agent.name}`).join(", "));
+
+  // Names are agent-written: every option shows them with no sign-in token.
+  const boardOptions = (): SelectOption[] => (boards() ?? []).map((board) => ({ value: board.id, label: redactText(board.slug === board.name ? board.slug : `${board.name} (${board.slug})`) }));
+  // The mapped status reads as the default choice (`MAPPED`: no `status` sent); with no mapping, nothing is chosen until a pick.
+  const statusOptions = (): SelectOption[] => statuses().map((option) => ({ value: mapping()?.kind === "status" && mappedStatus()?.id === option.id ? MAPPED : option.id, label: redactText(option.name) }));
+  const projectOptions = (): SelectOption[] => [{ value: "", label: "No project" }, ...(target()?.projects ?? []).map((option) => ({ value: option.id, label: redactText(`#${option.number} ${option.title}`) }))];
+
+  return (
+    <>
+      {/* The kit's scrim and dialog surface (ConfirmDialog's); a press on the scrim keeps focus and the input. */}
+      <div class="ui-scrim" onPointerDown={(e) => e.preventDefault()} />
+      <form
+        ref={dialog}
+        class="ui-dialog move-board-dialog"
+        tabindex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="move-board-title"
+        data-testid="move-board"
+        data-target={slug()}
+        data-ready={target() !== null ? "true" : "false"}
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+        onKeyDown={onKeyDown}
+      >
+        <h2 class="ui-dialog-title" id="move-board-title">
+          {/* The ref is an identifier: mono; the question around it stays sans (docs/design/typography.md). */}
+          Move <span class="move-board-ref">{props.itemRef()}</span> to another board
+        </h2>
+        <div class="move-board-body">
+          <Show when={error()}>
+            {(text) => (
+              <Notice intent="danger" testid="move-board-error">
+                {redactText(text())}
+              </Notice>
+            )}
+          </Show>
+          <Select label="Board" size="md" testid="move-board-target" placeholder="Choose a board" options={boardOptions()} value={choice()} disabled={busy()} onChange={setChoice} />
+          <Show when={boardsError()}>
+            <Notice intent="danger" testid="move-board-boards-error" actions={<Button size="sm" onClick={() => void loadBoards()}>Retry</Button>}>
+              Could not list the boards.
+            </Notice>
+          </Show>
+          <Show when={!boardsError() && (boards() === null || checking() > 0)}>
+            <p class="move-board-note" role="status">
+              {boards() === null ? "Loading boards…" : "Checking which boards you are a member of…"}
+            </p>
+          </Show>
+          <Show when={!boardsError() && boards() !== null && checking() === 0 && boards()?.length === 0}>
+            <p class="move-board-note" data-testid="move-board-no-boards">
+              You are not a member of any other board.
+            </p>
+          </Show>
+          <Show when={target()}>
+            <div class="move-board-row">
+              {/* A task in the Duplicate-role status lands in the target's: no status to pick (the daemon refuses one). */}
+              <Show when={mapping()?.kind !== "duplicate"}>
+                <Select label="Status" size="md" testid="move-board-status" placeholder="Choose a status" options={statusOptions()} value={status()} disabled={busy()} onChange={setStatus} />
+              </Show>
+              <Select label="Project" size="md" testid="move-board-project" options={projectOptions()} value={project()} disabled={busy()} onChange={setProject} />
+            </div>
+          </Show>
+          <Show when={targetError()}>
+            <Notice intent="danger" testid="move-board-target-error" actions={<Button size="sm" onClick={() => void loadTarget(choice())}>Retry</Button>}>
+              Could not read board {slug()}.
+            </Notice>
+          </Show>
+          <Show when={choice() !== "" && target() === null && !targetError()}>
+            <p class="move-board-note" role="status">
+              Reading board {slug()}…
+            </p>
+          </Show>
+          <Show when={target()}>
+            {(t) => (
+              <ul class="move-board-preview" data-testid="move-board-preview" aria-label="What the move does">
+                <li data-testid="move-board-ref">
+                  Becomes <strong>{t().board.slug}#…</strong>; its number is assigned when it moves, and {props.itemRef()} keeps opening it.
+                </li>
+                <li data-testid="move-board-status-preview" data-refusal={statusRefused() !== undefined ? "true" : undefined}>
+                  <Show
+                    when={statusRefused() === undefined}
+                    fallback={<span class="move-board-refusal">{`${t().board.slug} has no ${CATEGORY[statusRefused() ?? "unknown"] ?? statusRefused()} status. Pick a status to move it.`}</span>}
+                  >
+                    Status: {mapping()?.kind === "duplicate" ? "Duplicate (it stays a duplicate)" : redactText(landing()?.name ?? "…")}
+                  </Show>
+                </li>
+                <Show when={labels()}>
+                  {(l) => (
+                    <Show when={l().kept.length + l().dropped.length > 0}>
+                      <li data-testid="move-board-labels">
+                        <Show when={l().kept.length > 0}>
+                          <span data-testid="move-board-labels-kept">Labels kept: {redactText(l().kept.map((k) => k.to.name).join(", "))}. </span>
+                        </Show>
+                        <Show when={l().dropped.length > 0}>
+                          <span data-testid="move-board-labels-dropped">{redactText(`Dropped (${t().board.slug} has no label of that name): ${l().dropped.map((d) => d.name).join(", ")}.`)}</span>
+                        </Show>
+                      </li>
+                    </Show>
+                  )}
+                </Show>
+                <Show when={props.card().project_id !== undefined && project() === ""}>
+                  <li data-testid="move-board-project-cleared">Its project is cleared (projects stay on their board).</li>
+                </Show>
+                <Show when={props.card().parent_id !== undefined}>
+                  <li data-testid="move-board-parent-cleared">Its parent task is cleared (parents stay on their board).</li>
+                </Show>
+                <Show when={joins()}>
+                  {(j) => (
+                    <>
+                      <Show when={j().join.length > 0}>
+                        <li data-testid="move-board-joins" data-refusal={j().overLimit ? "true" : undefined}>
+                          <Show when={!j().overLimit} fallback={<span class="move-board-refusal">{`Joining ${names(j().join)} would pass ${t().board.slug}'s limit of 1,000 members.`}</span>}>
+                            {`${names(j().join)} ${j().join.length === 1 ? "joins" : "join"} ${t().board.slug}, to keep owning, following or answering it.`}
+                          </Show>
+                        </li>
+                      </Show>
+                      <Show when={j().inactive.length > 0}>
+                        <li data-testid="move-board-inactive">{`${names(j().inactive)} ${j().inactive.length === 1 ? "is" : "are"} not active, so not joined; ${j().inactive.length === 1 ? "it keeps its" : "they keep their"} place on the task.`}</li>
+                      </Show>
+                    </>
+                  )}
+                </Show>
+                <Show when={target()?.members === undefined}>
+                  <li class="move-board-note">Could not read {t().board.slug}'s members; people who are not members join when it moves.</li>
+                </Show>
+                <Show when={keyTaken()}>
+                  {(number) => (
+                    <li data-testid="move-board-key" data-refusal="true">
+                      <span class="move-board-refusal">{redactText(`Its key ${props.card().key ?? ""} is taken on ${t().board.slug} by #${number()}.`)}</span>
+                    </li>
+                  )}
+                </Show>
+                <Show when={children() > 0}>
+                  <li data-testid="move-board-children" data-refusal="true">
+                    <span class="move-board-refusal">{`It has ${children()} child ${children() === 1 ? "task" : "tasks"}; move ${children() === 1 ? "it" : "them"} first.`}</span>
+                  </li>
+                </Show>
+                <Show when={quota()}>
+                  {(q) => (
+                    <Show when={q().files > 0}>
+                      <li data-testid="move-board-quota" data-refusal={q().over ? "true" : undefined}>
+                        <Show
+                          when={!q().over}
+                          fallback={<span class="move-board-refusal">{`Its files (${formatBytes(q().bytes)}) pass the attachment quota of a board (${formatBytes(q().quota ?? 0)}).`}</span>}
+                        >
+                          {`${q().files} ${q().files === 1 ? "file" : "files"} (${formatBytes(q().bytes)}) move to ${t().board.slug}'s attachment quota${q().quota !== undefined ? ` of ${formatBytes(q().quota ?? 0)}` : ""}.`}
+                        </Show>
+                      </li>
+                    </Show>
+                  )}
+                </Show>
+                <li class="move-board-note">History, comments, files, dependencies and relations come along.</li>
+              </ul>
+            )}
+          </Show>
+          <Show when={target()}>
+            <TextArea label="Message (optional)" testid="move-board-message" rows={2} maxLength={4096} placeholder="Why it moved" value={message()} disabled={busy()} onInput={setMessage} onSubmit={submit} />
+          </Show>
+        </div>
+        <div class="ui-dialog-actions">
+          <Button testid="move-board-cancel" shortcut="Escape" disabled={busy()} onClick={() => props.onCancel()}>
+            Cancel
+          </Button>
+          <Button type="submit" variant="primary" testid="move-board-submit" shortcut="Mod+Enter" busy={busy()} disabled={!canMove() && !busy()}>
+            {busy() ? "Moving…" : slug() !== "" ? `Move to ${slug()}` : "Move"}
+          </Button>
+        </div>
+      </form>
+    </>
+  );
+}
+
+export default MoveBoardDialog;

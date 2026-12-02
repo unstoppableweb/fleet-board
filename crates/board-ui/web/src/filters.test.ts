@@ -1,0 +1,41 @@
+import { describe, expect, it } from "vitest";
+import type { ItemCard } from "./api/types";
+import { filtersActive, matchesFilters, type CardFilters } from "./filters";
+import { parsePrFilter } from "./pullRequests";
+
+function card(patch: Partial<ItemCard> = {}): ItemCard {
+  return {
+    id: "tsk_1",
+    board_id: "brd_b",
+    kind: "task",
+    number: 1,
+    title: "Task",
+    status_id: "sts_a",
+    rank: "U",
+    subscriber_count: 0,
+    priority: "none",
+    version: 1,
+    comment_count: 0,
+    created_by: { id: "agt_h", name: "human" },
+    created_at: 1,
+    updated_at: 1,
+    status_changed_at: 1,
+    ...patch,
+  };
+}
+
+const none: CardFilters = { label: "", project: "", pr: null };
+
+describe("board filters", () => {
+  const api7 = card({ pull_requests: ["acme/api#7"], labels: ["lbl_bug"], project_id: "prj_1" });
+  const web3 = card({ pull_requests: ["acme/web#3"] });
+  const bare = card();
+
+  it("combines the PR filter with the label and project filters", () => {
+    const repo = parsePrFilter("acme/api");
+    expect(matchesFilters(api7, { label: "lbl_bug", project: "prj_1", pr: repo })).toBe(true);
+    expect(matchesFilters(api7, { label: "lbl_other", project: "", pr: repo })).toBe(false);
+    expect(matchesFilters(api7, { label: "", project: "none", pr: repo })).toBe(false);
+    expect(matchesFilters(web3, { label: "", project: "none", pr: parsePrFilter("acme/web") })).toBe(true);
+  });
+});

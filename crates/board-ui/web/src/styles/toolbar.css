@@ -1,0 +1,212 @@
+/* ---- Toolbar, filters, join prompt, instructions -------------------------- */
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-inline) var(--space-item);
+  padding: var(--space-inline) var(--space-group);
+  border-bottom: 1px solid var(--line-primary);
+  background: var(--bg-secondary);
+}
+
+.kind-toggle {
+  display: inline-flex;
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.kind-toggle a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 0 var(--space-item);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+  text-decoration: none;
+}
+
+.kind-toggle a + a {
+  border-left: 1px solid var(--line-primary);
+}
+
+.kind-toggle a[aria-current="page"] {
+  background: var(--chip-bg);
+  color: var(--fg-primary);
+  font-weight: var(--font-weight-bold);
+}
+
+.filter {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.filter select {
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--fg-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  min-height: 28px;
+  padding: 0 var(--space-tight);
+  max-width: 220px;
+}
+
+.tool,
+.primary {
+  font: inherit;
+  font-size: var(--text-xs);
+  border-radius: var(--radius-sm);
+  min-height: 28px;
+  padding: 0 var(--space-inline);
+  cursor: pointer;
+}
+
+.tool {
+  color: var(--fg-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+}
+
+.primary {
+  color: var(--fg-emphasis);
+  background: var(--bg-accent);
+  border: 1px solid var(--bg-accent);
+  font-weight: var(--font-weight-bold);
+}
+
+.primary:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.tool:focus-visible,
+.primary:focus-visible,
+.kind-toggle a:focus-visible,
+.filter select:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.version {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--fg-secondary);
+}
+
+.role-chip {
+  font-size: var(--text-2xs);
+  padding: 0 var(--space-tight);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-full);
+  color: var(--fg-secondary);
+}
+
+.notice.join {
+  border-color: var(--line-focus);
+}
+
+.join-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+}
+
+.join-head h2,
+.panel-head h2 {
+  margin: 0;
+  font-size: var(--text-s);
+}
+
+.notice.join p {
+  margin: var(--space-tight) 0 var(--space-inline);
+}
+
+.join-instructions {
+  max-height: 26vh;
+  overflow: auto;
+  padding: var(--space-inline) var(--space-inline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+}
+
+.instructions-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
+  line-height: var(--text-s--line-height);
+}
+
+.panel {
+  position: fixed;
+  top: 52px;
+  right: 0;
+  bottom: 0;
+  width: min(460px, 100vw);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  border-left: 1px solid var(--line-primary);
+  box-shadow: var(--shadow-surface-lg);
+  z-index: var(--z-index-drawer);
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  padding: var(--space-item) var(--space-group);
+  border-bottom: 1px solid var(--line-primary);
+}
+
+.panel-body {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: var(--space-item) var(--space-group);
+}
+
+
+/* The omni-search field: first among the filters, as wide as
+   a short title, narrowing with the toolbar. */
+.board-search {
+  flex: 0 1 220px;
+  min-width: 140px;
+}
+.search-failed {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+/* Narrow (P2a): the filters stay one row and scroll inside it, never the page. */
+@media (max-width: 767px) {
+  .toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: var(--space-inline) var(--space-item);
+  }
+
+  .toolbar > * {
+    flex: none;
+  }
+}
+
+/* A tool button's line icon (it was in attachments.css, which now loads with
+   the panels that use it; the file chips keep theirs there). */
+.tool svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+}

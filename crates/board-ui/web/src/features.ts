@@ -1,0 +1,26 @@
+// Manifest feature checks the board view needs at first paint. They live
+// here, not in the panels they gate, so importing one does not pull a lazily
+// loaded panel's module into the entry chunk (docs/agents/web.md, "Bundle
+// budget").
+import { ATTACHMENTS_FEATURE, SUBSCRIPTION_LEVELS_FEATURE, type Manifest } from "./api/types";
+
+/** The manifest feature behind task dependencies and the blocked badge. */
+export const DEPENDENCIES_FEATURE = "task.dependencies";
+
+export function hasDependencies(manifest: Manifest | null): boolean {
+  return manifest?.features.includes(DEPENDENCIES_FEATURE) ?? false;
+}
+
+export function hasSubscriptionLevels(manifest: Manifest | null): boolean {
+  return manifest?.features.includes(SUBSCRIPTION_LEVELS_FEATURE) ?? false;
+}
+
+/** Whether the daemon offers the history phase's `activity` method. */
+export function hasActivity(manifest: Manifest | null): boolean {
+  return (manifest?.features.includes("activity") || manifest?.methods.includes("activity")) ?? false;
+}
+
+/** Whether the daemon offers attachments. */
+export function hasAttachments(manifest: Manifest | null): boolean {
+  return manifest?.features.includes(ATTACHMENTS_FEATURE) ?? false;
+}

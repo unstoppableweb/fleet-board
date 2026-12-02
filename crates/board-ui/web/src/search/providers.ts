@@ -1,0 +1,149 @@
+// The quick-open palette's providers (docs/design/overlays.md,
+// "Command palette"): the palette is a shell that asks a list of providers
+// for results and shows them in groups, in the providers' order. The board and
+// unified views give it their loaded cards (fuzzy, on the client) and the
+// daemon's title search for cards not loaded yet; a later command-palette change adds providers of
+// commands and places. This module is the shell's contract and the card
+// providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
+import type { ApiClient } from "../api/client";
+import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken } from "../api/types";
+import { cardText, matchCard } from "./cards";
+import { fuzzy, prepare, type Span } from "./fuzzy";
+
+/** One row of the palette. */
+export interface PaletteResult {
+  /** Unique across providers; the first provider to give an id keeps it (a loaded card over the daemon's copy). */
+  id: string;
+  label: string;
+  /** The label's matched spans, highlighted. */
+  spans?: Span[];
+  /** Trailing detail: `web#12 · In Progress`. */
+  detail?: string;
+  /** Higher first within the provider's group. */
+  score: number;
+  /** What Enter or a click does; the palette closes first. */
+  run: () => void;
+}
+
+export interface PaletteProvider {
+  id: string;
+  /**
+   * Asked with the query (never blank); a promise for the daemon's answers.
+   * The signal aborts when the query changes or the palette closes.
+   */
+  search: (query: string, signal?: AbortSignal) => readonly PaletteResult[] | Promise<readonly PaletteResult[]>;
+  /**
+   * Asked only once the user pauses this long (a request to the daemon); the
+   * others answer at once, and this group joins the list when it answers.
+   */
+  debounceMs?: number;
+}
+
+/** The helpers the palette's chunk hands the views to build their providers. */
+export interface PaletteKit {
+  loadedCards: typeof loadedCards;
+  titleSearch: typeof titleSearch;
+}
+
+/** Most results one card provider gives. */
+export const PROVIDER_LIMIT = 30;
+
+/**
+ * Most `find_items` pages one title search reads: the daemon scans a bounded
+ * number of rows per page and may answer a short page with `next`, so a match
+ * past the first scan needs the next page.
+ */
+export const TITLE_SEARCH_PAGES = 5;
+
+/** A card the views know, with what the palette shows for it. */
+export interface KnownCard {
+  card: ItemCard;
+  /** The card's board's slug, and its label names, for matching. */
+  slug: string;
+  labelName: (id: string) => string | undefined;
+  /** `web#12 · In Progress`. */
+  detail: string;
+  open: () => void;
+}
+
+/** The loaded cards' provider: fuzzy on the client, best first. */
+export function loadedCards(id: string, cards: () => Iterable<KnownCard>): PaletteProvider {
+  return {
+    id,
+    search: (query) => {
+      const prepared = prepare(query);
+      if (prepared === null) return [];
+      const results: PaletteResult[] = [];
+      for (const known of cards()) {
+        const found = matchCard(prepared, cardText(known.card, known.slug, known.labelName));
+        if (found === null) continue;
+        results.push({ id: known.card.id, label: known.card.title, spans: found.titleSpans, detail: known.detail, score: found.score, run: known.open });
+      }
+      results.sort((a, b) => b.score - a.score);
+      return results.slice(0, PROVIDER_LIMIT);
+    },
+  };
+}
+
+/**
+ * The daemon's title search (`find_items { title }`, manifest feature
+ * `item.title_search`) for cards not loaded yet: a case-insensitive substring
+ * of the title, the preferred board's first. Null when the daemon lacks it.
+ */
+export function titleSearch(
+  id: string,
+  client: ApiClient,
+  options: {
+    kind: ItemKind;
+    preferBoard?: () => string | undefined;
+    /** A board's slug when the view knows it (else it is read once, with `get_board`). */
+    slugOf: (board: string) => string | undefined;
+    describe: (card: ItemCard, slug: string) => { detail: string; open: () => void };
+  },
+): PaletteProvider | null {
+  if (!(client.manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false)) return null;
+  // Other boards' slugs, read once per board for the palette's life.
+  const read = new Map<string, Promise<string>>();
+  const slugOf = (board: string): string | Promise<string> => {
+    const known = options.slugOf(board);
+    if (known !== undefined) return known;
+    let asked = read.get(board);
+    if (asked === undefined) {
+      asked = client.rpc("get_board", { board }).then(
+        (info) => info.board.slug,
+        () => board,
+      );
+      read.set(board, asked);
+    }
+    return asked;
+  };
+  return {
+    id,
+    debounceMs: 150,
+    search: async (query, signal) => {
+      const title = query.trim().slice(0, 256);
+      if (title === "") return [];
+      const board = options.preferBoard?.();
+      const items: ItemCard[] = [];
+      let after: PageToken | undefined;
+      for (let pages = 0; pages < TITLE_SEARCH_PAGES && items.length < PROVIDER_LIMIT; pages += 1) {
+        const page = await client.rpc(
+          "find_items",
+          { title, kind: options.kind, ...(board === undefined ? {} : { prefer_board: board }), limit: PROVIDER_LIMIT - items.length, ...(after === undefined ? {} : { after }) },
+          signal,
+        );
+        items.push(...page.items);
+        if (page.next === undefined) break;
+        after = page.next;
+      }
+      const slugs = await Promise.all(items.map((card) => slugOf(card.board_id)));
+      return items.map((card, index) => {
+        const { detail, open } = options.describe(card, slugs[index] ?? card.board_id);
+        // The daemon matched a substring; the fuzzy matcher finds it for the highlight.
+        const found = fuzzy(query, card.title);
+        // The daemon's order stands (the preferred board's first): the score is the position.
+        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail, score: items.length - index, run: open };
+      });
+    },
+  };
+}

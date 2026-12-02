@@ -1,0 +1,48 @@
+/* ---- Task relations (phase 16) ------------------------------------------ */
+
+.duplicate-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-2xs);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--text-3xs--line-height);
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  text-decoration: none;
+  outline: 1px solid var(--line-primary);
+  outline-offset: -1px;
+}
+
+.duplicate-chip:hover {
+  text-decoration: underline;
+}
+
+.rel-group {
+  margin: var(--space-inline) 0 var(--space-tight);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-bold);
+  color: var(--fg-secondary);
+}
+
+.rel-hint {
+  margin: var(--space-tight) 0 0;
+  font-size: var(--text-xs);
+  flex-basis: 100%;
+}
+
+.rel-form {
+  flex-wrap: wrap;
+}
+
+
+.rel-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  font-size: var(--text-xs);
+}
+

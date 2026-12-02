@@ -1,0 +1,25 @@
+[package]
+name = "board-ui"
+description = "fleet-board web UI assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No unit tests here: board-http's tests/http.rs holds this crate's tests,
+# so `cargo test` links no library test binary (docs/agents/rust.md,
+# "Test binaries"). No doc examples either, so no doctest run.
+[lib]
+test = false
+doctest = false
+
+# `test-support` builds `test_support` (the asset table for board-http's
+# tests). Only dev-dependencies enable it.
+[features]
+test-support = []
+
+[dependencies]
+
+[lints]
+workspace = true

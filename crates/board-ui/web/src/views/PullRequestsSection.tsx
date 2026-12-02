@@ -1,0 +1,136 @@
+// The item panel's "Pull requests" section (tasks only), loaded with the
+// panel; the chips it shows are `PullRequests.tsx`'s.
+import { createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { errorCode } from "../api/client";
+import { countEdits, registerDraft } from "../navGuard";
+import type { ItemController } from "../store/itemController";
+import { redactText } from "../safeLinks";
+import { PrChip } from "./PullRequests";
+import { addForm } from "./addForm";
+import { Button } from "../ui/Button";
+import { CloseIcon } from "../ui/icons";
+
+type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
+
+/**
+ * The panel's "Pull requests" section (tasks only): chips with a remove button, and,
+ * behind "Add PR" (`addForm`), an input that takes either form, sent as
+ * typed. The daemon canonicalizes and validates; its `invalid_request`
+ * message shows inline. Writes follow the
+ * panel's rules (`write`, disabled while a reload is pending).
+ */
+export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write }): JSX.Element {
+  const [busy, setBusy] = createSignal(false);
+  const [input, setInput] = createSignal("");
+  // A pull request typed and not added asks before a move or a session switch drops it (`navGuard.ts`).
+  onCleanup(registerDraft("a pull request", () => input().trim() !== ""));
+  const [invalid, setInvalid] = createSignal<string | null>(null);
+  const adder = addForm();
+  const frozen = (): boolean => {
+    p.track();
+    return p.controller.reloading;
+  };
+  const refs = (): readonly string[] => {
+    p.track();
+    return p.controller.store.card?.pull_requests ?? [];
+  };
+  const add = (e: SubmitEvent): void => {
+    e.preventDefault();
+    const value = input().trim();
+    if (value === "" || busy()) return;
+    setInvalid(null);
+    let refused: string | null = null;
+    void p
+      .write("add the pull request", setBusy, async () => {
+        try {
+          await p.controller.addPullRequest(value);
+        } catch (error) {
+          if (errorCode(error) !== "invalid_request") throw error;
+          refused = error instanceof Error ? error.message : "invalid pull request reference";
+        }
+      })
+      .then((ok) => {
+        if (!ok) return;
+        if (refused !== null) setInvalid(refused);
+        else setInput("");
+      });
+  };
+  const remove = (ref: string): void => {
+    setInvalid(null);
+    void p.write("remove the pull request", setBusy, () => p.controller.removePullRequest(ref));
+  };
+  return (
+    <section class="item-section" aria-labelledby="item-prs-head" data-testid="pr-section">
+      <div class="section-head">
+        <h3 id="item-prs-head">
+          Pull requests <span class="muted" data-testid="pr-count">{refs().length}</span>
+        </h3>
+        <span class="spacer" />
+        <Button variant="secondary" size="sm" testid="pr-open" ref={adder.button} aria-expanded={adder.open()} onClick={adder.toggle}>
+          Add PR
+        </Button>
+      </div>
+      <Show when={refs().length > 0}>
+        <ul class="item-prs" data-testid="item-prs">
+          <For each={refs()}>
+            {(ref) => (
+              <li class="pr-entry" data-testid="pr-entry" data-pr={redactText(ref)}>
+                <PrChip value={ref} />
+                <button
+                  type="button"
+                  class="chip-x"
+                  aria-label={redactText(`Remove pull request ${ref}`)}
+                  data-testid="pr-remove"
+                  disabled={busy() || frozen()}
+                  onClick={() => remove(ref)}
+                >
+                  <CloseIcon />
+                </button>
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
+      {/* A typed reference is a draft (the guard asks before it is dropped): it stays in view while it holds text. */}
+      <Show when={adder.open() || input().trim() !== ""}>
+        <form
+          ref={(el) => {
+            // Edits count for the draft guard (`navGuard.ts`); the toggle finds the input.
+            countEdits(el);
+            adder.form(el);
+          }}
+          class="link-form pr-form"
+          data-testid="pr-form"
+          data-draft
+          onSubmit={add}
+          onKeyDown={(e) => adder.onKeyDown(e)}
+        >
+          <input
+            type="text"
+            aria-label="Pull request (owner/repo#123 or GitHub URL)"
+            placeholder="owner/repo#123 or a PR URL"
+            data-testid="pr-input"
+            maxLength={2048}
+            aria-invalid={invalid() !== null}
+            value={input()}
+            onInput={(e) => {
+              setInput(e.currentTarget.value);
+              setInvalid(null);
+            }}
+          />
+          <Button size="sm" type="submit" testid="pr-add" disabled={busy() || frozen() || input().trim() === ""}>
+            {busy() ? "Saving…" : "Add"}
+          </Button>
+        </form>
+      </Show>
+      <Show when={invalid()}>
+        {(message) => (
+          <p class="notice error pr-invalid" role="alert" data-testid="pr-invalid">
+            {message()}
+          </p>
+        )}
+      </Show>
+    </section>
+  );
+}
+

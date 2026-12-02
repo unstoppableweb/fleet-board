@@ -1,0 +1,24 @@
+[
+  {
+    "error": {
+      "code": "invalid_request",
+      "details": {
+        "field": "title",
+        "reason": "token_in_text"
+      },
+      "message": "The text in `title` holds an agent token (bat_ and 52 characters). Remove it and send the request again. If the token is real, rotate it now: `board agent rotate-token <agent> --admin`, or the agent itself with `board agent rotate-token`. Code spans and quotes do not exempt it. If this is not a real token, break it (for example, add a space after bat_) or shorten it.",
+      "retryable": false
+    }
+  },
+  {
+    "error": {
+      "code": "invalid_request",
+      "details": {
+        "field": "body",
+        "reason": "token_in_text"
+      },
+      "message": "The text in `body` holds an agent token (bat_ and 52 characters). Remove it and send the request again. If the token is real, rotate it now: `board agent rotate-token <agent> --admin`, or the agent itself with `board agent rotate-token`. Code spans and quotes do not exempt it. If this is not a real token, break it (for example, add a space after bat_) or shorten it.",
+      "retryable": false
+    }
+  }
+]

@@ -1,0 +1,39 @@
+[package]
+name = "boardd"
+description = "The fleet-board daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No unit tests in the binary: tests/lifecycle.rs drives it end to end, so
+# `cargo test` links no test binary for it (docs/agents/rust.md, "Test binaries").
+[[bin]]
+name = "boardd"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+clap.workspace = true
+board-core.workspace = true
+board-blob.workspace = true
+board-protocol.workspace = true
+board-store.workspace = true
+board-store-sqlite.workspace = true
+board-daemon.workspace = true
+board-http.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+
+[lints]
+workspace = true

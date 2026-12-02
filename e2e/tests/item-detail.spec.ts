@@ -1,0 +1,1773 @@
+import { type Page } from "@playwright/test";
+import { test, expect } from "../backstop";
+import { gzipSync } from "node:zlib";
+import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
+import { adminRpc, SEED, type Credential } from "../rpc";
+
+/** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
+const SEED_REF = { board: SEED.board, queued: `${SEED.board}#4`, builder: SEED.builder, reviewer: SEED.reviewer };
+
+// The item detail panel (`#/b/<slug>/i/<n>`), the drop-message prompt, the
+// instructions editor and inbox links to items. Tests that write make their
+// own board; other agents act over RPC with their own tokens.
+
+const itemPanel = (page: Page) => page.locator('[data-testid="item-panel"]');
+
+/** Opens a board with an item's detail panel, by its address. */
+async function openItem(page: Page, state: E2EState, board: string, number: number, as?: Credential): Promise<void> {
+  await authorize(page, state, as);
+  await page.goto(`${boardUrl(state, board)}/i/${number}`);
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+}
+
+/** Fails the test on any page error or CSP violation. */
+function watchErrors(page: Page): string[] {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console: ${message.text()}`);
+  });
+  return errors;
+}
+
+async function history(state: E2EState, item: string): Promise<Array<{ kind: string; data: Record<string, unknown> }>> {
+  return ((await rpc(state, "item_history", { item, limit: 500 })) as { items: Array<{ kind: string; data: Record<string, unknown> }> }).items;
+}
+
+test("clicking a card opens its detail panel at an addressable route; Close and Escape close it", async ({ page }) => {
+  const state = readState();
+  await openBoard(page, state, SEED_REF.board);
+  await page.locator(`article.card[data-ref="${SEED_REF.queued}"]`).click();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true");
+  await expect(page).toHaveURL(new RegExp(`#/b/${SEED_REF.board}/i/4$`));
+  await expect(itemPanel(page).locator('[data-testid="item-title"]')).toHaveText("Queued UI task");
+  await expect(itemPanel(page).locator('[data-testid="item-ref"]')).toHaveText(SEED_REF.queued);
+  await expect(itemPanel(page).locator('[data-testid="item-status"]')).toHaveText("Queued");
+  await expect(itemPanel(page).locator('[data-testid="item-priority"]')).toHaveValue("high");
+  await expect(itemPanel(page).locator('[data-testid="item-labels"] .label')).toHaveText(["bug", "ui"]);
+  await expect(itemPanel(page).locator('[data-testid="item-project"]')).toHaveText("#1 Release 1.0");
+  await expect(itemPanel(page).locator('[data-testid="owner-picker"] option:checked')).toHaveText(`@${SEED_REF.builder}`);
+  await expect(itemPanel(page).locator('[data-testid="subscriber-chip"]')).toHaveCount(1);
+  await expect(itemPanel(page).locator('[data-testid="subscriber-chip"]')).toContainText(SEED_REF.reviewer);
+  await expect(itemPanel(page).locator('[data-testid="history-entry"]').first()).toHaveAttribute("data-kind", "item_created");
+
+  await itemPanel(page).locator('[data-testid="item-close"]').click();
+  await expect(itemPanel(page)).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`#/b/${SEED_REF.board}$`));
+
+  // Keyboard: Enter on a focused card opens it, Escape closes it.
+  await page.locator(`article.card[data-ref="${SEED_REF.queued}"]`).focus();
+  await page.keyboard.press("Enter");
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true");
+  await page.keyboard.press("Escape");
+  await expect(itemPanel(page)).toHaveCount(0);
+});
+
+test("the description edits inline with if_version, and a stale edit conflicts cleanly", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "desc");
+  const other = await newAgent(state, "desc-editor");
+  await joinBoard(state, board, other);
+  const created = await rpc(state, "create_item", { board, kind: "task", title: "Describe me", description: "First *version*." });
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  await expect(panel.locator('[data-testid="item-description"] em')).toHaveText("version");
+
+  // A plain edit.
+  await panel.locator('[data-testid="description-edit"]').click();
+  await panel.locator('[data-testid="description-editor"]').fill("## Plan\n\n- **one**\n- two");
+  await panel.locator('[data-testid="description-save"]').click();
+  await expect(panel.locator('[data-testid="item-description"] h4')).toHaveText("Plan");
+  await expect(panel.locator('[data-testid="item-description"] li strong')).toHaveText("one");
+  expect((await rpc(state, "get_item", { item: ref })).item.description).toBe("## Plan\n\n- **one**\n- two");
+
+  // A stale edit: someone else saves while the editor is open.
+  await panel.locator('[data-testid="description-edit"]').click();
+  await panel.locator('[data-testid="description-editor"]').fill("My draft");
+  await rpc(state, "update_item", { item: ref, description: "Their **newer** text" }, other);
+  await panel.locator('[data-testid="description-save"]').click();
+  const conflict = panel.locator('[data-testid="description-conflict"]');
+  await expect(conflict).toBeVisible();
+  await expect(conflict.locator('[data-testid="description-theirs"] strong')).toHaveText("newer");
+  await expect(panel.locator('[data-testid="description-editor"]')).toHaveValue("My draft");
+  expect((await rpc(state, "get_item", { item: ref })).item.description).toBe("Their **newer** text");
+
+  // Saving again, having seen their text, replaces it.
+  await panel.locator('[data-testid="description-save"]').click();
+  await expect(panel.locator('[data-testid="item-description"]')).toHaveText("My draft");
+  await expect(conflict).toHaveCount(0);
+  expect((await rpc(state, "get_item", { item: ref })).item.description).toBe("My draft");
+});
+
+test("fields: add, edit and remove in the panel with update_item, values as text; a reload shows the result", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "fields");
+  const created = await rpc(state, "create_item", { board, kind: "task", title: "Launch metadata", fields: { brief: "docs/brief.md" } });
+  const item = created.item.id as string;
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const section = panel.locator('[data-testid="fields-section"]');
+  const entry = (key: string) => section.locator(`[data-testid="field-entry"][data-key="${key}"]`);
+  await expect(entry("brief").locator('[data-testid="field-value"]')).toHaveText("docs/brief.md");
+
+  // A key the core refuses is caught before sending.
+  await section.locator('[data-testid="field-add"]').click();
+  await section.locator('[data-testid="field-key-input"]').fill("Bad Key");
+  await section.locator('[data-testid="field-value-input"]').fill("x");
+  await section.locator('[data-testid="field-save-new"]').click();
+  await expect(section.locator('[data-testid="field-invalid"]')).toContainText("Keys are lowercase");
+
+  // Add: the value is untrusted text, never markup.
+  const value = "ses_abc <b>bold</b>";
+  await section.locator('[data-testid="field-key-input"]').fill("fleet.session");
+  await section.locator('[data-testid="field-value-input"]').fill(value);
+  await section.locator('[data-testid="field-save-new"]').click();
+  await expect(entry("fleet.session").locator('[data-testid="field-value"]')).toHaveText(value);
+  await expect(section.locator("b")).toHaveCount(0);
+  await expect(section.locator('[data-testid="fields-count"]')).toHaveText("2");
+
+  // Edit.
+  await entry("brief").locator('[data-testid="field-edit"]').click();
+  await entry("brief").locator('[data-testid="field-edit-value"]').fill("docs/brief-2.md");
+  await entry("brief").locator('[data-testid="field-save"]').click();
+  await expect(entry("brief").locator('[data-testid="field-value"]')).toHaveText("docs/brief-2.md");
+
+  // Remove.
+  await entry("fleet.session").locator('[data-testid="field-remove"]').click();
+  await expect(entry("fleet.session")).toHaveCount(0);
+
+  // The writes reached the daemon, and the history says what changed, with values.
+  expect((await rpc(state, "get_item", { item })).item.fields).toEqual({ brief: "docs/brief-2.md" });
+  await openFeedGroups(page);
+  const feed = panel.locator('[data-testid="activity-section"]');
+  await expect(feed).toContainText(`set fleet.session to ${value}`);
+  await expect(feed).toContainText("set brief to docs/brief-2.md (was docs/brief.md)");
+  await expect(feed).toContainText(`removed fleet.session (was ${value})`);
+
+  await page.reload();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+  const reloaded = itemPanel(page).locator('[data-testid="fields-section"]');
+  await expect(reloaded.locator('[data-testid="field-entry"]')).toHaveCount(1);
+  await expect(reloaded.locator('[data-testid="field-entry"][data-key="brief"] [data-testid="field-value"]')).toHaveText("docs/brief-2.md");
+  expect(errors).toEqual([]);
+});
+
+test("a script-bearing description and javascript: links render as text: nothing injected, no navigation", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "xss");
+  const description = [
+    "# Title",
+    "",
+    "<script>window.__pwned = 1</script>",
+    "",
+    '<img src=x onerror="window.__pwned = 2">',
+    "",
+    "[click me](javascript:window.__pwned=3) and [data](data:text/html,<script>alert(1)</script>) and [vb](vbscript:msgbox)",
+    "",
+    "<javascript:window.__pwned=4> and [safe](https://example.com/safe)",
+  ].join("\n");
+  const created = await rpc(state, "create_item", {
+    board,
+    kind: "task",
+    title: "<b>title</b>",
+    description,
+    links: [
+      { kind: "url", target: "javascript:window.__pwned=5", title: "evil link" },
+      { kind: "pr", target: "https://example.com/pr/1", title: "the PR" },
+    ],
+  });
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const rendered = panel.locator('[data-testid="item-description"]');
+  await expect(rendered.locator("h3")).toHaveText("Title");
+  await expect(rendered).toContainText("<script>window.__pwned = 1</script>");
+  await expect(rendered).toContainText('<img src=x onerror="window.__pwned = 2">');
+  await expect(rendered).toContainText("[click me](javascript:window.__pwned=3)");
+  await expect(rendered).toContainText("<javascript:window.__pwned=4>");
+  await expect(panel.locator('[data-testid="item-title"]')).toHaveText("<b>title</b>");
+
+  // No element was injected; only the safe link is a link.
+  expect(await page.locator("#item-panel script, #item-panel img, #item-panel iframe, #item-panel b").count()).toBe(0);
+  await expect(rendered.locator("a")).toHaveCount(1);
+  await expect(rendered.locator("a")).toHaveAttribute("href", "https://example.com/safe");
+  await expect(rendered.locator("a")).toHaveAttribute("rel", "noopener noreferrer nofollow");
+  const hrefs = await page.locator("a[href]").evaluateAll((links) => links.map((a) => a.getAttribute("href") ?? ""));
+  expect(hrefs.filter((href) => !/^(https?:|mailto:|#)/i.test(href))).toEqual([]);
+
+  // The item's links: the javascript: one is text, the https one a link.
+  await expect(panel.locator('[data-testid="item-link"]')).toHaveCount(2);
+  await expect(panel.locator('[data-testid="link-text"]')).toHaveText("evil link");
+  await expect(panel.locator('[data-testid="link-anchor"]')).toHaveAttribute("href", "https://example.com/pr/1");
+
+  // Clicking the would-be links goes nowhere and runs nothing.
+  const url = page.url();
+  await rendered.getByText("[click me](javascript:window.__pwned=3)", { exact: false }).click();
+  await panel.locator('[data-testid="link-text"]').click();
+  await expect(page).toHaveURL(url);
+  expect(await page.evaluate(() => (window as unknown as { __pwned?: number }).__pwned)).toBeUndefined();
+  expect(errors).toEqual([]);
+});
+
+test("comments: added in the panel, live in another session, confirmed over RPC; an older client's progress note reads as a comment", async ({ page, browser }) => {
+  const state = readState();
+  const board = await createBoard(state, "comments");
+  const builder = await newAgent(state, "comment-builder");
+  await joinBoard(state, board, builder);
+  const created = await createTask(state, board, "Discuss me");
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+
+  const second = await browser.newContext();
+  const other = await second.newPage();
+  await openItem(other, state, board, created.item.number);
+
+  const panel = itemPanel(page);
+  // Comments only: no kind picker in the comment box.
+  await expect(panel.locator('[data-testid="comment-kind"]')).toHaveCount(0);
+  await panel.locator('[data-testid="comment-text"]').fill("Looks **good** to me");
+  await panel.locator('[data-testid="comment-post"]').click();
+  await expect(panel.locator('[data-testid="comment"]')).toHaveCount(1);
+  await expect(panel.locator('[data-testid="comment-body"] strong')).toHaveText("good");
+
+  await panel.locator('[data-testid="comment-text"]').fill("Half done");
+  await panel.locator('[data-testid="comment-post"]').click();
+  await expect(panel.locator('[data-testid="comment"]')).toHaveCount(2);
+
+  // The other session sees both, live.
+  const otherComments = itemPanel(other).locator('[data-testid="comment"]');
+  await expect(otherComments).toHaveCount(2);
+  await expect(otherComments.nth(1)).toContainText("Half done");
+  await expect(itemPanel(other).locator('[data-testid="comment-count"]')).toHaveText("2");
+
+  const listed = (await rpc(state, "list_comments", { item: ref })).items as Array<{ body: string; kind: string; author: { name: string } }>;
+  expect(listed.map((c) => [c.body, c.kind, c.author.name])).toEqual([
+    ["Looks **good** to me", "comment", state.agent.name],
+    ["Half done", "comment", state.agent.name],
+  ]);
+
+  // A progress note from an older client (the wire's kind stays) appears in both, live, exactly like a comment.
+  await rpc(state, "add_comment", { item: ref, body: "Agent progress: tests green", kind: "progress" }, builder);
+  await expect(panel.locator('[data-testid="comment"]')).toHaveCount(3);
+  await expect(otherComments).toHaveCount(3);
+  const note = otherComments.nth(2);
+  await expect(note).toContainText("Agent progress: tests green");
+  await expect(note.locator(".comment-author")).toHaveText(`@${builder.agent.name}`);
+  await expect(note.locator(".comment-kind")).toHaveCount(0);
+  await expect(note).not.toContainText(/progress note/i);
+  await second.close();
+});
+
+test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "waiting-reply");
+  const builder = await newAgent(state, "waiting-builder");
+  await joinBoard(state, board, builder);
+  const created = await createTask(state, board, "Ship the release");
+  const ref = `${board}#${created.item.number}`;
+  await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "Merge-ready. Should it **queue** now? <img src=x onerror=alert(1)>" }, builder);
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+
+  // The feed: one header line (`@asker waiting on @viewer`, like a comment's author), then the question as markdown, no quotes; raw HTML stays text.
+  const wait = panel.locator('[data-testid="history-entry"].wait-entry');
+  await expect(wait).toHaveCount(1);
+  await expect(wait.locator(".history-actor")).toHaveText(`@${builder.agent.name}`);
+  await expect(wait.locator(".history-text")).toHaveText(`waiting on @${state.agent.name}`);
+  await expect(wait.locator('[data-testid="wait-question"] strong')).toHaveText("queue");
+  await expect(wait.locator('[data-testid="wait-question"]')).toContainText("<img src=x onerror=alert(1)>");
+  await expect(wait.locator("img")).toHaveCount(0);
+  await expect(wait).not.toContainText("“");
+
+  // The quick reply sits under the highlight; Ctrl+Enter posts a keyed add_comment.
+  await expect(panel.locator('[data-testid="waiting-block"]')).toHaveCount(1);
+  const reply = panel.locator('[data-testid="waiting-reply-text"]');
+  await reply.fill("Yes, **queue** it.");
+  const posted = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string })?.method === "add_comment");
+  await reply.press("Control+Enter");
+  const body = (await posted).postDataJSON() as { params: { body: string; kind: string }; meta?: { idempotency_key?: string } };
+  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment" });
+  expect(body.meta?.idempotency_key).toMatch(/^ui-/);
+
+  // The clearing event removes the highlight and the reply; the reply is a normal comment.
+  await expect(panel.locator('[data-testid="waiting-block"]')).toHaveCount(0);
+  await expect(panel.locator('[data-testid="waiting-reply"]')).toHaveCount(0);
+  await expect(panel.locator('[data-testid="comment"]')).toHaveCount(1);
+  await expect(panel.locator('[data-testid="comment-body"] strong')).toHaveText("queue");
+  const item = (await rpc(state, "get_item", { item: ref })).item as { waiting_on?: unknown };
+  expect(item.waiting_on).toBeUndefined();
+  expect(errors).toEqual([]);
+});
+
+test("@mentions: the autocomplete inserts @name, a comment and a renamed title render it with the current name and the handle", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "mentions");
+  const target = await newAgent(state, "mention-target", "agent", "Mention Target");
+  await joinBoard(state, board, target);
+  const created = await createTask(state, board, "Mention me");
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+
+  // Comment (the rich input): `@` and a prefix open the list (board members first); Enter picks a chip.
+  const box = panel.locator('[data-testid="comment-text"]');
+  await box.click();
+  await expect(box).toHaveAttribute("role", "combobox");
+  await box.pressSequentially("@mention-tar");
+  // An option names its agent by id, never by handle.
+  const option = panel.locator(`[data-testid="mention-option"][data-agent="${target.agent.id}"]`);
+  await expect(option).toBeVisible();
+  await expect(option).toHaveAttribute("data-member", "true");
+  await expect(box).toHaveAttribute("aria-activedescendant", (await option.getAttribute("id")) ?? "");
+  await box.press("Enter");
+  const chip = box.locator('[data-testid="mention-chip"]');
+  await expect(chip).toHaveCount(1);
+  await expect(chip).toHaveAttribute("aria-label", `@${target.agent.name}`);
+  await expect(chip).toHaveAttribute("data-kind", "agent");
+  await expect(chip).toHaveAttribute("aria-description", /^agent/);
+  await expect(panel.locator('[data-testid="mention-list"]')).toHaveCount(0);
+  await box.pressSequentially("please review");
+  await panel.locator('[data-testid="comment-post"]').click();
+  await expect(chip).toHaveCount(0);
+  const mention = panel.locator('[data-testid="comment-body"] .mention');
+  await expect(mention).toHaveText(`Mention Target (@${target.agent.name})`);
+  await expect(mention).toHaveAttribute("data-agent", target.agent.id);
+  await expect(mention).toHaveAttribute("title", `@${target.agent.name}`);
+  const listed = (await rpc(state, "list_comments", { item: ref })).items as Array<{ body: string; mentions?: Array<{ agent: { id: string; name: string }; start: number; len: number }> }>;
+  // Agent refs also carry the daemon's presence (phase 14); the occurrence is the id, name and offsets.
+  const occurrences = (c: (typeof listed)[number]) => c.mentions?.map((m) => ({ agent: { id: m.agent.id, name: m.agent.name }, start: m.start, len: m.len }));
+  expect(listed.map((c) => [c.body, occurrences(c)])).toEqual([[`@${target.agent.name} please review`, [{ agent: { id: target.agent.id, name: target.agent.name }, start: 0, len: target.agent.name.length + 1 }]]]);
+  // The chip was a real mention: the target was notified.
+  await expect
+    .poll(async () => ((await rpc(state, "list_inbox", { topic: "mentioned" }, target)).items as unknown[]).length)
+    .toBeGreaterThan(0);
+
+  // Title: Rename, `@` and a prefix, Tab picks, Enter saves with if_version.
+  await panel.locator('[data-testid="title-edit"]').click();
+  const title = panel.locator('[data-testid="title-input"]');
+  await expect(title).toBeFocused();
+  await title.fill("Ask ");
+  await title.pressSequentially("@mention-tar");
+  await expect(option).toBeVisible();
+  await title.press("Tab");
+  await title.pressSequentially("now");
+  await title.press("Enter");
+  await expect(panel.locator('[data-testid="title-editor"]')).toHaveCount(0);
+  await expect(panel.locator('[data-testid="item-title"]')).toHaveText(`Ask Mention Target (@${target.agent.name}) now`);
+  await expect(panel.locator('[data-testid="item-title"] .mention')).toHaveAttribute("data-agent", target.agent.id);
+  expect((await rpc(state, "get_item", { item: ref })).item.title).toBe(`Ask @${target.agent.name} now`);
+
+  // The target was subscribed by the mention; a display-name change shows on the next read.
+  expect((await rpc(state, "get_item", { item: ref })).item.subscriber_ids).toContain(target.agent.id);
+  await rpc(state, "update_agent", { display_name: "Renamed Target" }, target);
+  await page.reload();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+  await expect(itemPanel(page).locator('[data-testid="comment-body"] .mention')).toHaveText(`Renamed Target (@${target.agent.name})`);
+  await expect(itemPanel(page).locator('[data-testid="item-title"]')).toHaveText(`Ask Renamed Target (@${target.agent.name}) now`);
+  expect(errors).toEqual([]);
+});
+
+test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-in human", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "pickers");
+  const owner = await newAgent(state, "picker-owner");
+  const subscriber = await newAgent(state, "picker-subscriber");
+  // Not subscribed as its creator, so the human starts unsubscribed.
+  const created = await createTask(state, board, "Assign me", { creator_level: "none" });
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const item = async () => (await rpc(state, "get_item", { item: ref })).item as { owner?: { name: string }; subscriber_ids?: string[] };
+
+  // The owner write carries the item's version (`if_version`), as every property write does.
+  const ownerWrites: Array<Record<string, unknown>> = [];
+  page.on("request", (request) => {
+    if (request.method() !== "POST" || !request.url().endsWith("/api/v1/rpc")) return;
+    const body = request.postDataJSON() as { method?: string; params?: Record<string, unknown> } | null;
+    if (body?.method === "set_owner" && body.params) ownerWrites.push(body.params);
+  });
+  const ownerBefore = ((await rpc(state, "get_item", { item: ref })).item as { version: number }).version;
+  await expect(panel.locator(`[data-testid="owner-picker"] option[value="${owner.agent.id}"]`)).toHaveCount(1);
+  await panel.locator('[data-testid="owner-picker"]').selectOption(owner.agent.id);
+  await expect.poll(async () => (await item()).owner?.name).toBe(owner.agent.name);
+  expect(ownerWrites.at(-1)?.if_version).toBe(ownerBefore);
+  await expect(panel.locator('[data-testid="owner-picker"] option:checked')).toHaveText(`@${owner.agent.name}`);
+
+  await panel.locator('[data-testid="subscriber-picker"]').selectOption(subscriber.agent.id);
+  await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([subscriber.agent.id]);
+  await expect(panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"]`)).toBeVisible();
+  // The owner and current subscribers are not offered as subscribers.
+  await expect(panel.locator(`[data-testid="subscriber-picker"] option[value="${owner.agent.id}"]`)).toHaveCount(0);
+  await expect(panel.locator(`[data-testid="subscriber-picker"] option[value="${subscriber.agent.id}"]`)).toHaveCount(0);
+
+  await panel.locator('[data-testid="subscribe-toggle"]').click();
+  await expect.poll(async () => (await item()).subscriber_ids ?? []).toContain(state.agent.id);
+  await expect(panel.locator('[data-testid="subscribe-toggle"]')).toHaveText("Unsubscribe");
+  await panel.locator('[data-testid="subscribe-toggle"]').click();
+  await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([subscriber.agent.id]);
+  await expect(panel.locator('[data-testid="subscribe-toggle"]')).toHaveText("Subscribe");
+
+  await panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"] button`).click();
+  await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([]);
+  // Clearing another agent's ownership is a release: it asks first (phase 02's owner guard).
+  const confirm = page.locator('[data-testid="steal-confirm"]');
+  await panel.locator('[data-testid="owner-picker"]').selectOption("");
+  await expect(confirm).toHaveAttribute("data-release", "true");
+  // The question keeps the keyboard (ConfirmDialog, #33 P3): Tab stays inside it, and Esc
+  // answers no without closing the panel, keeps the owner and gives focus back to the picker.
+  for (let i = 0; i < 3; i += 1) {
+    await page.keyboard.press("Tab");
+    expect(await confirm.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  }
+  await page.keyboard.press("Escape");
+  await expect(confirm).toHaveCount(0);
+  await expect(panel).toBeVisible();
+  await expect(panel.locator('[data-testid="owner-picker"]')).toBeFocused();
+  expect((await item()).owner?.name).toBe(owner.agent.name);
+  await panel.locator('[data-testid="owner-picker"]').selectOption("");
+  await expect(confirm).toHaveAttribute("data-release", "true");
+  await page.locator('[data-testid="steal-confirm-yes"]').click();
+  await expect.poll(async () => (await item()).owner).toBeUndefined();
+});
+
+test("priority: set in the panel, and from a card's quick picker by click and by the p key", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "priority");
+  const created = await createTask(state, board, "Prioritize me");
+  const ref = `${board}#${created.item.number}`;
+  const priority = async () => (await rpc(state, "get_item", { item: ref })).item.priority as string;
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const select = panel.locator('[data-testid="item-priority"]');
+  const icon = page.locator(`article.card[data-ref="${ref}"] [data-testid="priority-button"]`);
+  // Every priority write carries the item's version (`if_version`): a race contract, so a
+  // change by another client meanwhile is a conflict, never a lost update.
+  const writes: Array<Record<string, unknown>> = [];
+  page.on("request", (request) => {
+    if (request.method() !== "POST" || !request.url().endsWith("/api/v1/rpc")) return;
+    const body = request.postDataJSON() as { method?: string; params?: Record<string, unknown> } | null;
+    if (body?.method === "update_item" && body.params && "priority" in body.params) writes.push(body.params);
+  });
+  const version = async () => (await rpc(state, "get_item", { item: ref })).item.version as number;
+
+  // The panel: a select, saved with update_item; another agent's change shows live.
+  await expect(select).toHaveValue("none");
+  const before = await version();
+  await select.selectOption("high");
+  await expect.poll(priority).toBe("high");
+  expect(writes.at(-1)?.if_version).toBe(before);
+  await expect(icon).toHaveAttribute("data-priority", "high");
+  // The web UI names itself (`Board-Client: web`): its write records `surface: web`.
+  const history = (await rpc(state, "item_history", { item: ref })).items as Array<{ surface?: string; data: { changes?: Array<{ field: string }> } }>;
+  expect(history.filter((event) => event.data.changes?.[0]?.field === "priority").map((event) => event.surface)).toEqual(["web"]);
+  const other = await newAgent(state, "prio-other");
+  await joinBoard(state, board, other);
+  await rpc(state, "update_item", { item: ref, priority: "low" }, other);
+  await expect(select).toHaveValue("low");
+  await panel.locator('[data-testid="item-close"]').click();
+  await expect(panel).toHaveCount(0);
+
+  // The card's quick picker by mouse: the icon opens it (not the card), a choice applies.
+  const menu = page.locator('[data-testid="priority-menu"]');
+  const beforePick = await version();
+  await icon.click();
+  await expect(menu.locator('[role="menuitemradio"][aria-checked="true"]')).toHaveAttribute("data-priority", "low");
+  await menu.getByTestId("priority-urgent").click();
+  await expect(menu).toHaveCount(0);
+  await expect(icon).toHaveAttribute("data-priority", "urgent");
+  await expect.poll(priority).toBe("urgent");
+  expect(writes.at(-1)?.if_version).toBe(beforePick);
+  await expect(panel).toHaveCount(0);
+
+  // By keyboard: `p` on the focused card, arrows and Enter, then a digit (Linear's 0-4); Escape changes nothing.
+  const card = page.locator(`article.card[data-ref="${ref}"]`);
+  await card.focus();
+  await page.keyboard.press("p");
+  await expect(menu.getByTestId("priority-urgent")).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect.poll(priority).toBe("medium");
+  await expect(card).toBeFocused();
+  await page.keyboard.press("p");
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("0");
+  await expect.poll(priority).toBe("none");
+  await page.keyboard.press("p");
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(card).toBeFocused();
+  await expect(icon).toHaveAttribute("data-priority", "none");
+  expect(await priority()).toBe("none");
+  expect(errors).toEqual([]);
+});
+
+test("labels: added, swapped within a group and removed in the panel, live in another session; created inline", async ({ page, browser }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "labels");
+  const createLabel = async (name: string, group?: string): Promise<string> => (await rpc(state, "create_label", { board, name, ...(group ? { group } : {}) })).label.id;
+  await createLabel("bug");
+  const size = await createLabel("Size");
+  await createLabel("S", size);
+  await createLabel("M", size);
+  const created = await createTask(state, board, "Label me");
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+  const second = await browser.newContext();
+  const other = await second.newPage();
+  await openItem(other, state, board, created.item.number);
+  const shown = (p: Page) => async () => (await itemPanel(p).locator('[data-testid="item-labels"] .label').allTextContents()).map((text) => text.trim()).sort();
+  const applied = async () => {
+    const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as Array<{ id: string; name: string; group?: string }>;
+    const ids = ((await rpc(state, "get_item", { item: ref })).item.labels ?? []) as string[];
+    return ids.map((id) => catalog.find((label) => label.id === id)?.name).sort();
+  };
+
+  // The picker stays open for several picks; each is written at once and shows in the other session.
+  const edit = itemPanel(page).getByTestId("labels-edit");
+  const menu = page.getByTestId("labels-menu");
+  await edit.click();
+  await expect(menu).toBeVisible();
+  await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
+  await expect(menu.getByRole("menuitemcheckbox", { name: "bug" })).toHaveAttribute("aria-checked", "true");
+  await expect.poll(shown(other)).toEqual(["bug"]);
+
+  // A group is a submenu; its labels swap (exclusive), the daemon replacing the first.
+  await menu.getByTestId("label-group").filter({ hasText: "Size" }).click();
+  await page.getByRole("menuitemradio", { name: "S", exact: true }).click();
+  await expect.poll(shown(other)).toEqual(["S", "bug"]);
+  await page.getByRole("menuitemradio", { name: "M", exact: true }).click();
+  await expect.poll(shown(other)).toEqual(["M", "bug"]);
+  await expect.poll(applied).toEqual(["M", "bug"]);
+
+  // Unchecking removes; Escape closes (a submenu first) and focus returns to the button.
+  await menu.getByRole("menuitemcheckbox", { name: "bug" }).click();
+  await expect.poll(shown(other)).toEqual(["M"]);
+  for (let i = 0; i < 3 && (await menu.count()) > 0; i += 1) await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(edit).toBeFocused();
+  await expect(itemPanel(page)).toBeVisible();
+
+  // Inline creation: `Group/Name` makes the group and the label, then applies it.
+  await edit.click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.type("Area/Backend");
+  await page.getByRole("menuitem", { name: "Create “Area/Backend” (group/label)" }).click();
+  await expect(menu).toHaveCount(0);
+  await expect.poll(shown(other)).toEqual(["Backend", "M"]);
+  const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as Array<{ id: string; name: string; group?: string }>;
+  const area = catalog.find((label) => label.name === "Area");
+  expect(catalog.find((label) => label.name === "Backend")?.group).toBe(area?.id);
+
+  // Order (a race guard): with the first write held, a pick, Esc, a reopen and the undo reach the daemon in pick order.
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let writes = 0;
+  let answered = 0;
+  page.on("response", (response) => {
+    if (response.url().endsWith("/api/v1/rpc") && response.request().postDataJSON()?.method === "update_item") answered += 1;
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method === "update_item" && (writes += 1) === 1) await held;
+    await route.continue();
+  });
+  await edit.click();
+  await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await edit.click();
+  const bug = menu.getByRole("menuitemcheckbox", { name: "bug" });
+  await expect(bug).toHaveAttribute("aria-checked", "true");
+  await bug.click();
+  release();
+  await expect.poll(() => answered).toBe(2);
+  await expect.poll(applied).toEqual(["Backend", "M"]);
+  await page.unroute("**/api/v1/rpc");
+  await second.close();
+  expect(errors).toEqual([]);
+});
+
+// The pickers' write queue (a race guard): one queue per item, in pick order,
+// each write bound to its board with `if_version`. `holdNext` holds the next
+// matching RPC (and fails it with `fail`); `answered` counts the answers.
+type Hold = { match: (method: string, params: Record<string, any>) => boolean; fail: boolean; gate: Promise<void> };
+async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match"], fail?: boolean) => () => void; answered: (method: string) => number }> {
+  let held: Hold | null = null;
+  const answers = new Map<string, number>();
+  page.on("response", (response) => {
+    if (!response.url().endsWith("/api/v1/rpc")) return;
+    const method = (response.request().postDataJSON() as { method?: string } | null)?.method ?? "";
+    answers.set(method, (answers.get(method) ?? 0) + 1);
+  });
+  await routeRpc(page, async (method, params, route) => {
+    const hold = held;
+    if (hold === null || !hold.match(method, params)) return false;
+    held = null;
+    await hold.gate;
+    if (!hold.fail) return false;
+    await route.abort();
+    return true;
+  });
+  return {
+    holdNext: (match, fail = false) => {
+      let release!: () => void;
+      held = { match, fail, gate: new Promise<void>((resolve) => (release = resolve)) };
+      return () => release();
+    },
+    answered: (method) => answers.get(method) ?? 0,
+  };
+}
+
+async function closeMenus(page: Page): Promise<void> {
+  for (let i = 0; i < 3 && (await page.locator('[role="menu"]').count()) > 0; i += 1) await page.keyboard.press("Escape");
+  await expect(page.locator('[role="menu"]')).toHaveCount(0);
+}
+
+test("picker writes keep pick order: a held Group/Name creation, a failed superseded swap, project picks", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "pick-order");
+  const label = async (name: string, group?: string): Promise<string> => (await rpc(state, "create_label", { board, name, ...(group ? { group } : {}) })).label.id;
+  const size = await label("Size");
+  const s = await label("S", size);
+  const m = await label("M", size);
+  const alpha = await createProjectItem(state, board, "Alpha project");
+  const beta = await createProjectItem(state, board, "Beta project");
+  const created = await createTask(state, board, "Order me");
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+  const { holdNext, answered } = await pickerRoutes(page);
+  const names = async (): Promise<string[]> => {
+    const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as Array<{ id: string; name: string }>;
+    return (((await rpc(state, "get_item", { item: ref })).item.labels ?? []) as string[]).map((id) => catalog.find((c) => c.id === id)?.name ?? "?").sort();
+  };
+  const edit = itemPanel(page).getByTestId("labels-edit");
+  const menu = page.getByTestId("labels-menu");
+
+  // A Group/Name creation holds its place in the queue from the pick, through its catalog writes:
+  // a later pick of S waits for it, so S (the last pick) is what the item keeps.
+  let release = holdNext((method, params) => method === "create_label" && params.name === "L");
+  await edit.click();
+  await expect(menu).toBeVisible();
+  await page.keyboard.type("Size/L");
+  await page.getByRole("menuitem", { name: "Create “Size/L” (group/label)" }).click();
+  await closeMenus(page);
+  await edit.click();
+  await menu.getByTestId("label-group").click();
+  await page.getByRole("menuitemradio", { name: "S", exact: true }).click();
+  // Time for a write sent out of order to land first (none is).
+  await page.waitForTimeout(500);
+  const before = answered("update_item");
+  release();
+  await expect.poll(() => answered("update_item")).toBe(before + 2);
+  await expect.poll(names).toEqual(["S"]);
+  await closeMenus(page);
+
+  // A swap to M, superseded by a second click on M, and its write fails: S, which the item keeps, shows checked again.
+  release = holdNext((method, params) => method === "update_item" && ((params.add_labels as string[] | undefined) ?? []).includes(m), true);
+  await edit.click();
+  await menu.getByTestId("label-group").click();
+  const mRow = page.getByRole("menuitemradio", { name: "M", exact: true });
+  await mRow.click();
+  await mRow.click();
+  release();
+  await expect(page.getByRole("menuitemradio", { name: "S", exact: true })).toHaveAttribute("aria-checked", "true");
+  expect(await names()).toEqual(["S"]);
+  await closeMenus(page);
+  void s;
+
+  // Project picks, the first held: the last pick (Beta) is what the item keeps.
+  release = holdNext((method, params) => method === "update_item" && params.project === alpha.item.id);
+  const pickProject = async (title: string): Promise<void> => {
+    await itemPanel(page).getByTestId("project-edit").click();
+    await expect(page.getByTestId("project-menu")).toBeVisible();
+    await page.keyboard.type(title.split(" ")[0] as string);
+    await page.getByTestId("project-option").filter({ hasText: title }).click();
+    await expect(page.getByTestId("project-menu")).toHaveCount(0);
+  };
+  const sent = answered("update_item");
+  await pickProject("Alpha project");
+  await pickProject("Beta project");
+  await page.waitForTimeout(500);
+  release();
+  await expect.poll(() => answered("update_item")).toBe(sent + 2);
+  expect((await rpc(state, "get_item", { item: ref })).item.project_id).toBe(beta.item.id);
+
+  // Parent picks, the first held: the last pick (Second) is kept.
+  const first = await createTask(state, board, "First parent");
+  const second = await createTask(state, board, "Second parent");
+  const pickParent = async (title: string | null): Promise<void> => {
+    await itemPanel(page).getByTestId("parent-edit").click();
+    await expect(page.getByTestId("parent-menu")).toBeVisible();
+    if (title === null) await page.getByTestId("parent-none").click();
+    else {
+      await page.keyboard.type(title.split(" ")[0] as string);
+      await page.getByTestId("parent-option").filter({ hasText: title }).click();
+    }
+    await expect(page.getByTestId("parent-menu")).toHaveCount(0);
+  };
+  const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
+  release = holdNext((method, params) => method === "update_item" && params.parent === first.item.id);
+  const parents = answered("update_item");
+  await pickParent("First parent");
+  await pickParent("Second parent");
+  await page.waitForTimeout(500);
+  release();
+  await expect.poll(() => answered("update_item")).toBe(parents + 2);
+  expect(await parent()).toBe(second.item.id);
+  await expect(itemPanel(page)).toContainText("Second parent");
+
+  // An undo while the pick is unanswered: "No parent" waits for the held pick's answer, then undoes it.
+  release = holdNext((method, params) => method === "update_item" && params.parent === first.item.id);
+  const undo = answered("update_item");
+  await pickParent("First parent");
+  await pickParent(null);
+  await page.waitForTimeout(500);
+  expect(answered("update_item")).toBe(undo);
+  release();
+  await expect.poll(() => answered("update_item")).toBe(undo + 2);
+  expect(await parent()).toBeNull();
+});
+
+test("a parent pick undone before its event arrives is still sent", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "pick-undo");
+  await createTask(state, board, "Parent Alpha");
+  const created = await createTask(state, board, "Child");
+  const ref = `${board}#${created.item.number}`;
+  // The stream is held: the answers come, the item's events do not.
+  const stream = await gapStream(page);
+  await openItemQuiet(page, state, board, created.item.number);
+  const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
+  await itemPanel(page).getByTestId("parent-edit").click();
+  await expect(page.getByTestId("parent-menu")).toBeVisible();
+  await page.keyboard.type("Parent");
+  await page.getByTestId("parent-option").filter({ hasText: "Parent Alpha" }).click();
+  await expect.poll(parent).not.toBeNull();
+  // The item does not show the parent yet; the menu does (the pick), and "No parent" undoes it.
+  await itemPanel(page).getByTestId("parent-edit").click();
+  await expect(page.getByTestId("parent-none")).toHaveAttribute("aria-checked", "false");
+  await page.getByTestId("parent-none").click();
+  await expect.poll(parent, { timeout: 10_000 }).toBeNull();
+  stream.end();
+});
+
+test("status, priority and owner picks keep pick order; a panel status change made stale by another session is refused", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "pick-scalar");
+  const created = await createTask(state, board, "Scalar picks", { status: "Queued" });
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+  const { holdNext, answered } = await pickerRoutes(page);
+  const item = async (): Promise<{ priority: string; status_id: string }> => (await rpc(state, "get_item", { item: ref })).item;
+  const statusId = async (name: string): Promise<string> => ((await rpc(state, "get_board", { board })).task_statuses as Array<{ id: string; name: string }>).find((status) => status.name === name)?.id ?? "";
+  const panel = itemPanel(page);
+
+  // The panel's priority menu (`P`), the first pick held: the last pick (Low) is kept.
+  let release = holdNext((method, params) => method === "update_item" && params.priority === "high");
+  const sent = answered("update_item");
+  await panel.getByTestId("labels-edit").focus();
+  await page.keyboard.press("p");
+  await page.getByTestId("priority-high").click();
+  await panel.getByTestId("labels-edit").focus();
+  await page.keyboard.press("p");
+  await page.getByTestId("priority-low").click();
+  await page.waitForTimeout(500);
+  release();
+  await expect.poll(() => answered("update_item")).toBe(sent + 2);
+  expect((await item()).priority).toBe("low");
+
+  // A panel status pick, held while another session moves the task: refused (the newer move stays), and said so.
+  release = holdNext((method) => method === "move_item");
+  await panel.getByTestId("status-edit").click();
+  await page.getByTestId("status-option").filter({ hasText: "In Progress" }).click();
+  await moveItem(state, ref, "Done");
+  release();
+  await expect(panel.getByTestId("item-notice")).toContainText("changed meanwhile");
+  expect((await item()).status_id).toBe(await statusId("Done"));
+  await expect(panel.getByTestId("status-edit")).toContainText("Done");
+
+  // Card status picks (`S`), the first held: the second waits its turn, and the last pick (Queued) is kept.
+  await panel.getByTestId("item-close").click();
+  await expect(panel).toHaveCount(0);
+  const card = page.locator(`article.card[data-ref="${ref}"]`);
+  release = holdNext((method) => method === "move_item");
+  const moves = answered("move_item");
+  await card.focus();
+  await page.keyboard.press("s");
+  await page.getByTestId("status-option").filter({ hasText: "In Progress" }).click();
+  await card.focus();
+  await page.keyboard.press("s");
+  await page.getByTestId("status-option").filter({ hasText: "Queued" }).click();
+  await page.waitForTimeout(500);
+  release();
+  await expect.poll(() => answered("move_item"), { timeout: 10_000 }).toBe(moves + 2);
+  expect((await item()).status_id).toBe(await statusId("Queued"));
+  await expect(page.getByTestId("toast")).toHaveCount(0);
+
+  // Card owner picks (`A`), the first held: "Assign to me", then "No owner". The second waits its turn
+  // (its `if_owner` is the first pick, not the owner shown before it), so the last pick is kept.
+  release = holdNext((method, params) => method === "set_owner" && params.owner === state.agent.id);
+  const owners = answered("set_owner");
+  const pickOwner = async (testid: "owner-me" | "owner-none"): Promise<void> => {
+    await card.focus();
+    await page.keyboard.press("a");
+    await expect(page.getByTestId("owner-menu")).toBeVisible();
+    await page.getByTestId(testid).click();
+    await expect(page.getByTestId("owner-menu")).toHaveCount(0);
+  };
+  await pickOwner("owner-me");
+  await pickOwner("owner-none");
+  await page.waitForTimeout(500);
+  expect(answered("set_owner")).toBe(owners);
+  release();
+  await expect.poll(() => answered("set_owner"), { timeout: 10_000 }).toBe(owners + 2);
+  expect((await rpc(state, "get_item", { item: ref })).item.owner ?? null).toBeNull();
+  await expect(page.getByTestId("toast")).toHaveCount(0);
+});
+
+test("a queued picker write is dropped once its task moved to another board, and the panel that follows the task says so", async ({ page }) => {
+  const state = readState();
+  const intake = await createBoard(state, "pick-intake");
+  const web = await createBoard(state, "pick-web");
+  const bug = (await rpc(state, "create_label", { board: intake, name: "bug" })).label.id as string;
+  const docs = (await rpc(state, "create_label", { board: web, name: "docs" })).label.id as string;
+  const created = await createTask(state, intake, "Route me", { status: "Queued" });
+  const id = created.item.id as string;
+  await openItem(page, state, intake, created.item.number);
+  const { holdNext, answered } = await pickerRoutes(page);
+  const notice = itemPanel(page).getByTestId("item-notice");
+
+  // A label pick held, and a plain-name creation queued behind it; then the task moves to web.
+  let release = holdNext((method, params) => method === "update_item" && ((params.add_labels as string[] | undefined) ?? []).includes(bug));
+  await itemPanel(page).getByTestId("labels-edit").click();
+  const menu = page.getByTestId("labels-menu");
+  await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
+  await page.keyboard.type("release");
+  await page.getByRole("menuitem", { name: "Create label “release”" }).click();
+  await rpc(state, "move_item_board", { item: id, to_board: web });
+  release();
+  // Neither write lands on web: no label on the task, no "release" in web's catalog. The panel that
+  // follows the task to web says why.
+  await expect(page).toHaveURL(new RegExp(`#/b/${web}/i/`));
+  await expect(notice).toContainText("moved to another board, so the change was not sent");
+  await expect.poll(() => answered("update_item")).toBe(1);
+  expect((await rpc(state, "get_item", { item: id })).item.labels ?? []).toEqual([]);
+  const catalog = (await rpc(state, "list_labels", { board: web, limit: 500 })).items as Array<{ name: string }>;
+  expect(catalog.map((label) => label.name)).not.toContain("release");
+  await closeMenus(page);
+
+  // A detach queued behind a held write, then the task moves back to intake and gets a project
+  // there: the detach is not sent, and the project set after the move stays.
+  const webPlan = await createProjectItem(state, web, "Web plan");
+  await rpc(state, "update_item", { item: id, project: webPlan.item.id });
+  // A fresh page: the first notice must not stand in for the second.
+  await page.reload();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await expect(notice).toHaveCount(0);
+  await expect(itemPanel(page)).toContainText("Web plan");
+  release = holdNext((method, params) => method === "update_item" && ((params.add_labels as string[] | undefined) ?? []).includes(docs));
+  await itemPanel(page).getByTestId("labels-edit").click();
+  await menu.getByTestId("label-option").filter({ hasText: "docs" }).click();
+  await closeMenus(page);
+  await itemPanel(page).getByTestId("project-edit").click();
+  await page.getByTestId("project-none").click();
+  await rpc(state, "move_item_board", { item: id, to_board: intake });
+  const intakePlan = await createProjectItem(state, intake, "Intake plan");
+  await rpc(state, "update_item", { item: id, project: intakePlan.item.id });
+  const sent = answered("update_item");
+  release();
+  await expect(page).toHaveURL(new RegExp(`#/b/${intake}/i/`));
+  await expect(notice).toContainText("moved to another board, so the change was not sent");
+  await expect.poll(() => answered("update_item")).toBe(sent + 1);
+  // The queued detach is decided only after the queue's wait for the item to catch up (2 s at most):
+  // check after that, so a detach sent then would be counted.
+  await page.waitForTimeout(3000);
+  expect(answered("update_item")).toBe(sent + 1);
+  const after = (await rpc(state, "get_item", { item: id })).item;
+  expect(after.project_id).toBe(intakePlan.item.id);
+  expect(after.labels ?? []).toEqual([]);
+});
+
+test("property shortcuts: S, L and Shift P on the focused card, I on the hovered one; ignored while typing; a card never takes another's item", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "prop-keys");
+  await rpc(state, "create_label", { board, name: "bug" });
+  const owner = await newAgent(state, "prop-keys-owner");
+  await joinBoard(state, board, owner);
+  const theirs = await createTask(state, board, "Owned by another agent");
+  const theirsRef = `${board}#${theirs.item.number}`;
+  await rpc(state, "set_owner", { item: theirsRef, owner: owner.agent.id }, owner);
+  const created = await createTask(state, board, "Key me");
+  const ref = `${board}#${created.item.number}`;
+  const item = async () => (await rpc(state, "get_item", { item: ref })).item as { status_id: string; labels?: string[]; owner?: { id: string } };
+  const before = (await item()).status_id;
+  await openBoard(page, state, board);
+  const card = page.locator(`article.card[data-ref="${ref}"]`);
+
+  // S: the status menu, its current status checked; a pick moves the card and focus stays on it.
+  await card.focus();
+  await page.keyboard.press("s");
+  const status = page.getByTestId("status-menu");
+  await expect(status.locator('[role="menuitemradio"][aria-checked="true"]')).toBeFocused();
+  await status.locator('[data-testid="status-option"][aria-checked="false"]').first().click();
+  await expect(status).toHaveCount(0);
+  await expect.poll(async () => (await item()).status_id).not.toBe(before);
+  await expect(card).toBeFocused();
+
+  // L: the labels menu; a pick keeps it open; Escape returns to the card.
+  await page.keyboard.press("l");
+  const labels = page.getByTestId("labels-menu");
+  await labels.getByTestId("label-option").filter({ hasText: "bug" }).click();
+  await expect.poll(async () => (await item()).labels?.length ?? 0).toBe(1);
+  await page.keyboard.press("Escape");
+  await expect(labels).toHaveCount(0);
+  await expect(card).toBeFocused();
+
+  // Shift P: the project menu (P alone is priority).
+  await page.keyboard.press("Shift+P");
+  await expect(page.getByTestId("project-menu")).toBeVisible();
+  await expect(page.getByTestId("priority-menu")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("project-menu")).toHaveCount(0);
+
+  // Typing in a field: the keys are text.
+  const search = page.getByTestId("board-search");
+  await search.focus();
+  await page.keyboard.type("sl");
+  await expect(page.locator('[data-testid="status-menu"], [data-testid="labels-menu"]')).toHaveCount(0);
+  await search.fill("");
+
+  // I on the hovered card (focus elsewhere): assigned to me.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await card.hover();
+  await page.keyboard.press("i");
+  await expect.poll(async () => (await item()).owner?.id).toBe(state.agent.id);
+
+  // The owner guard (if_owner, the owner as shown): I on another agent's card is refused, never a take-over.
+  await page.locator(`article.card[data-ref="${theirsRef}"]`).focus();
+  await page.keyboard.press("i");
+  await expect(page.locator('[data-testid="toast"]')).toContainText(`Someone else owns ${theirsRef} now. Open the task to take it over.`);
+  expect((await rpc(state, "get_item", { item: theirsRef })).item.owner?.id).toBe(owner.agent.id);
+  // The refused write's 409 is the browser's own log line.
+  expect(errors.filter((error) => !error.includes("409"))).toEqual([]);
+});
+
+test("activity: a run of events between comments collapses into a group that opens from the keyboard, stays open after a reload, and folds A to B to A in the net view", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "feed-groups");
+  const created = await createTask(state, board, "Busy task");
+  const ref = `${board}#${created.item.number}`;
+  await rpc(state, "add_comment", { item: ref, body: "Starting." });
+  await rpc(state, "update_item", { item: ref, priority: "high" });
+  await rpc(state, "update_item", { item: ref, title: "Busy task, renamed" });
+  await rpc(state, "update_item", { item: ref, priority: "none" });
+  await rpc(state, "add_comment", { item: ref, body: "Done." });
+  await openItem(page, state, board, created.item.number);
+  const feed = itemPanel(page).getByTestId("feed");
+  const group = feed.getByTestId("feed-group");
+  await expect(group).toHaveCount(1);
+  const toggle = group.getByTestId("feed-group-toggle");
+  await expect(toggle).toHaveText("Show 3 events: changed priority and title");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  // The creation and both comments stay rows; the three changes are inside the group.
+  await expect(feed.locator(":scope > [data-testid='history-entry']")).toHaveCount(1);
+  await expect(feed.locator(":scope > [data-testid='comment']")).toHaveCount(2);
+
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(toggle).toHaveText("Hide 3 events: changed priority and title");
+  await expect(group.getByTestId("history-entry")).toHaveCount(3);
+  // The net view: none → high → none, by one actor within 10 minutes, reads as no net change.
+  await group.getByTestId("feed-group-net").check();
+  await expect(group.getByTestId("feed-noop")).toContainText("made no net change to priority");
+  await expect(group.getByTestId("history-entry")).toHaveCount(1);
+
+  // Remembered for this viewer: open (and the net view) after a reload.
+  await page.reload();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await expect(itemPanel(page).getByTestId("feed-group-toggle")).toHaveAttribute("aria-expanded", "true");
+  await expect(itemPanel(page).getByTestId("feed-noop")).toHaveCount(1);
+  await itemPanel(page).getByTestId("feed-group-net").uncheck();
+  await itemPanel(page).getByTestId("feed-group-toggle").press("Space");
+  await expect(itemPanel(page).getByTestId("feed-group-toggle")).toHaveAttribute("aria-expanded", "false");
+  await expect(itemPanel(page).getByTestId("feed-group").getByTestId("history-entry")).toHaveCount(0);
+});
+
+test("activity: each actor shows a person or agent badge, its delegate parent, harness, presence and the client surface", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "actor-tags");
+  const lead = await newAgent(state, "tag-lead");
+  const worker = (await adminRpc(state.socket, "register_agent", { name: uniqueSlug("tag-worker"), kind: "agent", parent: lead.agent.name, harness: "codex" })) as Credential;
+  await joinBoard(state, board, worker);
+  const created = await createTask(state, board, "Tagged");
+  const ref = `${board}#${created.item.number}`;
+  await rpc(state, "add_comment", { item: ref, body: "From a worker." }, worker);
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+
+  // The creation, by the signed-in person over the API (the e2e helper names no client).
+  const creation = panel.locator('[data-testid="history-entry"][data-kind="item_created"] [data-testid="actor-tag"]');
+  await expect(creation.locator(".actor-kind")).toHaveText("person");
+  await expect(creation.getByTestId("actor-via")).toHaveText("via api");
+  // A history row has the actor's presence dot, named in words (not color alone).
+  const dot = panel.locator('[data-testid="history-entry"][data-kind="item_created"] [data-testid="presence-dot"]');
+  await expect(dot).toHaveAttribute("aria-label", /^@.+: .+/);
+  // The worker's comment: an agent badge, its parent and its harness, all as visible text (no native title).
+  const work = panel.locator('[data-testid="comment"]').filter({ hasText: "From a worker." }).getByTestId("actor-tag");
+  await expect(work.locator(".actor-kind")).toHaveText("agent");
+  await expect(work).toContainText(`delegate of @${lead.agent.name}`);
+  await expect(work.getByTestId("actor-via")).toHaveText("via api");
+  await expect(work.getByTestId("actor-harness")).toHaveText("on codex");
+  await expect(work).not.toHaveAttribute("title");
+  // The hover card: Enter opens it as a dialog that takes focus; Esc gives focus back.
+  const card = page.getByTestId("actor-card");
+  await work.focus();
+  await page.keyboard.press("Enter");
+  await expect(card).toHaveAttribute("role", "dialog");
+  // Focus moves to its Close button, so Tab stays inside the card.
+  await expect(card.getByTestId("actor-card-close")).toBeFocused();
+  await expect(card).toHaveAttribute("aria-label", `@${worker.agent.name}`);
+  await expect(card.getByTestId("actor-card-presence")).not.toHaveText("");
+  await expect(card.getByTestId("actor-card-harness")).toHaveText("codex");
+  await expect(card.getByTestId("actor-card-parent")).toHaveText(`@${lead.agent.name}`);
+  await expect(card.getByTestId("actor-card-via")).toHaveText("api");
+  await page.keyboard.press("Escape");
+  await expect(card).toHaveCount(0);
+  await expect(work).toBeFocused();
+  await expect(panel).toBeVisible();
+  // A hover shows it as a preview that leaves focus where it was; the pointer can rest on it, and leaving closes it.
+  await panel.locator('[data-testid="comment-text"]').focus();
+  await work.hover();
+  await expect(card).toBeVisible();
+  await expect(card).not.toHaveAttribute("role", "dialog");
+  await expect(panel.locator('[data-testid="comment-text"]')).toBeFocused();
+  await card.hover();
+  await page.waitForTimeout(300);
+  await expect(card).toBeVisible();
+  await page.mouse.move(0, 0);
+  await expect(card).toHaveCount(0);
+  // A comment from this page records the web UI.
+  await panel.locator('[data-testid="comment-text"]').fill("From the page.");
+  await panel.locator('[data-testid="comment-post"]').click();
+  const mine = panel.locator('[data-testid="comment"]').filter({ hasText: "From the page." }).getByTestId("actor-tag");
+  await expect(mine.getByTestId("actor-via")).toHaveText("via web");
+  await expect(mine.locator(".actor-kind")).toHaveText("person");
+});
+
+test("due dates: Shift D, typed and grid picks, the card date and its marks, history, clear", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "due-dates");
+  const created = await createTask(state, board, "Dated");
+  const ref = `${board}#${created.item.number}`;
+  // The next Friday from the browser's local today (never today), as the picker reads "fri".
+  const iso = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const friday = await page.evaluate(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7 || 7));
+    return [d.getFullYear(), d.getMonth(), d.getDate()];
+  });
+  const fri = iso(new Date(friday[0], friday[1], friday[2]));
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const button = panel.getByTestId("item-due");
+  await expect(button).toContainText("No date");
+
+  // Shift D opens the picker; "fri" and Enter set the date; focus returns to the row.
+  await panel.click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("Shift+D");
+  const input = page.getByTestId("due-input");
+  await expect(input).toBeFocused();
+  await input.fill("fri");
+  await expect(page.getByTestId("due-input-result")).toContainText("Friday");
+  await input.press("Enter");
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.due).toBe(fri);
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(button).toBeFocused();
+  const cardDate = page.locator(`article.card[data-ref="${ref}"] [data-testid="card-due"]`);
+  await expect(cardDate).toHaveAttribute("data-mark", "soon");
+  await openFeedGroups(page);
+  await expect(panel.locator('[data-testid="history-entry"][data-kind="item_updated"]').filter({ hasText: `due none → ${fri}` })).toHaveCount(1);
+
+  // The month grid from the keyboard: down from the field, one day right, Enter.
+  await button.click();
+  await page.getByTestId("due-input").press("ArrowDown");
+  await expect(page.locator(`[data-testid="due-grid"] [data-date="${fri}"]`)).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  const saturday = new Date(friday[0], friday[1], friday[2] + 1);
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.due).toBe(iso(saturday));
+
+  // A past date is overdue on the card and the row; Clear removes it.
+  await rpc(state, "update_item", { item: ref, due: "2000-01-01" });
+  await expect(cardDate).toHaveAttribute("data-mark", "overdue");
+  await expect(cardDate).toContainText("Jan 1, 2000");
+  await expect(button).toHaveAttribute("data-mark", "overdue");
+  await button.click();
+  await page.getByTestId("due-clear").click();
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.due).toBeUndefined();
+  await expect(cardDate).toHaveCount(0);
+  await expect(button).toContainText("No date");
+});
+
+test("estimates: the settings scale, the panel row, the card text and history; a value off the scale shows its points; off hides them", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "estimates");
+  const created = await createTask(state, board, "Sized");
+  const ref = `${board}#${created.item.number}`;
+  // An admin picks the T-shirt scale in board settings.
+  await authorize(page, state);
+  await page.goto(`${state.httpUrl}/#/b/${encodeURIComponent(board)}/settings`);
+  await expect(page.locator('[data-testid="board-settings"]')).toHaveAttribute("data-editable", "true", { timeout: 15_000 });
+  await page.locator('[data-testid="general-estimate-scale"]').selectOption("tshirt");
+  await page.locator('[data-testid="general-save"]').click();
+  await expect(page.locator('[data-testid="general-saved"]')).toBeVisible();
+  expect((await rpc(state, "get_board", { board })).board.estimate_scale).toBe("tshirt");
+
+  // The panel's Estimate row: M from the keyboard.
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const picker = panel.getByTestId("item-estimate");
+  await expect(picker).toHaveValue("");
+  await picker.focus();
+  await page.keyboard.press("m");
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.estimate).toBe(3);
+  await expect(picker).toHaveValue("3");
+  // The select was disabled for the write; focus comes back to it.
+  await expect(picker).toBeFocused();
+  const cardText = page.locator(`article.card[data-ref="${ref}"] [data-testid="card-estimate"]`);
+  await expect(cardText).toHaveText("Estimate M");
+  await openFeedGroups(page);
+  await expect(panel.locator('[data-testid="history-entry"][data-kind="item_updated"]').filter({ hasText: "estimate none → 3" })).toHaveCount(1);
+
+  // Another scale keeps the value: 3 is off the exponential scale, so it shows its points.
+  await rpc(state, "update_board", { board, estimate_scale: "exponential" });
+  await expect(cardText).toHaveText("Estimate 3");
+  await expect(picker.locator("option:checked")).toHaveText("3 (off the scale)");
+  // Off: no row, no card text; the value stays stored.
+  await rpc(state, "update_board", { board, estimate_scale: "off" });
+  await expect(panel.getByTestId("item-estimate")).toHaveCount(0);
+  await expect(cardText).toHaveCount(0);
+  expect((await rpc(state, "get_item", { item: ref })).item.estimate).toBe(3);
+});
+
+test("a deleted item closes its panel with a notice", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "item-delete");
+  const created = await createTask(state, board, "Delete me");
+  await openItem(page, state, board, created.item.number);
+  await rpc(state, "delete_item", { item: `${board}#${created.item.number}` });
+  await expect(itemPanel(page)).toHaveCount(0);
+  await expect(page.locator('[data-testid="toast"]')).toContainText(`${board}#${created.item.number} was deleted.`);
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}$`));
+});
+
+test("the drop-message prompt (off by default) sends move_item's message", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "dropmsg");
+  const first = await createTask(state, board, "Prompt me", { status: "Backlog" });
+  const second = await createTask(state, board, "No prompt", { status: "Backlog" });
+  await openBoard(page, state, board);
+
+  // Off by default: a drop moves at once, without a message.
+  await page.locator('[data-testid="settings-toggle"]').click();
+  await expect(page.locator('[data-testid="setting-drop-message"]')).not.toBeChecked();
+  await page.locator('[data-testid="settings-toggle"]').click();
+  await dragCard(page, `${board}#${second.item.number}`, "Queued");
+  await expect(column(page, "Queued").locator(`article.card[data-ref="${board}#${second.item.number}"]`)).toBeVisible();
+  await expect(page.locator('[data-testid="drop-message"]')).toHaveCount(0);
+
+  // On: the drop asks, and the message lands in the item's history.
+  await page.locator('[data-testid="settings-toggle"]').click();
+  await page.locator('[data-testid="setting-drop-message"]').check();
+  await page.locator('[data-testid="settings-toggle"]').click();
+  await dragCard(page, `${board}#${first.item.number}`, "In Review");
+  const dialog = page.locator('[data-testid="drop-message"]');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("In Review");
+  await dialog.locator('[data-testid="drop-message-text"]').fill("Ready for review: tests pass.");
+  await dialog.locator('[data-testid="drop-message-move"]').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(column(page, "In Review").locator(`article.card[data-ref="${board}#${first.item.number}"]`)).toBeVisible();
+  await expect
+    .poll(async () => (await history(state, `${board}#${first.item.number}`)).filter((e) => e.kind === "item_moved").map((e) => e.data.message))
+    .toEqual(["Ready for review: tests pass."]);
+  // The first move carried none.
+  expect((await history(state, `${board}#${second.item.number}`)).filter((e) => e.kind === "item_moved").map((e) => e.data.message)).toEqual([undefined]);
+
+  // The setting is kept per viewer, across reloads; Cancel leaves the card.
+  await page.reload();
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+  await page.locator('[data-testid="settings-toggle"]').click();
+  await expect(page.locator('[data-testid="setting-drop-message"]')).toBeChecked();
+  await page.locator('[data-testid="settings-toggle"]').click();
+  await dragCard(page, `${board}#${first.item.number}`, "Done");
+  await dialog.locator('[data-testid="drop-message-cancel"]').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(column(page, "In Review").locator(`article.card[data-ref="${board}#${first.item.number}"]`)).toBeVisible();
+  expect((await rpc(state, "get_item", { item: `${board}#${first.item.number}` })).item.version).toBe(2);
+});
+
+test("admins edit the instructions: rendered markdown, a version bump, and a clean conflict", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "instr-edit", { instructions: "# Process\n\nClaim first." });
+  const other = await newAgent(state, "instr-other");
+  await joinBoard(state, board, other);
+  // Instructions are admin-only (board roles): make the second writer an admin.
+  await rpc(state, "set_member_role", { board, agent: other.agent.name, role: "admin" });
+  await openBoard(page, state, board);
+  await page.locator('[data-testid="instructions-toggle"]').click();
+  const panel = page.locator('[data-testid="instructions-panel"]');
+  await expect(panel.locator('[data-testid="instructions-text"] h3')).toHaveText("Process");
+
+  // The header keeps the read view; its Edit opens the editor on the settings page.
+  await panel.locator('[data-testid="instructions-edit"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings/instructions$`));
+  const section = page.locator('[data-testid="settings-instructions"]');
+  await section.locator('[data-testid="settings-instructions-edit"]').click();
+  await expect(section.locator('[data-testid="instructions-editor"]')).toHaveValue("# Process\n\nClaim first.");
+  await section.locator('[data-testid="instructions-editor"]').fill("# Process\n\n1. Claim first.\n2. Move with a **message**.");
+  await section.locator('[data-testid="instructions-save"]').click();
+  await expect(section.locator('[data-testid="instructions-version"]')).toHaveText("Version 2");
+  await expect(section.locator('[data-testid="instructions-text"] li strong')).toHaveText("message");
+  const saved = (await rpc(state, "get_board", { board })).board;
+  expect(saved.instructions_version).toBe(2);
+  expect(saved.instructions).toBe("# Process\n\n1. Claim first.\n2. Move with a **message**.");
+
+  // A change landing while editing: the save shows the newer text and keeps the draft.
+  await section.locator('[data-testid="settings-instructions-edit"]').click();
+  await section.locator('[data-testid="instructions-editor"]').fill("My process");
+  await rpc(state, "update_board", { board, instructions: "Their process" }, other);
+  await expect(section.locator('[data-testid="instructions-newer"]')).toContainText("version 3");
+  await section.locator('[data-testid="instructions-save"]').click();
+  await expect(section.locator('[data-testid="instructions-conflict"]')).toContainText("Their process");
+  await expect(section.locator('[data-testid="instructions-editor"]')).toHaveValue("My process");
+  expect((await rpc(state, "get_board", { board })).board.instructions).toBe("Their process");
+  await section.locator('[data-testid="instructions-save"]').click();
+  await expect(section.locator('[data-testid="instructions-version"]')).toHaveText("Version 4");
+  await expect(section.locator('[data-testid="instructions-text"]')).toHaveText("My process");
+  expect((await rpc(state, "get_board", { board })).board.instructions_version).toBe(4);
+});
+
+test("an inbox message about an item opens that item's detail panel on its board", async ({ page }) => {
+  const state = readState();
+  const reader = await newAgent(state, "item-reader", "human");
+  const commenter = await newAgent(state, "item-commenter");
+  const board = await createBoard(state, "inbox-item");
+  await joinBoard(state, board, commenter);
+  const created = await createTask(state, board, "Subscribed item", { subscribers: [reader.agent.name] });
+  // Comments reach only subscribers at `all` (the default level, `status`, hears status changes).
+  await rpc(state, "set_subscription_level", { item: `${board}#${created.item.number}`, agent: reader.agent.name, level: "all" });
+  await rpc(state, "mark_read", { all: true }, reader);
+  await rpc(state, "add_comment", { item: `${board}#${created.item.number}`, body: "Have a look" }, commenter);
+
+  // From the board picker: the link opens the board with the item.
+  await authorize(page, state, reader);
+  await page.goto(`${state.httpUrl}/#/`);
+  const toggle = page.locator('[data-testid="inbox-toggle"]');
+  await expect(toggle).toHaveAttribute("data-unread", "1", { timeout: 10_000 });
+  await toggle.click();
+  await page.locator('[data-testid="inbox-item"][data-topic="comment"]').click();
+  const link = page.locator('[data-testid="inbox-ref"]');
+  await expect(link).toHaveText(`Open ${board}#${created.item.number}`);
+  await link.click();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await expect(itemPanel(page)).toHaveAttribute("data-item", String(created.item.number));
+  await expect(itemPanel(page).locator('[data-testid="item-title"]')).toHaveText("Subscribed item");
+  await expect(itemPanel(page).locator('[data-testid="comment-body"]')).toHaveText("Have a look");
+  await expect(page.locator('[data-testid="inbox-panel"]')).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`#/b/${board}/i/${created.item.number}$`));
+});
+
+// ---- Data currency: gaps, resets, stale text and failed pages ----------------
+// Routes stand in for the network: the board's event stream is held (a real
+// gap: changes made meanwhile are never streamed) and then answered 410,
+// which resets the board view; RPCs are held or failed to open the windows
+// the panel must handle. No route logs a header or a body.
+
+/** Holds the board's first event stream connection until `end()`, which answers 410 (a reset); later connections pass. */
+async function gapStream(page: Page): Promise<{ end: () => void }> {
+  let end: () => void = () => undefined;
+  const ended = new Promise<void>((resolve) => (end = resolve));
+  let first = true;
+  await page.route(
+    (url) => url.pathname === "/api/v1/events",
+    async (route) => {
+      if (!first) return route.continue();
+      first = false;
+      await ended;
+      await route.fulfill({ status: 410, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "snapshot_required", message: "cursor expired", retryable: true } }) });
+    },
+  );
+  return { end };
+}
+
+/** Opens a board's item without waiting for its stream (it may be held). */
+async function openItemQuiet(page: Page, state: E2EState, board: string, number: number): Promise<void> {
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${number}`);
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible({ timeout: 15_000 });
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+}
+
+type RpcRoute = Parameters<Parameters<Page["route"]>[1]>[0];
+
+/** Routes the page's RPCs through `handle` (return false to let one pass). */
+async function routeRpc(page: Page, handle: (method: string, params: Record<string, unknown>, route: RpcRoute) => Promise<boolean>): Promise<void> {
+  await page.route(
+    (url) => url.pathname === "/api/v1/rpc",
+    async (route) => {
+      const body = route.request().postDataJSON() as { method?: string; params?: Record<string, unknown> } | null;
+      if (body?.method && (await handle(body.method, body.params ?? {}, route))) return;
+      await route.continue();
+    },
+  );
+}
+
+test("after a stream gap and reset, the panel re-reads the item and pages comments and history again", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "gap");
+  const agent = await newAgent(state, "gap-agent");
+  await joinBoard(state, board, agent);
+  const created = await createTask(state, board, "Through the gap", { status: "Backlog" });
+  const ref = `${board}#${created.item.number}`;
+  const gap = await gapStream(page);
+  await openItemQuiet(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  await expect(panel.locator('[data-testid="history-entry"]')).toHaveCount(1);
+  await expect(panel.locator('[data-testid="comment"]')).toHaveCount(0);
+
+  // Changes the stream never delivers.
+  await rpc(state, "add_comment", { item: ref, body: "Written during the gap" }, agent);
+  await rpc(state, "move_item", { item: ref, to: { status: "In Review" }, message: "Moved during the gap." }, agent);
+  gap.end();
+
+  await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 15_000 });
+  await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(["Written during the gap"]);
+  await expect(panel.locator('[data-testid="item-status"]')).toHaveText("In Review");
+  await expect(panel.locator('[data-testid="history-message"]')).toHaveText("Moved during the gap.");
+  // The activity feed: created, the comment (from its comment_added entry), the move.
+  await expect(panel.locator('[data-testid="history-entry"]')).toHaveCount(2);
+  await expect(panel.locator('[data-testid="feed"] > li')).toHaveCount(3);
+  // And it is live again afterwards.
+  await rpc(state, "add_comment", { item: ref, body: "After the reset" }, agent);
+  await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(["Written during the gap", "After the reset"]);
+});
+
+// ---- Review run 2: the reload path -------------------------------------------------
+
+/** Rewrites the JSON result of one routed RPC (the response is fetched from the daemon first). */
+async function rewrite(route: RpcRoute, change: (result: Record<string, any>) => void): Promise<void> {
+  const response = await route.fetch();
+  const json = (await response.json()) as { result: Record<string, any> };
+  change(json.result);
+  await route.fulfill({ response, json });
+}
+
+// ---- Review run 3: a reload's read in flight -----------------------------------------
+
+/**
+ * Holds the panel's reload read (`get_item` by id, once armed) until `release()`,
+ * then answers it as a restored timeline: the same version, `restored` text and title.
+ */
+async function holdReload(page: Page, itemId: string, restored: { description?: string; title: string }) {
+  let armed = false;
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached: () => void = () => undefined;
+  /** Resolves once the reload's read reached the route (the reload is pending). */
+  const hit = new Promise<void>((resolve) => (reached = resolve));
+  await routeRpc(page, async (method, params, route) => {
+    if (!armed || method !== "get_item" || params.item !== itemId) return false;
+    armed = false;
+    reached();
+    await released;
+    await rewrite(route, (result) => {
+      if (restored.description !== undefined) result.item.description = restored.description;
+      result.item.title = restored.title;
+    });
+    return true;
+  });
+  return { arm: () => (armed = true), release: () => release(), hit };
+}
+
+test("while a reload's read is in flight, paging, Retry and writes are disabled; the first page shows after", async ({ page }) => {
+  test.setTimeout(120_000);
+  const state = readState();
+  const board = await createBoard(state, "reload-pending");
+  const created = await createTask(state, board, "Many comments");
+  const ref = `${board}#${created.item.number}`;
+  // More history than one page (100): created + 105 comments.
+  for (let start = 1; start <= 105; start += 15) {
+    await Promise.all(Array.from({ length: 15 }, (_, k) => rpc(state, "add_comment", { item: ref, body: `comment ${String(start + k).padStart(3, "0")}` })));
+  }
+  // The comments of the first history page (the panel's page size), in the history's order
+  // (created in parallel batches, so not by number); later comments wait for the next page.
+  const firstPage = ((await rpc(state, "item_history", { item: ref, limit: 100 })).items as Array<{ kind: string; data: { comment?: { body: string } } }>)
+    .filter((e) => e.kind === "comment_added")
+    .map((e) => e.data.comment?.body ?? "");
+  expect(firstPage.length).toBeLessThan(105);
+  const gap = await gapStream(page);
+  const reload = await holdReload(page, created.item.id, { title: "Many comments (restored)" });
+  await openItemQuiet(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const more = panel.locator('[data-testid="feed-more"]');
+  await expect(more).toBeEnabled();
+  await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(firstPage);
+
+  reload.arm();
+  gap.end();
+  await expect(panel).toHaveAttribute("data-reloading", "true", { timeout: 15_000 });
+  await expect(panel.locator('[data-testid="item-reloading"]')).toHaveText("Refreshing…");
+  await expect(more).toBeDisabled();
+  await expect(panel.locator('[data-testid="history-error-retry"], [data-testid="comments-error-retry"]')).toHaveCount(0);
+  await expect(panel.locator('[data-testid="owner-picker"]')).toBeDisabled();
+  await expect(panel.locator('[data-testid="subscribe-toggle"]')).toBeDisabled();
+  await expect(panel.locator('[data-testid="description-edit"]')).toBeDisabled();
+  // Any comment write while frozen would show here (the Post button is disabled; Ctrl/Cmd+Enter bypasses it).
+  let commentWrites = 0;
+  page.on("request", (request) => {
+    if (request.url().endsWith("/api/v1/rpc") && (request.postDataJSON() as { method?: string } | null)?.method === "add_comment") commentWrites += 1;
+  });
+  await panel.locator('[data-testid="comment-text"]').fill("Not while refreshing");
+  await expect(panel.locator('[data-testid="comment-post"]')).toBeDisabled();
+  // Ctrl+Enter, the rich input's post shortcut, starts nothing while frozen either: no request, and no
+  // "Could not add the comment" refusal (the controller would refuse it), as for the disabled Post button.
+  await panel.locator('[data-testid="comment-text"]').press("Control+Enter");
+  // A refusal would surface within a moment; give it the chance before checking there is none.
+  await page.waitForTimeout(500);
+  await expect(page.getByText("Could not add the comment")).toHaveCount(0);
+  // A forced click on the disabled control sends nothing.
+  await more.click({ force: true });
+
+  reload.release();
+  await expect(panel.locator('[data-testid="item-title"]')).toHaveText("Many comments (restored)", { timeout: 15_000 });
+  await expect(panel).toHaveAttribute("data-reloading", "false");
+  // The fresh first page again.
+  await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(firstPage);
+  await expect(more).toBeEnabled();
+  await more.click();
+  await expect(panel.locator('[data-testid="comment"]')).toHaveCount(105);
+  await expect(more).toHaveCount(0);
+  await expect(panel.locator('[data-testid="comment-post"]')).toBeEnabled();
+  expect(commentWrites).toBe(0);
+});
+
+// ---- Review run 4: overflow during a read; a failed first load ----------------------
+
+test("events overflowing the panel's read are not lost: the panel reads the item again", async ({ page }) => {
+  test.setTimeout(180_000);
+  const state = readState();
+  const board = await createBoard(state, "overflow");
+  const boardId = (await rpc(state, "get_board", { board })).board.id as string;
+  const item = await createTask(state, board, "Before the flood", { status: "Backlog" });
+  const other = await createTask(state, board, "Noisy neighbour", { status: "Queued" });
+  const ref = `${board}#${item.item.number}`;
+  const otherRef = `${board}#${other.item.number}`;
+  // The panel's first read happens now (before the flood); its answer waits for `release`.
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let reached: () => void = () => undefined;
+  const hit = new Promise<void>((resolve) => (reached = resolve));
+  let held = false;
+  await routeRpc(page, async (method, params, route) => {
+    if (held || method !== "get_item" || params.item !== `${boardId}#${item.item.number}`) return false;
+    held = true;
+    const response = await route.fetch();
+    reached();
+    await released;
+    await route.fulfill({ response });
+    return true;
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.item.number}`);
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 15_000 });
+  await hit;
+
+  // More events than the panel holds while its read is in flight, then a rename of its item.
+  const FLOOD = 2_005;
+  for (let start = 0; start < FLOOD; start += 100) {
+    await Promise.all(Array.from({ length: Math.min(100, FLOOD - start) }, (_, k) => rpc(state, "add_comment", { item: otherRef, body: `noise ${start + k}` })));
+  }
+  await rpc(state, "update_item", { item: ref, title: "Renamed after the flood" });
+  // The board view applied all of them (the stream is ordered): the rename is on the card.
+  await expect(page.locator(`article.card[data-ref="${ref}"] .card-title`)).toHaveText("Renamed after the flood", { timeout: 60_000 });
+  await expect(page.locator(`article.card[data-ref="${otherRef}"] [data-comments]`)).toHaveAttribute("data-comments", String(FLOOD));
+
+  release();
+  const panel = itemPanel(page);
+  await expect(panel.locator('[data-testid="item-title"]')).toHaveText("Renamed after the flood", { timeout: 15_000 });
+  await expect(panel).toHaveAttribute("data-reloading", "false");
+  await expect(panel.locator('[data-testid="history-entry"]')).toHaveCount(2);
+});
+
+/** Fails the panel's first read of `board#number` once, with a 503. */
+async function failFirstRead(page: Page, boardId: string, number: number): Promise<void> {
+  let failed = false;
+  await routeRpc(page, async (method, params, route) => {
+    if (failed || method !== "get_item" || params.item !== `${boardId}#${number}`) return false;
+    failed = true;
+    await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "unavailable", message: "try again", retryable: true } }) });
+    return true;
+  });
+}
+
+// ---- Review run 5: the recovery obligation; held live entries never evicted ---------------
+
+test("task relations: mark a duplicate from the panel, the chip and both panels' links, relate and unrelate, undo by moving it back", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "relations");
+  await createTask(state, board, "Canonical work", { status: "Queued" });
+  await createTask(state, board, "Same work, filed twice", { status: "Queued" });
+  await createTask(state, board, "Neighbouring work", { status: "Queued" });
+
+  await openItem(page, state, board, 2);
+  // The Duplicate status does not exist yet: no hidden column to show.
+  await expect(page.locator("section.column[data-status-name='Duplicate']")).toHaveCount(0);
+  const section = itemPanel(page).locator('[data-testid="relations-section"]');
+  await expect(section).toBeVisible();
+  await section.locator('[data-testid="mark-duplicate"]').click();
+  await section.locator('[data-testid="mark-input"]').fill("#1");
+  await section.locator('[data-testid="mark-submit"]').click();
+  await expect(section.locator('[data-testid="mark-done"]')).toContainText("Marked as a duplicate of #1.");
+  await expect(section.locator('[data-testid="rel-entry"][data-kind="duplicates"]')).toHaveAttribute("data-ref", "#1");
+
+  // The first mark created the board's Duplicate status: its column shows, holding the card with its chip.
+  const duplicates = column(page, "Duplicate");
+  await expect(duplicates.locator(`article.card[data-ref="${board}#2"]`)).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator(`article.card[data-ref="${board}#2"] [data-testid="duplicate-chip"]`)).toHaveText("Duplicate of #1");
+
+  // The canonical's panel lists it the other way round, linked.
+  await section.locator('[data-testid="rel-entry"][data-kind="duplicates"] [data-testid="rel-link"]').click();
+  await expect(itemPanel(page)).toHaveAttribute("data-item", "1");
+  const canonical = itemPanel(page).locator('[data-testid="relations-section"]');
+  await expect(canonical.locator('[data-testid="rel-entry"][data-kind="duplicated_by"]')).toHaveAttribute("data-ref", "#2");
+
+  // Relate and unrelate (organization only: no status change).
+  await canonical.locator('[data-testid="relate-open"]').click();
+  await canonical.locator('[data-testid="relate-input"]').fill("#3");
+  await canonical.locator('[data-testid="relate-add"]').click();
+  await expect(canonical.locator('[data-testid="rel-entry"][data-kind="related"]')).toHaveAttribute("data-ref", "#3");
+  expect((await rpc(state, "get_item", { item: `${board}#3` })).item.relations?.related?.map((r: { number: number }) => r.number)).toEqual([1]);
+  await canonical.locator('[data-testid="rel-entry"][data-kind="related"] [data-testid="rel-remove"]').click();
+  await expect(canonical.locator('[data-testid="rel-entry"][data-kind="related"]')).toHaveCount(0);
+
+  // Undo: moving the duplicate out of the done statuses clears the relation; the empty column hides again.
+  await itemPanel(page).locator('[data-testid="item-close"]').click();
+  await expect(itemPanel(page)).toHaveCount(0);
+  await dragCard(page, `${board}#2`, "Queued");
+  await expect(page.locator('[data-testid="toast"]')).toContainText(`${board}#2 is no longer a duplicate of #1`);
+  await expect(column(page, "Queued").locator(`article.card[data-ref="${board}#2"]`)).toBeVisible();
+  await expect(page.locator(`article.card[data-ref="${board}#2"] [data-testid="duplicate-chip"]`)).toHaveCount(0);
+  await expect(page.locator("section.column[data-status-name='Duplicate']")).toHaveCount(0);
+  await page.locator(`article.card[data-ref="${board}#1"]`).click();
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true");
+  await expect(itemPanel(page).locator('[data-testid="relations-section"] [data-testid="rel-entry"]')).toHaveCount(0);
+  expect((await rpc(state, "get_item", { item: `${board}#2` })).item.relations?.duplicate_of).toBeUndefined();
+  expect(errors).toEqual([]);
+});
+
+test("cross-board dependencies: depend on another board's task, complete it there, the task unblocks", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const board = await createBoard(state, "xdeps");
+  const ops = await createBoard(state, "xdeps-ops");
+  await createTask(state, board, "Ship the release", { status: "Queued" });
+  await createTask(state, ops, "Provision the cluster", { status: "Queued" });
+
+  await openItem(page, state, board, 1);
+  const section = itemPanel(page).locator('[data-testid="deps-section"]');
+  // Another board's task is typed as ops#1 (or found by title).
+  await section.locator('[data-testid="dep-open"]').click();
+  await section.locator('[data-testid="dep-input"]').fill(`${ops}#1`);
+  await section.locator('[data-testid="dep-add"]').click();
+  const entry = section.locator('[data-testid="dep-entry"]');
+  await expect(entry).toHaveAttribute("data-ref", `${ops}#1`);
+  await expect(entry).toHaveAttribute("data-done", "false");
+  const badge = page.locator(`article.card[data-ref="${board}#1"] [data-testid="blocked-badge"]`);
+  await expect(badge).toBeVisible();
+
+  // Completed on its own board: the recount reaches this board's stream and the task unblocks.
+  await moveItem(state, `${ops}#1`, "Done");
+  await expect(entry).toHaveAttribute("data-done", "true");
+  await expect(badge).toHaveCount(0);
+
+  // The link opens the dependency on its board, whose "Blocks" names this task.
+  await entry.locator('[data-testid="dep-link"]').click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${ops}/i/1$`));
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+  await expect(itemPanel(page).locator('[data-testid="blocks-entry"]')).toHaveAttribute("data-ref", `${board}#1`);
+  expect(errors).toEqual([]);
+});
+
+// The item panel at narrow widths.
+test("the item panel fits from 1280 down to 360 px: nothing inside is wider than the panel", async ({ page }) => {
+  test.setTimeout(120_000);
+  const state = readState();
+  const writer = await newAgent(state, "panel-writer", "agent", "Docs Writer");
+  const board = uniqueSlug("panel-narrow");
+  await rpc(state, "create_board", { slug: board, name: "Release 2.0" });
+  await joinBoard(state, board, writer);
+  await rpc(state, "create_label", { board, name: "release", color: "#2f9e5b" });
+  const item = await rpc(state, "create_item", {
+    board, kind: "task", title: "Write the 2.0 release notes, a title long enough to wrap on a phone", status: "Backlog", priority: "high",
+    labels: ["release"], owner: writer.agent.name, subscribers: [state.agent.name],
+    description: "Notes with a `code` span and https://example.com/an/unbroken/url/that/keeps/going/and/going/and/going/123456789",
+    links: [{ kind: "pr", target: "https://example.com/pr/412", title: "PR #412: release notes" }, { kind: "branch", target: "docs/release-2.0-with-a-long-branch-name-that-goes-on" }],
+  });
+  const ref = `${board}#${item.item.number}`;
+  await rpc(state, "add_comment", { item: ref, body: "```\nboard attach get att_0000000000000000000001 --output ./a/very/long/path/to/the/release-notes-draft-final-v2.md --overwrite\n```\nand https://example.com/an/unbroken/url/that/keeps/going/and/going/and/going/forever/123" }, writer);
+  await rpc(state, "move_item", { item: ref, to: { status: "In Progress" }, message: "Picked up after the freeze: https://example.com/a/long/link/in/a/move/message/that/does/not/break" }, writer);
+  await upload(state, { item: ref, name: `${"x".repeat(60)}-release-notes-attachment-${"y".repeat(60)}.md`, type: "text/markdown" }, Buffer.from("# Notes"));
+  const dep = await createTask(state, board, "A dependency with a fairly long title for the relations list", { status: "Queued" });
+  await rpc(state, "update_item", { item: ref, add_dependencies: [`${board}#${dep.item.number}`] });
+  await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "Postgres or SQLite for the single-node build? SQLite keeps it one file." }, writer);
+
+  const panel = page.locator('[data-testid="item-panel"]');
+  for (const width of [1280, 768, 390, 360]) {
+    await page.setViewportSize({ width, height: 844 });
+    await authorize(page, state);
+    await page.goto(`${boardUrl(state, board)}/i/${item.item.number}`);
+    await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+    await expect(panel.locator('[data-testid="comment"]')).toHaveCount(1);
+    await expect(panel.locator('[data-testid="attachment"]')).toHaveCount(1);
+    const report = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="item-panel"]') as HTMLElement;
+      const body = el.querySelector(".panel-body") as HTMLElement;
+      const box = el.getBoundingClientRect();
+      // Elements that stick out of the panel (code blocks may scroll inside their own box).
+      const outside = [...el.querySelectorAll("*")]
+        .filter((n) => n.closest("pre") === null || n.tagName === "PRE")
+        .map((n) => ({ n, r: n.getBoundingClientRect() }))
+        .filter(({ r }) => r.width > 0 && (r.left < box.left - 0.5 || r.right > box.right + 0.5))
+        .slice(0, 5)
+        .map(({ n, r }) => `${n.tagName.toLowerCase()}.${(n as HTMLElement).className} ${Math.round(r.left)}..${Math.round(r.right)}`);
+      return { scroll: document.documentElement.scrollWidth - window.innerWidth, inner: body.scrollWidth - body.clientWidth, panel: box.width, outside };
+    });
+    const at = `at ${width} px`;
+    expect(report.scroll, `${at}: page scrolls sideways`).toBeLessThanOrEqual(0);
+    expect(report.inner, `${at}: the panel's body scrolls sideways`).toBeLessThanOrEqual(0);
+    expect(report.outside, `${at}: outside the panel`).toEqual([]);
+    // At phone widths the panel takes the whole width.
+    if (width <= 640) expect(report.panel, `${at}: panel width`).toBeGreaterThanOrEqual(width - 1);
+    // The controls stay usable.
+    for (const id of ["owner-picker", "item-priority", "comment-post", "waiting-block", "item-close"]) await expect(panel.getByTestId(id)).toBeVisible();
+  }
+});
+
+test("Move to board: the panel follows the task to its new board, and its old URL redirects there", async ({ page }) => {
+  const state = readState();
+  const errors = watchErrors(page);
+  const intake = await createBoard(state, "intake");
+  const web = await createBoard(state, "web");
+  const webId = ((await rpc(state, "get_board", { board: web })) as { board: { id: string } }).board.id;
+  await createTask(state, web, "Already on web", { status: "Queued" });
+  await createTask(state, intake, "Route me to web", { status: "Queued" });
+
+  await openItem(page, state, intake, 1);
+  await itemPanel(page).locator('[data-testid="item-move-board"]').click();
+  const dialog = page.locator('[data-testid="move-board"]');
+  // The kit's Select: its trigger opens a menu whose rows carry the board id.
+  await dialog.locator('[data-testid="move-board-target"]').click();
+  await page.locator(`.ui-menu-row[data-row-id="${webId}"]`).click();
+  await expect(dialog).toHaveAttribute("data-ready", "true");
+  await expect(dialog.locator('[data-testid="move-board-status-preview"]')).toHaveText("Status: Queued");
+  await dialog.locator('[data-testid="move-board-submit"]').click();
+
+  // The panel follows it to web#2, with one history entry for the move.
+  await expect(page).toHaveURL(new RegExp(`#/b/${web}/i/2$`));
+  await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+  await expect(itemPanel(page).locator('[data-testid="item-ref"]')).toHaveText(`${web}#2`);
+  await expect(itemPanel(page).locator('[data-testid="history-entry"][data-kind="item_board_changed"]')).toContainText(`moved from ${intake}#1 to ${web}#2`);
+  await expect(page.locator(`article.card[data-ref="${web}#2"]`)).toBeVisible();
+
+  // The old address opens it through the alias and replaces itself with the current one.
+  await page.goto(`${boardUrl(state, intake)}/i/1`);
+  await expect(page).toHaveURL(new RegExp(`#/b/${web}/i/2$`), { timeout: 15_000 });
+  await expect(itemPanel(page).locator('[data-testid="item-ref"]')).toHaveText(`${web}#2`);
+  expect(errors).toEqual([]);
+});
+
+// Item pickers search by title.
+test("the dependency picker finds a task by part of its title, this board's first, and adds it from the keyboard", async ({ page }) => {
+  const state = readState();
+  const here = await createBoard(state, "pick-here");
+  // A word only this run's two tasks share (the daemon is shared with other tests and runs).
+  const word = `Zephyr${uniqueSlug("w").replace(/-/g, "")}`;
+  const there = await createBoard(state, "pick-there");
+  await createTask(state, here, `Write the ${word} release notes`, { status: "Queued" });
+  await createTask(state, here, "Coordinate the launch", { status: "Backlog" });
+  await createTask(state, there, `${word} checklist for ops`, { status: "Queued" });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, here)}/i/2`);
+  const panel = page.locator('[data-testid="item-panel"]');
+  await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await panel.locator('[data-testid="dep-open"]').click();
+  const field = panel.locator('[data-testid="dep-input"]');
+  await field.click();
+  await field.pressSequentially(word.toLowerCase());
+  const rows = page.locator('[role="listbox"] [role="option"]');
+  // This board's match first, by number (#1, as the panel names it; the full ref on hover),
+  // then the other board's as board#n title, each with its status.
+  await expect(rows.first()).toContainText(`#1 Write the ${word} release notes`);
+  await expect(rows.first()).not.toContainText(`${here}#1`);
+  await expect(rows.first()).toHaveAttribute("title", `${here}#1 Write the ${word} release notes`);
+  await expect(rows.first()).toContainText("Queued");
+  await expect(rows.nth(1)).toContainText(`${there}#1 ${word} checklist for ops`);
+  await expect(rows).toHaveCount(2);
+  await page.keyboard.press("Enter");
+  await expect(panel.locator('[data-testid="dep-entry"][data-ref="#1"]')).toBeVisible();
+  await expect(field).toHaveValue("");
+});
+
+// The task-open budget: what a typical task open loads, measured, not listed. A
+// task with a description, a comment, an attachment and a relation is opened from its address;
+// every script and stylesheet the page fetches until the panel has mounted its sections (the
+// first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
+// level 9, as scripts/check-ui-budget.sh measures, and summed. The guard is 160 KB.
+test("a typical task open loads at most 160 KB of script and CSS (gzip level 9)", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "budget-open");
+  const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
+  const peer = await createTask(state, board, "Related task");
+  const ref = `${board}#${task.item.number}`;
+  await rpc(state, "add_comment", { item: ref, body: "A comment with **bold** text." });
+  await upload(state, { item: ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));
+  await rpc(state, "relate_items", { a: ref, b: `${board}#${peer.item.number}` });
+  const sizes: Array<Promise<[string, number]>> = [];
+  page.on("response", (response) => {
+    const path = new URL(response.url()).pathname;
+    if (!/\.(js|css)$/.test(path)) return;
+    sizes.push(response.body().then((body) => [path, gzipSync(body, { level: 9 }).length] as [string, number], () => [path, 0] as [string, number]));
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${task.item.number}`);
+  const panel = itemPanel(page);
+  await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await expect(panel.getByTestId("comment-body")).toHaveCount(1);
+  await expect(panel.getByTestId("attachments-section")).toBeVisible();
+  await expect(panel.getByTestId("relations-section")).toBeVisible();
+  await expect(panel.locator('[data-testid="comment-text"][contenteditable]')).toBeVisible();
+  // Settled: no new script or stylesheet for half a second (the event stream keeps the network busy).
+  for (let seen = -1; seen !== sizes.length; ) {
+    seen = sizes.length;
+    await page.waitForTimeout(500);
+  }
+  const files = new Map(await Promise.all(sizes));
+  const total = [...files.values()].reduce((sum, size) => sum + size, 0);
+  console.log(`UI typical task open: ${total} B gzipped, ${files.size} files (cap ${160 * 1024} B = 160 KB)`);
+  expect(total, "a typical task open, gzipped (160 KB cap)").toBeLessThanOrEqual(160 * 1024);
+});

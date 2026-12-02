@@ -1,0 +1,28 @@
+{
+  "$comment": "Design-lint problems allowed per file and rule (docs/design/lint.md). Counts may only go down: a new problem fails `node lint/ratchet.mjs`, and a fixed one fails it until `node lint/ratchet.mjs --write` lowers the count here.",
+  "files": {
+    "crates/board-ui/web/src/styles/base.css": {
+      "declaration-property-value-allowed-list": 5,
+      "fleet/token-vars": 7
+    },
+    "crates/board-ui/web/src/styles/notices.css": {
+      "declaration-property-value-allowed-list": 5,
+      "fleet/token-vars": 9,
+      "function-disallowed-list": 1
+    },
+    "crates/board-ui/web/src/styles/picker.css": {
+      "declaration-property-value-allowed-list": 13,
+      "fleet/token-vars": 9
+    },
+    "crates/board-ui/web/src/styles/presence.css": {
+      "declaration-property-value-allowed-list": 6,
+      "fleet/token-vars": 9
+    },
+    "crates/board-ui/web/src/views/Column.tsx": {
+      "fleet-design/no-inline-style-design": 1
+    },
+    "crates/board-ui/web/src/views/UnifiedView.tsx": {
+      "fleet-design/no-inline-style-design": 1
+    }
+  }
+}

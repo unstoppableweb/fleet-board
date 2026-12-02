@@ -1,0 +1,117 @@
+/* The due date picker: a field for typed dates, then a month grid.
+   Loaded with the picker's chunk only. */
+.due-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  padding: var(--space-inline);
+  width: 248px;
+}
+
+.due-picker-field {
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--fg-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  padding: var(--space-tight) var(--space-inline);
+}
+
+.due-picker-field:focus-visible,
+.due-picker-day:focus-visible,
+.due-picker-nav:focus-visible,
+.due-picker-clear:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+.due-picker-hint {
+  margin: 0;
+  min-height: 1.2em;
+  font-size: var(--text-2xs);
+  color: var(--fg-tertiary);
+}
+
+.due-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.due-picker-title {
+  font-size: var(--text-xs);
+  color: var(--fg-primary);
+}
+
+.due-picker-nav,
+.due-picker-day,
+.due-picker-clear {
+  font: inherit;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.due-picker-nav {
+  font-size: var(--text-s);
+  padding: 0 var(--space-inline);
+}
+
+.due-picker-grid {
+  display: flex;
+  flex-direction: column;
+}
+
+.due-picker-week {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+}
+
+.due-picker-weekday {
+  text-align: center;
+  font-size: var(--text-3xs);
+  color: var(--fg-quaternary);
+}
+
+.due-picker-day {
+  width: 100%;
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  padding: var(--space-tight) 0;
+  color: var(--fg-primary);
+}
+
+.due-picker-day.outside {
+  color: var(--fg-quaternary);
+}
+
+.due-picker-day.today {
+  color: var(--fg-accent);
+}
+
+.due-picker-day:hover,
+.due-picker-nav:hover,
+.due-picker-clear:hover {
+  background: var(--bg-selected);
+}
+
+.due-picker-day.picked {
+  background: var(--bg-accent);
+  color: var(--fg-emphasis);
+}
+
+.due-picker-clear {
+  align-self: flex-start;
+  font-size: var(--text-2xs);
+  padding: var(--space-tight) var(--space-inline);
+}
+
+/* A month button at the end of 1970-01 to 9999-12: shown, not used. */
+.due-picker-nav:disabled {
+  color: var(--fg-disabled);
+  cursor: default;
+  background: none;
+}

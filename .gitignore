@@ -1,0 +1,13 @@
+target/
+.DS_Store
+node_modules/
+/crates/board-ui/web/dist/
+/e2e/test-results/
+/e2e/playwright-report/
+# Scratch red-green tests: run locally, never committed (AGENTS.md "Test policy").
+/crates/*/tests/scratch_*.rs
+/crates/*/tests/scratch/
+*.scratch.test.ts
+*.scratch.spec.ts
+/crates/board-ui/web/dist-catalogue/
+/crates/board-ui/web/dist-manifest/

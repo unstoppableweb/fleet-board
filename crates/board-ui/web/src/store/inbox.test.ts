@@ -1,0 +1,404 @@
+import { describe, expect, it } from "vitest";
+import type { InboxEventEnvelope, MessageSummary, MethodName, ParamsOf, Rpc } from "../api/types";
+import { InboxStore } from "./inbox";
+import { InboxController } from "./inboxController";
+
+const store = "dbs_a";
+const cursor = (seq: number, storeId = store): string => `${storeId}.${seq}.t${seq}`;
+
+function message(id: string, created: number, read?: number, extra: Partial<MessageSummary> = {}): MessageSummary {
+  return {
+    id,
+    recipient: "agt_me",
+    sender: "system",
+    kind: "notification",
+    topic: "comment",
+    subject: `subject ${id}`,
+    created_at: created,
+    ...(read !== undefined ? { read_at: read } : {}),
+    ...extra,
+  };
+}
+
+function received(seq: number, m: MessageSummary, storeId = store): InboxEventEnvelope {
+  return { cursor: cursor(seq, storeId), seq, at: m.created_at, kind: "message_received", data: { message: m } };
+}
+
+function read(seq: number, ids: string[]): InboxEventEnvelope {
+  return { cursor: cursor(seq), seq, at: 1000 + seq, kind: "messages_read", data: { ids } };
+}
+
+function removed(seq: number, ids: string[], reason = "expired"): InboxEventEnvelope {
+  return { cursor: cursor(seq), seq, at: 1000 + seq, kind: "messages_removed", data: { ids, reason } };
+}
+
+function fresh(seq = 0): InboxStore {
+  const s = new InboxStore();
+  s.reset(cursor(seq));
+  return s;
+}
+
+describe("InboxStore", () => {
+  it("orders unread first, then newest first", () => {
+    const s = fresh();
+    s.applyPage([message("msg_old_unread", 10), message("msg_new_read", 50, 60), message("msg_new_unread", 40), message("msg_old_read", 5, 6)]);
+    expect(s.list().map((m) => m.id)).toEqual(["msg_new_unread", "msg_old_unread", "msg_new_read", "msg_old_read"]);
+  });
+
+  it("applies events in private seq order and ignores duplicates", () => {
+    const s = fresh(3);
+    s.setUnread(0);
+    expect(s.applyEvent(received(4, message("msg_a", 100)))).toBe("applied");
+    expect(s.unread).toBe(1);
+    // A replay after a reconnect: same seq, and anything at or below the resume point.
+    expect(s.applyEvent(received(4, message("msg_a", 100)))).toBe("duplicate");
+    expect(s.applyEvent(received(2, message("msg_old", 1)))).toBe("duplicate");
+    expect(s.unread).toBe(1);
+    expect(s.get("msg_old")).toBeUndefined();
+    expect(s.seq).toBe(4);
+    expect(s.cursor).toBe(cursor(4));
+  });
+
+  it("follows messages_read, counting each id down once", () => {
+    const s = fresh();
+    s.applyPage([message("msg_a", 1), message("msg_b", 2)]);
+    s.setUnread(3);
+    s.applyEvent(read(1, ["msg_a", "msg_unloaded"]));
+    expect(s.get("msg_a")?.read_at).toBe(1001);
+    expect(s.unread).toBe(1);
+    // This tab's own read answer reports msg_a too: no second count-down.
+    s.markRead(["msg_a"], 5);
+    expect(s.unread).toBe(1);
+    expect(s.list().map((m) => m.id)).toEqual(["msg_b", "msg_a"]);
+  });
+
+  it("a page never un-reads a message nor brings back a removed one", () => {
+    const s = fresh();
+    s.applyPage([message("msg_a", 1), message("msg_b", 2)]);
+    s.setUnread(2);
+    s.applyEvent(read(1, ["msg_a"]));
+    s.applyEvent(removed(2, ["msg_b"], "superseded"));
+    // A page that was read before those events lands late.
+    s.applyPage([message("msg_a", 1), message("msg_b", 2), message("msg_c", 3)]);
+    expect(s.get("msg_a")?.read_at).toBeDefined();
+    expect(s.isRemoved("msg_b")).toBe(true);
+    expect(s.get("msg_b")).toBeUndefined();
+    expect(s.list().map((m) => m.id)).toEqual(["msg_c", "msg_a"]);
+    // Pages show state; they do not change the count.
+    expect(s.unread).toBe(0);
+  });
+
+  it("an event read before a page keeps the page's message read", () => {
+    const s = fresh();
+    s.setUnread(1);
+    s.applyEvent(read(1, ["msg_late"]));
+    s.applyPage([message("msg_late", 1)]);
+    expect(s.get("msg_late")?.read_at).toBe(1001);
+    expect(s.unread).toBe(0);
+  });
+
+  it("a received message already listed by a page is not duplicated", () => {
+    const s = fresh();
+    s.applyPage([message("msg_a", 1)]);
+    s.applyEvent(received(1, message("msg_a", 1)));
+    expect(s.size).toBe(1);
+  });
+
+  it("skips unknown kinds while advancing the cursor, and flags a foreign store", () => {
+    const s = fresh();
+    expect(s.applyEvent({ cursor: cursor(1), seq: 1, at: 1, kind: "delivery_failed", data: {} })).toBe("skipped");
+    expect(s.seq).toBe(1);
+    expect(s.applyEvent(received(2, message("msg_x", 1), "dbs_other"))).toBe("foreign");
+    expect(s.seq).toBe(1);
+  });
+
+  it("reset forgets everything", () => {
+    const s = fresh();
+    s.applyPage([message("msg_a", 1)]);
+    s.applyEvent(read(1, ["msg_a"]));
+    s.reset(cursor(9, "dbs_b"));
+    expect(s.size).toBe(0);
+    expect(s.isRead("msg_a")).toBe(false);
+    expect(s.storeId).toBe("dbs_b");
+    expect(s.seq).toBe(9);
+    expect(s.unread).toBe(0);
+  });
+});
+
+interface PendingCall {
+  method: MethodName;
+  params: unknown;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+}
+
+function deferredRpc(): { rpc: Rpc; calls: PendingCall[]; answer: (method: MethodName, value: unknown) => Promise<void>; fail: (method: MethodName, error: unknown) => Promise<void> } {
+  const calls: PendingCall[] = [];
+  const rpc: Rpc = <M extends MethodName>(method: M, params: ParamsOf<M>) =>
+    new Promise((resolve, reject) => {
+      calls.push({ method, params, resolve: (value) => resolve(value as Awaited<ReturnType<Rpc>>), reject });
+    }) as ReturnType<Rpc>;
+  const take = (method: MethodName): PendingCall => {
+    const at = calls.findIndex((call) => call.method === method);
+    const call = calls[at];
+    if (call === undefined) throw new Error(`no pending ${method} call (pending: ${calls.map((c) => c.method).join(", ")})`);
+    calls.splice(at, 1);
+    return call;
+  };
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  };
+  return {
+    rpc,
+    calls,
+    answer: async (method, value) => {
+      take(method).resolve(value);
+      await settle();
+    },
+    fail: async (method, error) => {
+      take(method).reject(error);
+      await settle();
+    },
+  };
+}
+
+function timers(): { setTimer: (fn: () => void, ms: number) => unknown; clearTimer: (handle: unknown) => void; run: () => void; pending: () => number } {
+  const queue = new Map<number, () => void>();
+  let next = 0;
+  return {
+    setTimer: (fn) => {
+      next += 1;
+      queue.set(next, fn);
+      return next;
+    },
+    clearTimer: (handle) => void queue.delete(handle as number),
+    run: () => {
+      const fns = [...queue.values()];
+      queue.clear();
+      for (const fn of fns) fn();
+    },
+    pending: () => queue.size,
+  };
+}
+
+describe("InboxController", () => {
+  async function loaded(unread: MessageSummary[] = [], counts = unread.length) {
+    const r = deferredRpc();
+    const t = timers();
+    const reloads: string[] = [];
+    const c = new InboxController(r.rpc, { pageSize: 2, setTimer: t.setTimer, clearTimer: t.clearTimer, now: () => 5000 });
+    c.onReloaded((at) => reloads.push(at));
+    void c.load();
+    await r.answer("list_inbox", { items: unread, next: "page2", cursor: cursor(3) });
+    await r.answer("inbox_counts", { unread: counts });
+    return { r, t, c, reloads };
+  }
+
+  it("lists unread first, counts, and streams from the list's cursor", async () => {
+    const { r, c, reloads } = await loaded([message("msg_a", 2), message("msg_b", 1)], 7);
+    expect(reloads).toEqual([cursor(3)]);
+    expect(c.store.unread).toBe(7);
+    expect(c.store.list().map((m) => m.id)).toEqual(["msg_a", "msg_b"]);
+    expect(r.calls).toHaveLength(0);
+
+    // Paging: the rest of the unread messages, then every message.
+    void c.loadMore();
+    expect(r.calls[0]?.params).toEqual({ unread_only: true, limit: 2, after: "page2" });
+    await r.answer("list_inbox", { items: [message("msg_c", 0)], cursor: cursor(3) });
+    expect(r.calls[0]?.params).toEqual({ limit: 2 });
+    await r.answer("list_inbox", { items: [message("msg_a", 2), message("msg_r", 9, 10)], cursor: cursor(3) });
+    expect(c.hasMore).toBe(false);
+    expect(c.store.list().map((m) => m.id)).toEqual(["msg_a", "msg_b", "msg_c", "msg_r"]);
+  });
+
+  it("confirms the count after a burst of events and drops a count older than an event", async () => {
+    const { r, t, c } = await loaded([], 0);
+    c.applyEvent(received(4, message("msg_new", 100)));
+    expect(c.store.unread).toBe(1);
+    expect(t.pending()).toBe(1);
+    t.run();
+    expect(r.calls.map((call) => call.method)).toEqual(["inbox_counts"]);
+    // Another event lands while the confirmation is in flight: its answer is stale.
+    c.applyEvent(received(5, message("msg_newer", 101)));
+    await r.answer("inbox_counts", { unread: 1 });
+    expect(c.store.unread).toBe(2);
+    t.run();
+    await r.answer("inbox_counts", { unread: 2 });
+    expect(c.store.unread).toBe(2);
+  });
+
+  it("takes X-Board-Unread only from requests sent after the last event", async () => {
+    let sent = 10;
+    const r = deferredRpc();
+    const t = timers();
+    const c = new InboxController(r.rpc, { sent: () => sent, setTimer: t.setTimer, clearTimer: t.clearTimer });
+    void c.load();
+    await r.answer("list_inbox", { items: [], cursor: cursor(0) });
+    await r.answer("inbox_counts", { unread: 0 });
+    // The "all" page that follows a short unread list.
+    await r.answer("list_inbox", { items: [], cursor: cursor(0) });
+    c.applyEvent(received(1, message("msg_a", 1)));
+    c.unreadFromHeader(0, 10); // sent before the event
+    expect(c.store.unread).toBe(1);
+    sent = 11;
+    c.unreadFromHeader(4, 11);
+    expect(c.store.unread).toBe(4);
+  });
+
+  it("opening a message reads it and counts it down once, even when the event follows", async () => {
+    const { r, c } = await loaded([message("msg_a", 2)], 1);
+    const opening = c.open("msg_a");
+    expect(r.calls[0]?.params).toEqual({ ids: ["msg_a"] });
+    await r.answer("read_messages", {
+      messages: [{ ...message("msg_a", 2, 3000), body: "<script>x</script>" }],
+      cursor: "dbs_a.9.x",
+      inbox_cursor: cursor(4),
+      replayed: false,
+    });
+    await opening;
+    expect(c.message("msg_a")?.body).toBe("<script>x</script>");
+    expect(c.store.unread).toBe(0);
+    c.applyEvent(read(4, ["msg_a"]));
+    expect(c.store.unread).toBe(0);
+    // Reopening a read message changes nothing (no inbox_cursor).
+    void c.open("msg_a");
+    await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "b" }], cursor: "dbs_a.9.x", replayed: false });
+    expect(c.store.unread).toBe(0);
+  });
+
+  it("an opened message keeps its body across a reset and loses it when removed", async () => {
+    const { r, c } = await loaded([message("msg_a", 2)], 1);
+    const opening = c.open("msg_a");
+    await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "kept" }], cursor: "dbs_a.9.x", inbox_cursor: cursor(4), replayed: false });
+    await opening;
+    // A stream reset re-lists; the open message still shows its body.
+    c.applyEvent({ cursor: cursor(5), seq: 5, at: 5, kind: "reset", data: {} } as never);
+    await r.answer("list_inbox", { items: [], cursor: cursor(6) });
+    await r.answer("inbox_counts", { unread: 0 });
+    expect(c.message("msg_a")?.body).toBe("kept");
+    // Retention removes it: the body goes too.
+    c.applyEvent(removed(7, ["msg_a"]));
+    expect(c.message("msg_a")).toBeUndefined();
+  });
+
+  it("a read in flight across a reset still delivers the opened body", async () => {
+    const { r, c } = await loaded([message("msg_a", 2)], 1);
+    const opening = c.open("msg_a");
+    const [read] = r.calls.splice(r.calls.findIndex((call) => call.method === "read_messages"), 1);
+    c.applyEvent({ cursor: cursor(5), seq: 5, at: 5, kind: "reset", data: {} } as never);
+    await r.answer("list_inbox", { items: [message("msg_a", 2, 3000)], cursor: cursor(6) });
+    read?.resolve({ messages: [{ ...message("msg_a", 2, 3000), body: "late" }], cursor: "dbs_a.9.x", inbox_cursor: cursor(7), replayed: false });
+    expect((await opening)?.body).toBe("late");
+    expect(c.message("msg_a")?.body).toBe("late");
+  });
+
+  it("a failed first history page stays retryable", async () => {
+    const r = deferredRpc();
+    const t = timers();
+    const c = new InboxController(r.rpc, { pageSize: 2, setTimer: t.setTimer, clearTimer: t.clearTimer, now: () => 5000 });
+    void c.load();
+    // No unread messages: the controller goes straight on to the read ones.
+    await r.answer("list_inbox", { items: [], cursor: cursor(3) });
+    await r.fail("list_inbox", { code: "unavailable", message: "busy", retryable: true });
+    expect(c.store.size).toBe(0);
+    expect(c.pageFailed).toBe(true);
+    expect(c.hasMore).toBe(true);
+    void c.loadMore();
+    expect(r.calls.find((call) => call.method === "list_inbox")?.params).toEqual({ limit: 2 });
+  });
+
+  it("mark all read counts down the ids it changed", async () => {
+    const { r, c } = await loaded([message("msg_a", 2), message("msg_b", 1)], 3);
+    void c.markAllRead();
+    expect(r.calls[0]?.params).toEqual({ all: true });
+    await r.answer("mark_read", { ids: ["msg_a", "msg_b", "msg_unloaded"], cursor: "dbs_a.9.x", inbox_cursor: cursor(4), replayed: false });
+    expect(c.store.unread).toBe(0);
+    expect(c.store.list().every((m) => m.read_at !== undefined)).toBe(true);
+    c.applyEvent(read(4, ["msg_a", "msg_b", "msg_unloaded"]));
+    expect(c.store.unread).toBe(0);
+  });
+
+  it("an event from another store re-lists and restreams", async () => {
+    const { r, c, reloads } = await loaded([message("msg_a", 2)], 1);
+    c.applyEvent(received(1, message("msg_x", 1), "dbs_new"));
+    await r.answer("list_inbox", { items: [message("msg_y", 1)], cursor: cursor(2, "dbs_new") });
+    expect(reloads).toEqual([cursor(3), cursor(2, "dbs_new")]);
+    expect(c.store.storeId).toBe("dbs_new");
+    expect(c.store.list().map((m) => m.id)).toEqual(["msg_y"]);
+  });
+
+  it("a reset drops a page that was in flight", async () => {
+    const { r, c } = await loaded([message("msg_a", 2)], 1);
+    void c.loadMore();
+    void c.load();
+    // The reset's list answers first; then the stale page lands.
+    const stale = r.calls.findIndex((call) => (call.params as { after?: string }).after === "page2");
+    const [old] = r.calls.splice(stale, 1);
+    await r.answer("list_inbox", { items: [], cursor: cursor(5) });
+    old?.resolve({ items: [message("msg_stale", 1)], cursor: cursor(3) });
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+    expect(c.store.get("msg_stale")).toBeUndefined();
+    // Paging still works after the reset: the reloaded list had no unread
+    // page left, so it goes on with the read messages at once.
+    expect(r.calls.find((call) => call.method === "list_inbox")?.params).toEqual({ limit: 2 });
+  });
+
+  it("a failed load retries with backoff; dispose cancels it", async () => {
+    const r = deferredRpc();
+    const t = timers();
+    const c = new InboxController(r.rpc, { setTimer: t.setTimer, clearTimer: t.clearTimer });
+    void c.load();
+    await r.fail("list_inbox", { code: "unavailable" });
+    expect(t.pending()).toBe(1);
+    c.dispose();
+    expect(t.pending()).toBe(0);
+  });
+
+  it("names senders once, and system as system", async () => {
+    const { r, c } = await loaded([], 0);
+    expect(c.senderName("system")).toBe("system");
+    expect(c.senderName("agt_bob")).toBeUndefined();
+    expect(c.senderName("agt_bob")).toBeUndefined();
+    // The "all" page from the short unread list, then the single lookup.
+    expect(r.calls.filter((call) => call.method === "get_agent")).toHaveLength(1);
+    await r.answer("get_agent", { agent: { id: "agt_bob", name: "bob" } });
+    expect(c.senderName("agt_bob")).toBe("@bob");
+  });
+});
+
+describe("InboxController ref links", () => {
+  const rpcFor = (items: Record<string, { number: number } | null>): Rpc =>
+    (async (method: MethodName, params: unknown) => {
+      if (method === "get_board") return { board: { slug: "web" } };
+      if (method === "get_item") {
+        const found = items[(params as ParamsOf<"get_item">).item];
+        if (!found) throw Object.assign(new Error("gone"), { code: "not_found" });
+        return { item: found };
+      }
+      throw new Error(`unexpected ${method}`);
+    }) as Rpc;
+
+  it("links a message about an item to that item's detail panel, in its kind's view", async () => {
+    const c = new InboxController(rpcFor({ tsk_a: { number: 4 }, prj_b: { number: 1 } }));
+    expect(await c.refLink({ board: "brd_x", item: "tsk_a" })).toEqual({ href: "#/b/web/i/4", label: "web#4" });
+    expect(await c.refLink({ board: "brd_x", item: "prj_b" })).toEqual({ href: "#/b/web/projects/i/1", label: "web#1" });
+  });
+
+  it("links a moved task on its current board, never the message's board with the new number", async () => {
+    // A notice recorded on intake about intake#3; the task has since moved to web#42.
+    const slugs: Record<string, string> = { brd_intake: "intake", brd_web: "web" };
+    const rpc = (async (method: MethodName, params: unknown) => {
+      if (method === "get_board") return { board: { slug: slugs[(params as ParamsOf<"get_board">).board] } };
+      if (method === "get_item") return { item: { id: "tsk_a", board_id: "brd_web", number: 42 } };
+      throw new Error(`unexpected ${method}`);
+    }) as Rpc;
+    const c = new InboxController(rpc);
+    expect(await c.refLink({ board: "brd_intake", item: "tsk_a" })).toEqual({ href: "#/b/web/i/42", label: "web#42" });
+  });
+
+  it("falls back to the board view when the item is gone, or there is none", async () => {
+    const c = new InboxController(rpcFor({ tsk_gone: null }));
+    expect(await c.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/web", label: "web" });
+    expect(await c.refLink({ board: "brd_x" })).toEqual({ href: "#/b/web", label: "web" });
+  });
+});

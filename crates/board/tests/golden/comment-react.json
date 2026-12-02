@@ -1,0 +1,16 @@
+{
+  "cursor": "<cursor>",
+  "reactions": [
+    {
+      "agents": [
+        {
+          "id": "agt_0",
+          "name": "other"
+        }
+      ],
+      "count": 1,
+      "name": "+1"
+    }
+  ],
+  "replayed": false
+}

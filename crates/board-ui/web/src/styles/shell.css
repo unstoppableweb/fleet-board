@@ -1,0 +1,309 @@
+/* ---- Top bar (P2a): one row at every width -------- */
+/* Below 1280 px the slug hides; below 1100 px the view's actions collapse
+   into ⋯ (Topbar.tsx); below 768 px Find PR, Waiting on you and Inbox turn
+   into icons with counts, the identity into initials and the connection
+   into a dot (their names stay for assistive technology); below 480 px the
+   brand is its icon. The title takes what is left, down to 48 px. */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  min-width: 0;
+  /* The side panels open below it (`.panel { top: 52px }`). */
+  min-height: 52px;
+  padding: var(--space-inline) var(--space-group);
+  border-bottom: 1px solid var(--line-primary);
+  background: var(--bg-secondary);
+}
+
+.topbar > * {
+  flex: none;
+}
+
+.topbar > .board-name {
+  flex: 0 1 auto;
+  min-width: 48px;
+}
+
+/* A long display name gives way (its ellipsis) before the bar overflows. */
+.topbar > .signed-in {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.topbar > .spacer {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.topbar .tool {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  white-space: nowrap;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+}
+
+.topbar .topbar-more,
+.topbar-icon,
+.signed-in-initials {
+  display: none;
+}
+
+.topbar-icon {
+  align-items: center;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  font-weight: var(--font-weight-bold);
+  color: var(--fg-primary);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.crumb-sep {
+  color: var(--fg-quaternary);
+}
+
+.board-name {
+  margin: 0;
+  font-size: var(--text-s);
+  font-weight: var(--font-weight-bold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-slug {
+  max-width: 160px;
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  background: var(--chip-bg);
+  color: var(--fg-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  padding: 0 var(--space-inline);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-full);
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+}
+
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--fg-warning);
+}
+
+.conn[data-state="live"] .conn-dot {
+  background: var(--fg-success);
+}
+
+.conn[data-state="offline"] .conn-dot {
+  background: var(--fg-destructive);
+}
+
+.signed-in {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  color: var(--fg-primary);
+  font-size: var(--text-xs);
+}
+
+.signed-in-name {
+  min-width: 0;
+  max-width: 160px;
+  font-weight: var(--font-weight-bold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.signed-in-kind {
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+}
+
+.signed-in-initials {
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-full);
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  font-size: var(--text-3xs);
+  font-weight: var(--font-weight-bold);
+}
+
+@media (max-width: 1279px) {
+  .topbar > .board-slug {
+    display: none;
+  }
+}
+
+@media (max-width: 1099px) {
+  .topbar-actions {
+    display: none;
+  }
+
+  .topbar .topbar-more {
+    display: inline-flex;
+  }
+
+  /* The bar's dropdowns (Find PR, Waiting on you) hang from the viewport's
+     right edge, not from their now-smaller buttons, and never pass its left. */
+  .topbar .settings-menu {
+    position: fixed;
+    top: 56px;
+    right: var(--space-item);
+    max-width: calc(100vw - 2 * var(--space-item));
+    /* A short screen (a phone in landscape): it scrolls inside, the page can't reach it. */
+    max-height: calc(100dvh - 56px - var(--space-item));
+    overflow-y: auto;
+  }
+
+  /* One scroller: the dropdown, not a list inside it as well. */
+  .topbar .settings-menu .waiting-list,
+  .topbar .settings-menu .find-pr-results {
+    max-height: none;
+    overflow: visible;
+  }
+}
+
+@media (max-width: 767px) {
+  .topbar {
+    gap: var(--space-tight);
+    padding: var(--space-inline) var(--space-item);
+  }
+
+  .topbar .tool .topbar-icon,
+  .signed-in-initials {
+    display: inline-flex;
+  }
+
+  /* Only the initials show: the identity keeps its 24 px circle, the title gives way. */
+  .topbar > .signed-in {
+    flex: none;
+  }
+
+  /* Hidden from sight only: the control keeps its name. */
+  .topbar .tool .topbar-label,
+  .signed-in-name,
+  .signed-in-kind,
+  .conn-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .conn {
+    padding: var(--space-tight);
+    border-color: transparent;
+  }
+}
+
+@media (max-width: 479px) {
+  .crumb-sep {
+    display: none;
+  }
+
+  .brand .brand-icon {
+    display: inline-flex;
+  }
+
+  .brand .brand-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+/* Not signed in: "Reconnecting…" while hello is retried, else the chip that opens how to sign in. */
+.signed-out {
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--chip-fg);
+  background: var(--chip-bg);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-full);
+  padding: 0 var(--space-inline);
+  white-space: nowrap;
+}
+
+button.signed-out {
+  cursor: pointer;
+  color: var(--fg-primary);
+  border-color: var(--fg-warning);
+}
+
+button.signed-out:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.sign-in-menu {
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  display: grid;
+  gap: var(--space-inline);
+}
+
+.sign-in-menu > p {
+  margin: 0;
+}
+
+.sign-in-command {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+}
+
+.sign-in-command code {
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  padding: var(--space-tight) var(--space-tight);
+  background: var(--chip-bg);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.waiting-toggle[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+

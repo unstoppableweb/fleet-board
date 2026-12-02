@@ -1,0 +1,125 @@
+/* ---- Item detail panel: the rules the first load needs ------------------
+   The editors (the instructions editor is in the board view), the conflict
+   block and the feed lists (a card names its comment count). The rest of the
+   panel's rules load with the panel (`item-detail.css`, `views/panelStyles.ts`). */
+
+.editor {
+  display: block;
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--fg-primary);
+  background: var(--bg-base);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  padding: var(--space-inline) var(--space-inline);
+  resize: vertical;
+}
+
+.editor:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+.editor-actions select {
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--fg-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  padding: var(--space-tight) var(--space-tight);
+  min-width: 0;
+  max-width: min(260px, 100%);
+}
+
+.editor-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  margin-top: var(--space-inline);
+  font-size: var(--text-xs);
+}
+
+.conflict {
+  margin: 0 0 var(--space-inline);
+}
+
+.conflict > p {
+  margin: 0 0 var(--space-inline);
+}
+
+.conflict .md {
+  padding: var(--space-inline) var(--space-inline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+}
+
+.comments,
+.history {
+  list-style: none;
+  margin: 0 0 var(--space-inline);
+  padding: 0;
+  display: grid;
+  gap: var(--space-inline);
+}
+
+.comment {
+  padding: var(--space-inline) var(--space-inline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+}
+
+.comment-meta,
+.history-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+  margin-bottom: var(--space-tight);
+}
+
+.comment-author,
+.history-actor {
+  font-weight: var(--font-weight-bold);
+  color: var(--fg-primary);
+}
+
+.history-line {
+  margin: 0;
+  gap: var(--space-tight);
+}
+
+.history-text {
+  overflow-wrap: anywhere;
+}
+
+.history time,
+.comment-meta time {
+  flex: none;
+  color: var(--fg-quaternary);
+}
+
+.more {
+  display: block;
+  margin: 0 auto var(--space-inline);
+}
+
+/* ---- Narrow panels: nothing inside is wider than the panel.
+   Grid and flex items default to their content's width, so one wide code block
+   or URL widened the whole feed; each track and item may now shrink, code blocks
+   scroll in their own box (markdown.css) and long words wrap. */
+
+.comments,
+.history {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.comment,
+.history-entry,
+.item-section {
+  min-width: 0;
+}
+

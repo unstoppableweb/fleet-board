@@ -1,0 +1,293 @@
+// The "New task" / "New project" form, a lazy chunk (`lazyPanel` in
+// `BoardView.tsx`): only its buttons are in the first load (docs/agents/web.md,
+// "Bundle budget"). It sends `create_item` through the board controller under
+// one idempotency key per draft, so a double submit or a retry after a lost
+// answer creates one item; a draft edited after a failure gets a new key. The
+// new card comes in through the answer and the `item_created` event, merged
+// once by the board store; the item panel then opens on it. A modal dialog:
+// focus stays inside (Tab wraps), Escape closes it (not while a create is in
+// flight), and focus goes back to what opened it. Its fields are the kit's
+// (docs/design/forms.md): TextField, TextArea, Select for Status, Project and
+// Owner, and SelectMany (checkbox rows, led by a label's dot) for Labels and
+// Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
+// (docs/design/buttons.md, "Dialog actions").
+import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
+import { Button } from "../ui/Button";
+import { TextArea, TextField } from "../ui/Field";
+import { Select, SelectMany, type SelectManyOption, type SelectOption } from "../ui/Select";
+import { StatusGlyph } from "../ui/StatusGlyph";
+import { isApiError, newIdempotencyKey } from "../api/client";
+import type { Agent, ItemCard, ItemKind, Label, Status, StatusId } from "../api/types";
+import type { ProjectOption } from "../store/board";
+import { agentLabel } from "../store/agents";
+import { redactText } from "../safeLinks";
+import type { CreateDraft, CreateResult } from "../store/controller";
+import { MentionField, type MentionDirectory } from "./MentionField";
+import { countEdits, registerDraft } from "../navGuard";
+import { labelColor } from "./properties/model";
+import "./panelStyles";
+import "../styles/properties.css";
+
+export interface CreateItemFormProps {
+  kind: ItemKind;
+  /** The kind's columns, in board order (the Duplicate status excluded). */
+  statuses: readonly Status[];
+  /** The column whose "+" opened the form, if any. */
+  preset?: StatusId;
+  /** Labels that apply to this kind, and a label's group name. */
+  labels: readonly Label[];
+  groupName: (label: Label) => string | undefined;
+  /** The board's projects (tasks only). */
+  projects: readonly ProjectOption[];
+  /** Registered agents, for the owner and subscriber pickers; undefined while loading. */
+  agents: Accessor<Agent[] | undefined>;
+  /** The `@` autocomplete for the description, when the daemon parses mentions. */
+  directory: MentionDirectory | undefined;
+  create: (draft: CreateDraft, key: string) => Promise<CreateResult>;
+  /** Joins the board (the view's join), so a non-member can create without leaving the form. */
+  join: () => Promise<boolean>;
+  onCreated: (item: ItemCard) => void;
+  onCancel: () => void;
+  onUnauthorized: () => void;
+}
+
+const NOUN: Record<ItemKind, string> = { task: "task", project: "project" };
+const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+/** The column a new item goes to by default: the preset, else the first queued one, else the first. */
+export function defaultStatus(statuses: readonly Status[], preset?: StatusId): StatusId | undefined {
+  if (preset !== undefined && statuses.some((status) => status.id === preset)) return preset;
+  return (statuses.find((status) => status.category === "queued") ?? statuses[0])?.id;
+}
+
+export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
+  const noun = NOUN[props.kind];
+  const [title, setTitle] = createSignal("");
+  const [description, setDescription] = createSignal("");
+  const [status, setStatus] = createSignal<StatusId | undefined>(defaultStatus(props.statuses, props.preset));
+  const [project, setProject] = createSignal("");
+  const [labels, setLabels] = createSignal<ReadonlySet<string>>(new Set());
+  const [owner, setOwner] = createSignal("");
+  const [subscribers, setSubscribers] = createSignal<readonly string[]>([]);
+  // Anything typed or picked asks before a move or a session switch drops the form (`navGuard.ts`).
+  onCleanup(registerDraft(`the new ${noun}`, () => title().trim() !== "" || description().trim() !== "" || project() !== "" || labels().size > 0 || owner() !== "" || subscribers().length > 0));
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  /** The last refusal was for want of membership: the note offers Join board. */
+  const [needsJoin, setNeedsJoin] = createSignal(false);
+  const [joining, setJoining] = createSignal(false);
+  // One key per draft: the same draft retried replays the first answer.
+  let key = newIdempotencyKey();
+  let keyFor: string | null = null;
+  let dialog: HTMLFormElement | undefined;
+  let titleInput: HTMLInputElement | undefined;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  // A form closed while its create is in flight (the view navigated away)
+  // ignores the answer: it must not close a later form or open the panel.
+  let alive = true;
+  onMount(() => titleInput?.focus());
+  // Mod+Enter creates from anywhere in the form, an open picker's menu included: that menu is
+  // portaled out of the dialog, so its keys never reach the dialog's own handler (#130 review).
+  // The description (the kit TextArea) submits on its own: one submit per press.
+  const onModEnter = (e: KeyboardEvent): void => {
+    if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.defaultPrevented || dialog === undefined) return;
+    const target = e.target;
+    if (!(target instanceof Element) || (!dialog.contains(target) && target.closest("[data-ui-layer]") === null)) return;
+    e.preventDefault();
+    submit();
+  };
+  document.addEventListener("keydown", onModEnter);
+  onCleanup(() => document.removeEventListener("keydown", onModEnter));
+  onCleanup(() => {
+    alive = false;
+    if (opener?.isConnected) opener.focus();
+  });
+
+  const agents = createMemo(() => (props.agents() ?? []).filter((agent) => agent.state !== "disabled"));
+  /** The owner is never also a subscriber (the daemon refuses both). */
+  const subscriberChoices = createMemo(() => agents().filter((agent) => agent.id !== owner()));
+  const chosenSubscribers = (): string[] => subscribers().filter((id) => id !== owner());
+  const chosenLabels = (): string[] => props.labels.filter((label) => labels().has(label.id)).map((label) => label.id);
+  /** A label in a group excludes the group's others (one per group, as the daemon requires). */
+  const toggleLabel = (label: Label, on: boolean): void => {
+    const next = new Set(labels());
+    if (on) {
+      if (label.group !== undefined) for (const other of props.labels) if (other.group === label.group) next.delete(other.id);
+      next.add(label.id);
+    } else next.delete(label.id);
+    setLabels(next);
+  };
+  // Every name and title is agent-written: shown with no sign-in token (`redactText`; `agentLabel` redacts).
+  const statusOptions = (): SelectOption[] => props.statuses.map((option) => ({ value: option.id, label: redactText(option.name), icon: () => <StatusGlyph category={option.category} color={option.color} /> }));
+  const projectOptions = (): SelectOption[] => [{ value: "", label: "No project" }, ...props.projects.map((option) => ({ value: option.id, label: redactText(`#${option.number} ${option.title}`) }))];
+  const ownerOptions = (): SelectOption[] => [{ value: "", label: "Unowned" }, ...agents().map((agent) => ({ value: agent.id, label: agentLabel(agent) }))];
+  const labelOptions = (): SelectManyOption[] =>
+    props.labels.map((label) => {
+      const group = props.groupName(label);
+      const color = labelColor(label);
+      // Led by its dot (docs/design/forms.md, "Property pickers"), as in the panel's labels menu.
+      const icon = (): JSX.Element => <span class="prop-dot" style={color ? { "--dot": color } : undefined} aria-hidden="true" />;
+      return { value: label.id, label: redactText(group ? `${group} › ${label.name}` : label.name), icon, testid: "create-label-option", data: { label: redactText(label.name) } };
+    });
+  const subscriberOptions = (): SelectManyOption[] => subscriberChoices().map((agent) => ({ value: agent.id, label: agentLabel(agent), keywords: agent.name, testid: "create-subscriber-option", data: { agent: agent.id } }));
+  const pickLabel = (id: string): void => {
+    const label = props.labels.find((l) => l.id === id);
+    if (label) toggleLabel(label, !labels().has(id));
+  };
+  const toggleSubscriber = (id: string): void => void setSubscribers(subscribers().includes(id) ? subscribers().filter((other) => other !== id) : [...subscribers(), id]);
+  const draft = (): CreateDraft => {
+    const text = description().trim();
+    return {
+      title: title().trim(),
+      position: "top",
+      ...(status() !== undefined ? { status: status() } : {}),
+      ...(text !== "" ? { description: description() } : {}),
+      ...(props.kind === "task" && project() !== "" ? { project: project() } : {}),
+      // Only labels that still exist: one deleted meanwhile drops out.
+      ...(chosenLabels().length > 0 ? { labels: chosenLabels() } : {}),
+      ...(owner() !== "" ? { owner: owner() } : {}),
+      ...(chosenSubscribers().length > 0 ? { subscribers: chosenSubscribers() } : {}),
+    };
+  };
+  const submit = (): void => {
+    if (busy()) return;
+    const next = draft();
+    if (next.title === "") {
+      setError(`A ${noun} needs a title.`);
+      titleInput?.focus();
+      return;
+    }
+    const fingerprint = JSON.stringify(next);
+    if (keyFor !== null && keyFor !== fingerprint) key = newIdempotencyKey();
+    keyFor = fingerprint;
+    setBusy(true);
+    setError(null);
+    setNeedsJoin(false);
+    void props.create(next, key).then((result) => {
+      if (!alive) return;
+      setBusy(false);
+      if (result.ok) {
+        props.onCreated(result.item);
+        return;
+      }
+      const failure = result.error;
+      if (isApiError(failure) && failure.code === "unauthorized") props.onUnauthorized();
+      else if (result.notMember) {
+        setNeedsJoin(true);
+        setError(`Join the board to create a ${noun}; your draft is kept.`);
+      }
+      // The app shows its own "not allowed" toast for every 403.
+      else if (isApiError(failure) && failure.code === "forbidden") setError(`You are not allowed to create a ${noun} here.`);
+      else setError(`Could not create the ${noun}: ${failure instanceof Error ? failure.message : "error"}`);
+    });
+  };
+  const onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      // A create in flight finishes first (as Cancel and the backdrop wait):
+      // its answer opens the new item.
+      if (!busy()) props.onCancel();
+    } else if (e.key === "Tab" && dialog !== undefined) {
+      // Focus stays in the dialog: Tab and Shift+Tab wrap around.
+      const focusable = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (first === undefined || last === undefined) return;
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
+  return (
+    <div class="dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy() && props.onCancel()}>
+      <form
+        ref={(el) => countEdits((dialog = el))}
+        class="dialog create-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="create-item-title"
+        data-testid="create-item"
+        data-kind={props.kind}
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+        onKeyDown={onKeyDown}
+      >
+        <h2 id="create-item-title">New {noun}</h2>
+        <Show when={error()}>
+          {(message) => (
+            <p class="notice error" role="alert" data-testid="create-error">
+              {message()}{" "}
+              <Show when={needsJoin()}>
+                <button
+                  type="button"
+                  class="tool"
+                  data-testid="create-join"
+                  disabled={joining()}
+                  onClick={() => {
+                    setJoining(true);
+                    void props.join().then((joined) => {
+                      if (!alive) return;
+                      setJoining(false);
+                      if (joined) {
+                        setNeedsJoin(false);
+                        setError(null);
+                        titleInput?.focus();
+                      }
+                    });
+                  }}
+                >
+                  {joining() ? "Joining…" : "Join board"}
+                </button>
+              </Show>
+            </p>
+          )}
+        </Show>
+        <div class="create-body">
+          <TextField
+            label="Title"
+            size="md"
+            testid="create-title"
+            maxLength={300}
+            value={title()}
+            onInput={setTitle}
+            ref={(el) => (titleInput = el as HTMLInputElement)}
+          />
+          <MentionField directory={props.directory}>
+            <TextArea label="Description (optional)" testid="create-description" rows={5} maxLength={65536} placeholder="Markdown" value={description()} onInput={setDescription} onSubmit={submit} />
+          </MentionField>
+          <div class="create-props">
+            <Select label="Status" size="md" testid="create-status" options={statusOptions()} value={status() ?? ""} onChange={(value) => setStatus(value as StatusId)} />
+            <Show when={props.kind === "task"}>
+              <Select label="Project" size="md" testid="create-project" options={projectOptions()} value={project()} onChange={setProject} />
+            </Show>
+            <Select label="Owner" size="md" testid="create-owner" options={ownerOptions()} value={owner()} onChange={setOwner} />
+          </div>
+          {/* Several values each: a row of their own, so the chosen names have room. */}
+          <Show when={props.labels.length > 0}>
+            <SelectMany label="Labels (optional)" size="md" testid="create-labels" placeholder="No labels" options={labelOptions()} values={chosenLabels()} onToggle={pickLabel} />
+          </Show>
+          <SelectMany label="Subscribers (optional)" size="md" testid="create-subscribers" placeholder="No subscribers" options={subscriberOptions()} values={chosenSubscribers()} onToggle={toggleSubscriber} />
+        </div>
+        <div class="editor-actions">
+          <span class="spacer" />
+          <Button variant="secondary" size="sm" testid="create-cancel" shortcut="Escape" disabled={busy()} onClick={() => props.onCancel()}>
+            Cancel
+          </Button>
+          <Button variant="primary" size="sm" type="submit" testid="create-submit" shortcut="Mod+Enter" disabled={busy()}>
+            {busy() ? "Creating…" : `Create ${noun}`}
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export default CreateItemForm;

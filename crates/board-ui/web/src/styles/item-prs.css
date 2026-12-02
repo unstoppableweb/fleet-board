@@ -1,0 +1,97 @@
+/* ---- The item panel's pull-request section and dependencies (lazy, with
+   the panel through `views/panelStyles.ts`; the card chips stay in
+   pull-requests.css) ---- */
+
+.item-prs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-tight);
+}
+
+.pr-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pr-entry .pr-chip {
+  max-width: 300px;
+  font-size: var(--text-xs);
+  line-height: var(--text-s--line-height);
+  padding: 0 var(--space-inline);
+}
+
+.pr-form input[data-testid="pr-input"] {
+  flex: 1 1 240px;
+}
+
+.pr-form input[aria-invalid="true"] {
+  border-color: var(--fg-destructive);
+}
+
+.pr-invalid {
+  margin: var(--space-inline) 0 0;
+}
+
+.item-deps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.dep-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  min-width: 0;
+  font-size: var(--text-xs);
+}
+
+.dep-state {
+  flex: none;
+  width: 14px;
+  text-align: center;
+  color: var(--fg-secondary);
+}
+
+.dep-state.done {
+  color: var(--status-completed);
+}
+
+.dep-link {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dep-entry[data-done="true"] .dep-link {
+  color: var(--fg-secondary);
+}
+
+.dep-entry .status-chip,
+.dep-done-text {
+  flex: none;
+}
+
+/* The item pickers (ItemPicker: the kit's Combobox field) take the row's width. */
+.dep-form > .ui-field,
+.rel-form > .ui-field {
+  flex: 1 1 200px;
+}
+
+.dep-blocks-head {
+  margin-top: var(--space-item);
+}
+
+.dep-form input[aria-invalid="true"],
+.rel-form input[aria-invalid="true"] {
+  border-color: var(--fg-destructive);
+}

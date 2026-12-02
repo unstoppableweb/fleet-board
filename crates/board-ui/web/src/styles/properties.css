@@ -1,0 +1,66 @@
+/* The property pickers: the item panel's field buttons and the
+   label dots in the menus. Lazy: linked with the item panel and the
+   pickers' chunk, never in the first load. */
+
+/* A field's value as a quiet button (Linear's property rows): a wash on
+   hover and press, the focus ring on keyboard focus. */
+.prop-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 var(--space-inline);
+  border: 0;
+  border-radius: var(--radius-full);
+  background: none;
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.prop-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.prop-btn:hover {
+  background: var(--overlay-hover);
+}
+
+.prop-btn:active {
+  background: var(--overlay-press);
+}
+
+.prop-btn:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.prop-btn:disabled {
+  cursor: default;
+  color: var(--fg-tertiary);
+  background: none;
+}
+
+/* The panel shows every label: chips wrap rather than clip. */
+.item-fields dd > .labels {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+
+/* A label's color in a menu row (a checked hex color, or the quiet default). */
+.prop-dot {
+  --dot: var(--fg-quaternary);
+
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dot);
+}

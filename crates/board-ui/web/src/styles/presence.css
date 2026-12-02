@@ -1,0 +1,87 @@
+/* ---- Presence (phase 14) ------------------------------------------------- */
+
+/* Shape as well as color: filled for active, a ring for inactive, a struck
+   disc for disabled, a dashed ring for expired; the text is the title. */
+.presence-dot {
+  flex: none;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 4px;
+  border-radius: 50%;
+  border: 1.5px solid var(--faint);
+  background: transparent;
+  vertical-align: middle;
+}
+
+.presence-dot[data-state="active"] {
+  border-color: var(--live);
+  background: var(--live);
+}
+
+.presence-dot[data-state="disabled"] {
+  border-color: var(--faint);
+  background: linear-gradient(135deg, transparent 42%, var(--faint) 42% 58%, transparent 58%);
+}
+
+.presence-dot[data-state="expired"] {
+  border-style: dashed;
+  border-color: var(--warn);
+}
+
+.card-meta .presence-dot {
+  margin-right: -2px;
+}
+
+.members {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.member-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  min-width: 0;
+  padding: var(--space-tight) 0;
+  border-bottom: 1px solid var(--line-primary);
+  font-size: var(--text-xs);
+}
+
+.member-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--font-weight-bold);
+}
+
+.member-status {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--fg-quaternary);
+}
+
+/* Subscription levels: a compact picker inside a subscriber chip, and beside Subscribe. */
+.subscriber .level-select {
+  font-size: 11.5px;
+  padding: 0 2px;
+  margin-left: 4px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  max-width: 120px;
+}
+
+.subscriber .level-select:hover,
+.subscriber .level-select:focus-visible {
+  color: var(--text);
+  background: var(--border);
+}
+
+.subscriber[data-level="none"] {
+  opacity: 0.75;
+}
+

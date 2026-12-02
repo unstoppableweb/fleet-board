@@ -1,0 +1,26 @@
+/* Select's trigger: a field (rounded rectangle) with the value and a chevron. */
+.ui-select {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-inline);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ui-select-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ui-select:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+/* Nothing chosen: the placeholder, in placeholder ink (never read as a value). */
+.ui-select[data-empty] .ui-select-value {
+  color: var(--fg-tertiary);
+}

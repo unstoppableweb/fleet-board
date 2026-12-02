@@ -1,0 +1,122 @@
+/* ---- Pull-request references ---------------------------------------------- */
+
+/* Shrinks well before the card ref (flex-shrink 100) down to the chip's minimum
+   plus "+N" (96px = 60 + 4 + "+31"), never below: "+N" is never clipped. */
+.card-prs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  height: 18px;
+  flex: 0 100 auto;
+  min-width: 96px;
+  overflow: hidden;
+}
+
+.pr-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  line-height: var(--text-3xs--line-height);
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-primary);
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  text-decoration: none;
+}
+
+a.pr-chip {
+  cursor: pointer;
+}
+
+a.pr-chip:hover,
+a.pr-chip:focus-visible {
+  color: var(--fg-accent);
+  border-color: var(--line-focus);
+  outline: none;
+}
+
+.pr-chip.pr-more {
+  flex: none;
+}
+
+/* On a card the chip truncates from the start, keeping `repo#number` visible. */
+.card-prs .pr-chip {
+  display: block;
+  height: 18px;
+  direction: rtl;
+  text-align: left;
+  min-width: 60px;
+  max-width: 180px;
+}
+
+.card-prs .pr-chip.pr-more {
+  flex: none;
+  direction: ltr;
+  min-width: 0;
+}
+
+/* Without "+N" the single chip needs only its own minimum. */
+.card-prs:not(:has(.pr-more)) {
+  min-width: 60px;
+}
+
+.filter input[aria-invalid="true"] {
+  border-color: var(--fg-destructive);
+}
+
+.filter input {
+  font: inherit;
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  color: var(--fg-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--space-tight);
+  width: 250px;
+}
+
+.filter input:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 1px;
+}
+
+.find-pr-menu {
+  width: 420px;
+  max-width: calc(100vw - 32px);
+  display: grid;
+  /* One track that can shrink: a long result truncates instead of widening the menu past the Find button. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-inline);
+}
+
+/* A ref in a header dropdown's rows (Find PR's results, what waits on you). */
+.find-ref {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.find-pr-menu > p {
+  margin: 0;
+}
+
+/* Dependencies: the card's "blocked by N" and the panel's list. */
+.blocked-badge {
+  flex: none;
+  font-size: var(--text-2xs);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--text-3xs--line-height);
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  color: var(--fg-destructive);
+  background: var(--bg-destructive-subtle);
+  white-space: nowrap;
+}
+

@@ -1,0 +1,36 @@
+/* SearchField (docs/design/search.md): the field's rectangle with the search
+   glyph at its start, and Clear (or the shortcut, while empty) at its end. */
+.ui-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.ui-search-glyph {
+  position: absolute;
+  left: var(--space-inline);
+  display: flex;
+  color: var(--fg-tertiary);
+  pointer-events: none;
+}
+
+.ui-search-input {
+  padding-left: var(--space-section);
+  padding-right: var(--space-section);
+}
+
+.ui-search-clear {
+  position: absolute;
+  right: 0;
+}
+
+.ui-search-key {
+  position: absolute;
+  right: var(--space-inline);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--fg-quaternary);
+  pointer-events: none;
+}

@@ -1,0 +1,1780 @@
+//! `/mcp`: MCP over Streamable HTTP, stateless (ADR 0002, "HTTP: `/mcp` on
+//! boardd"). Served only with `boardd --mcp-http`.
+//!
+//! `guard` has already authenticated the request as an agent (never the
+//! local administrator). Each request gets its own MCP server over a backend
+//! bound to that agent: every tool goes through `Board::dispatch` with the
+//! agent's credential, and a read or a replay re-checks the credential before
+//! it answers, as `/api/v1/rpc` does. The agent's call and wait caps are
+//! shared across its requests.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{self, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use board_core::{
+    AgentId, AgentLookup, BoardId, BoardRef, Cursor, EventBody, IdempotencyKey, InboxEventBody,
+    ItemChange, ItemId, ItemKind, ItemRef, MessageSummary, Status, StatusCategory, StatusId,
+    StatusName, StatusSnapshot, Topic,
+};
+use board_daemon::{Authenticated, Board, InboxHubItem};
+use board_mcp::{
+    Backend, DaemonLimits, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, SharedLimits,
+    StreamTiming, TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
+};
+use board_protocol::rpc::{
+    GetAgentMethod, GetAgentParams, GetBoardMethod, GetBoardParams, GetItemMethod, GetItemParams,
+    ListInboxMethod, ListInboxParams, ListStatusesMethod, ListStatusesParams, Method,
+};
+use board_protocol::{
+    ApiError, ErrorCode, InboxEventEnvelope, Manifest, Request, RequestBody, RequestMeta,
+};
+use board_store::EventFilter;
+use futures::StreamExt as _;
+use rmcp::model::{CancelledNotificationParam, RequestId};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
+
+use super::{api_error, needs_credential_recheck, wait_revoked, wait_shutdown};
+
+/// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
+pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Request bodies being read at once, for one agent and for the daemon
+/// (ADR 0002, "Limits"). An upload holds its permit only while its body is
+/// read, before the call caps apply.
+pub(crate) const MAX_AGENT_UPLOADS: usize = 16;
+/// See [`MAX_AGENT_UPLOADS`].
+pub(crate) const MAX_DAEMON_UPLOADS: usize = 256;
+/// The longest a request body may take to arrive (ADR 0002, "Limits").
+pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The `WWW-Authenticate` challenge on a `/mcp` 401 (ADR 0002, "Errors").
+pub(crate) const CHALLENGE: &str = "Bearer realm=\"fleet-board\"";
+
+/// Per-agent call and wait caps, shared by every request of the agent, with
+/// one daemon-wide wait cap.
+#[derive(Debug)]
+pub(crate) struct McpLimits {
+    agents: Mutex<HashMap<AgentId, SharedLimits>>,
+    daemon: DaemonLimits,
+    /// Tool calls in progress, by agent and JSON-RPC request id, so a
+    /// `notifications/cancelled` (a separate stateless request, which rmcp
+    /// ignores) can end its call. Each entry carries a generation, so a
+    /// finished call never removes a newer one with the same id.
+    calls: Mutex<HashMap<(AgentId, RequestId), (u64, CancellationToken)>>,
+    generation: AtomicU64,
+    /// Request bodies being read, per agent and for the daemon.
+    uploads: Mutex<HashMap<AgentId, Arc<Semaphore>>>,
+    daemon_uploads: Arc<Semaphore>,
+    /// The longest a request body may take to arrive ([`BODY_READ_TIMEOUT`];
+    /// a test sets its own, so its checks do not race real time).
+    body_timeout: std::time::Duration,
+    /// The `events/stream` clock (a test shortens the send deadline).
+    stream_timing: StreamTiming,
+    /// The longest a stream frame, an open wait or a stream waits for the
+    /// outcome of a pending credential change ([`CHANGE_WAIT`]).
+    credential_wait: std::time::Duration,
+}
+
+/// The `/mcp` settings a test may change, so its checks never race real
+/// time and never need the full caps.
+#[derive(Debug, Clone, Copy)]
+pub struct McpTuning {
+    /// The request body deadline.
+    pub body_timeout: std::time::Duration,
+    /// The `events/stream` heartbeat and send deadline.
+    pub stream_timing: StreamTiming,
+    /// The daemon-wide cap on open event streams.
+    pub daemon_streams: usize,
+    /// The longest a stream frame, an open wait or a stream waits for the
+    /// outcome of a pending credential change of its agent before it ends
+    /// retryable ([`CHANGE_WAIT`], 10 s by default).
+    pub credential_wait: std::time::Duration,
+}
+
+impl Default for McpTuning {
+    fn default() -> Self {
+        Self {
+            body_timeout: BODY_READ_TIMEOUT,
+            stream_timing: StreamTiming::default(),
+            daemon_streams: board_mcp::MAX_DAEMON_STREAMS,
+            credential_wait: CHANGE_WAIT,
+        }
+    }
+}
+
+impl McpLimits {
+    /// The waits that `agent` has open now (0 for an agent with no limits
+    /// yet). A read only, for tests.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn open_waits(&self, agent: AgentId) -> usize {
+        self.agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&agent)
+            .map_or(0, SharedLimits::open_waits)
+    }
+
+    pub(crate) fn new() -> Self {
+        Self::with_tuning(McpTuning::default())
+    }
+
+    pub(crate) fn with_tuning(tuning: McpTuning) -> Self {
+        let McpTuning {
+            body_timeout,
+            stream_timing,
+            daemon_streams,
+            credential_wait,
+        } = tuning;
+        Self {
+            agents: Mutex::new(HashMap::new()),
+            daemon: DaemonLimits::with_streams(daemon_streams),
+            calls: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
+            uploads: Mutex::new(HashMap::new()),
+            daemon_uploads: Arc::new(Semaphore::new(MAX_DAEMON_UPLOADS)),
+            body_timeout,
+            stream_timing,
+            credential_wait,
+        }
+    }
+
+    /// The permits an upload holds while its body is read, or `None` over
+    /// the agent's or the daemon's cap.
+    fn upload(
+        &self,
+        agent: AgentId,
+    ) -> Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )> {
+        let per_agent = Arc::clone(
+            self.uploads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(agent)
+                .or_insert_with(|| Arc::new(Semaphore::new(MAX_AGENT_UPLOADS))),
+        );
+        let agent_permit = per_agent.try_acquire_owned().ok()?;
+        let daemon_permit = Arc::clone(&self.daemon_uploads).try_acquire_owned().ok()?;
+        Some((agent_permit, daemon_permit))
+    }
+
+    fn calls(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(AgentId, RequestId), (u64, CancellationToken)>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Registers a tool call in progress; the call ends when the guard drops.
+    /// `None` when the agent already has a call in progress with this id:
+    /// a cancellation must name exactly one call.
+    fn register(
+        &self,
+        agent: AgentId,
+        id: RequestId,
+    ) -> Option<(CallRegistration<'_>, CancellationToken)> {
+        let token = CancellationToken::new();
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        let key = (agent, id);
+        match self.calls().entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(_) => return None,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((generation, token.clone()));
+            }
+        }
+        let registration = CallRegistration {
+            limits: self,
+            key,
+            generation,
+        };
+        Some((registration, token))
+    }
+
+    /// Cancels the agent's own call with this request id, if it runs.
+    fn cancel(&self, agent: AgentId, id: RequestId) {
+        if let Some((_, token)) = self.calls().get(&(agent, id)) {
+            token.cancel();
+        }
+    }
+
+    fn for_agent(&self, agent: AgentId) -> SharedLimits {
+        let mut agents = self
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        agents
+            .entry(agent)
+            .or_insert_with(|| SharedLimits::for_agent(&self.daemon))
+            .clone()
+    }
+}
+
+/// Removes a finished call from [`McpLimits`] on drop.
+struct CallRegistration<'a> {
+    limits: &'a McpLimits,
+    key: (AgentId, RequestId),
+    generation: u64,
+}
+
+impl Drop for CallRegistration<'_> {
+    fn drop(&mut self) {
+        let mut calls = self.limits.calls();
+        if calls
+            .get(&self.key)
+            .is_some_and(|(generation, _)| *generation == self.generation)
+        {
+            calls.remove(&self.key);
+        }
+    }
+}
+
+/// Serves one `/mcp` request for `auth`. Every response, early refusals
+/// included, passes through [`redact_response`].
+pub(crate) async fn serve(
+    board: Arc<Board>,
+    limits: &McpLimits,
+    auth: Authenticated,
+    request: http::Request<Body>,
+    hold: Option<crate::test_support::Hold>,
+) -> Response {
+    redact_response(serve_request(board, limits, auth, request, hold).await).await
+}
+
+async fn serve_request(
+    board: Arc<Board>,
+    limits: &McpLimits,
+    auth: Authenticated,
+    request: http::Request<Body>,
+    hold: Option<crate::test_support::Hold>,
+) -> Response {
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > MAX_BODY_BYTES as u64) {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(board_protocol::Response::Err(ApiError::invalid_request(
+                format!("the request body exceeds {MAX_BODY_BYTES} bytes"),
+            ))),
+        )
+            .into_response();
+    }
+    let toolsets = match toolsets(request.uri()) {
+        Ok(toolsets) => toolsets,
+        Err(error) => return api_error(error),
+    };
+    // Read the body (within the cap, also when chunked) to route a
+    // cancellation to the call it names, then hand it to rmcp unchanged.
+    let (parts, body) = request.into_parts();
+    // Uploads are admitted within caps, read within a deadline, and end at
+    // once on a revoked token or a daemon shutdown, so a stalled upload can
+    // neither exhaust the daemon nor hold its shutdown.
+    let Some(upload) = limits.upload(auth.agent.id) else {
+        return api_error(ApiError::rate_limited(format!(
+            "at most {MAX_AGENT_UPLOADS} request bodies per agent and {MAX_DAEMON_UPLOADS} in all may upload at once"
+        )));
+    };
+    let read = tokio::select! {
+        biased;
+        () = wait_revoked(auth.revoked.clone()) => {
+            return refused(flag_refusal(&auth, "the agent token was revoked during the request"));
+        }
+        () = wait_shutdown(board.shutdown_receiver()) => {
+            return api_error(ApiError::unavailable("the board daemon is shutting down", true));
+        }
+        () = tokio::time::sleep(limits.body_timeout) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                axum::Json(board_protocol::Response::Err(ApiError::with_details(
+                    ErrorCode::Timeout,
+                    format!("the request body did not arrive within {} ms", limits.body_timeout.as_millis()),
+                    None,
+                    true,
+                ))),
+            )
+                .into_response();
+        }
+        read = axum::body::to_bytes(body, MAX_BODY_BYTES) => read,
+    };
+    drop(upload);
+    let Ok(bytes) = read else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(board_protocol::Response::Err(ApiError::invalid_request(
+                format!("the request body exceeds {MAX_BODY_BYTES} bytes or could not be read"),
+            ))),
+        )
+            .into_response();
+    };
+    let mut cancel = CancellationToken::new();
+    let mut _registration = None;
+    // A cancellation applies only once rmcp has accepted the notification,
+    // so a refused request (a bad protocol version or media type) cancels
+    // nothing.
+    let mut cancels = None;
+    let mut events_stream = false;
+    if let Ok(Value::Object(message)) = serde_json::from_slice::<Value>(&bytes) {
+        events_stream = message.get("method").and_then(Value::as_str) == Some("events/stream");
+        match message.get("method").and_then(Value::as_str) {
+            // A poll is cancellable too (ADR 0002, "M2 Events").
+            Some("tools/call" | "events/poll") => {
+                // The typed id, as rmcp reads it (`1.0` is `1`), so the
+                // registration, the duplicate check and a cancellation agree.
+                if let Some(raw) = message.get("id")
+                    && let Ok(id) = serde_json::from_value::<RequestId>(raw.clone())
+                {
+                    let Some((registration, token)) = limits.register(auth.agent.id, id) else {
+                        return duplicate_id(raw);
+                    };
+                    cancel = token;
+                    _registration = Some(registration);
+                }
+            }
+            // Only a real notification (no `id`): a message with an id is a
+            // request, which rmcp refuses (`-32601`), so it cancels nothing.
+            // Only a message that parses as the typed cancel notification, as
+            // stdio reads it: anything else (a wrong field type) is a custom
+            // notification to rmcp, which it accepts and ignores.
+            Some("notifications/cancelled") if !message.contains_key("id") => {
+                if let Some(id) = message
+                    .get("params")
+                    .and_then(|params| {
+                        serde_json::from_value::<CancelledNotificationParam>(params.clone()).ok()
+                    })
+                    .and_then(|params| params.request_id)
+                {
+                    // The credential may have been revoked while the body
+                    // was read: a revoked token cancels nothing.
+                    if let Err(error) = board.still_valid(&auth).await {
+                        return refused(error);
+                    }
+                    cancels = Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    // The reply's one unread budget, shared with the guard (R1-D01).
+    let unread = parts
+        .extensions
+        .get::<crate::UnreadBudget>()
+        .cloned()
+        .unwrap_or_else(crate::UnreadBudget::new);
+    let request = http::Request::from_parts(parts, Body::from(bytes));
+    let agent = auth.agent.id;
+    let shared = limits.for_agent(agent);
+    let stream_timing = limits.stream_timing;
+    let manifest = board.manifest();
+    // The egress gate of a streamed response (R2-D01, R2-D03, below). It
+    // notes the redaction generation now, before rmcp starts the handler
+    // and can queue frames (R3-D01).
+    let gate = EgressGate::new(
+        auth.revoked.clone(),
+        auth.agent.expires_at,
+        Arc::clone(&auth.credential),
+        auth.unknowns,
+        limits.credential_wait,
+        Arc::clone(board.store()),
+        hold,
+    );
+    let backend = HttpBackend {
+        board,
+        auth,
+        manifest,
+        cancel,
+        credential_wait: limits.credential_wait,
+        unread,
+    };
+    // Built per request: the server is bound to this request's agent.
+    let backend = Mutex::new(Some(backend));
+    let service = StreamableHttpService::new(
+        move || {
+            let backend = backend
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| std::io::Error::other("one MCP server per /mcp request"))?;
+            Ok(McpServer::with_limits(backend, toolsets, shared.clone())
+                .with_stream_timing(stream_timing))
+        },
+        Arc::new(NeverSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_sse_keep_alive(None)
+            .with_max_request_body_bytes(MAX_BODY_BYTES),
+    );
+    let response = match service.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    // rmcp accepts a notification with 202; anything else is a refusal.
+    if let Some(id) = cancels
+        && response.status() == StatusCode::ACCEPTED
+    {
+        limits.cancel(agent, id);
+    }
+    let streamed = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if streamed && events_stream {
+        response.map(|body| gate.wrap(Body::new(body)))
+    } else {
+        response.map(Body::new)
+    }
+}
+
+/// Whether a credential that expires at `expires_at` has expired now (the
+/// test of the daemon's `credential_active`: active while
+/// `expires_at > now`).
+fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
+    expires_at.is_some_and(|at| at.millis() <= board_core::Timestamp::now().millis())
+}
+
+/// Ends when a credential that expires at `expires_at` has expired (never
+/// without an expiry).
+async fn wait_expiry(expires_at: Option<board_core::Timestamp>) {
+    let Some(at) = expires_at else {
+        return std::future::pending().await;
+    };
+    while !expired(Some(at)) {
+        let left = at
+            .millis()
+            .saturating_sub(board_core::Timestamp::now().millis());
+        let left = u64::try_from(left).unwrap_or(0).max(1);
+        tokio::time::sleep(std::time::Duration::from_millis(left)).await;
+    }
+}
+
+/// A store error of a stream's wake read, as the client sees it. The client
+/// never gets the store's own text: a SQLite message is a diagnostic.
+/// `Unavailable` keeps a fixed text and stays retryable, and its detail is
+/// logged on the server; the other errors map as every store read does
+/// (#174 review run 3, R3-D06; #174 gate, item 4).
+pub(crate) fn wake_error(error: board_store::StoreError) -> ApiError {
+    match error {
+        board_store::StoreError::Unavailable(detail) => {
+            tracing::warn!(error = %detail, "mcp.events.wake_unavailable");
+            ApiError::unavailable("the board store is unavailable; retry the stream", true)
+        }
+        other => board_daemon::map_store_error(other),
+    }
+}
+
+/// Whether a committed event is in a stream's subscription: its item, and
+/// one of its boards (all boards when the list is empty). The same test as
+/// the hub's filter.
+fn wakes(filter: &EventFilter, event: &board_core::Event) -> bool {
+    filter.item.is_none_or(|item| event.item == Some(item))
+        && (filter.boards.is_empty()
+            || event
+                .board
+                .is_some_and(|board| filter.boards.contains(&board)))
+}
+
+/// Frames that the gate dropped after a revocation (tests read it; built
+/// only with `test-support`).
+#[cfg(feature = "test-support")]
+pub(crate) static DROPPED_AFTER_REVOCATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Streamed responses that the gate ended after a redaction (tests read it;
+/// built only with `test-support`).
+#[cfg(feature = "test-support")]
+pub(crate) static ENDED_BY_REDACTION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The bound on a wait for the outcome of a pending credential change: the
+/// longest a frame waits for the credential lock, and the longest an open
+/// `/mcp` wait or `events/stream` waits for the outcome ([`wait_refusal`]).
+/// After it, the response ends retryable and the client reconnects.
+///
+/// A change holds the lock from before its store commit until its signal.
+/// The store sets no deadline on that commit: its one bounded wait is the
+/// SQLite busy timeout of the writer connection, 5 s
+/// (`crates/board-store-sqlite/src/lib.rs`, `SqliteStore::open`). The bound
+/// is that 5 s plus the same again as a margin for the writer queue and the
+/// post-commit revocation read. A commit that takes longer only ends the
+/// wait retryable: the client keeps its token and sends again.
+const CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The gate's decision on one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Keep,
+    Drop,
+    End,
+}
+
+/// The last check on a streamed `/mcp` response (#174 review runs 2 and 3,
+/// and the #174 gate, Table E). It decides each frame while it holds the
+/// agent's credential lock ([`board_daemon::CredentialLock`]) alone, and
+/// drops it before the frame goes on: it never holds the lock across an
+/// await on the client, so a slow client never delays a credential change.
+/// A change holds the lock (shared with other changes) from before its
+/// commit until its signal, so a frame decision never falls between the
+/// two.
+/// - The credential state became unknown after the response started (a
+///   change failed after its commit, or panicked): the response ends, and
+///   the client reconnects.
+/// - A delete or a purge started after the request began: the response
+///   ends at its next frame, as the SSE egress does (ARCHITECTURE "Buffered
+///   copies"); the client resumes from its last cursor (R2-D01, R3-D01).
+/// - The token is revoked, or the credential has expired by time (checked
+///   against the clock at each frame, without waiting for the sweeper):
+///   only the end of the stream leaves (`notifications/events/terminated`
+///   and the final JSON-RPC result); queued events and heartbeats are
+///   dropped (R2-D03).
+/// - The lock is not free within the wait cap ([`CHANGE_WAIT`] by
+///   default): the response ends.
+pub(crate) struct EgressGate {
+    revoked: tokio::sync::watch::Receiver<bool>,
+    /// When the stream's credential expires by time, if it does.
+    expires_at: Option<board_core::Timestamp>,
+    /// The agent's credential lock, and its unknown count when the request
+    /// was authenticated (before the upload, #174 re-check item 2).
+    credential: Arc<board_daemon::CredentialLock>,
+    unknowns: u64,
+    /// The longest a frame waits for the lock.
+    wait: std::time::Duration,
+    /// The redaction generation's `finished` count before the handler ran.
+    noted: u64,
+    store: Arc<dyn board_store::Store>,
+    /// A test's hold on the frames before the checks below; `None` in
+    /// production.
+    hold: Option<crate::test_support::Hold>,
+}
+
+impl EgressGate {
+    /// A gate for one response; it notes the redaction generation now,
+    /// before the handler runs. `unknowns` is the credential's unknown count
+    /// at authentication ([`board_daemon::Authenticated::unknowns`]), so a
+    /// change that became unknown during the upload also closes the gate.
+    pub(crate) fn new(
+        revoked: tokio::sync::watch::Receiver<bool>,
+        expires_at: Option<board_core::Timestamp>,
+        credential: Arc<board_daemon::CredentialLock>,
+        unknowns: u64,
+        wait: std::time::Duration,
+        store: Arc<dyn board_store::Store>,
+        hold: Option<crate::test_support::Hold>,
+    ) -> Self {
+        Self {
+            revoked,
+            expires_at,
+            unknowns,
+            credential,
+            wait,
+            noted: store.redaction_generation().finished,
+            store,
+            hold,
+        }
+    }
+
+    pub(crate) fn wrap(self, body: Body) -> Body {
+        let Self {
+            revoked,
+            expires_at,
+            credential,
+            unknowns,
+            wait,
+            noted,
+            store,
+            hold,
+        } = self;
+        // A test's pause at the credential decision (#174 gate, E1).
+        let checkpoint = hold.clone();
+        let frames = match hold {
+            None => body.into_data_stream().boxed(),
+            #[cfg(feature = "test-support")]
+            Some(hold) => held(body, hold),
+            #[cfg(not(feature = "test-support"))]
+            Some(hold) => match hold {},
+        };
+        let frames = frames
+            .then(move |frame| {
+                let credential = Arc::clone(&credential);
+                let checkpoint = checkpoint.clone();
+                let revoked = revoked.clone();
+                let store = Arc::clone(&store);
+                async move {
+                    // One decision while this frame holds the lock alone; the
+                    // guard drops at the end of this block, before the frame
+                    // goes on, so it never waits for the client.
+                    if let Some(hold) = &checkpoint {
+                        hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
+                    }
+                    let Some(_decision) = credential.decide(wait).await else {
+                        return (frame, Verdict::End);
+                    };
+                    if let Some(hold) = &checkpoint {
+                        hold.at_decision().await;
+                    }
+                    if credential.unknowns() != unknowns {
+                        return (frame, Verdict::End);
+                    }
+                    // The redaction boundary (ARCHITECTURE "Buffered
+                    // copies"): no await from here (the redaction and the
+                    // credential checks) to the hand-off to hyper, so the
+                    // frame leaves in the poll that checked it.
+                    if store.redaction_generation().started != noted {
+                        #[cfg(feature = "test-support")]
+                        ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return (frame, Verdict::End);
+                    }
+                    let keep = match &frame {
+                        Ok(bytes) => {
+                            (!*revoked.borrow() && !expired(expires_at)) || ends_the_stream(bytes)
+                        }
+                        Err(_) => true,
+                    };
+                    if keep {
+                        (frame, Verdict::Keep)
+                    } else {
+                        #[cfg(feature = "test-support")]
+                        DROPPED_AFTER_REVOCATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (frame, Verdict::Drop)
+                    }
+                }
+            })
+            .take_while(|(_, verdict)| std::future::ready(*verdict != Verdict::End))
+            .filter_map(|(frame, verdict)| {
+                std::future::ready((verdict == Verdict::Keep).then_some(frame))
+            });
+        Body::from_stream(frames)
+    }
+}
+
+/// A test's hold on a streamed response: each frame is read at once and
+/// reported to the test, and the frames go on to the gate's checks only
+/// when the hold opens. Built only with `test-support`.
+#[cfg(feature = "test-support")]
+fn held(
+    body: Body,
+    hold: crate::test_support::Hold,
+) -> futures::stream::BoxStream<'static, Result<axum::body::Bytes, axum::Error>> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut frames = body.into_data_stream();
+    let reporter = Arc::clone(&hold);
+    tokio::spawn(async move {
+        while let Some(frame) = frames.next().await {
+            if let Ok(bytes) = &frame {
+                reporter.queued(bytes.clone());
+            }
+            if sender.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    futures::stream::once(async move { hold.wait_open().await })
+        .filter_map(|()| std::future::ready(None))
+        .chain(tokio_stream::wrappers::UnboundedReceiverStream::new(
+            receiver,
+        ))
+        .boxed()
+}
+
+/// Whether an SSE frame ends the stream: `notifications/events/terminated`
+/// or a JSON-RPC response (an `id` with no `method`).
+fn ends_the_stream(frame: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(frame);
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim_start()).ok())
+        .any(|message| {
+            message.get("method").and_then(Value::as_str) == Some("notifications/events/terminated")
+                || (message.get("id").is_some() && message.get("method").is_none())
+        })
+}
+
+/// The response to a refused credential: the challenge goes only with a
+/// 401 (a confirmed revocation). A pending credential change or a retryable
+/// check error keeps its retryable status, so the client keeps its token.
+fn refused(error: ApiError) -> Response {
+    let challenge = error.code == ErrorCode::Unauthorized;
+    let mut response = api_error(error);
+    if challenge {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            http::HeaderValue::from_static(CHALLENGE),
+        );
+    }
+    response
+}
+
+/// The refusal of `auth` once its revocation flag rose: `unauthorized`
+/// with `revoked` only for a confirmed revocation, else the retryable
+/// pending-change answer ([`Authenticated::refusal`]). A flag that cleared
+/// again (a refused change) is also pending: the request is not answered.
+fn flag_refusal(auth: &Authenticated, revoked: &'static str) -> ApiError {
+    match auth.refusal() {
+        Some(error) if error.code == ErrorCode::Unauthorized => ApiError::unauthorized(revoked),
+        Some(error) => error,
+        None => board_daemon::board::credential_change_pending(),
+    }
+}
+
+/// Waits until a wait or a stream of `auth` must end, and returns why: a
+/// confirmed revocation (`unauthorized`), or the retryable pending-change
+/// answer when the outcome is unknown or a change stays pending past
+/// `bound` ([`CHANGE_WAIT`]). A change in flight is not an end by itself: its
+/// frames wait at the credential lock, and a change that the store refuses
+/// clears the flag, so the wait or the stream goes on.
+async fn wait_refusal(
+    auth: &Authenticated,
+    revoked: &'static str,
+    bound: std::time::Duration,
+) -> ApiError {
+    let mut flag = auth.revoked.clone();
+    loop {
+        let raised = *flag.borrow_and_update();
+        if raised
+            && auth
+                .refusal()
+                .is_some_and(|error| error.code == ErrorCode::Unauthorized)
+        {
+            return ApiError::unauthorized(revoked);
+        }
+        // A raised flag that is not a revocation: a change is pending.
+        let changed = if raised {
+            match tokio::time::timeout(bound, flag.changed()).await {
+                Ok(changed) => changed,
+                Err(_) => return board_daemon::board::credential_change_pending(),
+            }
+        } else {
+            flag.changed().await
+        };
+        if changed.is_err() {
+            return flag_refusal(auth, revoked);
+        }
+    }
+}
+
+/// The JSON-RPC error for a second call in progress with the same id.
+fn duplicate_id(id: &Value) -> Response {
+    // `redact_response` redacts the id, as in every other response.
+    axum::Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32600,
+            "message": "a call with this request id is already in progress for this agent; use another id",
+        },
+    }))
+    .into_response()
+}
+
+/// Redacts agent tokens in every `/mcp` response (ADR 0002, "Errors"): the
+/// whole text of an error (one that rmcp made itself, a refused header or a
+/// protocol error, or an early refusal), and the JSON-RPC `id` of any other
+/// reply, a tool error included. Other success content passes unchanged:
+/// board-mcp already redacted the daemon's errors in it.
+async fn redact_response(response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let json = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if parts.status.is_success() && !json {
+        return Response::from_parts(parts, body);
+    }
+    // These bodies are already in memory (rmcp's, or a small refusal).
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.contains("bat_") {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let message = serde_json::from_slice::<Value>(&bytes).ok();
+    let is_error = !parts.status.is_success()
+        || message
+            .as_ref()
+            .is_some_and(|message| message.get("error").is_some());
+    let redacted = if is_error {
+        board_mcp::redact_text(&text)
+    } else {
+        let Some(mut message) = message else {
+            return Response::from_parts(parts, Body::from(bytes));
+        };
+        let Some(Value::String(id)) = message.get_mut("id") else {
+            return Response::from_parts(parts, Body::from(bytes));
+        };
+        let clean = board_mcp::redact_text(id);
+        if clean == *id {
+            return Response::from_parts(parts, Body::from(bytes));
+        }
+        *id = clean;
+        message.to_string()
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(redacted))
+}
+
+/// `?toolsets=core,items,…` (ADR 0002, "Toolsets"); `core` without it.
+fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
+    let Some(query) = uri.query() else {
+        return Ok(Toolsets::default());
+    };
+    let mut found = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "toolsets" {
+            if found.is_some() {
+                return Err(ApiError::invalid_request("give toolsets once"));
+            }
+            found = Some(value.replace("%2C", ",").replace("%2c", ","));
+        }
+    }
+    match found {
+        None => Ok(Toolsets::default()),
+        // The error never repeats the value: a query can carry anything.
+        Some(list) => list.parse::<Toolsets>().map_err(|_| {
+            ApiError::invalid_request(
+                "toolsets: give a comma-separated list of core, items, board_admin, agents or all",
+            )
+        }),
+    }
+}
+
+/// The daemon as one authenticated agent sees it, for one `/mcp` request.
+struct HttpBackend {
+    board: Arc<Board>,
+    auth: Authenticated,
+    manifest: Manifest,
+    /// Cancelled by the agent's `notifications/cancelled` for this call.
+    cancel: CancellationToken,
+    /// The bound on a wait for a pending credential change ([`CHANGE_WAIT`]).
+    credential_wait: std::time::Duration,
+    /// The reply's unread budget, shared with the guard (R1-D01).
+    unread: crate::UnreadBudget,
+}
+
+impl HttpBackend {
+    /// A typed read through [`Backend::call`].
+    async fn read<M: Method>(&self, params: M::Params) -> Result<M::Result, ApiError> {
+        let body = serde_json::from_value(json!({ "method": M::NAME, "params": params }))
+            .map_err(|error| ApiError::internal(format!("encode {}: {error}", M::NAME)))?;
+        let value = self.call(body, None).await?;
+        serde_json::from_value(value)
+            .map_err(|error| ApiError::internal(format!("decode {}: {error}", M::NAME)))
+    }
+
+    /// Runs a wait until it ends, the credential is revoked or the daemon
+    /// shuts down (ADR 0002, guard change 7).
+    async fn while_valid<T>(
+        &self,
+        wait: impl Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
+        let result = tokio::select! {
+            // Revocation first: a match and a revocation ready together end
+            // the wait as revoked.
+            biased;
+            error = wait_refusal(
+                &self.auth,
+                "the agent token was revoked during the wait",
+                self.credential_wait,
+            ) => Err(error),
+            () = wait_shutdown(self.board.shutdown_receiver()) => Err(ApiError::unavailable(
+                "the board daemon is shutting down",
+                true,
+            )),
+            () = self.cancel.cancelled() => Err(ApiError::unavailable(
+                "the client cancelled the wait",
+                true,
+            )),
+            result = wait => result,
+        };
+        recheck(&self.board, &self.auth, result).await
+    }
+
+    async fn inbox_match(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
+        let filters = self.resolve(&filter).await?;
+        let mut cursor = match filter.after {
+            Some(after) => after,
+            None => match self.scan_unread(&filters).await? {
+                (Some(message), cursor) => return Ok(InboxWaitMatch { message, cursor }),
+                (None, cursor) => cursor,
+            },
+        };
+        let store_id = self.board.store().store_id();
+        loop {
+            let stream = self.board.inbox_stream(self.auth.agent.id, Some(cursor));
+            futures::pin_mut!(stream);
+            let reset = loop {
+                match stream.next().await {
+                    Some(InboxHubItem::Event(event)) => {
+                        let envelope = InboxEventEnvelope::from_event(store_id, &event);
+                        if let Ok(Some(InboxEventBody::MessageReceived { message })) =
+                            envelope.body()
+                            && filters.matches(&message)
+                        {
+                            return Ok(InboxWaitMatch {
+                                message,
+                                cursor: envelope.cursor,
+                            });
+                        }
+                    }
+                    Some(InboxHubItem::Reset(_)) => break true,
+                    None => break false,
+                }
+            };
+            if !reset {
+                return Err(ApiError::unavailable(
+                    "the inbox stream ended before a message arrived",
+                    true,
+                ));
+            }
+            if filter.after.is_some() {
+                return Err(ApiError::snapshot_required(format!(
+                    "inbox cursor {cursor} is no longer available; list the inbox for a new cursor"
+                )));
+            }
+            // Without `after`, re-scan with the same filters, then follow on.
+            match self.scan_unread(&filters).await? {
+                (Some(message), at) => {
+                    return Ok(InboxWaitMatch {
+                        message,
+                        cursor: at,
+                    });
+                }
+                (None, at) => cursor = at,
+            }
+        }
+    }
+
+    /// Resolves the filters to ids once, so a later rename cannot change what
+    /// matches (as `board inbox wait` does).
+    async fn resolve(&self, filter: &InboxWaitFilter) -> Result<InboxFilters, ApiError> {
+        let board = match &filter.board {
+            Some(board) => Some(
+                self.read::<GetBoardMethod>(GetBoardParams {
+                    board: board.clone(),
+                })
+                .await?
+                .board
+                .id,
+            ),
+            None => None,
+        };
+        let sender = match &filter.from {
+            Some(agent) => Some(
+                self.read::<GetAgentMethod>(GetAgentParams {
+                    agent: agent.clone(),
+                })
+                .await?
+                .agent
+                .id,
+            ),
+            None => None,
+        };
+        let about = match &filter.about {
+            Some(item) => Some(
+                self.read::<GetItemMethod>(GetItemParams { item: item.clone() })
+                    .await?
+                    .item
+                    .card
+                    .id,
+            ),
+            None => None,
+        };
+        Ok(InboxFilters {
+            topic: filter.topic,
+            board,
+            sender,
+            about,
+        })
+    }
+
+    /// The first unread message that matches, over every page, and the inbox
+    /// cursor of the first page.
+    async fn scan_unread(
+        &self,
+        filters: &InboxFilters,
+    ) -> Result<(Option<MessageSummary>, Cursor), ApiError> {
+        let mut page = self.read::<ListInboxMethod>(filters.params(None)).await?;
+        let cursor = page.cursor;
+        loop {
+            if let Some(message) = page
+                .items
+                .into_iter()
+                .find(|message| filters.matches(message))
+            {
+                return Ok((Some(message), cursor));
+            }
+            let Some(next) = page.next else {
+                return Ok((None, cursor));
+            };
+            page = self
+                .read::<ListInboxMethod>(filters.params(Some(next)))
+                .await?;
+        }
+    }
+
+    async fn task_match(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+        // Follow the task by its stable id: a reference such as `web#3` stops
+        // naming it once it moves to another board.
+        let card = self
+            .read::<GetItemMethod>(GetItemParams { item: target.item })
+            .await?
+            .item
+            .card;
+        if card.kind != ItemKind::Task {
+            return Err(ApiError::invalid_request(
+                "board_task_wait waits on tasks; this item is a project",
+            ));
+        }
+        let id = card.id;
+        let Some((mut observed, mut cursor)) = self.snapshot(id).await? else {
+            return Ok(TaskWaitEnd::Deleted);
+        };
+        if let TaskCondition::Status(wanted) = &target.condition
+            && !observed
+                .statuses
+                .iter()
+                .any(|status| status.board == observed.board && name_matches(&status.name, wanted))
+        {
+            return Err(ApiError::invalid_request(format!(
+                "unknown task status `{wanted}` on this board"
+            )));
+        }
+        loop {
+            if observed.meets(&target.condition) {
+                return self.matched(id).await;
+            }
+            // From the snapshot on, the wait reads the log in budgeted pages
+            // (every event, filtered here: the task's own events on any
+            // board, as it may move, and the statuses of the board it is on).
+            // A store feed, subscribed before each read, wakes it after an
+            // empty page. A feed event right after the cursor is applied from
+            // memory; it uses only ids, the board, the kind and status names,
+            // never message text. Catch-up (the first read, a gap, a lag, a
+            // snapshot) reads budgeted pages. It holds no hub subscription,
+            // so no catch-up read leaves the query budget (as the stream wake
+            // of #174).
+            let mut feed = self.board.store().feed();
+            let page = match self
+                .board
+                .store()
+                .events_after_budgeted(&cursor, &EventFilter::default(), TASK_WAIT_PAGE)
+                .await
+            {
+                Ok(page) => page,
+                // The cursor left the retained range: a new snapshot.
+                Err(board_store::StoreError::SnapshotRequired) => {
+                    match self.snapshot(id).await? {
+                        None => return Ok(TaskWaitEnd::Deleted),
+                        Some((now, at)) => {
+                            observed = now;
+                            cursor = at;
+                        }
+                    }
+                    continue;
+                }
+                // The read met its budget: log the shape (never the store's
+                // text) and read again after a short backoff. The wait's own
+                // deadline bounds the retries.
+                Err(
+                    error @ (board_store::StoreError::QueryBudget(_)
+                    | board_store::StoreError::QueryBusy(_)),
+                ) => {
+                    tracing::info!(
+                        operation = "task_wait",
+                        outcome = if matches!(error, board_store::StoreError::QueryBusy(_)) {
+                            "query_busy"
+                        } else {
+                            "query_budget"
+                        },
+                        "budgeted read stopped"
+                    );
+                    // The whole backoff: an event does not end it (the
+                    // feed keeps it, and the next read catches up).
+                    tokio::time::sleep(TASK_WAIT_BACKOFF).await;
+                    continue;
+                }
+                // Any other store error ends the wait as the hub path did:
+                // unavailable and retryable, never the store's own text
+                // (the detail is logged here).
+                Err(error) => {
+                    tracing::warn!(
+                        operation = "task_wait",
+                        error = %error,
+                        "budgeted page read failed"
+                    );
+                    return Err(ApiError::unavailable(
+                        "the event stream ended during the wait",
+                        true,
+                    ));
+                }
+            };
+            if page.is_empty() {
+                // Nothing after the cursor: wait for an event that can change
+                // the task (its own events on any board, the statuses and
+                // the deletion of its board), or a lagged feed, and read
+                // again. Other events do not cost a read (#207 review run 1,
+                // R1-D01). When such an event comes right after the cursor
+                // (the feed has no gap), the cursor moves over it, so no
+                // later page reads it again (#207 review run 2, R2-D01).
+                // A relevant event right after the cursor is applied from the
+                // feed event in memory, so the waits on one task do not each
+                // read a page for it (#207 review run 3, R3-D01). Any doubt (a
+                // gap, a lag, a status list or a deletion to read) falls back
+                // to a budgeted page read from the cursor.
+                loop {
+                    match feed.recv().await {
+                        Ok(event) => {
+                            // A copy of an event that a page read already
+                            // applied: the feed is subscribed before each
+                            // read (#207 review run 4, R4-D01).
+                            if event.seq <= cursor.seq {
+                                continue;
+                            }
+                            let next = cursor.seq.0.checked_add(1) == Some(event.seq.0);
+                            if !observed.may_change(id, event.board, &event.body) {
+                                if next {
+                                    cursor = Cursor {
+                                        store_id: cursor.store_id,
+                                        seq: event.seq,
+                                        tag: event.tag,
+                                    };
+                                }
+                                continue;
+                            }
+                            if !next {
+                                break;
+                            }
+                            let mut after = observed.clone();
+                            match after.apply(id, event.board, &event.body) {
+                                Step::Ignore | Step::Check => {
+                                    observed = after;
+                                    cursor = Cursor {
+                                        store_id: cursor.store_id,
+                                        seq: event.seq,
+                                        tag: event.tag,
+                                    };
+                                    if observed.meets(&target.condition) {
+                                        return self.matched(id).await;
+                                    }
+                                }
+                                Step::Refresh { .. } | Step::Confirm => break,
+                            }
+                        }
+                        Err(board_store::FeedError::Lagged(_)) => break,
+                        Err(board_store::FeedError::Closed) => {
+                            return Err(ApiError::unavailable(
+                                "the event stream ended during the wait",
+                                true,
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+            for event in page {
+                cursor = Cursor {
+                    store_id: cursor.store_id,
+                    seq: event.seq,
+                    tag: event.tag,
+                };
+                match observed.apply(id, event.board, &event.body) {
+                    Step::Ignore => continue,
+                    Step::Check => {}
+                    Step::Refresh { board, kind } => match self.statuses(board, kind).await? {
+                        Some(statuses) => observed.merge(board, statuses),
+                        // The board is gone: so is the task, or it moved on,
+                        // and its next event says where.
+                        None => {
+                            if self.card(id).await?.is_none() {
+                                return Ok(TaskWaitEnd::Deleted);
+                            }
+                        }
+                    },
+                    // A deletion is confirmed by a read of the task by id; a
+                    // task that still exists (it moved before its old board
+                    // was deleted) is followed on.
+                    Step::Confirm => {
+                        if self.card(id).await?.is_none() {
+                            return Ok(TaskWaitEnd::Deleted);
+                        }
+                        continue;
+                    }
+                }
+                if observed.meets(&target.condition) {
+                    return self.matched(id).await;
+                }
+            }
+        }
+    }
+
+    /// The task and its board's statuses at one position, with the cursor to
+    /// follow from, or `None` when the task is gone. The statuses are read
+    /// between two reads of the task: when its version did not change, its
+    /// status held for the whole interval and pairs with the statuses at
+    /// their own cursor (as the stdio wait reads).
+    async fn snapshot(&self, id: ItemId) -> Result<Option<(Observed, Cursor)>, ApiError> {
+        let Some(mut before) = self.card(id).await? else {
+            return Ok(None);
+        };
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            let list = self
+                .read::<ListStatusesMethod>(ListStatusesParams {
+                    board: BoardRef::Id(before.board_id),
+                    kind: before.kind,
+                })
+                .await;
+            let after = self.card(id).await?;
+            match snapshot_step(&before, list, after)? {
+                SnapshotStep::Done(observed, cursor) => return Ok(Some((observed, cursor))),
+                SnapshotStep::Gone => return Ok(None),
+                SnapshotStep::Retry(after) => before = *after,
+            }
+        }
+        Err(ApiError::unavailable(
+            "the task kept changing while the wait read it; call again",
+            true,
+        ))
+    }
+
+    /// A board's statuses of one kind, or `None` when the board is gone.
+    async fn statuses(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+    ) -> Result<Option<Vec<ObservedStatus>>, ApiError> {
+        match self
+            .read::<ListStatusesMethod>(ListStatusesParams {
+                board: BoardRef::Id(board),
+                kind,
+            })
+            .await
+        {
+            Ok(list) => Ok(Some(
+                list.statuses
+                    .iter()
+                    .map(ObservedStatus::from_status)
+                    .collect(),
+            )),
+            Err(gone) if gone.code == ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The task's card by its stable id, or `None` when it is gone.
+    async fn card(&self, id: ItemId) -> Result<Option<board_core::ItemCard>, ApiError> {
+        match self
+            .read::<GetItemMethod>(GetItemParams {
+                item: ItemRef::Id(id),
+            })
+            .await
+        {
+            Ok(read) => Ok(Some(read.item.card)),
+            Err(gone) if gone.code == ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The task as `get_item` returns it after the match, or `item_deleted`
+    /// when it was deleted after the matching event.
+    async fn matched(&self, id: ItemId) -> Result<TaskWaitEnd, ApiError> {
+        let read = match self
+            .read::<GetItemMethod>(GetItemParams {
+                item: ItemRef::Id(id),
+            })
+            .await
+        {
+            Ok(read) => read,
+            Err(gone) if gone.code == ErrorCode::NotFound => return Ok(TaskWaitEnd::Deleted),
+            Err(error) => return Err(error),
+        };
+        Ok(TaskWaitEnd::Matched {
+            cursor: read.cursor,
+            item: serde_json::to_value(&read)
+                .map_err(|error| ApiError::internal(format!("encode get_item: {error}")))?,
+        })
+    }
+}
+
+/// What one snapshot attempt found.
+#[derive(Debug)]
+pub enum SnapshotStep {
+    /// The task did not change between its two reads: its status pairs with
+    /// the statuses at their own cursor.
+    Done(Observed, Cursor),
+    /// The task changed, or its board was deleted after it moved on: read
+    /// again from this card, on its current board.
+    Retry(Box<board_core::ItemCard>),
+    /// The task is gone.
+    Gone,
+}
+
+/// Decides one snapshot attempt from the task read before the statuses, the
+/// status read, and the task read after it.
+pub fn snapshot_step(
+    before: &board_core::ItemCard,
+    list: Result<board_protocol::rpc::StatusList, ApiError>,
+    after: Option<board_core::ItemCard>,
+) -> Result<SnapshotStep, ApiError> {
+    let Some(after) = after else {
+        return Ok(SnapshotStep::Gone);
+    };
+    match list {
+        Ok(list) if after.version == before.version && after.board_id == before.board_id => {
+            let statuses = list
+                .statuses
+                .iter()
+                .map(ObservedStatus::from_status)
+                .collect();
+            Ok(SnapshotStep::Done(
+                Observed {
+                    board: after.board_id,
+                    kind: after.kind,
+                    status: after.status_id,
+                    statuses,
+                },
+                list.cursor,
+            ))
+        }
+        Ok(_) => Ok(SnapshotStep::Retry(Box::new(after))),
+        Err(gone) if gone.code == ErrorCode::NotFound => Ok(SnapshotStep::Retry(Box::new(after))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Attempts at a consistent task-and-statuses snapshot (as the stdio wait).
+const SNAPSHOT_ATTEMPTS: usize = 8;
+
+/// The most events one budgeted page of a task wait reads.
+const TASK_WAIT_PAGE: u32 = 128;
+
+/// How long a task wait waits before it reads again after its budgeted read
+/// stopped. An event does not end the wait early.
+const TASK_WAIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What a task wait knows: the task's board, kind and status, and the
+/// statuses it has seen, from the snapshot and from recorded changes.
+#[derive(Debug, Clone)]
+pub struct Observed {
+    board: BoardId,
+    kind: ItemKind,
+    status: StatusId,
+    statuses: Vec<ObservedStatus>,
+}
+
+/// The part of a status a wait condition needs, with its board.
+#[derive(Debug, Clone)]
+pub struct ObservedStatus {
+    id: StatusId,
+    board: BoardId,
+    name: StatusName,
+    category: StatusCategory,
+}
+
+impl ObservedStatus {
+    pub fn from_status(status: &Status) -> Self {
+        Self {
+            id: status.id,
+            board: status.board_id,
+            name: status.name.clone(),
+            category: status.category,
+        }
+    }
+
+    fn from_snapshot(status: &StatusSnapshot, board: BoardId) -> Self {
+        Self {
+            id: status.id,
+            board,
+            name: status.name.clone(),
+            category: status.category,
+        }
+    }
+}
+
+/// What a task wait does after one event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Not about the task or its board's statuses.
+    Ignore,
+    /// Applied: check the condition.
+    Check,
+    /// Applied, but the task's status is not known: read this board's
+    /// statuses, then check.
+    Refresh { board: BoardId, kind: ItemKind },
+    /// The task or its board was deleted: confirm with a read by id.
+    Confirm,
+}
+
+impl Observed {
+    /// A wait's state from a snapshot (the task's board, kind and status, and
+    /// that board's statuses). Tests only.
+    #[cfg(feature = "test-support")]
+    pub fn new(
+        board: BoardId,
+        kind: ItemKind,
+        status: StatusId,
+        statuses: Vec<ObservedStatus>,
+    ) -> Self {
+        Self {
+            board,
+            kind,
+            status,
+            statuses,
+        }
+    }
+
+    /// Whether `apply` would use this event (not [`Step::Ignore`]), without
+    /// a change: the task wait wakes only for such an event.
+    pub fn may_change(&self, id: ItemId, board: Option<BoardId>, body: &EventBody) -> bool {
+        match body {
+            EventBody::ItemDeleted { item_id, .. } => *item_id == id,
+            EventBody::BoardDeleted { .. } => board == Some(self.board),
+            EventBody::ItemUpdated { item: card, .. }
+            | EventBody::ItemMoved { item: card, .. }
+            | EventBody::ItemClaimed { item: card, .. }
+            | EventBody::ItemReleased { item: card, .. }
+            | EventBody::ItemBoardChanged { item: card, .. } => card.id == id,
+            EventBody::StatusCreated { status } | EventBody::StatusUpdated { status } => {
+                status.board_id == self.board && status.kind == self.kind
+            }
+            EventBody::StatusesReordered { kind, .. } | EventBody::StatusDeleted { kind, .. } => {
+                board == Some(self.board) && *kind == self.kind
+            }
+            _ => false,
+        }
+    }
+
+    /// Applies one event in log order. Each task event carries the status it
+    /// recorded (`ItemChange::Status`), also across boards, so a status the
+    /// task enters and leaves again is still seen, as in the stdio wait.
+    pub fn apply(&mut self, id: ItemId, board: Option<BoardId>, body: &EventBody) -> Step {
+        match body {
+            EventBody::ItemDeleted { item_id, .. } if *item_id == id => Step::Confirm,
+            EventBody::BoardDeleted { .. } if board == Some(self.board) => Step::Confirm,
+            EventBody::ItemUpdated {
+                item: card,
+                changes,
+                ..
+            }
+            | EventBody::ItemMoved {
+                item: card,
+                changes,
+                ..
+            }
+            | EventBody::ItemClaimed {
+                item: card,
+                changes,
+                ..
+            }
+            | EventBody::ItemReleased {
+                item: card,
+                changes,
+                ..
+            } if card.id == id => self.task(card, changes.as_deref().unwrap_or_default()),
+            EventBody::ItemBoardChanged {
+                item: card,
+                changes,
+                ..
+            } if card.id == id => self.task(card, changes),
+            EventBody::StatusCreated { status } | EventBody::StatusUpdated { status }
+                if status.board_id == self.board && status.kind == self.kind =>
+            {
+                self.set_status(ObservedStatus::from_status(status));
+                Step::Check
+            }
+            EventBody::StatusesReordered { kind, statuses }
+                if board == Some(self.board) && *kind == self.kind =>
+            {
+                let current = self.board;
+                self.merge(
+                    current,
+                    statuses.iter().map(ObservedStatus::from_status).collect(),
+                );
+                Step::Check
+            }
+            EventBody::StatusDeleted {
+                status_id,
+                kind,
+                moved_to,
+                ..
+            } if board == Some(self.board) && *kind == self.kind => {
+                self.statuses.retain(|status| status.id != *status_id);
+                if self.status == *status_id
+                    && let Some(moved_to) = moved_to
+                {
+                    self.status = *moved_to;
+                }
+                Step::Check
+            }
+            _ => Step::Ignore,
+        }
+    }
+
+    /// A task event: its board and status, and the status it recorded.
+    fn task(&mut self, card: &board_core::ItemCard, changes: &[ItemChange]) -> Step {
+        self.board = card.board_id;
+        self.kind = card.kind;
+        self.status = card.status_id;
+        if let Some(status) = changes.iter().find_map(|change| match change {
+            ItemChange::Status { to, .. } => Some(to),
+            _ => None,
+        }) {
+            self.set_status(ObservedStatus::from_snapshot(status, card.board_id));
+        }
+        if self.statuses.iter().any(|known| known.id == self.status) {
+            Step::Check
+        } else {
+            Step::Refresh {
+                board: card.board_id,
+                kind: card.kind,
+            }
+        }
+    }
+
+    pub fn meets(&self, condition: &TaskCondition) -> bool {
+        let Some(status) = self.statuses.iter().find(|known| known.id == self.status) else {
+            return false;
+        };
+        match condition {
+            TaskCondition::Status(wanted) => name_matches(&status.name, wanted),
+            TaskCondition::Category(wanted) => status.category == *wanted,
+        }
+    }
+
+    fn set_status(&mut self, status: ObservedStatus) {
+        match self.statuses.iter_mut().find(|known| known.id == status.id) {
+            Some(known) => *known = status,
+            None => self.statuses.push(status),
+        }
+    }
+
+    /// Replaces what is known of `board`'s statuses.
+    fn merge(&mut self, board: BoardId, statuses: Vec<ObservedStatus>) {
+        self.statuses.retain(|status| status.board != board);
+        self.statuses.extend(statuses);
+    }
+}
+
+fn name_matches(name: &StatusName, wanted: &StatusName) -> bool {
+    name.as_str().eq_ignore_ascii_case(wanted.as_str())
+}
+
+/// Checks the credential again before a wait's result is returned: a wait
+/// that ended as its token was revoked must not answer under it.
+pub async fn recheck<T>(
+    board: &Board,
+    auth: &Authenticated,
+    result: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    if result.is_ok() {
+        board.still_valid(auth).await?;
+    }
+    result
+}
+
+impl Backend for HttpBackend {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    async fn call(
+        &self,
+        body: RequestBody,
+        idempotency_key: Option<IdempotencyKey>,
+    ) -> Result<Value, ApiError> {
+        // Defense in depth: the registry lists no tool for these.
+        if board_mcp::NEVER_EXPOSED.contains(&body.name())
+            || board_mcp::NOT_YET_EXPOSED.contains(&body.name())
+        {
+            return Err(ApiError::forbidden(format!(
+                "{} is not available through MCP",
+                body.name()
+            )));
+        }
+        // Presence is response-only: an agent ref echoed from a read must
+        // not change the request's fingerprint, as on `/api/v1/rpc`.
+        let mut value = serde_json::to_value(&body)
+            .map_err(|error| ApiError::internal(format!("encode request: {error}")))?;
+        board_core::strip_agent_presence(&mut value);
+        let body: RequestBody = serde_json::from_value(value)
+            .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))?;
+        let mutates = body.mutates();
+        let request = Request {
+            body,
+            meta: RequestMeta {
+                idempotency_key,
+                on_behalf_of: None,
+            },
+        };
+        // `dispatch` is a large future: box it once here, not in every caller.
+        // Every write records the client surface it came through
+        // (ARCHITECTURE §5 "Client surface"): here, `mcp`.
+        let result = Box::pin(self.board.dispatch_from(
+            request,
+            &self.auth.actor(),
+            Some(board_core::Surface::Mcp),
+        ))
+        .await;
+        if needs_credential_recheck(mutates, &result) {
+            self.board.still_valid(&self.auth).await?;
+        }
+        result
+    }
+
+    async fn unread_count(&self) -> Option<u64> {
+        self.unread.read(&self.board, self.auth.agent.id).await
+    }
+
+    async fn inbox_wait(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
+        self.while_valid(self.inbox_match(filter)).await
+    }
+
+    async fn task_wait(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+        self.while_valid(self.task_match(target)).await
+    }
+
+    async fn log_moved(&self, watch: LogWatch) -> Result<(), ApiError> {
+        // The hub is pull-based: a stream that waits here, or that stops
+        // reading, never holds up a writer or another subscriber.
+        let moved = match watch {
+            LogWatch::Board {
+                after,
+                boards,
+                item,
+            } => {
+                // A signal only: the wake never reads event payloads outside
+                // the query budget (R2-D02, R3-D04). The store feed is
+                // subscribed at once, before the budgeted read, so an event
+                // that commits after that read is in the feed (R3-D03). A
+                // lagged feed wakes the stream, and its budgeted page read
+                // catches up.
+                let filter = EventFilter { boards, item };
+                let mut feed = self.board.store().feed();
+                match self
+                    .board
+                    .store()
+                    .events_after_budgeted(&after, &filter, 1)
+                    .await
+                {
+                    Ok(events) if events.is_empty() => loop {
+                        match feed.recv().await {
+                            Ok(event) if wakes(&filter, &event) => break true,
+                            Ok(_) => {}
+                            Err(board_store::FeedError::Lagged(_)) => break true,
+                            Err(board_store::FeedError::Closed) => break false,
+                        }
+                    },
+                    // An entry waits, or the next page read reports the gap.
+                    Ok(_) | Err(board_store::StoreError::SnapshotRequired) => true,
+                    // The page read meets the same budget and reports it.
+                    Err(
+                        error @ (board_store::StoreError::QueryBudget(_)
+                        | board_store::StoreError::QueryBusy(_)),
+                    ) => {
+                        tracing::info!(
+                            operation = "events_stream_wake",
+                            boards = filter.boards.len(),
+                            item = filter.item.is_some(),
+                            outcome = if matches!(error, board_store::StoreError::QueryBusy(_)) {
+                                "query_busy"
+                            } else {
+                                "query_budget"
+                            },
+                            "budgeted read stopped"
+                        );
+                        true
+                    }
+                    // Never the store's own text (R3-D06, #174 gate item 4).
+                    Err(error) => return Err(wake_error(error)),
+                }
+            }
+            LogWatch::Inbox { after } => {
+                let stream = self.board.inbox_stream(self.auth.agent.id, Some(after));
+                futures::pin_mut!(stream);
+                stream.next().await.is_some()
+            }
+        };
+        if moved {
+            Ok(())
+        } else {
+            Err(ApiError::unavailable("the event stream ended", true))
+        }
+    }
+
+    fn redaction_generation(&self) -> Option<(u64, u64)> {
+        let generation = self.board.store().redaction_generation();
+        Some((generation.started, generation.finished))
+    }
+
+    async fn ended(&self) -> ApiError {
+        tokio::select! {
+            // Revocation first, as in a wait.
+            biased;
+            error = wait_refusal(
+                &self.auth,
+                "the agent token was revoked during the request or stream",
+                self.credential_wait,
+            ) => error,
+            // An expiry by time, without waiting for the sweeper (E4).
+            () = wait_expiry(self.auth.agent.expires_at) => {
+                ApiError::unauthorized("the agent credential expired during the request or stream")
+            }
+            () = wait_shutdown(self.board.shutdown_receiver()) => {
+                ApiError::unavailable("the board daemon is shutting down", true)
+            }
+            // The agent's `notifications/cancelled` for this request.
+            () = self.cancel.cancelled() => {
+                ApiError::unavailable("the client cancelled the request", true)
+            }
+        }
+    }
+}
+
+/// The inbox wait filters, resolved to ids.
+struct InboxFilters {
+    topic: Option<Topic>,
+    board: Option<BoardId>,
+    sender: Option<AgentId>,
+    about: Option<ItemId>,
+}
+
+impl InboxFilters {
+    fn params(&self, after: Option<board_core::PageToken>) -> ListInboxParams {
+        ListInboxParams {
+            unread_only: true,
+            topic: self.topic,
+            board: self.board.map(BoardRef::Id),
+            sender: self.sender.map(AgentLookup::Id),
+            limit: None,
+            after,
+        }
+    }
+
+    fn matches(&self, message: &MessageSummary) -> bool {
+        let reference = message.reference.as_ref();
+        self.topic.is_none_or(|topic| message.topic == Some(topic))
+            && self
+                .board
+                .is_none_or(|board| reference.and_then(|r| r.board) == Some(board))
+            && self
+                .sender
+                .is_none_or(|sender| message.sender == Some(sender))
+            && self
+                .about
+                .is_none_or(|item| reference.and_then(|r| r.item) == Some(item))
+    }
+}

@@ -1,0 +1,68 @@
+/* The catalogue page's own layout (not a primitive): sections of examples
+   on the page surface. */
+.cat-page {
+  min-height: 100vh;
+  margin: 0;
+  padding: var(--space-page);
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.cat-page h1 {
+  margin: 0 0 var(--space-section);
+  font-size: var(--text-xl);
+  line-height: var(--text-xl--line-height);
+  font-weight: var(--font-weight-bold);
+}
+
+.cat-section {
+  margin-bottom: var(--space-section);
+}
+
+.cat-section h2 {
+  margin: 0 0 var(--space-item);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+  font-weight: var(--font-weight-bold);
+  color: var(--fg-secondary);
+}
+
+.cat-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-item);
+  margin-bottom: var(--space-item);
+}
+
+.cat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: var(--space-group);
+  align-items: start;
+}
+
+/* A menu shown in place (not in a popover), on the same surface. */
+.cat-surface {
+  width: 260px;
+  padding: var(--space-tight);
+  border-radius: var(--radius-lg);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-surface-md);
+}
+
+.cat-label {
+  color: var(--fg-tertiary);
+}
+
+body {
+  margin: 0;
+}
+
+.cat-popover-form {
+  padding: var(--space-item);
+  min-width: 220px;
+}

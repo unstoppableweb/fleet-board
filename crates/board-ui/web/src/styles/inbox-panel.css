@@ -1,0 +1,152 @@
+/* ---- Inbox panel (`InboxPanel.tsx`, lazy; its CSS loads with it) -------- */
+
+.inbox-panel {
+  z-index: var(--z-index-drawer);
+}
+
+.inbox-failure {
+  margin: var(--space-inline) var(--space-group) 0;
+}
+
+.inbox-body {
+  padding: 0;
+}
+
+.inbox-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.inbox-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  width: 100%;
+  padding: var(--space-inline) var(--space-group);
+  border: 0;
+  border-bottom: 1px solid var(--line-primary);
+  background: transparent;
+  color: var(--fg-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.inbox-item:hover {
+  background: var(--bg-base);
+}
+
+.inbox-item:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: -2px;
+}
+
+/* Unread is info, never the accent (docs/design/colors.md, "State colors"). */
+.inbox-item[data-unread="true"] {
+  background: var(--bg-info-subtle);
+}
+
+.inbox-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.inbox-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.inbox-item[data-unread="true"] .inbox-dot {
+  background: var(--fg-info);
+}
+
+.inbox-from {
+  font-weight: var(--font-weight-bold);
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-topic {
+  color: var(--chip-fg);
+  background: var(--chip-bg);
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+}
+
+.inbox-time {
+  flex: none;
+  color: var(--fg-quaternary);
+}
+
+.inbox-subject {
+  padding-left: var(--space-group);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-secondary);
+}
+
+.inbox-item[data-unread="true"] .inbox-subject {
+  color: var(--fg-primary);
+  font-weight: var(--font-weight-bold);
+}
+
+.inbox-more {
+  display: block;
+  margin: var(--space-item) auto;
+}
+
+.inbox-body > .muted {
+  padding: var(--space-item) var(--space-group);
+  margin: 0;
+}
+
+.inbox-message {
+  padding: var(--space-item) var(--space-group);
+}
+
+.inbox-message-subject {
+  margin: var(--space-item) 0 var(--space-tight);
+  font-size: var(--text-s);
+  overflow-wrap: anywhere;
+}
+
+.inbox-meta {
+  margin: 0 0 var(--space-inline);
+  font-size: var(--text-xs);
+}
+
+.inbox-ref {
+  margin: 0 0 var(--space-inline);
+}
+
+.message-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  padding: var(--space-inline) var(--space-item);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+}
+
+.inbox-instructions-head {
+  margin: var(--space-group) 0 var(--space-tight);
+  font-size: var(--text-xs);
+}
+
+.message-instructions {
+  padding: var(--space-inline) var(--space-item);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-primary);
+}
+

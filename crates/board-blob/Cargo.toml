@@ -1,0 +1,36 @@
+[package]
+name = "board-blob"
+description = "fleet-board attachment blob storage abstraction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+# No doc examples, so no doctest run (docs/agents/rust.md, "Test binaries").
+[lib]
+doctest = false
+
+[dependencies]
+async-trait.workspace = true
+nix.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# The conformance suite runs on the local backend in this crate's own tests.
+board-blob = { path = ".", features = ["conformance"] }
+tempfile.workspace = true
+
+[features]
+default = []
+conformance = []
+
+[lints]
+workspace = true

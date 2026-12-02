@@ -1,0 +1,114 @@
+/* Chip: 24 px, --radius-row, --text-xs, on the --chip-* roles; segments on
+   the --segment-* roles with --segment-divider between them
+   (docs/design/markers.md, colors.md). Hover is instant. */
+.ui-chip {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 24px;
+  border-radius: var(--radius-row);
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  overflow: hidden;
+}
+
+.ui-chip-body {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--space-inline);
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+
+button.ui-chip-body {
+  cursor: pointer;
+}
+
+button.ui-chip-body:hover {
+  background: var(--chip-bg-hover);
+}
+
+.ui-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ui-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-tertiary);
+  cursor: pointer;
+}
+
+.ui-chip-remove:hover {
+  background: var(--chip-bg-hover);
+  color: var(--fg-primary);
+}
+
+.ui-chip-remove .ui-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.ui-chip-segmented {
+  background: var(--segment-bg);
+  border: 1px solid var(--segment-line);
+}
+
+.ui-chip-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--space-inline);
+  border: 0;
+  border-left: 1px solid var(--segment-divider);
+  background: none;
+  font: inherit;
+  color: var(--segment-fg);
+  cursor: pointer;
+}
+
+.ui-chip-segment:first-child {
+  border-left: 0;
+}
+
+.ui-chip-segment[data-kind="value"] {
+  color: var(--segment-fg-value);
+}
+
+.ui-chip-segment:hover:not(:disabled, [data-static]) {
+  background: var(--segment-bg-hover);
+}
+
+.ui-chip-segment:disabled,
+.ui-chip-segment[data-static] {
+  cursor: default;
+}
+
+/* Segments sit flush inside the chip, so their ring is drawn inside each
+   one (an outer ring would hide under the next segment); same focus role. */
+.ui-chip-body:focus-visible,
+.ui-chip-remove:focus-visible,
+.ui-chip-segment:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: -2px;
+}

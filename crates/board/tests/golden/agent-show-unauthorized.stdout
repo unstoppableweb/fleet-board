@@ -1,0 +1,5 @@
+builder <agent> (agent)
+delivery: reachable
+delivery <channel> ok {"kind":"fleet","session":"ses_0abcdefghijklmnopqrstuv999","wake":["idle"],"content":"notice"}
+  error unauthorized_caller exit=1 since <age>: fleet refused the caller: session ses_0abcdefghijklmnopqrstuv999, target mode full_access, caller floor plan
+  hint: fleetd refused boardd as an unverified caller. Run boardd under launchd, not from a fleet session (docs/macos-launchd.md), then run `board agent test-delivery` again.

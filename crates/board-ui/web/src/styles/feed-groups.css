@@ -1,0 +1,90 @@
+/* A collapsed run of the activity feed (views/FeedGroup.tsx). */
+.history-group-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-inline);
+}
+
+.history-group-toggle {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* One line: a narrow panel cuts the summary (its full text is the title). */
+.history-group-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-group-chevron {
+  display: inline-flex;
+  flex: none;
+}
+
+.history-group-net {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.history-group > .history {
+  margin: var(--space-tight) 0 0 var(--space-item);
+  padding-left: var(--space-inline);
+  border-left: 2px solid var(--line-primary);
+}
+
+/* The actor of a feed row (views/ActorTag.tsx): badge, delegate, surface. */
+.actor-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  font-size: var(--text-xs);
+  color: var(--fg-tertiary);
+}
+
+.actor-kind {
+  display: inline-flex;
+}
+
+/* A known agent's tag is the button that opens its hover card (views/ActorCard.tsx). */
+button.actor-tag {
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  font-family: inherit;
+  line-height: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+button.actor-tag:hover,
+button.actor-tag[aria-expanded="true"] {
+  color: var(--fg-secondary);
+}
+
+button.actor-tag:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+/* Long names wrap at a narrow width (360 px) and are never clipped. */
+.comment-meta,
+.history-line {
+  flex-wrap: wrap;
+}
+.comment-author,
+.history-actor,
+.actor-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.actor-tag {
+  flex-wrap: wrap;
+}

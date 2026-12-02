@@ -1,0 +1,24 @@
+/* ---- A thread's root comment ----------------------
+   The rules a root comment shares in its light row and in its thread card:
+   loaded with the item panel's chunk (`threadRoot.tsx`), since most roots
+   show as a light row and the card (threads.css) loads only when needed. */
+
+.thread-comment {
+  min-width: 0;
+  border-radius: var(--radius-sm);
+}
+
+.thread-comment > .comment-meta {
+  flex-wrap: wrap;
+}
+
+.thread-comment:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.thread-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+}

@@ -1,0 +1,179 @@
+/* Structured waits: the question cards of a wait's form and
+   the feed's compact asked and answered groups. Token roles only
+   (docs/design/lint.md); Linear's density. */
+.qg {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-item);
+  margin-top: var(--space-item);
+}
+
+.qg-lead,
+.qg-status,
+.qg-count,
+.qg-context {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--fg-tertiary);
+}
+
+.qg-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  min-width: 0;
+  margin: 0;
+  padding: var(--space-inline) var(--space-item);
+  border: 1px solid var(--line-secondary);
+  border-radius: var(--radius-md);
+  background: var(--bg-primary);
+}
+
+.qg-card[aria-invalid="true"] {
+  border-color: var(--line-destructive);
+}
+
+.qg-legend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  padding: 0;
+}
+
+.qg-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-full);
+  font-size: var(--text-2xs);
+  line-height: var(--text-2xs--line-height);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  background: var(--bg-muted);
+  color: var(--fg-secondary);
+}
+
+.qg-badge[data-tone="info"] {
+  background: var(--bg-info-subtle);
+  color: var(--fg-info);
+}
+
+.qg-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--fg-accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.qg-link:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.qg-prompt {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.qg-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+}
+
+.qg-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-inline);
+  padding: var(--space-tight) var(--space-inline);
+  border-radius: var(--radius-row);
+  cursor: pointer;
+}
+
+.qg-option:hover {
+  background: var(--bg-muted);
+}
+
+.qg-option[data-checked="true"] {
+  background: var(--bg-selected);
+}
+
+.qg-option input {
+  margin: var(--space-tight) 0 0;
+  accent-color: var(--bg-accent);
+}
+
+.qg-option input:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+}
+
+.qg-option-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.qg-option-label {
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+  color: var(--fg-primary);
+}
+
+.qg-option-description {
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--fg-tertiary);
+}
+
+.qg-error {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  color: var(--fg-destructive);
+}
+
+.qg-preview {
+  padding: var(--space-inline) var(--space-item);
+  border-radius: var(--radius-md);
+  background: var(--bg-muted);
+}
+
+.qg-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+}
+
+.qg-status {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The feed: an asked group and an answered one, compactly. */
+.qg-summary {
+  margin: var(--space-tight) 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+.qg-summary li {
+  overflow-wrap: anywhere;
+}
+
+.qg-summary-header {
+  font-weight: var(--font-weight-medium);
+  color: var(--fg-primary);
+}
+
+.qg-summary-detail {
+  color: var(--fg-secondary);
+}

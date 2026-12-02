@@ -1,0 +1,1869 @@
+use super::{CaseResult, context, context_as, item_input, make_board, make_item, task_id};
+use crate::{InboxFilter, Store, StoreError, WriteCtx};
+use board_core::{
+    ActivityKind, ActivityQuery, ActivityScope, ConflictReason, EventBody, Fingerprint, ItemChange,
+    ItemKey, ItemKind, MarkDuplicate, PageRequest, StatusCategory, TaskId, Timestamp, Topic,
+    input::{
+        ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, Position, Precondition, ReleaseItem,
+    },
+};
+use std::sync::Arc;
+
+pub async fn dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let board = make_board(&store, "dependency-contract", 1).await?;
+    let other_board = make_board(&store, "dependency-other-board", 1).await?;
+
+    let blocker = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                None,
+                "first blocker",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let unrelated = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                None,
+                "unrelated",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut dependent_input = item_input(
+        board.board.id,
+        None,
+        "dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    dependent_input.dependencies.push(task_id(blocker.id)?);
+    let dependent = store
+        .create_item(&ctx, dependent_input, None)
+        .await?
+        .value
+        .item;
+    assert_eq!(dependent.open_deps, Some(1));
+
+    assert_eq!(dependent.dep_count, Some(1));
+    let details = store.get_item(dependent.id).await?.value;
+    assert_eq!(details.dependencies.len(), 1);
+    assert_eq!(details.dependencies[0].id, task_id(blocker.id)?);
+    assert_eq!(details.dependencies[0].number, blocker.number);
+    assert_eq!(details.dependencies[0].title.as_str(), "first blocker");
+    assert!(!details.dependencies[0].done);
+
+    let no_op = store
+        .update_item(
+            &ctx,
+            dependent.id,
+            ItemPatch {
+                add_dependencies: vec![task_id(blocker.id)?],
+                remove_dependencies: vec![task_id(unrelated.id)?],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(no_op.events.len(), 0);
+    assert_eq!(no_op.value.item.version, dependent.version);
+
+    let second = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                None,
+                "second blocker",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let added = store
+        .update_item(
+            &ctx,
+            dependent.id,
+            ItemPatch {
+                add_dependencies: vec![task_id(second.id)?],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(added.value.item.open_deps, Some(2));
+    assert_eq!(added.value.item.dep_count, Some(2));
+    assert!(added.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == dependent.id
+                && fields.contains(&"dependencies".to_owned())
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, removed }
+                        if added.len() == 1
+                            && added[0].id == second.id
+                            && removed.is_empty()))
+    )));
+
+    let removed = store
+        .update_item(
+            &ctx,
+            dependent.id,
+            ItemPatch {
+                remove_dependencies: vec![task_id(blocker.id)?],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(removed.value.item.open_deps, Some(1));
+    assert_eq!(removed.value.item.dep_count, Some(1));
+    assert!(removed.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, changes: Some(changes), .. }
+            if item.id == dependent.id
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, removed }
+                        if added.is_empty()
+                            && removed.len() == 1
+                            && removed[0].id == blocker.id
+                            && removed[0].number == blocker.number
+                            && removed[0].title.as_str() == "first blocker"))
+    )));
+    let detail = store.get_item(dependent.id).await?.value;
+    assert_eq!(detail.dependencies.len(), 1);
+    assert_eq!(detail.dependencies[0].id, task_id(second.id)?);
+
+    let history = store
+        .item_history(dependent.id, PageRequest::first())
+        .await?
+        .items;
+    assert!(history.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::Dependencies { added, removed }
+                    if added.first().is_some_and(|snapshot| snapshot.id == second.id)
+                        && removed.is_empty()))
+    )));
+    assert!(history.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change,
+                ItemChange::Dependencies { added, removed }
+                    if added.is_empty()
+                        && removed.first().is_some_and(|snapshot| snapshot.id == blocker.id)))
+    )));
+    let dependency_activity = store
+        .activity(
+            ActivityQuery {
+                scope: ActivityScope::Item(dependent.id),
+                kinds: vec![ActivityKind::Deps],
+                since: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(dependency_activity.items.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCreated { item, changes: Some(changes), .. }
+            if item.id == dependent.id
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, .. }
+                        if added.first().is_some_and(|snapshot| snapshot.id == blocker.id)))
+    )));
+
+    let cycle_a = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                None,
+                "cycle A",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let cycle_b = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                None,
+                "cycle B",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .update_item(
+            &ctx,
+            cycle_a.id,
+            ItemPatch {
+                add_dependencies: vec![task_id(cycle_b.id)?],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert!(matches!(
+        store
+            .update_item(
+                &ctx,
+                cycle_b.id,
+                ItemPatch {
+                    add_dependencies: vec![task_id(cycle_a.id)?],
+                    ..ItemPatch::default()
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::DependencyCycle { dependency }))
+            if dependency == task_id(cycle_a.id)?
+    ));
+    assert!(matches!(
+        store
+            .update_item(
+                &ctx,
+                cycle_b.id,
+                ItemPatch {
+                    add_dependencies: vec![task_id(cycle_b.id)?],
+                    ..ItemPatch::default()
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::DependencyCycle { dependency }))
+            if dependency == task_id(cycle_b.id)?
+    ));
+
+    let foreign = store
+        .create_item(
+            &ctx,
+            item_input(
+                other_board.board.id,
+                None,
+                "foreign blocker",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut cross_board = item_input(
+        board.board.id,
+        None,
+        "cross-board",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    cross_board.dependencies.push(task_id(foreign.id)?);
+    let cross_board = store.create_item(&ctx, cross_board, None).await?.value.item;
+    let cross_detail = store.get_item(cross_board.id).await?.value;
+    assert_eq!(cross_detail.dependencies.len(), 1);
+    assert_eq!(cross_detail.dependencies[0].id, task_id(foreign.id)?);
+    assert_eq!(
+        cross_detail.dependencies[0]
+            .board
+            .as_ref()
+            .map(|board| board.slug.as_str()),
+        Some("dependency-other-board")
+    );
+    let foreign_detail = store.get_item(foreign.id).await?.value;
+    assert_eq!(foreign_detail.dependents.len(), 1);
+    assert_eq!(foreign_detail.dependents[0].id, task_id(cross_board.id)?);
+    assert_eq!(
+        foreign_detail.dependents[0]
+            .board
+            .as_ref()
+            .map(|board| board.slug.as_str()),
+        Some("dependency-contract")
+    );
+
+    let mut project = item_input(
+        board.board.id,
+        None,
+        "project dependency",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    project.kind = ItemKind::Project;
+    project.dependencies.push(task_id(blocker.id)?);
+    assert!(matches!(
+        store.create_item(&ctx, project, None).await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    let mut too_many = item_input(
+        board.board.id,
+        None,
+        "too many dependencies",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    too_many.dependencies = (0..65).map(|_| TaskId::new()).collect();
+    assert!(matches!(
+        store.create_item(&ctx, too_many, None).await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    let mut exact_limit = item_input(
+        board.board.id,
+        None,
+        "64 dependencies",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    for index in 0..64 {
+        let dependency = store
+            .create_item(
+                &ctx,
+                item_input(
+                    board.board.id,
+                    None,
+                    &format!("limit dependency {index}"),
+                    Position::Bottom,
+                    None,
+                    None,
+                )?,
+                None,
+            )
+            .await?
+            .value
+            .item;
+        exact_limit.dependencies.push(task_id(dependency.id)?);
+    }
+    let exact_limit = store.create_item(&ctx, exact_limit, None).await?.value.item;
+    assert_eq!(exact_limit.dep_count, Some(64));
+    let sixty_fifth = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                None,
+                "65th dependency",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    assert!(matches!(
+        store
+            .update_item(
+                &ctx,
+                exact_limit.id,
+                ItemPatch {
+                    add_dependencies: vec![task_id(sixty_fifth.id)?],
+                    ..ItemPatch::default()
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .update_item(
+                &ctx,
+                exact_limit.id,
+                ItemPatch {
+                    add_dependencies: (0..65).map(|_| TaskId::new()).collect(),
+                    ..ItemPatch::default()
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    let mut keyed_input = item_input(
+        board.board.id,
+        None,
+        "keyed dependency",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    keyed_input.key = Some(ItemKey::parse("dependency-replay")?);
+    keyed_input.dependencies.push(task_id(blocker.id)?);
+    let keyed = store
+        .create_item(
+            &ctx,
+            keyed_input.clone(),
+            Some(Fingerprint::from_bytes([71; 32])),
+        )
+        .await?;
+    let original_history = store
+        .item_history(keyed.value.item.id, PageRequest::first())
+        .await?;
+    let replay = store
+        .create_item(&ctx, keyed_input, Some(Fingerprint::from_bytes([71; 32])))
+        .await?;
+    assert!(replay.replayed);
+    assert!(!replay.value.created);
+    assert_eq!(replay.events.len(), 0);
+    assert_eq!(
+        store
+            .item_history(keyed.value.item.id, PageRequest::first())
+            .await?,
+        original_history
+    );
+    Ok(())
+}
+
+pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let at = |now| WriteCtx {
+        now: Timestamp(now),
+        ..ctx.clone()
+    };
+    let blocker_board = make_board(&store, "cross-deps-blocker", 1).await?;
+    let dependent_board = make_board(&store, "cross-deps-dependent", 1).await?;
+    let blocker = make_item(
+        &store,
+        blocker_board.board.id,
+        Some(blocker_board.task_statuses[0].id),
+        "cross-board blocker",
+        1,
+    )
+    .await?
+    .item;
+    let mut dependent_input = item_input(
+        dependent_board.board.id,
+        Some(dependent_board.task_statuses[0].id),
+        "cross-board dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    dependent_input.dependencies.push(task_id(blocker.id)?);
+    let created = store.create_item(&ctx, dependent_input, None).await?;
+    let dependent = created.value.item;
+    assert!(created.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemCreated { item, changes: Some(changes), .. }
+            if item.id == dependent.id
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, removed }
+                        if added.len() == 1
+                            && added[0].id == blocker.id
+                            && added[0].board.as_ref().is_some_and(|board|
+                                board.id == blocker_board.board.id
+                                    && board.slug.as_str() == "cross-deps-blocker")
+                            && removed.is_empty()))
+    )));
+    assert!(created.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == blocker.id
+                && item.version == blocker.version + 1
+                && event.board == Some(blocker_board.board.id)
+                && fields == &["dependents"]
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependents { added, removed }
+                        if added.len() == 1
+                            && added[0].id == dependent.id
+                            && added[0].board.as_ref().is_some_and(|board|
+                                board.id == dependent_board.board.id
+                                    && board.slug.as_str() == "cross-deps-dependent")
+                            && removed.is_empty()))
+    )));
+    assert_eq!(dependent.open_deps, Some(1));
+    let dependent_detail = store.get_item(dependent.id).await?.value;
+    assert_eq!(dependent_detail.dependencies.len(), 1);
+    assert_eq!(
+        dependent_detail.dependencies[0]
+            .board
+            .as_ref()
+            .map(|board| board.slug.as_str()),
+        Some("cross-deps-blocker")
+    );
+    let blocker_detail = store.get_item(blocker.id).await?.value;
+    assert_eq!(blocker_detail.dependents.len(), 1);
+    assert_eq!(
+        blocker_detail.dependents[0]
+            .board
+            .as_ref()
+            .map(|board| board.slug.as_str()),
+        Some("cross-deps-dependent")
+    );
+    let dependent_activity = store
+        .activity(
+            ActivityQuery {
+                scope: ActivityScope::Item(blocker.id),
+                kinds: vec![ActivityKind::Deps],
+                since: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(dependent_activity.items.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, changes: Some(changes), .. }
+            if item.id == blocker.id
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependents { added, .. }
+                        if added.iter().any(|snapshot| snapshot.id == dependent.id)))
+    )));
+
+    let removed = store
+        .update_item(
+            &at(2),
+            dependent.id,
+            ItemPatch {
+                remove_dependencies: vec![task_id(blocker.id)?],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert!(removed.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, changes: Some(changes), .. }
+            if item.id == dependent.id
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, removed }
+                        if added.is_empty()
+                            && removed.len() == 1
+                            && removed[0].board.as_ref().is_some_and(|board|
+                                board.slug.as_str() == "cross-deps-blocker")))
+    )));
+    assert!(removed.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == blocker.id
+                && item.version == blocker_detail.card.version + 1
+                && fields == &["dependents"]
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependents { added, removed }
+                        if added.is_empty()
+                            && removed.len() == 1
+                            && removed[0].id == dependent.id
+                            && removed[0].board.as_ref().is_some_and(|board|
+                                board.slug.as_str() == "cross-deps-dependent")))
+    )));
+    assert_eq!(store.get_item(blocker.id).await?.value.dependents.len(), 0);
+
+    let added = store
+        .update_item(
+            &at(3),
+            dependent.id,
+            ItemPatch {
+                add_dependencies: vec![task_id(blocker.id)?],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert!(added.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == blocker.id
+                && fields == &["dependents"]
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependents { added, removed }
+                        if added.iter().any(|snapshot| snapshot.id == dependent.id)
+                            && removed.is_empty()))
+    )));
+    let done_status = blocker_board.task_statuses[5].id;
+    store
+        .move_item(
+            &at(4),
+            blocker.id,
+            MoveTo {
+                status: done_status,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(0)
+    );
+
+    store
+        .move_item(
+            &at(5),
+            blocker.id,
+            MoveTo {
+                status: blocker_board.task_statuses[0].id,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(1)
+    );
+
+    let staging = store
+        .create_status(
+            &at(6),
+            blocker_board.board.id,
+            ItemKind::Task,
+            board_core::NewStatus {
+                name: board_core::StatusName::parse("Cross-board staging")?,
+                category: StatusCategory::Active,
+                color: None,
+            },
+            None,
+        )
+        .await?
+        .value;
+    store
+        .move_item(
+            &at(6),
+            blocker.id,
+            MoveTo {
+                status: staging.id,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .update_status(
+            &at(7),
+            staging.id,
+            board_core::StatusPatch {
+                category: Some(StatusCategory::Done),
+                ..board_core::StatusPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(0)
+    );
+    store
+        .update_status(
+            &at(8),
+            staging.id,
+            board_core::StatusPatch {
+                category: Some(StatusCategory::Active),
+                ..board_core::StatusPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(1)
+    );
+    store
+        .delete_status(&at(9), staging.id, Some(done_status))
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(0)
+    );
+    let dependent_delete = store
+        .delete_item(&at(10), dependent.id, false, false, Precondition::default())
+        .await?;
+    assert!(dependent_delete.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == blocker.id
+                && fields == &["dependents"]
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependents { added, removed }
+                        if added.is_empty()
+                            && removed.iter().any(|snapshot| snapshot.id == dependent.id)))
+    )));
+
+    let cycle_left = make_item(
+        &store,
+        blocker_board.board.id,
+        None,
+        "cross-board cycle left",
+        10,
+    )
+    .await?
+    .item;
+    let cycle_right = make_item(
+        &store,
+        dependent_board.board.id,
+        None,
+        "cross-board cycle right",
+        10,
+    )
+    .await?
+    .item;
+    store
+        .update_item(
+            &at(10),
+            cycle_left.id,
+            ItemPatch {
+                add_dependencies: vec![task_id(cycle_right.id)?],
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert!(matches!(
+        store
+            .update_item(
+                &at(11),
+                cycle_right.id,
+                ItemPatch {
+                    add_dependencies: vec![task_id(cycle_left.id)?],
+                    ..ItemPatch::default()
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::DependencyCycle { .. }))
+    ));
+
+    let deleted_dependency = make_item(
+        &store,
+        blocker_board.board.id,
+        None,
+        "dependency deleted across boards",
+        12,
+    )
+    .await?
+    .item;
+    let mut deleted_dependency_user = item_input(
+        dependent_board.board.id,
+        None,
+        "dependent of deleted cross-board task",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    deleted_dependency_user
+        .dependencies
+        .push(task_id(deleted_dependency.id)?);
+    let deleted_dependency_user = store
+        .create_item(&at(12), deleted_dependency_user, None)
+        .await?
+        .value
+        .item;
+    let deleted = store
+        .delete_item(
+            &at(13),
+            deleted_dependency.id,
+            false,
+            false,
+            Precondition::default(),
+        )
+        .await?;
+    assert!(deleted.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == deleted_dependency_user.id
+                && fields.contains(&"dependencies".to_owned())
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, removed }
+                        if added.is_empty()
+                            && removed.len() == 1
+                            && removed[0].board.as_ref().is_some_and(|board|
+                                board.slug.as_str() == "cross-deps-blocker")))
+    )));
+    assert_eq!(
+        store
+            .get_item(deleted_dependency_user.id)
+            .await?
+            .value
+            .dependencies
+            .len(),
+        0
+    );
+
+    let doomed_board = make_board(&store, "cross-deps-doomed", 14).await?;
+    let outside_board = make_board(&store, "cross-deps-outside", 14).await?;
+    let owner = context_as(store.as_ref(), "cross-deps-owner", 14).await?;
+    let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+    store.join_board(&owner, outside_board.board.id).await?;
+    let outside_blocker = make_item(
+        &store,
+        outside_board.board.id,
+        None,
+        "outside blocker survives board delete",
+        14,
+    )
+    .await?
+    .item;
+    let doomed_blocker = make_item(&store, doomed_board.board.id, None, "doomed blocker", 14)
+        .await?
+        .item;
+    let mut outside_dependent_input = item_input(
+        outside_board.board.id,
+        None,
+        "outside dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    outside_dependent_input.owner = Some(owner_id);
+    outside_dependent_input
+        .dependencies
+        .push(task_id(doomed_blocker.id)?);
+    let outside_dependent = store
+        .create_item(&at(14), outside_dependent_input, None)
+        .await?
+        .value
+        .item;
+    let mut doomed_dependent_input = item_input(
+        doomed_board.board.id,
+        None,
+        "doomed dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    doomed_dependent_input
+        .dependencies
+        .push(task_id(outside_blocker.id)?);
+    let doomed_dependent = store
+        .create_item(&at(14), doomed_dependent_input, None)
+        .await?
+        .value
+        .item;
+    let outside_blocker_before = store.get_item(outside_blocker.id).await?.value;
+    let board_deleted = store.delete_board(&ctx, doomed_board.board.id).await?;
+    assert!(board_deleted.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == outside_dependent.id
+                && fields.contains(&"dependencies".to_owned())
+                && fields.contains(&"open_deps".to_owned())
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, removed }
+                        if added.is_empty()
+                            && removed.len() == 1
+                            && removed[0].id == doomed_blocker.id
+                            && removed[0].board.as_ref().is_some_and(|board|
+                                board.slug.as_str() == "cross-deps-doomed")))
+    )));
+    assert!(board_deleted.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == outside_blocker.id
+                && item.version == outside_blocker_before.card.version + 1
+                && fields == &["dependents"]
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependents { added, removed }
+                        if added.is_empty()
+                            && removed.iter().any(|snapshot|
+                                snapshot.id == doomed_dependent.id
+                                    && snapshot.board.as_ref().is_some_and(|board|
+                                        board.slug.as_str() == "cross-deps-doomed"))))
+    )));
+    assert!(board_deleted.events.iter().any(|event| {
+        event.board == Some(doomed_board.board.id)
+            && matches!(event.body, EventBody::BoardDeleted { .. })
+    }));
+    assert_eq!(
+        store
+            .get_item(outside_dependent.id)
+            .await?
+            .value
+            .card
+            .open_deps,
+        None
+    );
+    assert_eq!(
+        store
+            .get_item(outside_blocker.id)
+            .await?
+            .value
+            .dependents
+            .len(),
+        0
+    );
+    let cleared = store
+        .list_inbox(
+            owner_id,
+            InboxFilter {
+                topic: Some(Topic::DepsCleared),
+                board: Some(outside_board.board.id),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        cleared
+            .items
+            .iter()
+            .any(|message| message.topic == Some(Topic::DepsCleared))
+    );
+
+    let duplicate_board = make_board(&store, "cross-deps-duplicate", 15).await?;
+    let canonical_board = make_board(&store, "cross-deps-canonical", 15).await?;
+    let repoint_board = make_board(&store, "cross-deps-repoint-user", 15).await?;
+    let duplicate = make_item(
+        &store,
+        duplicate_board.board.id,
+        None,
+        "cross-board duplicate",
+        15,
+    )
+    .await?
+    .item;
+    let canonical = make_item(
+        &store,
+        canonical_board.board.id,
+        None,
+        "cross-board canonical",
+        15,
+    )
+    .await?
+    .item;
+    let mut repoint_dependent_input = item_input(
+        repoint_board.board.id,
+        None,
+        "cross-board repoint dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    repoint_dependent_input
+        .dependencies
+        .push(task_id(duplicate.id)?);
+    let repoint_dependent = store
+        .create_item(&at(15), repoint_dependent_input, None)
+        .await?
+        .value
+        .item;
+    let repointed = store
+        .mark_duplicate(
+            &at(16),
+            duplicate.id,
+            canonical.id,
+            MarkDuplicate {
+                repoint_deps: true,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    assert_eq!(repointed.value.repointed.len(), 1);
+    let repoint_detail = store.get_item(repoint_dependent.id).await?.value;
+    assert_eq!(repoint_detail.dependencies.len(), 1);
+    assert_eq!(repoint_detail.dependencies[0].id, task_id(canonical.id)?);
+    assert_eq!(
+        repoint_detail.dependencies[0]
+            .board
+            .as_ref()
+            .map(|board| board.slug.as_str()),
+        Some("cross-deps-canonical")
+    );
+    assert_eq!(
+        store.get_item(duplicate.id).await?.value.dependents.len(),
+        0
+    );
+    let canonical_detail = store.get_item(canonical.id).await?.value;
+    assert_eq!(canonical_detail.dependents.len(), 1);
+    assert_eq!(
+        canonical_detail.dependents[0].id,
+        task_id(repoint_dependent.id)?
+    );
+    assert_eq!(
+        canonical_detail.dependents[0]
+            .board
+            .as_ref()
+            .map(|board| board.slug.as_str()),
+        Some("cross-deps-repoint-user")
+    );
+    assert!(repointed.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, changes: Some(changes), .. }
+            if item.id == canonical.id
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependents { added, .. }
+                        if added.iter().any(|snapshot| snapshot.id == repoint_dependent.id)))
+    )));
+
+    let cap_board = make_board(&store, "cross-deps-cap", 17).await?;
+    let cap_target = make_board(&store, "cross-deps-cap-users", 17).await?;
+    let cap_dependency = make_item(&store, cap_board.board.id, None, "maximum dependents", 17)
+        .await?
+        .item;
+    for number in 0..board_core::limits::MAX_DEPENDENTS {
+        let mut input = item_input(
+            cap_target.board.id,
+            None,
+            &format!("dependent {number}"),
+            Position::Bottom,
+            None,
+            None,
+        )?;
+        input.dependencies.push(task_id(cap_dependency.id)?);
+        store.create_item(&at(18), input, None).await?;
+    }
+    let cap_detail = store.get_item(cap_dependency.id).await?.value;
+    assert_eq!(
+        cap_detail.dependents.len(),
+        board_core::limits::MAX_DEPENDENTS
+    );
+    assert!(
+        cap_detail
+            .dependents
+            .windows(2)
+            .all(|pair| pair[0].number < pair[1].number)
+    );
+    let mut overflow = item_input(
+        cap_target.board.id,
+        None,
+        "one too many dependents",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    overflow.dependencies.push(task_id(cap_dependency.id)?);
+    assert!(matches!(
+        store.create_item(&at(19), overflow, None).await,
+        Err(StoreError::Invalid(message)) if message.contains("already blocks 256 tasks")
+    ));
+
+    Ok(())
+}
+
+pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let at = |now| WriteCtx {
+        now: Timestamp(now),
+        ..ctx.clone()
+    };
+    let board = make_board(&store, "dependency-counters", 1).await?;
+    let backlog = board.task_statuses[0].id;
+    let active = board.task_statuses[2].id;
+    let done = board.task_statuses[5].id;
+
+    let transition_owner = context_as(store.as_ref(), "dependency-transition-owner", 1).await?;
+    let transition_owner_id = transition_owner
+        .actor
+        .id()
+        .ok_or(StoreError::Unauthorized)?;
+    store.join_board(&transition_owner, board.board.id).await?;
+    let transition_blocker = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                Some(backlog),
+                "claim-to-done blocker",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut transition_dependent_input = item_input(
+        board.board.id,
+        Some(backlog),
+        "claim-to-done dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    transition_dependent_input.owner = Some(transition_owner_id);
+    transition_dependent_input
+        .dependencies
+        .push(task_id(transition_blocker.id)?);
+    let transition_dependent = store
+        .create_item(&ctx, transition_dependent_input, None)
+        .await?
+        .value
+        .item;
+    let actor_id = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    let claimed_to_done = store
+        .claim_item(
+            &ctx,
+            transition_blocker.id,
+            ClaimItem {
+                owner: actor_id,
+                to_status: Some(done),
+                message: None,
+                steal: false,
+                reopen: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(claimed_to_done.value.status_id, done);
+    assert_eq!(
+        store
+            .get_item(transition_dependent.id)
+            .await?
+            .value
+            .card
+            .open_deps,
+        Some(0)
+    );
+    assert!(claimed_to_done.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, .. }
+            if item.id == transition_dependent.id
+                && fields.contains(&"open_deps".to_owned())
+    )));
+    let cleared = store
+        .list_inbox(
+            transition_owner_id,
+            InboxFilter {
+                topic: Some(Topic::DepsCleared),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(cleared.items.len(), 1);
+    store
+        .release_item(
+            &transition_owner,
+            transition_dependent.id,
+            ReleaseItem {
+                to_status: Some(backlog),
+                message: None,
+                steal: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let claim_next = store
+        .claim_next_task(
+            &ctx,
+            ClaimNext {
+                board: board.board.id,
+                owner: actor_id,
+                from: vec![backlog],
+                to_status: Some(active),
+                project: None,
+                labels: Vec::new(),
+                min_priority: None,
+                message: None,
+                reopen: false,
+            },
+        )
+        .await?
+        .value;
+    assert_eq!(
+        claim_next.map(|item| item.id),
+        Some(transition_dependent.id)
+    );
+
+    let blocker = store
+        .create_item(
+            &ctx,
+            item_input(
+                board.board.id,
+                Some(backlog),
+                "counter blocker",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut dependent_input = item_input(
+        board.board.id,
+        None,
+        "counter dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    dependent_input.dependencies.push(task_id(blocker.id)?);
+    let dependent = store
+        .create_item(&ctx, dependent_input, None)
+        .await?
+        .value
+        .item;
+    assert_eq!(dependent.open_deps, Some(1));
+
+    let mut blocked_claim_input = item_input(
+        board.board.id,
+        None,
+        "claim while blocked",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    blocked_claim_input.dependencies.push(task_id(blocker.id)?);
+    let blocked_claim = store
+        .create_item(&ctx, blocked_claim_input, None)
+        .await?
+        .value
+        .item;
+    let claimed_while_blocked = store
+        .claim_item(
+            &ctx,
+            blocked_claim.id,
+            ClaimItem {
+                owner: actor_id,
+                to_status: Some(active),
+                message: None,
+                steal: false,
+                reopen: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(claimed_while_blocked.value.open_deps, Some(1));
+
+    store
+        .move_item(
+            &at(2),
+            blocker.id,
+            MoveTo {
+                status: done,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(0)
+    );
+    store
+        .move_item(
+            &at(3),
+            blocker.id,
+            MoveTo {
+                status: backlog,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(1)
+    );
+
+    store
+        .update_status(
+            &at(4),
+            backlog,
+            board_core::StatusPatch {
+                category: Some(StatusCategory::Done),
+                ..board_core::StatusPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(0)
+    );
+    store
+        .update_status(
+            &at(5),
+            backlog,
+            board_core::StatusPatch {
+                category: Some(StatusCategory::Backlog),
+                ..board_core::StatusPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(1)
+    );
+
+    store
+        .move_item(
+            &at(6),
+            blocker.id,
+            MoveTo {
+                status: done,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(0)
+    );
+    let worker = context_as(store.as_ref(), "dependency-worker", 7).await?;
+    store.join_board(&worker, board.board.id).await?;
+    let worker_id = worker.actor.id().ok_or(StoreError::Unauthorized)?;
+    store
+        .claim_item(
+            &worker,
+            blocker.id,
+            ClaimItem {
+                owner: worker_id,
+                to_status: Some(active),
+                message: None,
+                steal: false,
+                reopen: true,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(1)
+    );
+    store
+        .release_item(
+            &worker,
+            blocker.id,
+            ReleaseItem {
+                to_status: Some(done),
+                message: None,
+                steal: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.open_deps,
+        Some(0)
+    );
+
+    let staging = store
+        .create_status(
+            &at(8),
+            board.board.id,
+            ItemKind::Task,
+            board_core::StatusName::parse("Dependency staging").map(|name| {
+                board_core::NewStatus {
+                    name,
+                    category: StatusCategory::Active,
+                    color: None,
+                }
+            })?,
+            None,
+        )
+        .await?
+        .value;
+    let delete_source = store
+        .create_item(
+            &at(8),
+            item_input(
+                board.board.id,
+                Some(staging.id),
+                "status deletion source",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut status_dependent_input = item_input(
+        board.board.id,
+        None,
+        "status deletion dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    status_dependent_input
+        .dependencies
+        .push(task_id(delete_source.id)?);
+    let status_dependent = store
+        .create_item(&at(8), status_dependent_input, None)
+        .await?
+        .value
+        .item;
+    store.delete_status(&at(9), staging.id, Some(done)).await?;
+    assert_eq!(
+        store
+            .get_item(status_dependent.id)
+            .await?
+            .value
+            .card
+            .open_deps,
+        Some(0)
+    );
+
+    let delete_blocker = store
+        .create_item(
+            &at(10),
+            item_input(
+                board.board.id,
+                None,
+                "deleted dependency",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut deletion_dependent_input = item_input(
+        board.board.id,
+        None,
+        "dependency deletion",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    deletion_dependent_input
+        .dependencies
+        .push(task_id(delete_blocker.id)?);
+    let deletion_dependent = store
+        .create_item(&at(10), deletion_dependent_input, None)
+        .await?
+        .value
+        .item;
+    let deletion = store
+        .delete_item(
+            &at(11),
+            delete_blocker.id,
+            false,
+            false,
+            Precondition::default(),
+        )
+        .await?;
+    let deleted_dependent = store.get_item(deletion_dependent.id).await?.value;
+    assert_eq!(deleted_dependent.card.open_deps, None);
+    assert_eq!(deleted_dependent.card.dep_count, None);
+    assert!(deletion.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+            if item.id == deletion_dependent.id
+                && fields.contains(&"open_deps".to_owned())
+                && fields.contains(&"dep_count".to_owned())
+                && changes.iter().any(|change| matches!(change,
+                    ItemChange::Dependencies { added, removed }
+                        if added.is_empty()
+                            && removed.len() == 1
+                            && removed[0].id == delete_blocker.id
+                            && removed[0].number == delete_blocker.number))
+    )));
+
+    let root = store
+        .create_item(
+            &at(12),
+            item_input(
+                board.board.id,
+                None,
+                "cascade root",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let child = store
+        .create_item(
+            &at(12),
+            item_input(
+                board.board.id,
+                None,
+                "cascade dependency",
+                Position::Bottom,
+                Some(task_id(root.id)?),
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut cascade_dependent_input = item_input(
+        board.board.id,
+        None,
+        "outside cascade",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    cascade_dependent_input
+        .dependencies
+        .push(task_id(child.id)?);
+    let cascade_dependent = store
+        .create_item(&at(12), cascade_dependent_input, None)
+        .await?
+        .value
+        .item;
+    store
+        .delete_item(&at(13), root.id, true, false, Precondition::default())
+        .await?;
+    let after_cascade = store.get_item(cascade_dependent.id).await?.value.card;
+    assert_eq!(after_cascade.open_deps, None);
+    assert_eq!(after_cascade.dep_count, None);
+    Ok(())
+}
+
+pub async fn dependency_notifications_contract(store: Arc<dyn Store>) -> CaseResult {
+    let actor = context_as(store.as_ref(), "dependency-actor", 1).await?;
+    let owner = context_as(store.as_ref(), "dependency-owner", 1).await?;
+    let subscriber = context_as(store.as_ref(), "dependency-subscriber", 1).await?;
+    let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+    let subscriber_id = subscriber.actor.id().ok_or(StoreError::Unauthorized)?;
+    let board = make_board(&store, "dependency-notifications", 1).await?;
+    store.join_board(&actor, board.board.id).await?;
+    let blocker = store
+        .create_item(
+            &actor,
+            item_input(
+                board.board.id,
+                None,
+                "notification blocker",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut dependent_input = item_input(
+        board.board.id,
+        None,
+        "notification dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    dependent_input.owner = Some(owner_id);
+    dependent_input.subscribers.push(subscriber_id);
+    dependent_input.dependencies.push(task_id(blocker.id)?);
+    let dependent = store
+        .create_item(&actor, dependent_input, None)
+        .await?
+        .value
+        .item;
+    let done = board.task_statuses[5].id;
+    let backlog = board.task_statuses[0].id;
+    let at = |now| WriteCtx {
+        now: Timestamp(now),
+        ..actor.clone()
+    };
+    for (time, target) in [(2, done), (3, done), (4, backlog)] {
+        store
+            .move_item(
+                &at(time),
+                blocker.id,
+                MoveTo {
+                    status: target,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let actor_id = actor.actor.id().ok_or(StoreError::Unauthorized)?;
+    store
+        .claim_item(
+            &at(5),
+            blocker.id,
+            ClaimItem {
+                owner: actor_id,
+                to_status: Some(done),
+                message: None,
+                steal: false,
+                reopen: false,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let notifications = store
+        .list_inbox(
+            owner_id,
+            InboxFilter {
+                topic: Some(Topic::DepsCleared),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(notifications.items.len(), 2);
+    assert!(notifications.items.iter().all(|message| {
+        message
+            .subject
+            .as_ref()
+            .is_some_and(|subject| subject.as_str().contains("Dependencies cleared"))
+            && message.body.as_str().contains("notification dependent")
+    }));
+    let subscriber_notifications = store
+        .list_inbox(
+            subscriber_id,
+            InboxFilter {
+                topic: Some(Topic::DepsCleared),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(subscriber_notifications.items.len(), 2);
+    assert!(subscriber_notifications.items.iter().all(|message| {
+        message
+            .subject
+            .as_ref()
+            .is_some_and(|subject| subject.as_str().contains("Dependencies cleared"))
+            && message.body.as_str().contains("notification dependent")
+    }));
+    assert_eq!(dependent.dep_count, Some(1));
+    Ok(())
+}
+
+pub async fn claim_next_dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let owner = context_as(store.as_ref(), "dependency-claimer", 1)
+        .await?
+        .actor
+        .id()
+        .ok_or(StoreError::Unauthorized)?;
+    let mut seed = 0x5eed_u64;
+    for graph in 0..8 {
+        let board = make_board(&store, &format!("dependency-graph-{graph}"), 1).await?;
+        let queued = board.task_statuses[1].id;
+        let mut cards: Vec<board_core::ItemCard> = Vec::new();
+        for index in 0..24 {
+            let mut input = item_input(
+                board.board.id,
+                Some(queued),
+                &format!("graph {graph} task {index}"),
+                Position::Bottom,
+                None,
+                None,
+            )?;
+            for earlier in cards.iter().take(index) {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                if seed.is_multiple_of(19) {
+                    input.dependencies.push(task_id(earlier.id)?);
+                }
+            }
+            cards.push(store.create_item(&ctx, input, None).await?.value.item);
+        }
+        let blocked = store
+            .list_items(
+                ItemQuery {
+                    board: board.board.id,
+                    kind: ItemKind::Task,
+                    status: None,
+                    owner: board_core::OwnerFilter::Any,
+                    subscriber: None,
+                    project: None,
+                    label: None,
+                    parent: None,
+                    blocked: Some(true),
+                    active_before: None,
+                    owner_state: None,
+                    sort: board_core::ItemSort::Rank,
+                    pull_request: None,
+                    repo: None,
+                    fields: Vec::new(),
+                },
+                PageRequest::first(),
+            )
+            .await?;
+        let expected_blocked = cards
+            .iter()
+            .filter(|card| card.dep_count.unwrap_or(0) > 0)
+            .map(|card| card.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            blocked
+                .items
+                .iter()
+                .map(|card| card.id)
+                .collect::<std::collections::HashSet<_>>(),
+            expected_blocked
+        );
+        let unblocked = store
+            .list_items(
+                ItemQuery {
+                    board: board.board.id,
+                    kind: ItemKind::Task,
+                    status: None,
+                    owner: board_core::OwnerFilter::Any,
+                    subscriber: None,
+                    project: None,
+                    label: None,
+                    parent: None,
+                    blocked: Some(false),
+                    active_before: None,
+                    owner_state: None,
+                    sort: board_core::ItemSort::Rank,
+                    pull_request: None,
+                    repo: None,
+                    fields: Vec::new(),
+                },
+                PageRequest::first(),
+            )
+            .await?;
+        let expected_unblocked = cards
+            .iter()
+            .filter(|card| card.dep_count.unwrap_or(0) == 0)
+            .map(|card| card.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            unblocked
+                .items
+                .iter()
+                .map(|card| card.id)
+                .collect::<std::collections::HashSet<_>>(),
+            expected_unblocked
+        );
+
+        for tick in 0..24 {
+            let claimed = store
+                .claim_next_task(
+                    &WriteCtx {
+                        now: Timestamp(i64::from(tick) + 2),
+                        ..ctx.clone()
+                    },
+                    ClaimNext {
+                        board: board.board.id,
+                        owner,
+                        from: vec![queued],
+                        to_status: Some(board.task_statuses[2].id),
+                        project: None,
+                        labels: Vec::new(),
+                        min_priority: None,
+                        message: None,
+                        reopen: false,
+                    },
+                )
+                .await?
+                .value;
+            let Some(claimed) = claimed else { break };
+            assert_eq!(claimed.open_deps.unwrap_or(0), 0);
+            assert!(!expected_blocked.contains(&claimed.id));
+        }
+    }
+    Ok(())
+}
+
+pub async fn dependency_cycle_race_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let left_board = make_board(&store, "dependency-cycle-race-left", 1).await?;
+    let right_board = make_board(&store, "dependency-cycle-race-right", 1).await?;
+    let left = store
+        .create_item(
+            &ctx,
+            item_input(
+                left_board.board.id,
+                None,
+                "left",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let right = store
+        .create_item(
+            &ctx,
+            item_input(
+                right_board.board.id,
+                None,
+                "right",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut jobs = tokio::task::JoinSet::new();
+    for (item, dependency) in [(left.id, task_id(right.id)?), (right.id, task_id(left.id)?)] {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let ctx = ctx.clone();
+        jobs.spawn(async move {
+            barrier.wait().await;
+            store
+                .update_item(
+                    &ctx,
+                    item,
+                    ItemPatch {
+                        add_dependencies: vec![dependency],
+                        ..ItemPatch::default()
+                    },
+                    Precondition::default(),
+                )
+                .await
+        });
+    }
+    let mut successes = 0;
+    let mut cycles = 0;
+    while let Some(result) = jobs.join_next().await {
+        match result.map_err(|error| StoreError::Internal(error.to_string()))? {
+            Ok(_) => successes += 1,
+            Err(StoreError::Conflict(ConflictReason::DependencyCycle { .. })) => cycles += 1,
+            Err(error) => return Err(error),
+        }
+    }
+    assert_eq!((successes, cycles), (1, 1));
+    let left_detail = store.get_item(left.id).await?.value;
+    let right_detail = store.get_item(right.id).await?.value;
+    assert_eq!(
+        left_detail.dependencies.len() + right_detail.dependencies.len(),
+        1
+    );
+    Ok(())
+}

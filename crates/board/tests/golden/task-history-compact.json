@@ -1,0 +1,328 @@
+{
+  "cursor": "<cursor>",
+  "groups": [
+    {
+      "kind": "event",
+      "seq": 17
+    },
+    {
+      "kind": "event",
+      "seq": 18
+    },
+    {
+      "kind": "event",
+      "seq": 19
+    },
+    {
+      "fields": [
+        "priority",
+        "title"
+      ],
+      "kind": "group",
+      "seqs": [
+        20,
+        21,
+        22
+      ],
+      "summary": "3 events: changed priority and title"
+    },
+    {
+      "kind": "event",
+      "seq": 23
+    }
+  ],
+  "items": [
+    {
+      "actor": "agt_0",
+      "actor_name": "test",
+      "at": 0,
+      "board": "brd_1",
+      "cursor": "<cursor>",
+      "data": {
+        "item": {
+          "attachment_count": 0,
+          "board_id": "brd_1",
+          "child_count": 0,
+          "comment_count": 0,
+          "created_at": 0,
+          "created_by": {
+            "id": "agt_0",
+            "name": "test"
+          },
+          "id": "tsk_2",
+          "kind": "task",
+          "number": 1,
+          "open_child_count": 0,
+          "priority": "none",
+          "rank": "a0",
+          "status_category": "backlog",
+          "status_changed_at": 0,
+          "status_id": "sts_3",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_0"
+          ],
+          "title": "Attributed",
+          "updated_at": 0,
+          "version": 1
+        }
+      },
+      "item": "tsk_2",
+      "kind": "item_created",
+      "seq": 17,
+      "surface": "cli"
+    },
+    {
+      "actor": "agt_4",
+      "actor_name": "reviewer",
+      "at": 0,
+      "board": "brd_1",
+      "cursor": "<cursor>",
+      "data": {
+        "changes": [
+          {
+            "field": "title",
+            "from": "Attributed",
+            "to": "Reviewed"
+          }
+        ],
+        "fields": [
+          "title"
+        ],
+        "item": {
+          "attachment_count": 0,
+          "board_id": "brd_1",
+          "child_count": 0,
+          "comment_count": 0,
+          "created_at": 0,
+          "created_by": {
+            "id": "agt_0",
+            "name": "test"
+          },
+          "id": "tsk_2",
+          "kind": "task",
+          "number": 1,
+          "open_child_count": 0,
+          "priority": "none",
+          "rank": "a0",
+          "status_category": "backlog",
+          "status_changed_at": 0,
+          "status_id": "sts_3",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_0"
+          ],
+          "title": "Reviewed",
+          "updated_at": 0,
+          "version": 2
+        }
+      },
+      "item": "tsk_2",
+      "kind": "item_updated",
+      "seq": 18,
+      "surface": "cli"
+    },
+    {
+      "actor": "agt_4",
+      "actor_name": "reviewer",
+      "at": 0,
+      "board": "brd_1",
+      "cursor": "<cursor>",
+      "data": {
+        "comment": {
+          "author": {
+            "id": "agt_4",
+            "name": "reviewer"
+          },
+          "body": "Looks good",
+          "created_at": 0,
+          "id": "cmt_5",
+          "item_id": "tsk_2",
+          "kind": "comment",
+          "surface": "cli"
+        },
+        "comment_count": 1
+      },
+      "item": "tsk_2",
+      "kind": "comment_added",
+      "seq": 19,
+      "surface": "cli"
+    },
+    {
+      "actor": "agt_4",
+      "actor_name": "reviewer",
+      "at": 0,
+      "board": "brd_1",
+      "cursor": "<cursor>",
+      "data": {
+        "changes": [
+          {
+            "field": "priority",
+            "from": "none",
+            "to": "high"
+          }
+        ],
+        "fields": [
+          "priority"
+        ],
+        "item": {
+          "attachment_count": 0,
+          "board_id": "brd_1",
+          "child_count": 0,
+          "comment_count": 1,
+          "created_at": 0,
+          "created_by": {
+            "id": "agt_0",
+            "name": "test"
+          },
+          "id": "tsk_2",
+          "kind": "task",
+          "number": 1,
+          "open_child_count": 0,
+          "priority": "high",
+          "rank": "a0",
+          "status_category": "backlog",
+          "status_changed_at": 0,
+          "status_id": "sts_3",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_0"
+          ],
+          "title": "Reviewed",
+          "updated_at": 0,
+          "version": 3
+        }
+      },
+      "item": "tsk_2",
+      "kind": "item_updated",
+      "seq": 20,
+      "surface": "cli"
+    },
+    {
+      "actor": "agt_0",
+      "actor_name": "test",
+      "at": 0,
+      "board": "brd_1",
+      "cursor": "<cursor>",
+      "data": {
+        "changes": [
+          {
+            "field": "title",
+            "from": "Reviewed",
+            "to": "Reviewed twice"
+          }
+        ],
+        "fields": [
+          "title"
+        ],
+        "item": {
+          "attachment_count": 0,
+          "board_id": "brd_1",
+          "child_count": 0,
+          "comment_count": 1,
+          "created_at": 0,
+          "created_by": {
+            "id": "agt_0",
+            "name": "test"
+          },
+          "id": "tsk_2",
+          "kind": "task",
+          "number": 1,
+          "open_child_count": 0,
+          "priority": "high",
+          "rank": "a0",
+          "status_category": "backlog",
+          "status_changed_at": 0,
+          "status_id": "sts_3",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_0"
+          ],
+          "title": "Reviewed twice",
+          "updated_at": 0,
+          "version": 4
+        }
+      },
+      "item": "tsk_2",
+      "kind": "item_updated",
+      "seq": 21,
+      "surface": "cli"
+    },
+    {
+      "actor": "agt_0",
+      "actor_name": "test",
+      "at": 0,
+      "board": "brd_1",
+      "cursor": "<cursor>",
+      "data": {
+        "changes": [
+          {
+            "field": "priority",
+            "from": "high",
+            "to": "low"
+          }
+        ],
+        "fields": [
+          "priority"
+        ],
+        "item": {
+          "attachment_count": 0,
+          "board_id": "brd_1",
+          "child_count": 0,
+          "comment_count": 1,
+          "created_at": 0,
+          "created_by": {
+            "id": "agt_0",
+            "name": "test"
+          },
+          "id": "tsk_2",
+          "kind": "task",
+          "number": 1,
+          "open_child_count": 0,
+          "priority": "low",
+          "rank": "a0",
+          "status_category": "backlog",
+          "status_changed_at": 0,
+          "status_id": "sts_3",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_0"
+          ],
+          "title": "Reviewed twice",
+          "updated_at": 0,
+          "version": 5
+        }
+      },
+      "item": "tsk_2",
+      "kind": "item_updated",
+      "seq": 22,
+      "surface": "cli"
+    },
+    {
+      "actor": "agt_0",
+      "actor_name": "test",
+      "at": 0,
+      "board": "brd_1",
+      "cursor": "<cursor>",
+      "data": {
+        "comment": {
+          "author": {
+            "id": "agt_0",
+            "name": "test"
+          },
+          "body": "Done",
+          "created_at": 0,
+          "id": "cmt_6",
+          "item_id": "tsk_2",
+          "kind": "comment",
+          "surface": "cli"
+        },
+        "comment_count": 2
+      },
+      "item": "tsk_2",
+      "kind": "comment_added",
+      "seq": 23,
+      "surface": "cli"
+    }
+  ]
+}

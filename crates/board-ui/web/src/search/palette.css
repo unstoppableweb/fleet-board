@@ -1,0 +1,79 @@
+/* The quick-open palette (docs/design/overlays.md, "Command palette"): a
+   Combobox in a modal dialog, on the spotlight layer above everything, on the
+   popover surface. */
+.palette-scrim {
+  z-index: var(--z-index-spotlight);
+}
+
+.palette {
+  box-sizing: border-box;
+  position: fixed;
+  top: 15vh;
+  left: 50%;
+  z-index: var(--z-index-spotlight);
+  display: flex;
+  flex-direction: column;
+  width: min(640px, calc(100vw - 32px));
+  max-height: 60vh;
+  transform: translateX(-50%);
+  border-radius: var(--radius-xl);
+  background: var(--bg-popover);
+  color: var(--fg-primary);
+  box-shadow: var(--shadow-surface-xl);
+  font-family: var(--font-sans);
+}
+
+.palette-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: var(--space-inline);
+}
+
+.palette-glyph {
+  position: absolute;
+  left: var(--space-group);
+  display: flex;
+  color: var(--fg-tertiary);
+  pointer-events: none;
+}
+
+.palette-input {
+  padding-left: var(--space-hero);
+}
+
+.palette-list {
+  overflow: auto;
+  padding: 0 var(--space-tight) var(--space-tight);
+}
+
+/* A long title and its detail both shrink by their length, so the detail
+   (`slug#n · Status`) gives way first and the title keeps at least half. */
+.palette .ui-menu-label {
+  flex: 1 1 auto;
+  min-width: 50%;
+}
+
+.palette .ui-menu-count {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* On a phone, a row is two lines: the title, then its detail across the
+   whole row, so the `#n` that tells same-titled rows apart stays visible. */
+@media (max-width: 480px) {
+  .palette .ui-menu-row {
+    height: auto;
+    flex-wrap: wrap;
+    row-gap: 0;
+    padding-block: var(--space-tight);
+  }
+
+  .palette .ui-menu-label,
+  .palette .ui-menu-count {
+    flex: 1 0 100%;
+  }
+}

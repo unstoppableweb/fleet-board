@@ -1,0 +1,294 @@
+/* fleet-board design tokens: the only place colors, shadows and scale
+   values are written (DESIGN.md; docs/design/colors.md, typography.md,
+   layout.md, motion.md). Everything else uses `var(--…)` of a role or a
+   scale step below; stylelint enforces it, with a shrinking baseline for
+   today's code (docs/design/lint.md).
+
+   The color roles are the base design system's semantic roles with the
+   values of its default theme, light and dark (resolved from its generated theme tokens,
+   2026-11-13): warm neutrals and the green accent, by the maintainers' decision
+   of 2026-11-13 (docs/design/colors.md). Surfaces adopt them in the P2
+   restyle; until then `legacy.css` keeps today's look.
+
+   Theme: light by default; dark follows the system unless the page sets
+   `data-theme="light"` (as the legacy layer does). */
+
+:root {
+  /* ---- Type (typography.md) ---- */
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-weight-normal: 400;
+  --font-weight-medium: 450;
+  --font-weight-bold: 500;
+  --text-3xs: 0.625rem;
+  --text-3xs--line-height: 0.875rem;
+  --text-2xs: 0.6875rem;
+  --text-2xs--line-height: 0.75rem;
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.125rem;
+  --text-s: 0.875rem;
+  --text-s--line-height: 1.25rem;
+  --text-m: 1rem;
+  --text-m--line-height: 1.5rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+
+  /* ---- Spacing roles: a gap names what it separates (layout.md) ---- */
+  --space-tight: 4px;
+  --space-inline: 8px;
+  --space-item: 12px;
+  --space-group: 16px;
+  --space-block: 20px;
+  --space-section: 24px;
+  --space-page: 32px;
+  --space-hero: 40px;
+
+  /* ---- Radius: component-owned, restrained (layout.md) ---- */
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-row: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-3xl: 24px;
+  --radius-full: 9999px;
+
+  /* ---- Motion: fast and property-specific (motion.md) ---- */
+  --duration-fast: 100ms;
+  --duration-base: 150ms;
+  --duration-slow: 250ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  /* ---- Layers: every z-index is one of these (overlays.md) ---- */
+  --z-index-raised: 1;
+  --z-index-sticky: 100;
+  --z-index-drawer: 200;
+  --z-index-modal: 300;
+  --z-index-dropdown: 400;
+  --z-index-toast: 500;
+  --z-index-tooltip: 600;
+  --z-index-spotlight: 700;
+
+  /* ---- Color roles, light (colors.md) ---- */
+  /* Surfaces (backgrounds) */
+  --bg-depth: #ECECEB;
+  --bg-base: #F2F2F1;
+  --bg-primary: #F7F7F6;
+  --bg-secondary: #FFFFFF;
+  --bg-tertiary: #FFFFFF;
+  --bg-quaternary: #FFFFFF;
+  --bg-subtle: rgba(0, 0, 0, 0.04);
+  --bg-muted: rgba(0, 0, 0, 0.075);
+  --bg-disabled: #ECECEB;
+  --bg-selected: rgba(0, 0, 0, 0.075);
+  --bg-inverse: #000000;
+  --bg-popover: var(--bg-secondary);
+  --bg-accent: #058813;
+  --bg-accent-hover: #007A00;
+  --bg-accent-subtle: color-mix(in srgb, #058813 16%, transparent);
+  --bg-info: #2664FF;
+  --bg-info-subtle: color-mix(in srgb, var(--fg-info) 16%, transparent);
+  --bg-success: #308600;
+  --bg-success-subtle: color-mix(in srgb, #308600 16%, transparent);
+  --bg-warning: #B95900;
+  --bg-warning-subtle: color-mix(in srgb, #B95900 16%, transparent);
+  --bg-destructive: #D80318;
+  --bg-destructive-hover: #C70002;
+  --bg-destructive-subtle: color-mix(in srgb, #D80318 16%, transparent);
+  --bg-special: #8B44FB;
+  --bg-special-subtle: color-mix(in srgb, #7F33EB 16%, transparent);
+  --bg-tooltip-inverse: var(--bg-inverse);
+  /* Ink (text and icons) */
+  --fg-primary: #000000;
+  --fg-secondary: #555554;
+  --fg-tertiary: #636362;
+  --fg-quaternary: #9E9E9D;
+  --fg-disabled: #8C8C8B;
+  --fg-selected: #000000;
+  --fg-emphasis: #FFFFFF;
+  --fg-accent: #058813;
+  --fg-info: #0C45EB;
+  --fg-success: #308600;
+  --fg-success-strong: #217900;
+  --fg-warning: #B95900;
+  --fg-warning-strong: #A64E00;
+  --fg-destructive: #D80318;
+  --fg-destructive-strong: #C70002;
+  --fg-special: #7F33EB;
+  --fg-special-strong: #7224D7;
+  --fg-tooltip-inverse: var(--bg-base);
+  /* Lines (borders, dividers, selection, focus) */
+  --line-depth: rgba(0, 0, 0, 0.079);
+  --line-base: rgba(0, 0, 0, 0.077);
+  --line-primary: rgba(0, 0, 0, 0.071);
+  --line-secondary: rgba(0, 0, 0, 0.069);
+  --line-tertiary: rgba(0, 0, 0, 0.065);
+  --line-quaternary: rgba(0, 0, 0, 0.065);
+  --line-disabled: rgba(0, 0, 0, 0.065);
+  --line-selected: #5B5B5A;
+  --line-focus: #209424;
+  --line-accent: color-mix(in srgb, #058813 85.1%, transparent);
+  --line-destructive: color-mix(in srgb, #D80318 73.1%, transparent);
+  --line-attention: color-mix(in srgb, #B95900 84.6%, transparent);
+  --line-positive: color-mix(in srgb, #308600 86.3%, transparent);
+  --line-special: color-mix(in srgb, #7F33EB 74.2%, transparent);
+  /* Overlays (hover, selection and press washes; the scrim behind dialogs) */
+  --overlay-hover-subtle: rgba(0, 0, 0, 0.042);
+  --overlay-hover: rgba(0, 0, 0, 0.075);
+  --overlay-hover-strong: rgba(0, 0, 0, 0.109);
+  --overlay-selected: rgba(0, 0, 0, 0.089);
+  --overlay-press: rgba(0, 0, 0, 0.13);
+  --overlay-scrim: rgba(0, 0, 0, 0.42);
+  /* Effects and shadows (elevation; never write a box-shadow) */
+  --effect-ring-base: inset 0 0 0 1px rgba(0, 0, 0, 0.077);
+  --effect-ring-focus: 0 0 0 1px rgba(28, 145, 33, 0.851), 0 0 0 5px rgba(28, 145, 33, 0.22);
+  --shadow-surface-xxs: 0 0 0 .5px rgba(119, 119, 113, .16), 0 1px 1px 0 #0000000a;
+  --shadow-surface-xs: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a;
+  --shadow-surface-sm: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a;
+  --shadow-surface-md: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a, 0px 6px 6px -3px #0000000a;
+  --shadow-surface-lg: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a, 0px 6px 6px -3px #0000000a, 0px 12px 12px -6px #0000000a;
+  --shadow-surface-xl: inset 0 0 0 .5px #fff, 0 0 0 .5px rgba(119, 119, 113, .16), 0px 1px 1px 0px #0000000a, 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a, 0px 6px 6px -3px #0000000a, 0px 12px 12px -6px #0000000a, 0px 24px 24px -12px #0000000a;
+  --shadow-tooltip: 0 0 0 0.5px var(--line-primary), 0px 1px 1px -.5px #0000000a, 0px 3px 3px -1.5px #0000000a, 0px 6px 6px -3px #0000000a, 0px 12px 12px -6px #0000000a;
+  --shadow-input-base: inset 0px 2px 2px -1px #0000000a, inset 0px 4px 4px -2px #00000005, 0px 1px 0px 0px #fff;
+
+  /* ---- fleet-board roles over the color roles (colors.md, "fleet-board
+     roles"): what pickers, chips and glyphs need, following Linear. They
+     name the role, never a hue, and follow the theme through the roles. */
+
+  /* Status categories (Linear's five). Pair with the StatusGlyph shape. */
+  --status-backlog: var(--fg-quaternary);
+  --status-unstarted: var(--fg-tertiary);
+  --status-started: var(--fg-warning);
+  --status-completed: var(--fg-special);
+  --status-canceled: var(--fg-quaternary);
+  /* fleet-board's blocked category (no Linear type): red, as Linear shows
+     blocked (P1b decision, docs/design/colors.md). */
+  --status-blocked: var(--fg-destructive);
+
+  /* Priority: four levels plus none. Urgent is the only colored level;
+     high, medium and low differ by how many bars are filled. */
+  --priority-urgent: var(--fg-destructive);
+  --priority-high: var(--fg-secondary);
+  --priority-medium: var(--fg-secondary);
+  --priority-low: var(--fg-secondary);
+  --priority-none: var(--fg-quaternary);
+  --priority-bar-empty: var(--line-primary);
+
+  /* Presence of an agent or human. */
+  --presence-active: var(--fg-success);
+  --presence-inactive: var(--fg-quaternary);
+  --presence-disabled: var(--fg-disabled);
+
+  /* Chips: a neutral token for a label, property or filter. */
+  --chip-bg: var(--bg-muted);
+  --chip-bg-hover: var(--overlay-hover-strong);
+  --chip-fg: var(--fg-secondary);
+  --chip-line: var(--line-primary);
+
+  /* Segmented chips (`property | operator | value ×`) and segmented controls. */
+  --segment-bg: var(--bg-secondary);
+  --segment-bg-hover: var(--overlay-hover);
+  --segment-bg-selected: var(--overlay-selected);
+  --segment-fg: var(--fg-secondary);
+  --segment-fg-value: var(--fg-primary);
+  --segment-line: var(--line-secondary);
+  --segment-divider: var(--line-primary);
+}
+
+/* ---- Color roles, dark ----
+   Soft contrast (the maintainers' request of 2026-11-16): the
+   palette of fleet-rs 1d005a14, which adapts the base design system's dark
+   theme. The surface ladder is one step up from the base's (#0B0B0B depth to #2E2E2E),
+   and primary ink is #CECECE, not white, so text is not harsh on the page.
+   Body ink stays at 4.5:1 or more on every surface (docs/design/colors.md,
+   "Dark palette"). */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    /* Surfaces (backgrounds) */
+    --bg-depth: #0B0B0B;
+    --bg-base: #101010;
+    --bg-primary: #161616;
+    --bg-secondary: #1E1E1E;
+    --bg-tertiary: #262626;
+    --bg-quaternary: #2E2E2E;
+    --bg-subtle: rgba(255, 255, 255, 0.065);
+    --bg-muted: rgba(255, 255, 255, 0.105);
+    /* fleet-rs's value: one step above the base's, over --bg-secondary. A
+       popover (--bg-tertiary, #262626) is a little lighter than it. */
+    --bg-disabled: #252524;
+    --bg-selected: rgba(255, 255, 255, 0.105);
+    --bg-inverse: #FFFFFF;
+    --bg-popover: var(--bg-tertiary);
+    --bg-accent: #058813;
+    --bg-accent-hover: #007A00;
+    --bg-accent-subtle: color-mix(in srgb, #61BB5F 16%, transparent);
+    --bg-info: #2664FF;
+    --bg-info-subtle: color-mix(in srgb, var(--fg-info) 16%, transparent);
+    --bg-success: #308600;
+    --bg-success-subtle: color-mix(in srgb, #70BA55 16%, transparent);
+    --bg-warning: #B95900;
+    --bg-warning-subtle: color-mix(in srgb, #E28530 16%, transparent);
+    --bg-destructive: #D80318;
+    --bg-destructive-hover: #C70002;
+    --bg-destructive-subtle: color-mix(in srgb, #FF7367 16%, transparent);
+    --bg-special: #8B44FB;
+    --bg-special-subtle: color-mix(in srgb, #AC82FF 16%, transparent);
+    --bg-tooltip-inverse: var(--bg-quaternary);
+    /* Ink (text and icons) */
+    --fg-primary: #CECECE;
+    --fg-secondary: #B7B7B6;
+    --fg-tertiary: #8C8C8B;
+    --fg-quaternary: #636362;
+    --fg-disabled: #5E5E5D;
+    --fg-selected: #CECECE;
+    /* White stays on the solid intent fills (4.6:1 on the accent). */
+    --fg-emphasis: #FFFFFF;
+    --fg-accent: #61BB5F;
+    --fg-info: #679BFF;
+    --fg-success: #70BA55;
+    --fg-success-strong: var(--fg-success);
+    --fg-warning: #E28530;
+    --fg-warning-strong: var(--fg-warning);
+    --fg-destructive: #FF7367;
+    --fg-destructive-strong: var(--fg-destructive);
+    --fg-special: #AC82FF;
+    --fg-special-strong: var(--fg-special);
+    --fg-tooltip-inverse: var(--fg-primary);
+    /* Lines (borders, dividers, selection, focus) */
+    --line-depth: rgba(255, 255, 255, 0.166);
+    --line-base: rgba(255, 255, 255, 0.138);
+    --line-primary: rgba(255, 255, 255, 0.134);
+    --line-secondary: rgba(255, 255, 255, 0.128);
+    --line-tertiary: rgba(255, 255, 255, 0.12);
+    --line-quaternary: rgba(255, 255, 255, 0.112);
+    --line-disabled: rgba(255, 255, 255, 0.112);
+    --line-selected: #939392;
+    --line-focus: #65BD63;
+    --line-accent: color-mix(in srgb, #61BB5F 64%, transparent);
+    --line-destructive: color-mix(in srgb, #FF7367 64%, transparent);
+    --line-attention: color-mix(in srgb, #E28530 64%, transparent);
+    --line-positive: color-mix(in srgb, #70BA55 64%, transparent);
+    --line-special: color-mix(in srgb, #AC82FF 65.2%, transparent);
+    /* Overlays (hover, selection and press washes; the scrim behind dialogs) */
+    --overlay-hover-subtle: rgba(255, 255, 255, 0.042);
+    --overlay-hover: rgba(255, 255, 255, 0.075);
+    --overlay-hover-strong: rgba(255, 255, 255, 0.109);
+    --overlay-selected: rgba(255, 255, 255, 0.089);
+    --overlay-press: rgba(255, 255, 255, 0.13);
+    --overlay-scrim: rgba(0, 0, 0, 0.64);
+    /* Effects and shadows (elevation; never write a box-shadow) */
+    --effect-ring-base: inset 0 0 0 1px rgba(255, 255, 255, 0.138);
+    --effect-ring-focus: 0 0 0 1px rgba(76, 174, 75, 0.64), 0 0 0 5px rgba(76, 174, 75, 0.22);
+    --shadow-surface-xxs: 0 0 0 .5px rgba(119, 119, 113, .18) inset, 0 0 0 .5px #00000029, 0 1px 0 0 #00000014;
+    --shadow-surface-xs: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014;
+    --shadow-surface-sm: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014;
+    --shadow-surface-md: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014;
+    --shadow-surface-lg: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014, 0px 12px 12px -6px #00000014;
+    --shadow-surface-xl: inset 0 .5px 0 0 #ffffff38, inset 0 0 0 .5px #ffffff1a, 0 0 0 .5px #00000099, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014, 0px 12px 12px -6px #00000014, 0px 24px 24px -12px #00000014;
+    --shadow-tooltip: 0 0 0 0.5px var(--line-primary), 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014, 0px 12px 12px -6px #00000014;
+    --shadow-input-base: inset 0px 1px 0px 0px #ffffff14, inset 0px 2px 2px -1px #00000014, inset 0px 4px 4px -2px #00000014, 0px 1px 0px 0px #0000001f;
+  }
+}
+

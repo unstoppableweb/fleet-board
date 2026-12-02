@@ -1,0 +1,24 @@
+/* The create form (`CreateItemForm.tsx`; lazy, loaded with the form): the
+   legacy dialog surface placed wider for a form, its kit fields in a column
+   on one left edge, and the property pickers side by side where they fit. */
+.create-dialog {
+  width: min(640px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+}
+
+.create-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-item);
+}
+
+.create-props {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-item) var(--space-inline);
+}
+
+.create-props > .ui-field {
+  flex: 1 1 160px;
+}

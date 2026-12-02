@@ -1,0 +1,812 @@
+//! Foreground entrypoint for the fleet-board daemon.
+
+use std::{
+    net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, process::ExitCode, sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use board_blob::{BlobLock, BlobStore, LocalBlobStore};
+use board_core::{Timestamp, limits};
+use board_daemon::{
+    AttachmentLimits, Board, DaemonMeta,
+    run::{RunDir, RunError},
+};
+use board_http::Listeners;
+use board_protocol::{DaemonInfo, PROTOCOL_MAX, PROTOCOL_MIN, ProtocolRange};
+use board_store::Store;
+use board_store_sqlite::SqliteStore;
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::filter::{FilterExt as _, filter_fn};
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+mod liveness;
+mod startup;
+
+/// The fleet-board daemon. Always runs in the foreground.
+#[derive(Debug, Parser)]
+#[command(name = "boardd", version, about)]
+struct Cli {
+    /// Data root (defaults to ~/.fleet-board).
+    #[arg(long, env = "BOARD_HOME")]
+    home: Option<PathBuf>,
+    /// Loopback HTTP address; port zero selects an available port.
+    #[arg(long, env = "BOARD_HTTP_ADDR", default_value = "127.0.0.1:4740")]
+    http_addr: SocketAddr,
+    /// Active agent presence window (1m–24h).
+    #[arg(long, env = "BOARD_PRESENCE_WINDOW", default_value = "5m", value_parser = parse_presence_window)]
+    presence_window: std::time::Duration,
+    /// Serve MCP over Streamable HTTP at `/mcp` on both listeners; every
+    /// request needs an agent token (default: off; ADR 0002).
+    #[arg(
+        long,
+        env = "BOARD_MCP_HTTP",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    mcp_http: bool,
+    /// Serve experimental MCP Events (`events/list`, `events/poll`) to
+    /// `board mcp` and `/mcp` clients (default: off; ADR 0002, M2).
+    #[arg(
+        long,
+        env = "BOARD_MCP_EVENTS",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    mcp_events: bool,
+    /// Allow non-loopback webhook targets over HTTPS (default: loopback only).
+    #[arg(long, env = "BOARD_ALLOW_REMOTE_HTTPS", default_value_t = false)]
+    allow_remote_https: bool,
+    /// Maximum bytes in one file attachment.
+    #[arg(
+        long,
+        env = "BOARD_ATTACHMENT_MAX_BYTES",
+        value_parser = parse_byte_count,
+        default_value_t = limits::ATTACHMENT_MAX_BYTES_DEFAULT
+    )]
+    attachment_max_bytes: u64,
+    /// Maximum attachment bytes per board.
+    #[arg(
+        long,
+        env = "BOARD_ATTACHMENT_QUOTA_BYTES",
+        value_parser = parse_byte_count,
+        default_value_t = limits::ATTACHMENT_QUOTA_BYTES_DEFAULT
+    )]
+    attachment_quota_bytes: u64,
+    /// Maximum attachment bytes across all boards.
+    #[arg(
+        long,
+        env = "BOARD_ATTACHMENT_TOTAL_BYTES",
+        value_parser = parse_byte_count,
+        default_value_t = limits::ATTACHMENT_TOTAL_BYTES_DEFAULT
+    )]
+    attachment_total_bytes: u64,
+    /// Fleet executable for fleet delivery (defaults to resolving `fleet` on PATH).
+    #[arg(long, env = "BOARD_FLEET_BIN")]
+    fleet_bin: Option<PathBuf>,
+    /// Tracing filter, using `RUST_LOG` syntax.
+    #[arg(long, default_value = "info")]
+    log: String,
+    /// Shut down cleanly once this process has exited. Test harnesses pass
+    /// their own pid, so a killed test run can't leave its daemon behind.
+    #[arg(long, env = "BOARD_EXIT_WITH_PID", value_name = "PID", hide = true)]
+    exit_with_pid: Option<std::num::NonZeroU32>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// One-shot operator commands: each runs and exits, and never starts the
+/// daemon or the delivery worker.
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Counts the agent tokens in the stored text of a database COPY and
+    /// prints numbers only (never text, an id or a token). Opens the copy
+    /// read-only and refuses a path inside the data root.
+    RedactTokens {
+        /// The database copy to count.
+        #[arg(long, value_name = "DB")]
+        count: PathBuf,
+    },
+}
+
+/// Names of the `FLEET_*` and `CLAUDE_*` variables that a re-executed boardd
+/// was started with (names only, never values).
+const SCRUBBED_ENV_MARKER: &str = "BOARDD_SCRUBBED_ENV";
+
+fn main() -> ExitCode {
+    // Before the runtime (or any other thread) starts: boardd must never hold
+    // a fleet session credential, whoever starts it.
+    if let Some(code) = restart_without_fleet_env() {
+        return code;
+    }
+    serve()
+}
+
+/// When the environment holds a `FLEET_*` or `CLAUDE_*` variable, replaces
+/// this process (same pid, same arguments) with a boardd started without
+/// them, and names them in [`SCRUBBED_ENV_MARKER`] for the log. Returns only
+/// when nothing needs removing (`None`) or the restart failed (an exit code:
+/// boardd then refuses to run with the credential).
+fn restart_without_fleet_env() -> Option<ExitCode> {
+    use std::os::unix::process::CommandExt;
+    let names: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            let bytes = name.as_encoded_bytes();
+            bytes.starts_with(b"FLEET_") || bytes.starts_with(b"CLAUDE_")
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            report(&format!(
+                "boardd: cannot find its own executable to drop FLEET_* and CLAUDE_* variables: {error}"
+            ));
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        command.arg0(arg0);
+    }
+    command.args(args);
+    for name in &names {
+        command.env_remove(name);
+    }
+    let listed = names
+        .iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+    command.env(SCRUBBED_ENV_MARKER, listed);
+    // `exec` returns only on failure.
+    let error = command.exec();
+    report(&format!(
+        "boardd: cannot restart without FLEET_* and CLAUDE_* variables: {error}"
+    ));
+    Some(ExitCode::FAILURE)
+}
+
+#[tokio::main]
+async fn serve() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // A usage error of the count names no argument: an argument can be
+        // a token or a private path. Help and version print as usual.
+        Err(error)
+            if error.use_stderr() && std::env::args_os().any(|arg| arg == "redact-tokens") =>
+        {
+            report("boardd: usage: boardd [--home DIR] redact-tokens --count DB");
+            return ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
+    if let Some(Command::RedactTokens { count }) = &cli.command {
+        return match count_tokens(cli.home.as_deref(), count) {
+            Ok(()) => ExitCode::SUCCESS,
+            // Each error is a fixed text: no path, table or column name.
+            Err(error) => {
+                report(&format!("boardd: {error}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error)
+            if error
+                .downcast_ref::<RunError>()
+                .is_some_and(|error| matches!(error, RunError::AlreadyRunning)) =>
+        {
+            report("already running");
+            ExitCode::from(3)
+        }
+        Err(error) => {
+            report(&format!("boardd: {error:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether `marker` is what [`restart_without_fleet_env`] writes: 1 to 64
+/// comma-separated names, each `FLEET_` or `CLAUDE_` and then uppercase
+/// letters, digits or `_` (at most 128 bytes each).
+fn scrubbed_names_marker(marker: &str) -> bool {
+    let names: Vec<&str> = marker.split(',').collect();
+    (1..=64).contains(&names.len())
+        && names.iter().all(|name| {
+            name.len() <= 128
+                && (name.starts_with("FLEET_") || name.starts_with("CLAUDE_"))
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+/// Logs, after a restart without them, which `FLEET_*` and `CLAUDE_*`
+/// variables boardd was started with: names only, never values. boardd
+/// started from a fleet session may be refused by fleetd as an unverified
+/// caller.
+fn warn_fleet_session_env() {
+    // The marker can be inherited or forged: log it only when it is a list of
+    // `FLEET_*` and `CLAUDE_*` names, and never its text otherwise.
+    if let Some(names) = std::env::var_os(SCRUBBED_ENV_MARKER)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|names| scrubbed_names_marker(names))
+    {
+        tracing::warn!(
+            variables = names,
+            "daemon.fleet_env_removed: boardd was started with these variables and \
+             restarted itself without them; fleetd may refuse deliveries from a boardd \
+             started in a fleet session. Run boardd under launchd (docs/macos-launchd.md)"
+        );
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    // Logging comes first, so even startup and its signals leave a line.
+    // Colour only on a terminal: an autostarted daemon's stderr is its log
+    // file, which escape codes make hard to read and grep. Write errors are
+    // ignored: a closed stderr must never stop the daemon.
+    // `log_allowed` runs next to the `--log` filter, so no directive can
+    // turn on rmcp's request and result payloads (message text).
+    let filter = EnvFilter::try_new(&cli.log)
+        .context("invalid --log filter")?
+        .and(filter_fn(board_http::log_allowed));
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+                .with_writer(|| QuietStderr)
+                .with_filter(filter),
+        )
+        .try_init()
+        .map_err(|error| anyhow::anyhow!("initialize tracing: {error}"))?;
+    warn_fleet_session_env();
+    let attachment_limits = AttachmentLimits::with_total_bytes(
+        cli.attachment_max_bytes,
+        cli.attachment_quota_bytes,
+        cli.attachment_total_bytes,
+    )
+    .map_err(anyhow::Error::msg)
+    .context("invalid attachment limits")?;
+    let settings = Settings {
+        address: cli.http_addr,
+        allow_remote_https: cli.allow_remote_https,
+        attachment_limits,
+        fleet_bin: resolve_fleet_bin(cli.fleet_bin)?,
+        exit_with_pid: cli.exit_with_pid,
+        presence_window: cli.presence_window,
+        mcp_http: cli.mcp_http,
+        mcp_events: cli.mcp_events,
+    };
+    let home = match cli.home {
+        Some(home) => home,
+        None => PathBuf::from(std::env::var_os("HOME").context("HOME is unset; pass --home DIR")?)
+            .join(".fleet-board"),
+    };
+    // Until the daemon is ready, a SIGINT or SIGTERM ends it at once (logged)
+    // and a SIGHUP is logged and ignored; run_owned hands over to the normal
+    // handler just before discovery is published.
+    let startup = startup::Startup::begin(&home);
+    let startup_signals = spawn_startup_signals(home.join("run").join(liveness::FILE))?;
+    let owner = Arc::new(tokio::task::spawn_blocking(move || RunDir::acquire(&home)).await??);
+    startup.phase("locked");
+    // All paths below, including error cleanup, keep the lock alive until the
+    // store is drained and discovery has been removed on a blocking thread.
+    let result = run_owned(&owner, settings, startup_signals, &startup).await;
+    tokio::task::spawn_blocking(move || drop(owner)).await?;
+    result
+}
+
+/// The daemon's settings, resolved from the command line before the run
+/// directory is locked.
+struct Settings {
+    address: SocketAddr,
+    allow_remote_https: bool,
+    attachment_limits: AttachmentLimits,
+    fleet_bin: Option<PathBuf>,
+    exit_with_pid: Option<std::num::NonZeroU32>,
+    presence_window: std::time::Duration,
+    mcp_http: bool,
+    mcp_events: bool,
+}
+
+async fn run_owned(
+    owner: &Arc<RunDir>,
+    settings: Settings,
+    startup_signals: tokio::task::JoinHandle<()>,
+    startup: &startup::Startup,
+) -> Result<()> {
+    let Settings {
+        address,
+        allow_remote_https,
+        attachment_limits,
+        fleet_bin,
+        exit_with_pid,
+        presence_window,
+        mcp_http,
+        mcp_events,
+    } = settings;
+    let started_at = Timestamp::now();
+    let liveness = Arc::new(liveness::Liveness::new(
+        &owner.home().join("run"),
+        std::process::id(),
+        started_at,
+    ));
+    liveness.report_previous();
+    let path = owner.home().join("board.db");
+    startup.phase("store_open");
+    let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    startup.phase("store_ready");
+    let listeners = Listeners::bind(&owner.socket(), address).await?;
+    startup.phase("listening");
+    let meta = DaemonMeta {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        build: option_env!("BOARDD_BUILD")
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_owned(),
+        pid: std::process::id(),
+        started_at,
+        http_url: Some(listeners.http_url()),
+        fleet_bin: fleet_bin
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+    };
+    let info = DaemonInfo {
+        pid: meta.pid,
+        started_at: meta.started_at,
+        version: meta.version.clone(),
+        build: meta.build.clone(),
+        protocol: ProtocolRange {
+            min: PROTOCOL_MIN,
+            max: PROTOCOL_MAX,
+        },
+        store_id: store.store_id(),
+        socket: owner.socket(),
+        http_url: meta.http_url.clone(),
+    };
+    let blobs: Arc<dyn BlobStore> =
+        Arc::new(LocalBlobStore::open(owner.home().join("attachments")).await?);
+    let board = Arc::new(
+        Board::with_presence_window(store.clone(), meta, presence_window)
+            .with_attachments(blobs, BlobLock::default(), attachment_limits)
+            .with_mcp_http(mcp_http)
+            .with_mcp_events(mcp_events),
+    );
+    board.initialize_presence().await?;
+    let presence_sweeper = board.start_presence_sweeper();
+    let delivery = board.start_delivery(board_daemon::delivery::DeliveryConfig {
+        home: owner.home().to_path_buf(),
+        allow_remote_https,
+        fleet_bin,
+    })?;
+    let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let collector = spawn_attachment_collector(Arc::clone(&board));
+    // The first heartbeat lands before readiness, so a running daemon always
+    // has a record.
+    let first_beat = Arc::clone(&liveness);
+    if let Err(error) = tokio::task::spawn_blocking(move || first_beat.beat()).await? {
+        tracing::warn!(error = %error, "daemon.heartbeat_failed");
+    }
+    // The normal handler's streams exist (above), so a signal from here on is
+    // queued for it; the startup watcher can go.
+    startup_signals.abort();
+    // Serialize discovery off the runtime, retaining the run-dir owner here.
+    let publish_owner = Arc::clone(owner);
+    let info_for_publish = info.clone();
+    tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
+    startup.ready();
+    tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
+    let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
+    let signal_board = Arc::clone(&board);
+    let watched_home = owner.home().to_path_buf();
+    // Set before a signal or parent exit requests shutdown, so a shutdown
+    // without it came from the shutdown request (`board daemon stop`).
+    let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_flag = Arc::clone(&signalled);
+    let signals = tokio::spawn(async move {
+        let cause = tokio::select! {
+            signal = shutdown_signal(interrupt, terminate, hangup) => signal,
+            () = process_exited(exit_with_pid) => {
+                tracing::info!("daemon.parent_exited");
+                "parent_exited"
+            }
+            () = home_removed(watched_home) => {
+                tracing::info!("daemon.home_removed");
+                "home_removed"
+            }
+        };
+        signal_flag.store(true, std::sync::atomic::Ordering::Release);
+        signal_board.request_shutdown();
+        tracing::info!(cause, "daemon.shutdown_requested");
+    });
+    let result = board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
+    if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
+    }
+    board.request_shutdown();
+    presence_sweeper.await?;
+    collector
+        .await
+        .context("attachment collector task failed")?;
+    delivery.await?;
+    heartbeat.await?;
+    signals.abort();
+    let _ = signals.await;
+    drop(board);
+    // SSE producers cancel when shutdown is signalled. Give their Drop paths a
+    // chance to release store handles before explicitly joining the writer.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while Arc::strong_count(&store) > 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let store = Arc::try_unwrap(store)
+        .map_err(|_| anyhow::anyhow!("store still in use after HTTP shutdown"))?;
+    store.close().await?;
+    if let Err(error) = result {
+        tracing::error!(error = %error, "daemon.failed");
+        return Err(error.into());
+    }
+    // Only a clean stop clears the heartbeat record; any error path above
+    // leaves it, so the next start reports an unclean end.
+    liveness.clear();
+    tracing::info!("daemon.stopped");
+    Ok(())
+}
+
+/// Writes the heartbeat record every minute and logs `daemon.alive` every
+/// ten, so an unlogged death can be placed in time. Stops on shutdown.
+fn spawn_heartbeat(
+    board: &Arc<Board>,
+    liveness: Arc<liveness::Liveness>,
+) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = board.shutdown_receiver();
+    tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
+        let mut interval =
+            tokio::time::interval_at(started + Duration::from_mins(1), Duration::from_mins(1));
+        let mut beats: u64 = 1;
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let record = Arc::clone(&liveness);
+                    match tokio::task::spawn_blocking(move || record.beat()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(error = %error, "daemon.heartbeat_failed"),
+                        Err(error) => tracing::warn!(error = %error, "daemon.heartbeat_failed"),
+                    }
+                    if beats.is_multiple_of(10) {
+                        tracing::info!(
+                            uptime_secs = started.elapsed().as_secs(),
+                            "daemon.alive"
+                        );
+                    }
+                    beats += 1;
+                }
+            }
+        }
+    })
+}
+
+/// stderr for the log, ignoring write errors: a daemon whose stderr was
+/// closed keeps running, and keeps shutting down cleanly.
+struct QuietStderr;
+
+impl std::io::Write for QuietStderr {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(std::io::stderr().write(buf).unwrap_or(buf.len()))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        Ok(())
+    }
+}
+
+/// `boardd redact-tokens --count DB`: counts the agent tokens in a database
+/// copy read-only and prints counts only. Refuses a path inside the data
+/// root (`--home`, and the default `~/.fleet-board`), where the live
+/// database is, and the live database itself by another name (a hard link).
+fn count_tokens(home: Option<&std::path::Path>, db: &std::path::Path) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let started = std::time::Instant::now();
+    let (Ok(db), Ok(copy)) = (std::fs::canonicalize(db), std::fs::metadata(db)) else {
+        bail!("the database copy cannot be found");
+    };
+    let default_home =
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".fleet-board"));
+    for root in home
+        .map(std::path::Path::to_path_buf)
+        .into_iter()
+        .chain(default_home)
+    {
+        // A data root that does not exist holds no live database.
+        if let Ok(root) = std::fs::canonicalize(&root)
+            && db.starts_with(&root)
+        {
+            bail!("refused: the database copy is inside the data root; count a copy outside it");
+        }
+        // A hard link to the live database has no -wal next to it, so an
+        // immutable read would skip the live database's -wal.
+        if let Ok(live) = std::fs::metadata(root.join("board.db"))
+            && (live.dev(), live.ino()) == (copy.dev(), copy.ino())
+        {
+            bail!(
+                "refused: the database copy is the live database; count a copy taken with the \
+                 SQLite online backup (.backup)"
+            );
+        }
+    }
+    let count = board_store_sqlite::token_pass::count(&db, &copy)?;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "schema version {}", count.schema_version)?;
+    writeln!(
+        out,
+        "{:<6} {:<36} {:>10} {:>9} {:>12}",
+        "place", "column", "rows", "matching", "bytes"
+    )?;
+    for column in &count.columns {
+        let place = column
+            .handling
+            .place()
+            .map_or_else(String::new, |place| place.to_string());
+        let special = if matches!(
+            column.handling,
+            board_store_sqlite::token_pass::Handling::Special(_)
+                | board_store_sqlite::token_pass::Handling::SpecialJson(_)
+        ) {
+            "*"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "{:<6} {:<36} {:>10} {:>9} {:>12}",
+            format!("{place}{special}"),
+            format!("{}.{}", column.table, column.column),
+            column.scanned,
+            column.matching,
+            column.bytes
+        )?;
+    }
+    writeln!(out, "(* = special handling)")?;
+    if !count.absent.is_empty() {
+        writeln!(
+            out,
+            "columns not in this schema: {}",
+            count.absent.join(", ")
+        )?;
+    }
+    writeln!(
+        out,
+        "file scan (database file): {} runs hold a token",
+        count.file_runs
+    )?;
+    writeln!(out, "time {:.3} s", started.elapsed().as_secs_f64())?;
+    Ok(())
+}
+
+/// Writes one line to stderr, ignoring a closed or broken stderr.
+fn report(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Handles signals until the daemon is ready: SIGINT and SIGTERM log their
+/// cause and end the process (nothing is published yet, and the run-dir lock
+/// is released by the OS); SIGHUP is logged and ignored. Removes this run's
+/// heartbeat record first, since the end is deliberate, but never another
+/// daemon's: this runs before the run-dir lock is taken.
+fn spawn_startup_signals(alive: PathBuf) -> Result<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(tokio::spawn(async move {
+        loop {
+            let (cause, code) = tokio::select! {
+                _ = interrupt.recv() => ("SIGINT", 130),
+                _ = terminate.recv() => ("SIGTERM", 143),
+                _ = hangup.recv() => {
+                    tracing::warn!(signal = "SIGHUP", phase = "startup", "daemon.signal_ignored");
+                    continue;
+                }
+            };
+            tracing::info!(cause, phase = "startup", "daemon.shutdown_requested");
+            liveness::remove_if_owned(&alive, std::process::id());
+            std::process::exit(code);
+        }
+    }))
+}
+
+fn parse_presence_window(raw: &str) -> Result<std::time::Duration, String> {
+    let split = raw
+        .find(|character: char| !character.is_ascii_digit())
+        .ok_or_else(|| "expected a duration such as 5m".to_owned())?;
+    let (number, unit) = raw.split_at(split);
+    let number = number
+        .parse::<u64>()
+        .map_err(|_| "duration is too large".to_owned())?;
+    let seconds_per_unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        _ => return Err("duration unit must be s, m or h".to_owned()),
+    };
+    let seconds = number
+        .checked_mul(seconds_per_unit)
+        .ok_or_else(|| "duration is too large".to_owned())?;
+    if !(60..=86_400).contains(&seconds) {
+        return Err("must be between 1m and 24h".to_owned());
+    }
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+fn spawn_attachment_collector(board: Arc<Board>) -> tokio::task::JoinHandle<()> {
+    let mut shutdown = board.shutdown_receiver();
+    tokio::spawn(async move {
+        let Some(attachments) = board.attachments().cloned() else {
+            return;
+        };
+        // An erase that an earlier daemon did not finish (it stopped after a
+        // comment delete committed) completes at start.
+        match attachments.erase_pending_blobs().await {
+            Ok(report) if report.failed > 0 => {
+                tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+        }
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_mins(10),
+            Duration::from_hours(1),
+        );
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        break;
+                    }
+                }
+                () = attachments.wait_for_collection() => {
+                    if collect_or_shutdown(&mut shutdown, &attachments).await {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if collect_or_shutdown(&mut shutdown, &attachments).await {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn collect_or_shutdown(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    attachments: &board_daemon::AttachmentService,
+) -> bool {
+    tokio::select! {
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow_and_update(),
+        result = attachments.collect_garbage() => {
+            if let Err(error) = result {
+                tracing::warn!(error = %error, "attachment.collector.failed");
+            }
+            false
+        }
+    }
+}
+
+fn parse_byte_count(value: &str) -> Result<u64, String> {
+    let value = value.trim();
+    let (digits, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1024_u64),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1024_u64.pow(2)),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1024_u64.pow(3)),
+        _ => (value, 1),
+    };
+    let number = digits
+        .parse::<u64>()
+        .map_err(|_| format!("{value:?} is not a byte count"))?;
+    number
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("{value:?} byte count overflows u64"))
+}
+
+/// The `fleet` executable fleet delivery runs: `--fleet-bin` (an existing
+/// executable file) or `fleet` found on an absolute `PATH` entry, resolved
+/// once at start. Symlinks are kept as found, since a multi-call binary can
+/// dispatch on its own name.
+fn resolve_fleet_bin(configured: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let executable = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(path) = configured {
+        if !executable(&path) {
+            bail!(
+                "--fleet-bin must name an existing executable file: {}",
+                path.display()
+            );
+        }
+        return std::path::absolute(&path)
+            .with_context(|| format!("resolve --fleet-bin path: {}", path.display()))
+            .map(Some);
+    }
+    let Some(search_path) = std::env::var_os("PATH") else {
+        return Ok(None);
+    };
+    Ok(std::env::split_paths(&search_path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("fleet"))
+        .find(|candidate| executable(candidate)))
+}
+
+/// Resolves once the data root is gone (checked every two seconds). A test
+/// that is killed before its drop guard runs still removes its temporary
+/// home eventually (or the system does), and a daemon serving a deleted home
+/// has nothing left to serve, so it shuts down like on a signal. Only
+/// `NotFound` counts: any other error (a permission change, a slow mount)
+/// keeps the daemon running.
+async fn home_removed(home: PathBuf) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Err(error) = tokio::fs::metadata(&home).await
+            && error.kind() == std::io::ErrorKind::NotFound
+        {
+            return;
+        }
+    }
+}
+
+/// Resolves once `pid` no longer exists (never, without a pid). Polled every
+/// two seconds: `kill(pid, 0)` only checks that the process exists; `EPERM`
+/// means it does, under another user.
+async fn process_exited(pid: Option<std::num::NonZeroU32>) {
+    // A pid of 1 (or one that does not fit `pid_t`) is never probed:
+    // wait forever, as with no pid.
+    let Some(pid) = pid.and_then(|pid| board_core::SignalPid::from_u32(pid.get())) else {
+        return std::future::pending().await;
+    };
+    loop {
+        if !board_daemon::signal::exists(pid) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Resolves with the name of the first interrupt or terminate signal. A
+/// hangup is logged and ignored: the daemon is detached, and by default
+/// SIGHUP would end it without a log line.
+async fn shutdown_signal(
+    mut interrupt: tokio::signal::unix::Signal,
+    mut terminate: tokio::signal::unix::Signal,
+    mut hangup: tokio::signal::unix::Signal,
+) -> &'static str {
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => return "SIGINT",
+            _ = terminate.recv() => return "SIGTERM",
+            _ = hangup.recv() => tracing::warn!(signal = "SIGHUP", "daemon.signal_ignored"),
+        }
+    }
+}

@@ -1,0 +1,49 @@
+/* The legacy layer: today's variables and values, kept so the UI looks the
+   same until each surface moves onto the roles in tokens.css (the P2
+   restyle). Every use is counted by the design lint (docs/design/lint.md);
+   delete a variable when its last use is gone. */
+
+/* fleet-board UI. Plain CSS with custom properties (decision 0001).
+   The board's layout sizes now live on their components (board.css,
+   card.css). */
+
+:root {
+  --radius: 8px;
+  --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --text: #1c2026;
+  --muted: #5e6672;
+  --faint: #8a919c;
+  --border: #d9dde3;
+  --shadow: 0 1px 2px rgb(16 24 40 / 0.08), 0 1px 1px rgb(16 24 40 / 0.04);
+  --shadow-lift: 0 12px 28px rgb(16 24 40 / 0.22), 0 2px 6px rgb(16 24 40 / 0.12);
+  --focus: #2f6feb;
+  --chip: #eef0f3;
+
+
+
+  --live: #2f9e5b;
+  --warn: #d38a12;
+  --bad: #d64545;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    /* The page and its default ink follow the soft dark roles. */
+    --bg: var(--bg-base);
+    --surface: #1b1e24;
+    --text: var(--fg-primary);
+    --muted: #a0a7b2;
+    --faint: #737b87;
+    --border: #2c3139;
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow-lift: 0 14px 32px rgb(0 0 0 / 0.55);
+    --focus: #6ea2ff;
+    --chip: #262a32;
+    color-scheme: dark;
+  }
+}

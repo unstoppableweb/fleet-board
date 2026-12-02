@@ -1,0 +1,2666 @@
+{
+ "comment": "Shared vectors for the card evaluator (fleet-board#39, LVP-01): every case merges `card` over `base` and expects `true`, `false` or `null` (a server-only condition leaves it open). Run by board-core (filter::eval) and by the web UI (src/query/evaluate.ts); both must agree.",
+ "base": {
+  "id": "tsk_00000000000000000000000004",
+  "board_id": "brd_00000000000000000000000004",
+  "kind": "task",
+  "number": 1,
+  "title": "Fix the login bug",
+  "status_id": "sts_00000000000000000000000004",
+  "status_category": "active",
+  "rank": "a0",
+  "priority": "medium",
+  "version": 1,
+  "created_by": {
+   "id": "agt_00000000000000000000000008",
+   "name": "writer"
+  },
+  "created_at": 1700000000000,
+  "updated_at": 1700000100000,
+  "status_changed_at": 1700000050000
+ },
+ "cases": [
+  {
+   "name": "no conditions holds",
+   "card": {},
+   "filter": {
+    "all": []
+   },
+   "expect": true
+  },
+  {
+   "name": "status is: match",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "status",
+      "op": "is",
+      "values": {
+       "type": "statuses",
+       "values": [
+        "sts_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "status is: other status",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "status",
+      "op": "is",
+      "values": {
+       "type": "statuses",
+       "values": [
+        "sts_00000000000000000000000008"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "status is_not",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "status",
+      "op": "is_not",
+      "values": {
+       "type": "statuses",
+       "values": [
+        "sts_00000000000000000000000008"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "status any_of: a name on two boards",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "status",
+      "op": "any_of",
+      "values": {
+       "type": "statuses",
+       "values": [
+        "sts_00000000000000000000000008",
+        "sts_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "status none_of: excluded",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "status",
+      "op": "none_of",
+      "values": {
+       "type": "statuses",
+       "values": [
+        "sts_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "category any_of",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "status_category",
+      "op": "any_of",
+      "values": {
+       "type": "categories",
+       "values": [
+        "review",
+        "active"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "category is: other",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "status_category",
+      "op": "is",
+      "values": {
+       "type": "categories",
+       "values": [
+        "done"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "owner is @me (resolved)",
+   "card": {
+    "owner": {
+     "id": "agt_00000000000000000000000004",
+     "name": "me"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "owner",
+      "op": "is",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "owner is: someone else",
+   "card": {
+    "owner": {
+     "id": "agt_0000000000000000000000000c",
+     "name": "other"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "owner",
+      "op": "is",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "owner empty: unowned",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "owner",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "owner empty: owned",
+   "card": {
+    "owner": {
+     "id": "agt_00000000000000000000000004",
+     "name": "me"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "owner",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "owner not_empty",
+   "card": {
+    "owner": {
+     "id": "agt_00000000000000000000000004",
+     "name": "me"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "owner",
+      "op": "not_empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "owner is_not: an unowned card is not owned by them",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "owner",
+      "op": "is_not",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "creator is",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "creator",
+      "op": "is",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000008"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "creator none_of",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "creator",
+      "op": "none_of",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000008",
+        "agt_0000000000000000000000000c"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "subscriber is: contains",
+   "card": {
+    "subscriber_ids": [
+     "agt_00000000000000000000000008",
+     "agt_00000000000000000000000004"
+    ],
+    "subscriber_count": 2
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "subscriber",
+      "op": "is",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "subscriber none_of",
+   "card": {
+    "subscriber_ids": [
+     "agt_00000000000000000000000004"
+    ],
+    "subscriber_count": 1
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "subscriber",
+      "op": "none_of",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "subscriber empty",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "subscriber",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "waiting_on is @me",
+   "card": {
+    "waiting_on": {
+     "id": "agt_00000000000000000000000004",
+     "name": "me"
+    },
+    "waiting_by": {
+     "id": "agt_00000000000000000000000008",
+     "name": "writer"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "waiting_on",
+      "op": "is",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "waiting_on empty: not waiting",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "waiting_on",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "project is",
+   "card": {
+    "project_id": "prj_00000000000000000000000004"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "project",
+      "op": "is",
+      "values": {
+       "type": "items",
+       "values": [
+        "prj_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "project empty",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "project",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "parent empty: top-level",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "parent",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "parent is",
+   "card": {
+    "parent_id": "tsk_0000000000000000000000000g"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "parent",
+      "op": "is",
+      "values": {
+       "type": "items",
+       "values": [
+        "tsk_0000000000000000000000000g"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "parent not_empty: a sub-task",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "parent",
+      "op": "not_empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "board any_of",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "board",
+      "op": "any_of",
+      "values": {
+       "type": "boards",
+       "values": [
+        "brd_00000000000000000000000008",
+        "brd_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "board prefix: resolved boards",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "board",
+      "op": "prefix",
+      "values": {
+       "type": "boards",
+       "values": [
+        "brd_00000000000000000000000008"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "board prefix: no board matched matches nothing",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "board",
+      "op": "prefix",
+      "values": {
+       "type": "boards",
+       "values": []
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "priority at_least high: urgent",
+   "card": {
+    "priority": "urgent"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "at_least",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "high"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "priority at_least high: medium",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "at_least",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "high"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "priority at_least high: high itself holds",
+   "card": {
+    "priority": "high"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "at_least",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "high"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "priority at_most low: none",
+   "card": {
+    "priority": "none"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "at_most",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "low"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "priority at_most low: medium fails",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "at_most",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "low"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "priority is none",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "is",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "none"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "priority is none: holds for a card with no priority",
+   "card": {
+    "priority": "none"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "is",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "none"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "priority any_of",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "priority",
+      "op": "any_of",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "medium",
+        "high"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "label includes_any",
+   "card": {
+    "labels": [
+     "lbl_00000000000000000000000008"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "label",
+      "op": "includes_any",
+      "values": {
+       "type": "labels",
+       "values": [
+        [
+         "lbl_00000000000000000000000004"
+        ],
+        [
+         "lbl_00000000000000000000000008"
+        ]
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "label includes_all: one missing",
+   "card": {
+    "labels": [
+     "lbl_00000000000000000000000008"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "label",
+      "op": "includes_all",
+      "values": {
+       "type": "labels",
+       "values": [
+        [
+         "lbl_00000000000000000000000004"
+        ],
+        [
+         "lbl_00000000000000000000000008"
+        ]
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "label includes_all: both",
+   "card": {
+    "labels": [
+     "lbl_00000000000000000000000004",
+     "lbl_00000000000000000000000008"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "label",
+      "op": "includes_all",
+      "values": {
+       "type": "labels",
+       "values": [
+        [
+         "lbl_00000000000000000000000004"
+        ],
+        [
+         "lbl_00000000000000000000000008"
+        ]
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "label includes_none",
+   "card": {
+    "labels": [
+     "lbl_00000000000000000000000004"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "label",
+      "op": "includes_none",
+      "values": {
+       "type": "labels",
+       "values": [
+        [
+         "lbl_0000000000000000000000000c"
+        ]
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "label group: a member counts",
+   "card": {
+    "labels": [
+     "lbl_0000000000000000000000000c"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "label",
+      "op": "includes_any",
+      "values": {
+       "type": "labels",
+       "values": [
+        [
+         "lbl_0000000000000000000000000c",
+         "lbl_0000000000000000000000000g"
+        ]
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "label empty",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "label",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "label not_empty",
+   "card": {
+    "labels": [
+     "lbl_00000000000000000000000004"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "label",
+      "op": "not_empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "blocked true",
+   "card": {
+    "open_deps": 2,
+    "dep_count": 2
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "blocked",
+      "op": "true",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "blocked false",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "blocked",
+      "op": "false",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "has_pr true",
+   "card": {
+    "pull_requests": [
+     "acme/web#12"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "has_pr",
+      "op": "true",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "has_attachments false",
+   "card": {
+    "attachment_count": 3
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "has_attachments",
+      "op": "false",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "has_subtasks true",
+   "card": {
+    "child_count": 2
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "has_subtasks",
+      "op": "true",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "pr is",
+   "card": {
+    "pull_requests": [
+     "acme/api#3",
+     "acme/web#12"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "pr",
+      "op": "is",
+      "values": {
+       "type": "pull_requests",
+       "values": [
+        "acme/web#12"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "pr is_not",
+   "card": {
+    "pull_requests": [
+     "acme/web#12"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "pr",
+      "op": "is_not",
+      "values": {
+       "type": "pull_requests",
+       "values": [
+        "acme/web#12"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "repo any_of",
+   "card": {
+    "pull_requests": [
+     "acme/web#12"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "repo",
+      "op": "any_of",
+      "values": {
+       "type": "repos",
+       "values": [
+        "acme/web",
+        "acme/docs"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "repo none_of",
+   "card": {
+    "pull_requests": [
+     "acme/api#3"
+    ]
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "repo",
+      "op": "none_of",
+      "values": {
+       "type": "repos",
+       "values": [
+        "acme/web"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "field is",
+   "card": {
+    "fields": {
+     "env": "prod"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "field",
+      "op": "is",
+      "values": {
+       "type": "field_values",
+       "values": [
+        "prod"
+       ]
+      },
+      "class": "card",
+      "key": "env"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "field is_not: missing counts as not",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "field",
+      "op": "is_not",
+      "values": {
+       "type": "field_values",
+       "values": [
+        "prod"
+       ]
+      },
+      "class": "card",
+      "key": "env"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "field empty",
+   "card": {
+    "fields": {
+     "env": "prod"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "field",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card",
+      "key": "env"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "created after (absolute)",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "created",
+      "op": "after",
+      "values": {
+       "type": "times",
+       "values": [
+        1600000000000
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "created before (absolute)",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "created",
+      "op": "before",
+      "values": {
+       "type": "times",
+       "values": [
+        1600000000000
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "completed after: not completed",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "completed",
+      "op": "after",
+      "values": {
+       "type": "times",
+       "values": [
+        1600000000000
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "completed empty",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "completed",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "updated relative: server-only",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "updated",
+      "op": "after",
+      "values": {
+       "type": "times",
+       "values": [
+        1600000000000
+       ]
+      },
+      "class": "server"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "title: server-only",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "title",
+      "op": "contains",
+      "values": {
+       "type": "text",
+       "values": [
+        "login"
+       ]
+      },
+      "class": "server"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "mentioned: server-only",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "mentioned",
+      "op": "is",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000004"
+       ]
+      },
+      "class": "server"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "stale: server-only",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "stale",
+      "op": "longer_than",
+      "values": {
+       "type": "seconds",
+       "values": 14400
+      },
+      "class": "server"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "server-only AND a false card condition is false",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "title",
+      "op": "contains",
+      "values": {
+       "type": "text",
+       "values": [
+        "login"
+       ]
+      },
+      "class": "server"
+     },
+     {
+      "field": "status",
+      "op": "is",
+      "values": {
+       "type": "statuses",
+       "values": [
+        "sts_00000000000000000000000008"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "server-only AND a true card condition is unknown",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "title",
+      "op": "contains",
+      "values": {
+       "type": "text",
+       "values": [
+        "login"
+       ]
+      },
+      "class": "server"
+     },
+     {
+      "field": "status",
+      "op": "is",
+      "values": {
+       "type": "statuses",
+       "values": [
+        "sts_00000000000000000000000004"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "OR group: one true",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "any": [
+       {
+        "field": "status",
+        "op": "is",
+        "values": {
+         "type": "statuses",
+         "values": [
+          "sts_00000000000000000000000008"
+         ]
+        },
+        "class": "card"
+       },
+       {
+        "field": "owner",
+        "op": "empty",
+        "values": {
+         "type": "none"
+        },
+        "class": "card"
+       }
+      ]
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "OR group: none true",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "any": [
+       {
+        "field": "status",
+        "op": "is",
+        "values": {
+         "type": "statuses",
+         "values": [
+          "sts_00000000000000000000000008"
+         ]
+        },
+        "class": "card"
+       },
+       {
+        "field": "priority",
+        "op": "is",
+        "values": {
+         "type": "priorities",
+         "values": [
+          "urgent"
+         ]
+        },
+        "class": "card"
+       }
+      ]
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "OR group: a server-only alternative leaves it open",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "any": [
+       {
+        "field": "status",
+        "op": "is",
+        "values": {
+         "type": "statuses",
+         "values": [
+          "sts_00000000000000000000000008"
+         ]
+        },
+        "class": "card"
+       },
+       {
+        "field": "title",
+        "op": "contains",
+        "values": {
+         "type": "text",
+         "values": [
+          "x"
+         ]
+        },
+        "class": "server"
+       }
+      ]
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
+   "name": "OR group: a true alternative decides it despite a server-only one",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "any": [
+       {
+        "field": "title",
+        "op": "contains",
+        "values": {
+         "type": "text",
+         "values": [
+          "x"
+         ]
+        },
+        "class": "server"
+       },
+       {
+        "field": "status",
+        "op": "is",
+        "values": {
+         "type": "statuses",
+         "values": [
+          "sts_00000000000000000000000004"
+         ]
+        },
+        "class": "card"
+       }
+      ]
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "AND of a group and a condition",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "any": [
+       {
+        "field": "owner",
+        "op": "is",
+        "values": {
+         "type": "agents",
+         "values": [
+          "agt_00000000000000000000000004"
+         ]
+        },
+        "class": "card"
+       },
+       {
+        "field": "owner",
+        "op": "empty",
+        "values": {
+         "type": "none"
+        },
+        "class": "card"
+       }
+      ]
+     },
+     {
+      "field": "priority",
+      "op": "at_least",
+      "values": {
+       "type": "priorities",
+       "values": [
+        "medium"
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "field empty: an inherited property name is still missing",
+   "card": {
+    "fields": {
+     "env": "prod"
+    }
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "field",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card",
+      "key": "constructor"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "field is_not: an inherited property name is still missing",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "field",
+      "op": "is_not",
+      "values": {
+       "type": "field_values",
+       "values": [
+        "x"
+       ]
+      },
+      "class": "card",
+      "key": "toString"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate is: match",
+   "card": {
+    "estimate": 3
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "is",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate is: not estimated",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "is",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "estimate any_of: match",
+   "card": {
+    "estimate": 5
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "any_of",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3,
+        5
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate none_of: an item with no estimate matches",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "none_of",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3,
+        5
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate is_not: the value",
+   "card": {
+    "estimate": 3
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "is_not",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "estimate at_least: above",
+   "card": {
+    "estimate": 5
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "at_least",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate at_least: below",
+   "card": {
+    "estimate": 2
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "at_least",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "estimate at_least: not estimated never matches",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "at_least",
+      "values": {
+       "type": "estimates",
+       "values": [
+        0
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "estimate at_most: equal",
+   "card": {
+    "estimate": 3
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "at_most",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate at_most: not estimated never matches",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "at_most",
+      "values": {
+       "type": "estimates",
+       "values": [
+        64
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "estimate empty: not estimated",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate empty: estimated 0 is a value",
+   "card": {
+    "estimate": 0
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "estimate not_empty: estimated",
+   "card": {
+    "estimate": 8
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "not_empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "estimate at_least: equal",
+   "card": {
+    "estimate": 3
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "estimate",
+      "op": "at_least",
+      "values": {
+       "type": "estimates",
+       "values": [
+        3
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due is a day: match",
+   "card": {
+    "due": "2026-11-20"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due is a day: other day",
+   "card": {
+    "due": "2026-11-21"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due is a day: no due date",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due any_of days: match",
+   "card": {
+    "due": "2026-11-21"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "any_of",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        },
+        {
+         "kind": "day",
+         "date": "2026-11-21"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due is_not a day: no due date is in",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is_not",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due is_not a day: the day is out",
+   "card": {
+    "due": "2026-11-20"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is_not",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due overdue: before today",
+   "card": {
+    "due": "2026-11-15"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due overdue: today is not",
+   "card": {
+    "due": "2026-11-16"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due overdue: completed is not",
+   "card": {
+    "due": "2026-11-15",
+    "completed_at": 1700000000000
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due overdue: no due date is not",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due not overdue: no due date is in",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is_not",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due not overdue: completed and past is in",
+   "card": {
+    "due": "2026-11-15",
+    "completed_at": 1700000000000
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is_not",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due not overdue: overdue is out",
+   "card": {
+    "due": "2026-11-15"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is_not",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due soon: today",
+   "card": {
+    "due": "2026-11-16"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "soon",
+         "from": "2026-11-16",
+         "to": "2026-11-23"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due soon: 7 days after",
+   "card": {
+    "due": "2026-11-23"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "soon",
+         "from": "2026-11-16",
+         "to": "2026-11-23"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due soon: 8 days after is not",
+   "card": {
+    "due": "2026-11-24"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "soon",
+         "from": "2026-11-16",
+         "to": "2026-11-23"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due soon: yesterday is not",
+   "card": {
+    "due": "2026-11-15"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "soon",
+         "from": "2026-11-16",
+         "to": "2026-11-23"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due soon: completed is not",
+   "card": {
+    "due": "2026-11-17",
+    "completed_at": 1700000000000
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "soon",
+         "from": "2026-11-16",
+         "to": "2026-11-23"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due any_of a day and overdue",
+   "card": {
+    "due": "2026-11-10"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "any_of",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        },
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due at_least: equal",
+   "card": {
+    "due": "2026-11-20"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "at_least",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due at_least: below",
+   "card": {
+    "due": "2026-11-19"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "at_least",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due at_least: no due date",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "at_least",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due at_most: equal",
+   "card": {
+    "due": "2026-11-20"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "at_most",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due at_most: above",
+   "card": {
+    "due": "2026-11-21"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "at_most",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-11-20"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due at_most: across a year",
+   "card": {
+    "due": "2025-12-31"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "at_most",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "day",
+         "date": "2026-01-01"
+        }
+       ]
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due empty: no due date",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due empty: has a due date",
+   "card": {
+    "due": "2026-11-20"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": false
+  },
+  {
+   "name": "due not_empty: has a due date",
+   "card": {
+    "due": "2026-11-20"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "not_empty",
+      "values": {
+       "type": "none"
+      },
+      "class": "card"
+     }
+    ]
+   },
+   "expect": true
+  },
+  {
+   "name": "due overdue: server class stays open",
+   "card": {
+    "due": "2026-11-15"
+   },
+   "filter": {
+    "all": [
+     {
+      "field": "due",
+      "op": "is",
+      "values": {
+       "type": "dues",
+       "values": [
+        {
+         "kind": "overdue",
+         "today": "2026-11-16"
+        }
+       ]
+      },
+      "class": "server"
+     }
+    ]
+   },
+   "expect": null
+  }
+ ]
+}

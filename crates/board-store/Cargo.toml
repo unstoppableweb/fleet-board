@@ -1,0 +1,31 @@
+[package]
+name = "board-store"
+description = "fleet-board storage abstraction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No unit tests here: the conformance suite runs in each backend's test
+# binary, so `cargo test` links no library test binary (docs/agents/rust.md,
+# "Test binaries"). No doc examples either, so no doctest run.
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+async-trait.workspace = true
+board-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[features]
+default = []
+conformance = []
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+[package]
+name = "board-mcp"
+description = "fleet-board MCP tool surface (ADR 0002)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+board-core = { workspace = true, features = ["json-schema"] }
+board-protocol = { workspace = true, features = ["json-schema"] }
+data-encoding.workspace = true
+futures.workspace = true
+rmcp = { workspace = true, features = ["server", "transport-io"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+pretty_assertions.workspace = true
+# A paused clock for the Events limit tests (no wall-clock sleeps).
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

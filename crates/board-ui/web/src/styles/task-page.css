@@ -1,0 +1,171 @@
+/* ---- The task page ------------------------------
+   The item panel in its `page` layout: the whole view under the app bar, a
+   central lane at a readable width and a sticky properties gutter (Linear's
+   issue page). The view stays mounted under it, so Esc returns to it as it
+   was. Loaded with the panel's lazy chunk. */
+
+.item-panel.item-page {
+  left: 0;
+  width: auto;
+  border-left: 0;
+  box-shadow: none;
+  background: var(--bg-primary);
+}
+
+.page-head {
+  flex-wrap: wrap;
+}
+
+.page-crumbs {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.page-crumbs a {
+  color: var(--fg-secondary);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.page-crumbs a:hover {
+  color: var(--fg-primary);
+  text-decoration: underline;
+}
+
+.page-crumb-middle {
+  max-width: 320px;
+}
+
+.page-crumb-sep {
+  color: var(--fg-tertiary);
+}
+
+.page-copy,
+.page-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+}
+
+.page-pos {
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The peek (the side panel) shows the page's containers as one column, in the
+   same order: the sections are the body's own rows there. */
+.item-panel:not(.item-page) :is(.page-grid, .page-top, .page-gutter, .page-lane) {
+  display: contents;
+}
+
+/* The body scrolls as one; the gutter sticks to its top and scrolls on its own. */
+.item-page .item-body {
+  padding: 0;
+}
+
+.item-page .page-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-areas:
+    "top gutter"
+    "lane gutter";
+  grid-template-rows: auto 1fr;
+  column-gap: var(--space-section);
+  align-items: start;
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: var(--space-section) var(--space-group);
+}
+
+.item-page .page-top,
+.item-page .page-lane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-group);
+  width: 100%;
+  max-width: 760px;
+  justify-self: center;
+  min-width: 0;
+}
+
+.item-page .page-top {
+  grid-area: top;
+  margin-bottom: var(--space-group);
+}
+
+.item-page .page-lane {
+  grid-area: lane;
+}
+
+.item-page .page-gutter {
+  grid-area: gutter;
+  position: sticky;
+  top: 0;
+  max-height: calc(100vh - 52px - 56px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-group);
+  padding-left: var(--space-group);
+  border-left: 1px solid var(--line-primary);
+  min-width: 0;
+}
+
+.item-page .page-gutter .item-fields {
+  grid-template-columns: 84px minmax(0, 1fr);
+}
+
+.show-more {
+  align-self: flex-start;
+}
+
+/* A subscriber chip is never wider than its cell (the gutter is narrow): a long
+   name and the level wrap inside it. Here, not in item-panel.css,
+   so the first load does not grow: the chips show only in the panel. */
+.item-fields .subscriber {
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The dot and the name: one item that shrinks, its text wrapping beside the dot. */
+.item-fields .subscriber-name {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* Narrow: the gutter folds under the title as a properties strip. */
+@media (max-width: 900px) {
+  .item-page .page-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "top"
+      "gutter"
+      "lane";
+    padding: var(--space-group) var(--space-item);
+  }
+
+  .item-page .page-gutter {
+    position: static;
+    max-height: none;
+    overflow: visible;
+    padding: var(--space-item) 0;
+    border-left: 0;
+    border-top: 1px solid var(--line-primary);
+    border-bottom: 1px solid var(--line-primary);
+    margin-bottom: var(--space-group);
+  }
+
+  .page-copy .tool {
+    padding: 0 var(--space-tight);
+  }
+}

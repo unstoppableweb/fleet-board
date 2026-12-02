@@ -1,0 +1,149 @@
+/* Button and IconButton (docs/design/buttons.md): the approved variants
+   only, capsules (--radius-full), sm 28 px and md 32 px. Hover, press and
+   selection are washes; color feedback is instant (no transition on color). */
+.ui-button {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-tight);
+  flex: none;
+  height: 32px;
+  padding: 0 var(--space-item);
+  border: 0;
+  border-radius: var(--radius-full);
+  font-family: var(--font-sans);
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--bg-secondary);
+  color: var(--fg-primary);
+  box-shadow: var(--shadow-surface-xs);
+}
+
+.ui-button[data-size="sm"] {
+  height: 28px;
+  padding: 0 var(--space-inline);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.ui-button:hover {
+  background: var(--overlay-hover);
+}
+
+.ui-button:active {
+  background: var(--overlay-press);
+}
+
+.ui-button[data-variant="primary"] {
+  background: var(--bg-accent);
+  color: var(--fg-emphasis);
+}
+
+.ui-button[data-variant="primary"]:hover {
+  background: var(--bg-accent-hover);
+}
+
+.ui-button[data-variant="destructive"] {
+  background: var(--bg-destructive);
+  color: var(--fg-emphasis);
+}
+
+.ui-button[data-variant="destructive"]:hover {
+  background: var(--bg-destructive-hover);
+}
+
+.ui-button[data-variant="ghost"],
+.ui-button[data-variant="ghost-destructive"] {
+  background: none;
+  box-shadow: none;
+}
+
+.ui-button[data-variant="ghost"]:hover,
+.ui-button[data-variant="ghost-destructive"]:hover,
+.ui-button[data-variant="ghost"][aria-expanded="true"] {
+  background: var(--overlay-hover);
+}
+
+.ui-button[data-variant="ghost-destructive"] {
+  color: var(--fg-destructive);
+}
+
+.ui-button[data-variant="link"] {
+  height: auto;
+  padding: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--fg-accent);
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.ui-button[data-variant="link"]:hover {
+  text-decoration: underline;
+}
+
+.ui-button:disabled {
+  cursor: default;
+  color: var(--fg-disabled);
+}
+
+/* Busy (a write in flight): the label says the verb in progress; the look stays. */
+.ui-button[aria-disabled="true"] {
+  cursor: progress;
+}
+
+.ui-button[data-variant="primary"]:disabled,
+.ui-button[data-variant="destructive"]:disabled {
+  background: var(--bg-disabled);
+  color: var(--fg-disabled);
+}
+
+.ui-button:disabled:hover {
+  background: var(--bg-secondary);
+}
+
+.ui-button[data-variant="ghost"]:disabled:hover,
+.ui-button[data-variant="ghost-destructive"]:disabled:hover,
+.ui-button[data-variant="link"]:disabled:hover {
+  background: none;
+  text-decoration: none;
+}
+
+.ui-button-shortcut {
+  font-family: var(--font-sans);
+  color: var(--fg-quaternary);
+  font-size: var(--text-2xs);
+  line-height: var(--text-2xs--line-height);
+}
+
+.ui-button[data-variant="primary"] .ui-button-shortcut,
+.ui-button[data-variant="destructive"] .ui-button-shortcut {
+  color: var(--fg-emphasis);
+}
+
+.ui-button:disabled .ui-button-shortcut {
+  color: var(--fg-disabled);
+}
+
+.ui-icon-button {
+  width: 32px;
+  padding: 0;
+}
+
+.ui-icon-button[data-size="sm"] {
+  width: 28px;
+  padding: 0;
+}
+
+/* The focus ring, last and with the variant's specificity, so no variant's
+   own box-shadow (ghost, ghost-destructive and link set none) can hide it:
+   every variant at both sizes, light and dark. */
+.ui-button:focus-visible,
+.ui-button[data-variant]:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}

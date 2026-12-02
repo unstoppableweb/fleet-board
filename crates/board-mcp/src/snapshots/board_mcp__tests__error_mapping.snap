@@ -1,0 +1,314 @@
+---
+source: crates/board-mcp/src/tests.rs
+expression: cases
+---
+{
+  "conflict": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "conflict: item version is 3, not 2",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "conflict",
+          "details": {
+            "current_version": 3,
+            "reason": "version_mismatch"
+          },
+          "message": "item version is 3, not 2",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "forbidden": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "forbidden: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "forbidden",
+          "message": "example message",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "internal": {
+    "jsonrpc_error": {
+      "code": -32603,
+      "message": "example message"
+    }
+  },
+  "invalid_request": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "invalid_request: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "invalid_request",
+          "message": "example message",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "not_found": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "not_found: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "not_found",
+          "message": "example message",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "not_found_with_unread": {
+    "tool_result": {
+      "_meta": {
+        "dev.fleet-board/unread": 2
+      },
+      "content": [
+        {
+          "text": "not_found: no such item",
+          "type": "text"
+        },
+        {
+          "text": "board: 2 unread messages; call board_inbox_list",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "not_found",
+          "message": "no such item",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "rate_limited": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "rate_limited: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "rate_limited",
+          "message": "example message",
+          "retryable": true
+        }
+      }
+    }
+  },
+  "snapshot_required": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "snapshot_required: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "snapshot_required",
+          "message": "example message",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "success_with_unread": {
+    "tool_result": {
+      "_meta": {
+        "dev.fleet-board/unread": 1
+      },
+      "content": [
+        {
+          "text": "{\"replayed\":false}",
+          "type": "text"
+        },
+        {
+          "text": "board: 1 unread message; call board_inbox_list",
+          "type": "text"
+        }
+      ],
+      "isError": false,
+      "resultType": "complete",
+      "structuredContent": {
+        "replayed": false
+      }
+    }
+  },
+  "timeout": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "timeout: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "timeout",
+          "message": "example message",
+          "retryable": true
+        }
+      }
+    }
+  },
+  "unauthorized": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "unauthorized: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "unauthorized",
+          "message": "example message",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "unavailable": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "unavailable: example message",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "unavailable",
+          "message": "example message",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "unavailable_outcome_unknown": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "unavailable: the connection to the board daemon was lost after the change was sent; the change may have applied. Check state before you try again, or send changes with an idempotency_key.",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "unavailable",
+          "details": {
+            "method": "add_comment",
+            "outcome": "unknown"
+          },
+          "message": "the connection to the board daemon was lost after the change was sent; the change may have applied. Check state before you try again, or send changes with an idempotency_key.",
+          "retryable": false
+        }
+      }
+    }
+  },
+  "unavailable_query_budget": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "unavailable: the query used its time budget",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "unavailable",
+          "details": {
+            "reason": "query_budget"
+          },
+          "message": "the query used its time budget",
+          "retryable": true
+        }
+      }
+    }
+  },
+  "unavailable_query_busy": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "unavailable: the query waited for capacity until its deadline",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "unavailable",
+          "details": {
+            "reason": "query_busy"
+          },
+          "message": "the query waited for capacity until its deadline",
+          "retryable": true
+        }
+      }
+    }
+  },
+  "unknown": {
+    "jsonrpc_error": {
+      "code": -32603,
+      "message": "example message"
+    }
+  },
+  "unsupported": {
+    "jsonrpc_error": {
+      "code": -32602,
+      "message": "Unknown tool: example message"
+    }
+  }
+}

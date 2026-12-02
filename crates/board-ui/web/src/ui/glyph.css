@@ -1,0 +1,36 @@
+/* StatusGlyph and PriorityIcon inks (docs/design/colors.md, "fleet-board
+   roles"). A status's own color overrides --glyph-ink inline. */
+.ui-status-glyph {
+  --glyph-ink: var(--status-backlog);
+  flex: none;
+  display: inline-block;
+  vertical-align: middle;
+  color: var(--glyph-ink);
+}
+
+.ui-status-glyph[data-category="queued"] { --glyph-ink: var(--status-unstarted); }
+.ui-status-glyph[data-category="active"],
+.ui-status-glyph[data-category="review"] { --glyph-ink: var(--status-started); }
+.ui-status-glyph[data-category="done"] { --glyph-ink: var(--status-completed); }
+.ui-status-glyph[data-category="duplicate"] { --glyph-ink: var(--status-canceled); }
+.ui-status-glyph[data-category="blocked"] { --glyph-ink: var(--status-blocked); }
+
+/* The mark cut out of a filled glyph: the surface's ink. */
+.ui-glyph-cut {
+  stroke: var(--bg-secondary);
+}
+
+.ui-priority-icon {
+  flex: none;
+  display: inline-block;
+  vertical-align: middle;
+  color: var(--priority-none);
+}
+
+.ui-priority-icon[data-priority="urgent"] { color: var(--priority-urgent); }
+.ui-priority-icon[data-priority="high"] { color: var(--priority-high); }
+.ui-priority-icon[data-priority="medium"] { color: var(--priority-medium); }
+.ui-priority-icon[data-priority="low"] { color: var(--priority-low); }
+
+.ui-priority-on { fill: currentColor; }
+.ui-priority-off { fill: var(--priority-bar-empty); }

@@ -1,0 +1,31 @@
+[package]
+name = "board"
+description = "The fleet-board command-line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+board-client.workspace = true
+board-core.workspace = true
+board-mcp.workspace = true
+board-protocol.workspace = true
+clap.workspace = true
+jiff.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+# The stdio tests write a short credential expiry into the daemon's store
+# (#174 Table S, S5).
+[dev-dependencies]
+board-store-sqlite = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

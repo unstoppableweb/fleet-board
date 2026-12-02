@@ -1,0 +1,2306 @@
+//! The backend-neutral storage contract for fleet-board (ARCHITECTURE §§5–6).
+//!
+//! The store owns atomic domain operations, the durable event log, and a
+//! bounded live feed. Its API uses validated domain inputs and values from
+//! [`board_core`]; concrete storage backends stay behind [`Store`].
+
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::Path,
+    sync::Arc,
+};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+
+use board_core::{
+    ActivityQuery, ActivitySince, ActorRef, Agent, AgentId, AgentLookup, AgentPatch, AgentRef,
+    AgentState, AnswerWait, Attachment, AttachmentId, AttachmentName, BlobDigest, Board, BoardId,
+    BoardRef, BoardSlug, ClearedRelation, Comment, CommentBody, CommentId, CommentKind,
+    CommentRevision, ConflictReason, ContentType, CoreError, Cursor, DescriptionRevision, Event,
+    Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef,
+    ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, NewAgent, NotRepointed,
+    NotSubscribedRelation, Page, PageRequest, PageToken, PresenceState, ProjectId, PullRequestRef,
+    ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, Sha256Hex, Status,
+    StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest,
+    filter::{QueryOrder, ResolvedFilter},
+    input::{
+        BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
+        NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
+    },
+};
+
+mod inbox;
+pub use inbox::*;
+
+pub mod commit_note;
+#[cfg(feature = "conformance")]
+pub mod conformance;
+
+/// Capacity of the bounded store event feed.
+pub const EVENT_FEED_CAPACITY: usize = 4_096;
+
+/// The caller-supplied identity and time for one mutation.
+#[derive(Debug, Clone)]
+pub struct WriteCtx {
+    /// Who initiated the operation, with the credential to revalidate atomically.
+    /// Agent writes must fail `Unauthorized` if the credential or active state
+    /// changed before the transaction executes, even for an idempotent replay.
+    pub actor: ActorRef,
+    /// The operation's deterministic timestamp.
+    pub now: Timestamp,
+    /// Optional retry key and canonical request fingerprint.
+    pub idempotency: Option<Idempotency>,
+    /// The client surface the request came through, stamped on the
+    /// events and comments it writes; `None` for internal writes.
+    pub surface: Option<board_core::Surface>,
+}
+
+impl WriteCtx {
+    /// The surface its writes record: `Surface::stored` (never `Unknown`).
+    #[must_use]
+    pub fn stored_surface(&self) -> Option<board_core::Surface> {
+        self.surface.map(board_core::Surface::stored)
+    }
+}
+
+/// The identity used to make a mutation safe to retry.
+#[derive(Debug, Clone)]
+pub struct Idempotency {
+    /// The client-chosen retry key.
+    pub key: IdempotencyKey,
+    /// The command name, such as `item.create`.
+    pub method: String,
+    /// The fingerprint of the command and its canonical parameters.
+    pub fingerprint: Fingerprint,
+}
+
+/// Input to an atomic attachment insertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAttachment {
+    /// Item to attach the blob to.
+    pub item: ItemId,
+    /// Comment to attach the blob to, when present.
+    pub comment: Option<CommentId>,
+    /// Content-addressed blob reference produced by the blob layer.
+    pub blob: BlobDigest,
+    /// Sanitised display name.
+    pub name: AttachmentName,
+    /// Sniffed content type stored with the attachment.
+    pub content_type: ContentType,
+    /// Current per-board quota advertised to callers.
+    pub quota_bytes: u64,
+    /// Current daemon-wide quota advertised to callers.
+    pub total_quota_bytes: u64,
+    /// Expected item owner, when the request carries an owner guard.
+    pub if_owner: Option<Option<AgentId>>,
+}
+
+/// What upload admission needs to know before reading an upload's body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentAdmission {
+    /// The item's current card (its board, owner and counters).
+    pub card: ItemCard,
+    /// Whether the uploading agent is a member of the item's board.
+    pub member: bool,
+    /// Whether the requested comment is on this item; true without one.
+    pub comment_on_item: bool,
+    /// Whether the requested comment is a tombstone: an upload to
+    /// it is refused with `comment_deleted`; false without one.
+    pub comment_deleted: bool,
+    /// Attachment bytes already counted against the board's quota.
+    pub used_bytes: u64,
+    /// Attachment bytes already counted across every board.
+    pub total_used_bytes: u64,
+}
+
+/// Builds the canonical fingerprint used for `attachment.add` idempotency.
+/// The fields are length-prefixed so concatenation cannot create collisions.
+pub fn attachment_add_fingerprint(
+    item: ItemId,
+    comment: Option<CommentId>,
+    name: &AttachmentName,
+    declared_type: Option<&ContentType>,
+    sha256: &Sha256Hex,
+    size: u64,
+) -> Fingerprint {
+    let fields = [
+        item.to_string(),
+        comment.map_or_else(String::new, |id| id.to_string()),
+        name.as_str().to_owned(),
+        sha256.as_str().to_owned(),
+    ];
+    let mut digest = Sha256::new();
+    digest.update(b"board.attachment.add.v1\0");
+    for field in fields {
+        let bytes = field.as_bytes();
+        digest.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+        digest.update(bytes);
+    }
+    match declared_type {
+        Some(declared_type) => {
+            digest.update([1]);
+            let bytes = declared_type.as_str().as_bytes();
+            digest.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+            digest.update(bytes);
+        }
+        None => digest.update([0]),
+    }
+    digest.update(size.to_be_bytes());
+    Fingerprint::from_bytes(digest.finalize().into())
+}
+
+/// A persisted mutation value and the exact cursor stored with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredResult {
+    /// Serialized store result, decoded by the caller for the original method.
+    pub value: serde_json::Value,
+    /// Cursor of the original mutation, never the current log head.
+    pub cursor: Cursor,
+    /// Caller's private cursor when this operation changed its inbox.
+    pub inbox_cursor: Option<Cursor>,
+}
+
+/// A mutation result, its committed events, and the cursor after the write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written<T> {
+    /// The command's result value.
+    pub value: T,
+    /// Events committed by this operation; empty for a no-op or replay.
+    pub events: Vec<Arc<Event>>,
+    /// Cursor at the end of the operation's committed events, or the
+    /// snapshot cursor used for a no-op or replay.
+    pub cursor: Cursor,
+    /// Caller's private cursor when this operation changed its inbox.
+    pub inbox_cursor: Option<Cursor>,
+    /// Whether an idempotency key or item key returned an earlier result.
+    pub replayed: bool,
+}
+
+/// A thread's root and the outcome of a resolve or reopen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadChanged {
+    /// The root after the operation. Flattened to decode resolve/reopen retry rows written before schema 35.
+    #[serde(flatten)]
+    pub root: Comment,
+    /// Whether the original call changed the root. Retry rows written before schema 35 omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+}
+
+/// A read result and the cursor for the snapshot it observed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot<T> {
+    /// The value read from the snapshot.
+    pub value: T,
+    /// The event cursor consistent with the value.
+    pub cursor: Cursor,
+}
+
+/// A filtered agent page. Presence predicates use the daemon's recent and
+/// connected sets; the backend applies them before paging.
+#[derive(Debug, Clone)]
+pub struct AgentListQuery {
+    /// Keyset page in name order.
+    pub page: PageRequest,
+    /// Optional direct-parent filter.
+    pub parent: Option<AgentLookup>,
+    /// Optional presence-state filter. Duplicates are ignored; an empty list
+    /// matches no agents.
+    pub presence: Option<Vec<PresenceState>>,
+    /// Optional board membership filter.
+    pub board: Option<BoardId>,
+    /// Agents holding an open authenticated stream count as active.
+    pub connected_agents: Vec<AgentId>,
+    /// Agents seen recently in memory, including requests not yet written to SQLite.
+    pub recent_agents: Vec<AgentId>,
+    /// Current time used to give expiry precedence over all other states.
+    pub now: Timestamp,
+}
+
+/// Who reads the `delivery` summaries of a member page.
+/// The store decides per member, in the same read as the page, whether the
+/// reader may see the summary. Every other member has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DeliveryReader {
+    /// No summary for any member. The default, so a query that names no
+    /// reader fails closed.
+    #[default]
+    Nobody,
+    /// The local administrator: the summary of every member.
+    All,
+    /// An agent: the summary of the agent itself and of each member that is
+    /// a member of a board of which the agent is also a member.
+    SharedWith(AgentId),
+}
+
+/// A board member page ordered by daemon-derived presence and then name.
+#[derive(Debug, Clone)]
+pub struct MemberListQuery {
+    /// Board whose membership is listed.
+    pub board: BoardId,
+    /// Keyset page in `(presence state, name)` order.
+    pub page: PageRequest,
+    /// Agents holding an open authenticated stream count as active.
+    pub connected_agents: Vec<AgentId>,
+    /// Agents seen recently in memory, including requests not yet written to SQLite.
+    pub recent_agents: Vec<AgentId>,
+    /// Current time used to give expiry precedence over all other states,
+    /// and to decide whether a member's `delivery` summary is `inactive`.
+    pub now: Timestamp,
+    /// Who reads the page's `delivery` summaries.
+    pub delivery_reader: DeliveryReader,
+}
+
+/// A board together with both ordered status sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardWithStatuses {
+    /// The board.
+    pub board: Board,
+    /// The board's statuses, in column order.
+    pub task_statuses: Vec<Status>,
+    /// Project statuses in column order.
+    pub project_statuses: Vec<Status>,
+    /// Former slugs that still resolve to this board.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<BoardSlug>,
+}
+
+/// The result of creating a item, including whether it was newly inserted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemCreated {
+    /// The current item card.
+    pub item: ItemCard,
+    /// Whether this call created the item rather than finding its key.
+    pub created: bool,
+    /// Resolved and unresolved mentions and their side-effect outcomes.
+    #[serde(flatten)]
+    pub mentions: MentionOutcome,
+}
+
+/// The result of updating an item, including mention side effects.
+///
+/// A keyed retry replays the stored result, and `update_item` stored a bare
+/// [`ItemCard`] before this result type existed, so that shape still
+/// decodes (with no mention outcome).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ItemUpdated {
+    /// Current item card.
+    pub item: ItemCard,
+    /// Resolved and unresolved mentions and their side-effect outcomes.
+    #[serde(flatten)]
+    pub mentions: MentionOutcome,
+}
+
+/// An item transition and any duplicate relation it cleared by reopening.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ItemTransition {
+    /// Current item card.
+    pub item: ItemCard,
+    /// Relation removed by leaving the done category, with its transfer record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_relation: Option<ClearedRelation>,
+}
+
+impl<'de> Deserialize<'de> for ItemTransition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Current {
+                item: ItemCard,
+                #[serde(default)]
+                cleared_relation: Option<ClearedRelation>,
+            },
+            // Idempotency rows written before ItemTransition existed contain
+            // the bare ItemCard returned by move, claim, and release.
+            Legacy(ItemCard),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::Current {
+                item,
+                cleared_relation,
+            } => Ok(Self {
+                item,
+                cleared_relation,
+            }),
+            Repr::Legacy(item) => Ok(Self {
+                item,
+                cleared_relation: None,
+            }),
+        }
+    }
+}
+
+impl std::ops::Deref for ItemTransition {
+    type Target = ItemCard;
+
+    fn deref(&self) -> &Self::Target {
+        &self.item
+    }
+}
+
+impl PartialEq<ItemCard> for ItemTransition {
+    fn eq(&self, other: &ItemCard) -> bool {
+        self.item == *other
+    }
+}
+
+/// Complete result of atomically marking one task as a duplicate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkDuplicateResult {
+    /// Duplicate card after its status and ownership changed.
+    pub item: ItemCard,
+    /// Canonical task card.
+    pub canonical: ItemCard,
+    /// Dependents whose dependency edges moved to the canonical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repointed: Vec<RelatedItem>,
+    /// Dependents whose dependency edges remained on the duplicate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_repointed: Vec<NotRepointed>,
+    /// Agents newly subscribed to the canonical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscribed: Vec<AgentRef>,
+    /// Candidates that could not be subscribed to the canonical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_subscribed: Vec<NotSubscribedRelation>,
+}
+
+#[derive(Deserialize)]
+struct ItemUpdatedCurrent {
+    item: ItemCard,
+    #[serde(flatten)]
+    mentions: MentionOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ItemUpdatedWire {
+    Current(ItemUpdatedCurrent),
+    Legacy(ItemCard),
+}
+
+impl<'de> Deserialize<'de> for ItemUpdated {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match ItemUpdatedWire::deserialize(deserializer)? {
+            ItemUpdatedWire::Current(current) => Self {
+                item: current.item,
+                mentions: current.mentions,
+            },
+            ItemUpdatedWire::Legacy(item) => Self {
+                item,
+                mentions: MentionOutcome::default(),
+            },
+        })
+    }
+}
+
+/// The result of adding a comment and the item's new comment count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentAdded {
+    /// The comment that was added.
+    pub comment: Comment,
+    /// The item's comment count after the write.
+    pub comment_count: u64,
+    /// Resolved and unresolved mentions and their side-effect outcomes.
+    #[serde(flatten)]
+    pub mentions: MentionOutcome,
+}
+
+/// A comment after one edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentEdited {
+    /// The comment after the edit.
+    pub comment: Comment,
+    /// Resolved and unresolved mentions of the new text and their
+    /// side-effect outcomes.
+    #[serde(flatten)]
+    pub mentions: MentionOutcome,
+}
+
+/// A deleted comment's tombstone and what the delete removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentDeleted {
+    /// The tombstone.
+    pub comment: Comment,
+    /// The item's comment count after the delete.
+    pub comment_count: u64,
+    /// Attachments the delete removed with the comment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_attachments: Vec<Attachment>,
+}
+
+/// What the daemon did with one pending blob erasure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobErasure {
+    /// The file is gone (deleted now, or already missing).
+    Erased(String),
+    /// An attachment used the key when the daemon checked; the file stays.
+    InUse(String),
+}
+
+/// A delete that left blob files for erasure: a
+/// comment delete, or an item or board delete for the files of every
+/// attachment that it removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErasureSource {
+    /// A comment delete.
+    Comment(CommentId),
+    /// An item delete, with the descendants that it deleted.
+    Item(ItemId),
+    /// A board delete.
+    Board(BoardId),
+}
+
+/// The kind of delete that [`Store::deleted_at`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletedKind {
+    /// An item delete: its `item_deleted` event names the item.
+    Item,
+    /// A board delete: its `board_deleted` event names the board.
+    Board,
+}
+
+/// Counts of the redacting writes (comment deletes and purges) that began
+/// and that finished to commit. `started` rises before such a
+/// write commits and `finished` catches up after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RedactionGeneration {
+    /// Redacting writes that began to commit.
+    pub started: u64,
+    /// Redacting writes whose commit finished (or failed).
+    pub finished: u64,
+}
+
+impl RedactionGeneration {
+    /// Whether no redacting write is between its start and its commit.
+    pub const fn settled(self) -> bool {
+        self.started == self.finished
+    }
+}
+
+/// The reaction target: a comment, or the item's description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReactionTarget {
+    /// Item of the target.
+    pub item: ItemId,
+    /// Target comment; none for the item's description.
+    pub comment: Option<CommentId>,
+}
+
+/// Item and comment committed by one structured wait answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitAnswered {
+    /// Item card after the wait is cleared.
+    pub item: ItemCard,
+    /// Structured answer comment.
+    pub comment: Comment,
+    /// Item comment count after the write.
+    pub comment_count: u64,
+}
+
+/// A board snapshot with a bounded first page for each status column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardView {
+    /// Board metadata and current instructions.
+    pub board: Board,
+    /// Its ordered status columns.
+    pub columns: Vec<BoardColumn>,
+    /// Board label catalog.
+    pub labels: Vec<Label>,
+    /// Cursor consistent with the board, columns, cards, and totals.
+    pub cursor: Cursor,
+}
+
+/// One column in a board snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardColumn {
+    /// The column's status.
+    pub status: Status,
+    /// The first page of cards of the requested kind, in rank order.
+    pub items: Vec<ItemCard>,
+    /// Total number of items in this status.
+    pub total: u64,
+    /// Token for the next page of this column, if one exists.
+    pub next: Option<PageToken>,
+}
+
+/// Filters for reading the durable event log.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventFilter {
+    /// Sorted board ids to include; an empty list includes every board.
+    #[serde(default)]
+    pub boards: Vec<BoardId>,
+    /// If set, include only events for this item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<ItemId>,
+}
+
+/// A subscriber to the store's bounded event feed.
+#[derive(Debug)]
+pub struct EventFeed {
+    receiver: broadcast::Receiver<Arc<Event>>,
+}
+
+impl EventFeed {
+    /// Creates a feed from a Tokio broadcast receiver.
+    pub fn new(receiver: broadcast::Receiver<Arc<Event>>) -> Self {
+        Self { receiver }
+    }
+
+    /// Receives the next committed event.
+    pub async fn recv(&mut self) -> Result<Arc<Event>, FeedError> {
+        self.receiver.recv().await.map_err(|error| match error {
+            broadcast::error::RecvError::Lagged(skipped) => FeedError::Lagged(skipped),
+            broadcast::error::RecvError::Closed => FeedError::Closed,
+        })
+    }
+}
+
+/// An event feed receive failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FeedError {
+    /// This subscriber fell behind and skipped this many buffered events.
+    #[error("event feed lagged by {0} event(s)")]
+    Lagged(u64),
+    /// The feed's sender has been dropped.
+    #[error("event feed is closed")]
+    Closed,
+}
+
+/// A backend-neutral storage interface. Every successful mutation commits
+/// its state change and corresponding events atomically.
+#[async_trait]
+pub trait Store: Send + Sync + std::fmt::Debug + 'static {
+    /// Atomically freezes and leases the oldest due batch of an eligible channel.
+    /// A channel in `excluded` is skipped whatever its state (fresh, retrying
+    /// or a reclaimed lease): none of its rows is returned or leased.
+    async fn claim_delivery(
+        &self,
+        now: Timestamp,
+        excluded: &ChannelExclusion,
+    ) -> Result<Option<DeliveryBatch>, StoreError>;
+    /// Ignores stale lease generations and cancelled/replaced batches. The
+    /// same as [`Store::finish_delivery_with_failure`] with no failure, which
+    /// keeps the channel's `last_error` unless the batch was delivered.
+    async fn finish_delivery(
+        &self,
+        batch: &DeliveryBatch,
+        outcome: DeliveryOutcome,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.finish_delivery_with_failure(batch, outcome, None, now)
+            .await
+    }
+    /// Finishes a batch as [`Store::finish_delivery`] does and records why a
+    /// failed attempt failed. `Delivered` clears the
+    /// channel's `last_error`; a `Retry` or `Dead` outcome with a failure sets
+    /// it, unless the stored one is the same failure (then its `at` stays).
+    /// A change of `last_error` emits `agent_updated` in the same transaction.
+    /// A `Dead` outcome with an `unauthorized_caller` failure degrades the
+    /// channel at once (only the operator can fix it), so a later recovery
+    /// re-arms the refused batch's unread messages.
+    async fn finish_delivery_with_failure(
+        &self,
+        batch: &DeliveryBatch,
+        outcome: DeliveryOutcome,
+        failure: Option<board_core::DeliveryFailure>,
+        now: Timestamp,
+    ) -> Result<(), StoreError>;
+    /// Whether this lease is still active and has any unread member immediately before send.
+    async fn delivery_is_current(&self, batch: &DeliveryBatch) -> Result<bool, StoreError>;
+    /// Starts the attempt's lease clock over (the worker may have waited for
+    /// its channel since the claim) if the lease is still current; `false`
+    /// when it was reclaimed, finished or cancelled meanwhile.
+    async fn renew_delivery(
+        &self,
+        batch: &DeliveryBatch,
+        now: Timestamp,
+    ) -> Result<bool, StoreError>;
+    /// Diagnostic counts by lifecycle state (including retained terminal rows).
+    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>, StoreError>;
+    /// Earliest retry or pending batch eligible to run, excluding blocked/degraded
+    /// channels and the channels in `excluded`, so the worker does not wake for
+    /// a due head it cannot admit.
+    async fn next_delivery_due(
+        &self,
+        excluded: &ChannelExclusion,
+    ) -> Result<Option<Timestamp>, StoreError>;
+    /// Reclaims expired attempts, cancels stale batches and prunes terminal rows.
+    async fn maintain_deliveries(&self, now: Timestamp) -> Result<(), StoreError>;
+    /// Leases degraded channels for a probe and moves each one's
+    /// `next_probe_at` to `now + CHANNEL_PROBE_INTERVAL_MS`, so no channel is
+    /// leased twice per interval. The schedule is worker bookkeeping (like an
+    /// outbox row's `next_at`) and writes no event.
+    /// With `agent: None` it takes active channels of active agents whose
+    /// `next_probe_at` is due (oldest first); with `Some(agent)` it takes that
+    /// agent's degraded channels whatever their schedule (the agent made a
+    /// request). At most `limit` channels.
+    async fn claim_channel_probes(
+        &self,
+        now: Timestamp,
+        agent: Option<AgentId>,
+        limit: u32,
+    ) -> Result<Vec<ChannelProbe>, StoreError>;
+    /// A successful probe resets channel health and resumes its queued work.
+    /// When the channel was degraded this recovers it in the same
+    /// transaction: it clears `next_probe_at`, re-arms one delivery covering
+    /// every unread message of the agent that has no pending, retrying or
+    /// in-flight row on the channel, and sends `delivery_recovered` to the
+    /// escalation agent. Recovering a healthy channel re-arms nothing. It
+    /// also clears the channel's `last_error`.
+    async fn test_delivery_succeeded(
+        &self,
+        agent: AgentId,
+        channel: &str,
+        now: Timestamp,
+    ) -> Result<(), StoreError>;
+    /// Records why a probe (a `test_delivery` or a recovery probe) of an
+    /// active channel failed, as its `last_error`, without changing its health.
+    /// The same failure as the stored one keeps its `at`
+    /// and writes no event; a change emits `agent_updated`.
+    async fn delivery_probe_failed(
+        &self,
+        agent: AgentId,
+        channel: &str,
+        failure: board_core::DeliveryFailure,
+        now: Timestamp,
+    ) -> Result<(), StoreError>;
+    /// Fetches unread messages after a per-agent/session receipt sequence without mutation.
+    async fn inbox_hook(
+        &self,
+        agent: AgentId,
+        session: &str,
+        limit: u32,
+    ) -> Result<HookMessages, StoreError>;
+    /// Monotonically advances only the caller's session, emitting a private event.
+    async fn ack_inbox_hook(
+        &self,
+        ctx: &WriteCtx,
+        session: String,
+        through: board_core::Seq,
+    ) -> Result<Written<board_core::Seq>, StoreError>;
+
+    /// Subscribes before replaying the private inbox log.
+    fn inbox_feed(&self) -> InboxFeed;
+    /// Reads this agent's latest private cursor, retained after event pruning.
+    async fn inbox_head(&self, agent: AgentId) -> Result<Cursor, StoreError>;
+    /// Sends a direct message atomically to the resolved active recipients.
+    async fn send_message(
+        &self,
+        ctx: &WriteCtx,
+        message: SendMessage,
+    ) -> Result<Written<MessageSent>, StoreError>;
+    /// Lists only the specified agent's inbox, newest first, in one snapshot.
+    async fn list_inbox(
+        &self,
+        agent: AgentId,
+        filter: InboxFilter,
+        page: PageRequest,
+    ) -> Result<InboxPage, StoreError>;
+    /// Returns full messages and atomically marks previously unread rows read.
+    async fn read_messages(
+        &self,
+        ctx: &WriteCtx,
+        ids: Vec<board_core::MessageId>,
+    ) -> Result<Written<Vec<board_core::Message>>, StoreError>;
+    /// Marks the caller's ids, or every unread row when ids is None.
+    async fn mark_read(
+        &self,
+        ctx: &WriteCtx,
+        ids: Option<Vec<board_core::MessageId>>,
+    ) -> Result<Written<Vec<board_core::MessageId>>, StoreError>;
+    /// Reads the transactionally maintained total without scanning messages.
+    async fn unread_count(&self, agent: AgentId) -> Result<u64, StoreError>;
+    /// Reads the maintained unread total and grouped topic counts.
+    async fn inbox_counts(&self, agent: AgentId) -> Result<InboxCounts, StoreError>;
+    /// Replays this recipient's log only, validating the cursor and horizon.
+    async fn inbox_after(
+        &self,
+        agent: AgentId,
+        cursor: &Cursor,
+        limit: u32,
+    ) -> Result<Vec<Arc<board_core::InboxEvent>>, StoreError>;
+    /// Reads daemon-wide settings.
+    async fn get_settings(&self) -> Result<Snapshot<board_core::Settings>, StoreError>;
+    /// Counts the stored inbox messages created at or after `since` (on
+    /// `board`, when given) by topic and urgency, and how many of them their
+    /// recipient acted on: a board event by the recipient on the message's
+    /// item within [`board_core::DELIVERY_REPORT_ACTED_WINDOW_MS`] after the
+    /// message. Read-only; it returns counts only, never
+    /// text. Messages the read retention already removed are not counted.
+    async fn delivery_report(
+        &self,
+        board: Option<BoardId>,
+        since: Option<Timestamp>,
+    ) -> Result<board_core::DeliveryReport, StoreError> {
+        let _ = (board, since);
+        Err(StoreError::Unavailable(
+            "this store has no delivery report".into(),
+        ))
+    }
+    /// Merges `patch` into the current settings, validates the result and
+    /// writes one `settings_changed` per changed key, atomically.
+    async fn set_settings(
+        &self,
+        ctx: &WriteCtx,
+        patch: board_core::SettingsPatch,
+    ) -> Result<Written<board_core::Settings>, StoreError>;
+
+    /// The stable id of this database's event timeline.
+    fn store_id(&self) -> board_core::StoreId;
+
+    /// Registers an agent with its secret digest, atomically emitting its public row.
+    async fn register_agent(
+        &self,
+        ctx: &WriteCtx,
+        agent: NewAgent,
+        digest: TokenDigest,
+    ) -> Result<Written<Agent>, StoreError>;
+    /// Resolves a digest through a unique equality index, including disabled agents.
+    async fn agent_by_token(&self, digest: &TokenDigest) -> Result<Option<Agent>, StoreError>;
+    /// Reads an agent by id or normalized name.
+    async fn get_agent(&self, agent: &AgentLookup) -> Result<Agent, StoreError>;
+    /// Lists agents in name order with keyset pagination.
+    async fn list_agents(&self, page: PageRequest) -> Result<Page<Agent>, StoreError>;
+    /// Applies presence and board filters before paging, in name order.
+    async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<Agent>, StoreError>;
+    /// Changes public agent metadata.
+    async fn update_agent(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        patch: AgentPatch,
+    ) -> Result<Written<Agent>, StoreError>;
+    /// Replaces a credential, atomically emitting the public agent row.
+    async fn rotate_agent_token(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        digest: TokenDigest,
+    ) -> Result<Written<Agent>, StoreError>;
+    /// Disables an agent while preserving its history and digest lookup.
+    async fn disable_agent(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+    ) -> Result<Written<Agent>, StoreError>;
+    /// Disables due active identities through the phase 06 release path and removes memberships.
+    async fn expire_agents(
+        &self,
+        ctx: &WriteCtx,
+        limit: u32,
+    ) -> Result<Written<Vec<AgentId>>, StoreError>;
+    /// Reads the next indexed active-agent expiry, whether it is due or future.
+    async fn next_agent_expiry(&self) -> Result<Option<Timestamp>, StoreError>;
+    /// Records a pending fleet-session change, cancels its frozen batch and re-arms unread work.
+    async fn repoint_fleet_channel(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        channel: String,
+        session: String,
+    ) -> Result<Written<Agent>, StoreError>;
+    /// Accepts a pending repoint if it still matches the worker's observation.
+    async fn accept_fleet_repoint(
+        &self,
+        agent: AgentId,
+        channel: String,
+        pending_session: String,
+        now: Timestamp,
+    ) -> Result<bool, StoreError>;
+    /// Refuses a pending repoint and records its safe refusal reason.
+    async fn refuse_fleet_repoint(
+        &self,
+        agent: AgentId,
+        channel: String,
+        pending_session: String,
+        reason: board_core::RepointRefusedReason,
+        now: Timestamp,
+    ) -> Result<bool, StoreError>;
+    /// Updates last-seen telemetry without emitting an event.
+    async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<(), StoreError>;
+
+    /// Subscribes to committed events from this store.
+    fn feed(&self) -> EventFeed;
+
+    /// The store's redaction generation, read without a write. A
+    /// buffer that copies stored payloads (an SSE replay page, a claimed
+    /// delivery batch) notes `finished` before it reads, and before it hands
+    /// a payload off it checks `started`: when that differs, a comment delete
+    /// or purge has begun to commit since the read, and the buffer reloads
+    /// once the generation settles ([`RedactionGeneration::settled`]).
+    fn redaction_generation(&self) -> RedactionGeneration {
+        RedactionGeneration::default()
+    }
+
+    /// Reads a claimed delivery batch again by its key, with the payload as
+    /// stored now (a delete rewrites a frozen excerpt); none when no row
+    /// holds the batch any more.
+    async fn delivery_batch(&self, key: &str) -> Result<Option<DeliveryBatch>, StoreError> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Reads the current event-log head.
+    async fn head(&self) -> Result<Cursor, StoreError>;
+
+    /// Verifies that a cursor still identifies a position in this event timeline.
+    async fn check_cursor(&self, cursor: &Cursor) -> Result<(), StoreError>;
+
+    /// Looks up an unexpired retry result before references are resolved.
+    ///
+    /// Unknown or expired keys return `None`. A live key with another method
+    /// or fingerprint returns `Conflict(IdempotencyKeyReused)`. Mutations must
+    /// still perform their own transactional replay check to close races.
+    async fn lookup_idempotency(
+        &self,
+        agent: AgentId,
+        key: &IdempotencyKey,
+        method: &str,
+        fingerprint: &Fingerprint,
+        now: Timestamp,
+    ) -> Result<Option<StoredResult>, StoreError>;
+
+    /// Returns the method of a live idempotency row without decoding its result.
+    async fn idempotency_method(
+        &self,
+        agent: AgentId,
+        key: &IdempotencyKey,
+        now: Timestamp,
+    ) -> Result<Option<String>, StoreError>;
+
+    /// Resolves a board id or slug to its stable id.
+    async fn resolve_board(&self, board: &BoardRef) -> Result<BoardId, StoreError>;
+
+    /// Resolves a status id or name within a board.
+    async fn resolve_status(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        status: &StatusRef,
+    ) -> Result<StatusId, StoreError>;
+
+    /// Resolves a item id, board number, or board key to its stable id.
+    async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId, StoreError>;
+
+    /// Reads a board and its statuses from one consistent snapshot.
+    async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError>;
+
+    /// Lists boards by slug, optionally restricted to one member before paging.
+    /// `None` lists all boards.
+    async fn list_boards(
+        &self,
+        page: PageRequest,
+        member: Option<AgentId>,
+    ) -> Result<Page<Board>, StoreError>;
+
+    /// Creates a board and its initial statuses.
+    async fn create_board(
+        &self,
+        ctx: &WriteCtx,
+        board: NewBoard,
+    ) -> Result<Written<BoardWithStatuses>, StoreError>;
+
+    /// Updates a board's fields.
+    async fn update_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        patch: BoardPatch,
+    ) -> Result<Written<BoardWithStatuses>, StoreError>;
+
+    /// Releases one former slug from a board. The caller must be an admin.
+    async fn release_board_alias(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        alias: BoardSlug,
+    ) -> Result<Written<BoardWithStatuses>, StoreError>;
+
+    /// Deletes a board and returns the number of deleted items.
+    async fn delete_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+    ) -> Result<Written<u64>, StoreError>;
+
+    /// Joins the caller and returns both processes and current instructions.
+    async fn join_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+    ) -> Result<Written<BoardWithStatuses>, StoreError>;
+    /// Leaves the board, preserving ownership.
+    async fn leave_board(&self, ctx: &WriteCtx, board: BoardId) -> Result<Written<()>, StoreError>;
+    /// Adds a member, or changes an existing member to the requested role.
+    /// The caller must be an administrator. A new member without a role is a
+    /// `member`; an existing member without a role, or with its current one,
+    /// is a no-op.
+    async fn add_member(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        role: Option<board_core::BoardRole>,
+    ) -> Result<Written<board_core::BoardMember>, StoreError>;
+    /// Removes one member and optionally releases that member's open board claims.
+    /// Removing a non-member succeeds without an event. Ownership and item
+    /// subscriptions remain unless `release` is true; its board watch is
+    /// cascaded with the membership.
+    async fn remove_member(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        release: bool,
+    ) -> Result<Written<()>, StoreError>;
+    /// Sets or changes the caller's board watch; the caller must be a member.
+    async fn watch_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        level: board_core::BoardWatchLevel,
+    ) -> Result<Written<board_core::BoardWatch>, StoreError>;
+    /// Removes the caller's board watch; the caller must be a member.
+    async fn unwatch_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+    ) -> Result<Written<()>, StoreError>;
+    /// Lists the specified agent's current board watches by board slug.
+    async fn list_board_watches(
+        &self,
+        agent: AgentId,
+        page: PageRequest,
+    ) -> Result<Page<board_core::BoardWatch>, StoreError>;
+    /// Lists board members by agent id. It has no reader, so no member
+    /// carries a `delivery` summary.
+    async fn list_members(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+    ) -> Result<Page<board_core::BoardMember>, StoreError>;
+    /// Returns the `targets` that are a member of at least one board of
+    /// which `caller` is also a member. The caller itself is
+    /// in the result only when it is in `targets` and a member of a board.
+    /// Unknown ids are left out. The read has the time budget of a query
+    /// page.
+    async fn agents_sharing_a_board(
+        &self,
+        caller: AgentId,
+        targets: &[AgentId],
+    ) -> Result<HashSet<AgentId>, StoreError>;
+    /// Lists members in presence-state then name order using a state-aware
+    /// keyset. A member carries its `delivery` summary (at `query.now`) only
+    /// when `query.delivery_reader` may read it, decided in the same read:
+    /// for [`DeliveryReader::SharedWith`], the member is the reader or the
+    /// two are members of one board. The read has the time budget of a query
+    /// page.
+    async fn list_members_with_presence(
+        &self,
+        query: MemberListQuery,
+    ) -> Result<Page<board_core::BoardMember>, StoreError>;
+    /// Changes one member's role; a no-op returns the current row without an event.
+    async fn set_member_role(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        role: board_core::BoardRole,
+    ) -> Result<Written<board_core::BoardMember>, StoreError>;
+    /// Resolves a board-scoped label ref.
+    async fn resolve_label(&self, board: BoardId, label: &LabelRef) -> Result<LabelId, StoreError>;
+    /// Creates a label.
+    async fn create_label(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        label: NewLabel,
+    ) -> Result<Written<Label>, StoreError>;
+    /// Lists the board catalog in name order.
+    async fn list_labels(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+    ) -> Result<Page<Label>, StoreError>;
+    /// Changes label metadata.
+    async fn update_label(
+        &self,
+        ctx: &WriteCtx,
+        label: LabelId,
+        patch: LabelPatch,
+    ) -> Result<Written<Label>, StoreError>;
+    /// Removes a label and its item applications.
+    async fn delete_label(&self, ctx: &WriteCtx, label: LabelId)
+    -> Result<Written<()>, StoreError>;
+    /// Assigns or clears an owner.
+    async fn set_owner(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        set: SetOwner,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+    /// Adds subscribers atomically, with auto-membership.
+    async fn add_subscribers(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        agents: Vec<AgentId>,
+        level: Option<board_core::SubscriptionLevel>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+    /// Changes a current subscriber's notification level.
+    async fn set_subscription_level(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        agent: AgentId,
+        level: board_core::SubscriptionLevel,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+    /// Sets or replaces the agent and question an item is waiting on.
+    async fn set_waiting(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        waiting: board_core::SetWaiting,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+    /// Clears an item's waiting state; clearing an unset wait is a no-op.
+    /// With `expected`, it clears only that wait (its `wait_id`): another
+    /// wait, or no wait, is `Conflict(WaitCleared)` and writes nothing.
+    async fn clear_waiting(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        expected: Option<board_core::WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+    /// Stores one structured answer comment and clears its wait atomically.
+    async fn answer_wait(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        answer: AnswerWait,
+        pre: Precondition,
+    ) -> Result<Written<WaitAnswered>, StoreError>;
+    /// Removes subscribers atomically.
+    async fn remove_subscribers(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        agents: Vec<AgentId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+
+    /// Marks a task as a duplicate, copying subscribers and optionally moving
+    /// its dependents' edges to the canonical in one transaction.
+    async fn mark_duplicate(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        of: ItemId,
+        options: MarkDuplicate,
+    ) -> Result<Written<MarkDuplicateResult>, StoreError>;
+
+    /// Adds one symmetric task-to-task relation; either endpoint order is accepted.
+    async fn relate_items(
+        &self,
+        ctx: &WriteCtx,
+        a: ItemId,
+        b: ItemId,
+    ) -> Result<Written<RelationRecord>, StoreError>;
+
+    /// Removes one symmetric task relation; an absent relation is a no-op.
+    async fn unrelate_items(
+        &self,
+        ctx: &WriteCtx,
+        a: ItemId,
+        b: ItemId,
+    ) -> Result<Written<Option<RelationRecord>>, StoreError>;
+
+    /// Lists a board's statuses in column order from one snapshot.
+    async fn list_statuses(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+    ) -> Result<Snapshot<Vec<Status>>, StoreError>;
+
+    /// Creates a status, optionally placing it after another status.
+    async fn create_status(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        kind: ItemKind,
+        status: NewStatus,
+        after: Option<StatusId>,
+    ) -> Result<Written<Status>, StoreError>;
+
+    /// Updates a status's name, category, or color.
+    async fn update_status(
+        &self,
+        ctx: &WriteCtx,
+        status: StatusId,
+        patch: StatusPatch,
+    ) -> Result<Written<Status>, StoreError>;
+
+    /// Reorders every status in a board.
+    async fn reorder_statuses(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        kind: ItemKind,
+        statuses: Vec<StatusId>,
+    ) -> Result<Written<Vec<Status>>, StoreError>;
+
+    /// Deletes a status, optionally moving its items to another status.
+    async fn delete_status(
+        &self,
+        ctx: &WriteCtx,
+        status: StatusId,
+        move_to: Option<StatusId>,
+    ) -> Result<Written<u64>, StoreError>;
+
+    /// Reads an item and its detail from one consistent snapshot.
+    async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>, StoreError>;
+
+    /// Finds tasks across boards ordered by `(board_id, number)`.
+    async fn find_items(
+        &self,
+        query: FindItemsQuery,
+        page: PageRequest,
+    ) -> Result<Page<ItemCard>, StoreError>;
+
+    /// Lists the task cards of one status category across boards, in the
+    /// unified order: priority (urgent first, unknown last), then board slug
+    /// (bytewise) and id, then status position and id, then rank and id.
+    /// Keyset-paged: a token names the last card's sort key, so a page never
+    /// repeats or skips a card that did not move. `page.limit` is at most
+    /// [`board_core::limits::MAX_BOARD_PER_STATUS`].
+    ///
+    /// This is [`Store::query_items`] with one `status_category` condition
+    /// and [`QueryOrder::Unified`]: the same engine, not a second path.
+    async fn unified_column(
+        &self,
+        query: UnifiedColumnQuery,
+        page: PageRequest,
+    ) -> Result<Page<ItemCard>, StoreError> {
+        query.validate(&page)?;
+        self.query_items(FilterQuery::unified_column(&query), page)
+            .await
+    }
+
+    /// Lists the cards of one kind that match a resolved filter, on the given
+    /// boards (none: every board), in `query.order`.
+    ///
+    /// - Keyset-paged: a token holds the last card's full sort key and its id
+    ///   as values. A page never repeats a card, and a card whose sort key
+    ///   did not change between pages is never skipped or listed twice.
+    /// - The page carries the cursor its snapshot is consistent with.
+    /// - `page.limit` is 1 to [`board_core::limits::MAX_BOARD_PER_STATUS`].
+    /// - [`QueryOrder::Rank`] needs exactly one board.
+    /// - A token from another order is `Invalid`.
+    /// - A page that runs longer than the backend's time budget
+    ///   ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]) stops and is
+    ///   [`StoreError::QueryBudget`]. A page that waits for the backend's
+    ///   capacity (a free read connection) until its deadline, and does not
+    ///   start, is [`StoreError::QueryBusy`].
+    async fn query_items(
+        &self,
+        query: FilterQuery,
+        page: PageRequest,
+    ) -> Result<Page<ItemCard>, StoreError>;
+
+    /// Groups the cards a [`FilterQuery`] matches, from one snapshot.
+    ///
+    /// - Each group has its key, its total and its first page of
+    ///   `page.limit` cards in `query.order`. With a sub-grouping, each group
+    ///   has its sub-groups in the same shape, and no page of its own.
+    /// - The groups follow the group order (see [`GroupQuery`]). At most
+    ///   [`board_core::limits::MAX_QUERY_GROUPS`] groups and
+    ///   [`board_core::limits::MAX_QUERY_SUB_GROUPS`] sub-groups are listed.
+    ///   The others are left out and `truncated` is true.
+    /// - A group's next page is [`Store::query_items`] with the group's
+    ///   [`board_core::filter::Grouping::key_condition`] added to the filter.
+    /// - `page.after` must be `None`.
+    /// - The read has the time budget and the read-connection share of a
+    ///   [`Store::query_items`] page. A read that uses all of its budget
+    ///   stops and is [`StoreError::QueryBudget`].
+    async fn query_groups(
+        &self,
+        query: GroupQuery,
+        page: PageRequest,
+    ) -> Result<board_core::filter::GroupedPage, StoreError>;
+
+    /// Counts the cards for each value of `property`, under the filter
+    /// without its conditions on that property
+    /// ([`board_core::filter::other_filters`]), from one snapshot. Also counts
+    /// the cards the full filter matches and those of the scope and kind it
+    /// excludes. The values follow the group order, at most
+    /// [`board_core::limits::MAX_QUERY_GROUPS`] of them. `query.order` is not
+    /// used. The read has the time budget of a [`Store::query_items`] page,
+    /// as [`Store::query_groups`] has.
+    async fn facet_counts(
+        &self,
+        query: FilterQuery,
+        property: board_core::filter::Grouping,
+    ) -> Result<board_core::filter::FacetCounts, StoreError>;
+    /// Reads the catalog of `scope`, gives it to `resolve`, then runs the
+    /// [`FilterQuery`] that `resolve` returns, as [`Store::query_items`]
+    /// does. One read transaction holds all three steps:
+    ///
+    /// - The catalog is the one that [`Store::filter_catalog`] gives for
+    ///   `scope`.
+    /// - The names in the filter resolve against the snapshot that the page
+    ///   reads. So the page is consistent with its `cursor`: a board, status
+    ///   or label change after the catalog read is also after the cursor.
+    /// - One time budget holds the catalog read, the resolution and the page.
+    ///   It includes the wait for a connection.
+    ///
+    /// `resolve` runs once, inside the read. It must not block on the store.
+    /// Its error comes back as it is.
+    async fn query_items_in_scope(
+        &self,
+        scope: CatalogQuery,
+        resolve: ScopeResolver,
+        page: PageRequest,
+    ) -> Result<Page<ItemCard>, ScopedQueryError>;
+
+    /// Reads the catalog of `scope`, gives it to `resolve`, then runs the
+    /// [`GroupQuery`] that `resolve` returns, as [`Store::query_groups`]
+    /// does. One read transaction and one time budget hold the three steps,
+    /// with the same rules as [`Store::query_items_in_scope`]. So the
+    /// totals, the first pages and the `cursor` are consistent with the
+    /// catalog that the names resolve against.
+    async fn query_groups_in_scope(
+        &self,
+        scope: CatalogQuery,
+        resolve: GroupResolver,
+        page: PageRequest,
+    ) -> Result<board_core::filter::GroupedPage, ScopedQueryError>;
+
+    /// Reads the catalog of `scope`, gives it to `resolve`, then counts the
+    /// [`FacetQuery`] that `resolve` returns, as [`Store::facet_counts`]
+    /// does. One read transaction and one time budget hold the three steps,
+    /// with the same rules as [`Store::query_items_in_scope`].
+    async fn facet_counts_in_scope(
+        &self,
+        scope: CatalogQuery,
+        resolve: FacetResolver,
+    ) -> Result<board_core::filter::FacetCounts, ScopedQueryError>;
+
+    /// Reads the catalog that a filter resolves against, in
+    /// one read transaction:
+    ///
+    /// - The boards of the scope, with their ids and current slugs. Explicit
+    ///   references keep the request order. A board that the request names
+    ///   two times (or by slug and id) is one board, at its first place.
+    ///   Without references, every board, in slug order.
+    /// - Only when `query.statuses` is set: the statuses of those boards
+    ///   (for each board, the task statuses, then the project statuses, in
+    ///   position order).
+    /// - Only when `query.labels` is set: the labels of those boards (for
+    ///   each board, in name order).
+    ///
+    /// An unknown board reference is `NotFound`. More than
+    /// [`board_core::limits::MAX_UNIFIED_BOARDS`] references is `Invalid`.
+    async fn filter_catalog(&self, query: CatalogQuery) -> Result<ScopeCatalog, StoreError>;
+
+    /// Lists current occurrences addressed to one agent, newest first.
+    async fn mentions_of(
+        &self,
+        agent: AgentId,
+        page: PageRequest,
+    ) -> Result<Page<MentionListItem>, StoreError>;
+
+    /// Lists item cards in the query's documented order.
+    async fn list_items(
+        &self,
+        query: ItemQuery,
+        page: PageRequest,
+    ) -> Result<Page<ItemCard>, StoreError>;
+
+    /// Returns a bounded first page for each status column.
+    async fn get_board_view(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        per_status: u32,
+    ) -> Result<BoardView, StoreError>;
+
+    /// Creates an item, using its key fingerprint to check keyed-create retries.
+    async fn create_item(
+        &self,
+        ctx: &WriteCtx,
+        item: NewItem,
+        key_fingerprint: Option<Fingerprint>,
+    ) -> Result<Written<ItemCreated>, StoreError>;
+
+    /// Replays an existing permanent item key atomically with credential,
+    /// membership and fingerprint checks. Missing keys return `NotFound`.
+    async fn replay_item_key(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        key: board_core::ItemKey,
+        fingerprint: Fingerprint,
+    ) -> Result<Written<ItemCreated>, StoreError>;
+
+    /// Updates an item's editable fields if its precondition still holds.
+    async fn update_item(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        patch: ItemPatch,
+        precondition: Precondition,
+    ) -> Result<Written<ItemUpdated>, StoreError>;
+
+    /// Moves an item within or between status columns.
+    async fn move_item(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        to: MoveTo,
+        message: Option<StatusMessage>,
+        precondition: Precondition,
+    ) -> Result<Written<ItemTransition>, StoreError>;
+
+    /// Moves a task to another board, preserving its item identity and keyed relations.
+    ///
+    /// The target attachment quota is supplied by the daemon because it is a
+    /// runtime limit, not persisted board state.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store API mirrors the move-item-board request contract"
+    )]
+    async fn move_item_board(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        to_board: BoardId,
+        status: Option<StatusRef>,
+        project: Option<ProjectId>,
+        message: Option<StatusMessage>,
+        precondition: Precondition,
+        attachment_quota_bytes: u64,
+    ) -> Result<Written<ItemBoardMoved>, StoreError>;
+
+    /// Claims a specific item.
+    async fn claim_item(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        claim: ClaimItem,
+        precondition: Precondition,
+    ) -> Result<Written<ItemTransition>, StoreError>;
+
+    /// Atomically claims the next item matching the request.
+    async fn claim_next_task(
+        &self,
+        ctx: &WriteCtx,
+        claim: ClaimNext,
+    ) -> Result<Written<Option<ItemTransition>>, StoreError>;
+
+    /// Releases a claim and optionally moves the item.
+    async fn release_item(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        release: ReleaseItem,
+        precondition: Precondition,
+    ) -> Result<Written<ItemTransition>, StoreError>;
+
+    /// Records activity by the item's current owner without changing its version.
+    async fn heartbeat_item(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+    ) -> Result<Written<ItemCard>, StoreError>;
+
+    /// Deletes a item and, when requested, its descendants.
+    async fn delete_item(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        cascade: bool,
+        detach: bool,
+        precondition: Precondition,
+    ) -> Result<Written<u64>, StoreError>;
+
+    /// Reads a item's events in sequence order.
+    async fn item_history(
+        &self,
+        item: ItemId,
+        page: PageRequest,
+    ) -> Result<Page<Event>, StoreError>;
+
+    /// Reads an item's events in ascending sequence order, starting at the
+    /// supplied event cursor or timestamp when present.
+    async fn item_history_since(
+        &self,
+        item: ItemId,
+        since: Option<ActivitySince>,
+        page: PageRequest,
+    ) -> Result<Page<Event>, StoreError>;
+
+    /// Reads item-scoped events newest first for one validated activity scope.
+    async fn activity(
+        &self,
+        query: ActivityQuery,
+        page: PageRequest,
+    ) -> Result<Page<Event>, StoreError>;
+
+    /// Reads one retained description revision and its predecessor's text.
+    async fn get_description_revision(
+        &self,
+        item: ItemId,
+        revision: u64,
+    ) -> Result<Snapshot<DescriptionRevision>, StoreError>;
+
+    /// Removes older description revisions while retaining the current text.
+    /// The item owner or a board member may purge; the purge event is committed
+    /// in the same transaction as the deletion.
+    async fn purge_description_revisions(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+    ) -> Result<Written<()>, StoreError>;
+
+    /// Adds an immutable comment or progress note to a item.
+    async fn add_comment(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        body: CommentBody,
+        kind: CommentKind,
+        reply_to: Option<CommentId>,
+        pre: Precondition,
+    ) -> Result<Written<CommentAdded>, StoreError>;
+
+    /// Lists a item's comments in creation order.
+    async fn list_comments(
+        &self,
+        item: ItemId,
+        page: PageRequest,
+    ) -> Result<Page<Comment>, StoreError>;
+
+    /// Lists the replies to one root comment in creation order.
+    async fn list_thread(
+        &self,
+        root: CommentId,
+        page: PageRequest,
+    ) -> Result<Page<Comment>, StoreError> {
+        let _ = (root, page);
+        Err(StoreError::Unavailable(
+            "comment threads are not supported by this store".into(),
+        ))
+    }
+
+    /// Resolves one root thread, optionally with a reply as its answer.
+    async fn resolve_thread(
+        &self,
+        ctx: &WriteCtx,
+        root: CommentId,
+        answer: Option<CommentId>,
+    ) -> Result<Written<ThreadChanged>, StoreError> {
+        let _ = (ctx, root, answer);
+        Err(StoreError::Unavailable(
+            "comment threads are not supported by this store".into(),
+        ))
+    }
+
+    /// Reopens one resolved root thread.
+    async fn reopen_thread(
+        &self,
+        ctx: &WriteCtx,
+        root: CommentId,
+    ) -> Result<Written<ThreadChanged>, StoreError> {
+        let _ = (ctx, root);
+        Err(StoreError::Unavailable(
+            "comment threads are not supported by this store".into(),
+        ))
+    }
+
+    /// Replaces a comment's text: author only. Saves the replaced
+    /// text as a revision, re-indexes mentions and writes `comment_edited`
+    /// in the same transaction. `if_revision` applies the edit only at that
+    /// revision.
+    async fn edit_comment(
+        &self,
+        ctx: &WriteCtx,
+        comment: CommentId,
+        body: CommentBody,
+        if_revision: Option<u64>,
+    ) -> Result<Written<CommentEdited>, StoreError> {
+        let _ = (ctx, comment, body, if_revision);
+        Err(StoreError::Unavailable(
+            "comment edits are not supported by this store".into(),
+        ))
+    }
+
+    /// Lists a comment's saved earlier texts, oldest first (at most
+    /// [`board_core::limits::MAX_COMMENT_REVISIONS`]).
+    async fn list_comment_revisions(
+        &self,
+        comment: CommentId,
+    ) -> Result<Snapshot<Vec<CommentRevision>>, StoreError> {
+        let _ = comment;
+        Err(StoreError::Unavailable(
+            "comment edits are not supported by this store".into(),
+        ))
+    }
+
+    /// Deletes a comment: its author, a board admin or the local
+    /// administrator. In one transaction it keeps a tombstone row, removes
+    /// the text from the row, its revisions, mentions, reactions, stored
+    /// event payloads, keyed results and inbox notices, removes the
+    /// comment's attachments, and writes `comment_deleted` and
+    /// `item_counters`. A delete of a tombstone changes nothing.
+    async fn delete_comment(
+        &self,
+        ctx: &WriteCtx,
+        comment: CommentId,
+    ) -> Result<Written<CommentDeleted>, StoreError> {
+        let _ = (ctx, comment);
+        Err(StoreError::Unavailable(
+            "comment deletes are not supported by this store".into(),
+        ))
+    }
+
+    /// Removes a comment's saved earlier texts without deleting it, with the
+    /// access rules of [`Store::delete_comment`]. Returns the number removed;
+    /// writes `comment_revisions_purged` only when it removed one.
+    async fn purge_comment_revisions(
+        &self,
+        ctx: &WriteCtx,
+        comment: CommentId,
+    ) -> Result<Written<u64>, StoreError> {
+        let _ = (ctx, comment);
+        Err(StoreError::Unavailable(
+            "comment deletes are not supported by this store".into(),
+        ))
+    }
+
+    /// Adds the actor's reaction to a comment or a description.
+    /// A repeat changes nothing and writes no event. Returns the target's
+    /// reactions.
+    async fn react(
+        &self,
+        ctx: &WriteCtx,
+        target: ReactionTarget,
+        name: ReactionName,
+    ) -> Result<Written<Vec<ReactionSummary>>, StoreError> {
+        let _ = (ctx, target, name);
+        Err(StoreError::Unavailable(
+            "reactions are not supported by this store".into(),
+        ))
+    }
+
+    /// Removes the actor's reaction. Removing an absent reaction changes
+    /// nothing and writes no event. Returns the target's reactions.
+    async fn unreact(
+        &self,
+        ctx: &WriteCtx,
+        target: ReactionTarget,
+        name: ReactionName,
+    ) -> Result<Written<Vec<ReactionSummary>>, StoreError> {
+        let _ = (ctx, target, name);
+        Err(StoreError::Unavailable(
+            "reactions are not supported by this store".into(),
+        ))
+    }
+
+    /// Lists the reactions on a comment or a description, in name order.
+    async fn list_reactions(
+        &self,
+        target: ReactionTarget,
+    ) -> Result<Snapshot<Vec<ReactionSummary>>, StoreError> {
+        let _ = target;
+        Err(StoreError::Unavailable(
+            "reactions are not supported by this store".into(),
+        ))
+    }
+
+    /// Lists the blob keys that a comment delete left for erasure:
+    /// files that no attachment used any more when the delete committed.
+    async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// The pending erasure keys that a delete of `comment` recorded:
+    /// the delete (or a keyed retry of it) answers a failure only
+    /// while one of these stays pending, never for another comment's file.
+    async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>, StoreError> {
+        let _ = comment;
+        Ok(Vec::new())
+    }
+
+    /// The pending erasure keys that a delete recorded:
+    /// [`Store::comment_blob_erasures`] for a comment delete, and the same
+    /// rule for an item or board delete. The daemon answers an item or
+    /// board delete with a retryable failure only while one stays pending.
+    async fn delete_blob_erasures(&self, source: ErasureSource) -> Result<Vec<String>, StoreError> {
+        match source {
+            ErasureSource::Comment(comment) => self.comment_blob_erasures(comment).await,
+            ErasureSource::Item(_) | ErasureSource::Board(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// The item or board that a delete removed, read from the delete's own
+    /// event. `cursor` is the cursor of the delete's
+    /// stored result. It is the last `item_deleted` event (for
+    /// [`DeletedKind::Item`]) or `board_deleted` event at or before
+    /// `cursor`: the events of one write are contiguous, and an item
+    /// delete writes the event of the item that it names after those of
+    /// its descendants. A keyed replay of a delete that named the item or
+    /// board by number, key or slug, which no longer resolve, finds the
+    /// delete's erasure records with it. `None` when the log no longer
+    /// holds the cursor's event.
+    async fn deleted_at(
+        &self,
+        cursor: &Cursor,
+        kind: DeletedKind,
+    ) -> Result<Option<ErasureSource>, StoreError> {
+        let _ = (cursor, kind);
+        Ok(None)
+    }
+
+    /// Removes erasure records after the daemon handled them.
+    /// Bookkeeping: it writes no event. An [`BlobErasure::Erased`] record
+    /// goes: the file is gone, and no upload published it again (the daemon
+    /// erases under the exclusive blob lock). An [`BlobErasure::InUse`]
+    /// record goes only while an attachment still uses the key, in the same
+    /// transaction: when a comment delete removed that last use after the
+    /// daemon's check, the record is that delete's obligation and stays.
+    async fn finish_blob_erasures(&self, done: Vec<BlobErasure>) -> Result<(), StoreError> {
+        let _ = done;
+        Ok(())
+    }
+
+    /// Records a blob key for erasure: the daemon published a file
+    /// whose attachment commit then failed, so nothing may use it. The
+    /// daemon erases it under the exclusive blob lock, after it checks the
+    /// references again. Bookkeeping: it writes no event.
+    async fn record_blob_erasure(&self, key: String) -> Result<(), StoreError> {
+        let _ = key;
+        Ok(())
+    }
+
+    /// Atomically records an uploaded blob and updates its item counters/events.
+    async fn add_attachment(
+        &self,
+        ctx: &WriteCtx,
+        new: NewAttachment,
+    ) -> Result<Written<Attachment>, StoreError>;
+
+    /// Removes an attachment when the caller is its uploader or item owner.
+    async fn delete_attachment(
+        &self,
+        ctx: &WriteCtx,
+        attachment: AttachmentId,
+        if_owner: Option<Option<AgentId>>,
+    ) -> Result<Written<Attachment>, StoreError>;
+
+    /// Lists item and comment attachments, or one comment's attachments, by id.
+    async fn list_attachments(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+        page: PageRequest,
+    ) -> Result<Page<Attachment>, StoreError>;
+
+    /// Reads attachment metadata from one consistent snapshot.
+    async fn get_attachment(
+        &self,
+        attachment: AttachmentId,
+    ) -> Result<Snapshot<Attachment>, StoreError>;
+
+    /// Reads attachment metadata and its private blob key for download.
+    async fn attachment_blob(
+        &self,
+        attachment: AttachmentId,
+    ) -> Result<Snapshot<(Attachment, String)>, StoreError>;
+
+    /// Returns the supplied keys that remain referenced by attachment rows.
+    async fn attachment_keys_referenced(
+        &self,
+        keys: &[String],
+    ) -> Result<BTreeSet<String>, StoreError>;
+
+    /// Reads everything upload admission checks before any byte is read, in
+    /// one snapshot: the item's card, whether `agent` is a member of its
+    /// board, whether `comment` (when given) is on the item, the board's
+    /// attachment bytes in use and the total across every board.
+    /// `add_attachment` rechecks the quotas in its write transaction; this
+    /// read only lets the daemon refuse early.
+    async fn attachment_admission(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+        agent: AgentId,
+    ) -> Result<AttachmentAdmission, StoreError>;
+
+    /// Returns attachment bytes counted across all boards.
+    async fn attachment_bytes_total(&self) -> Result<u64, StoreError>;
+
+    /// Writes a consistent database snapshot to a path that must not exist,
+    /// returning the distinct blobs referenced by that snapshot.
+    async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
+
+    /// Reads events after a valid cursor, with optional board/item filters.
+    async fn events_after(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+    ) -> Result<Vec<Arc<Event>>, StoreError>;
+
+    /// [`Store::events_after`] with the time budget and the read-connection
+    /// share of a [`Store::query_items`] page, for reads that a remote
+    /// client starts on its own timer (MCP Events polls, ADR 0002). It
+    /// returns the same events. A read that uses all of its budget stops
+    /// and is [`StoreError::QueryBudget`]; a read that waits for capacity
+    /// until its deadline, and does not start, is [`StoreError::QueryBusy`].
+    async fn events_after_budgeted(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+    ) -> Result<Vec<Arc<Event>>, StoreError>;
+}
+
+/// One selector for cross-board pull-request search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindItemsSelector {
+    /// Match one exact pull request.
+    PullRequest(PullRequestRef),
+    /// Match any pull request in this repository.
+    Repo(RepoRef),
+}
+
+/// One status category's column across boards (`unified_column`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedColumnQuery {
+    /// The category whose statuses' tasks are listed.
+    pub category: board_core::StatusCategory,
+    /// Only these boards; empty means every board.
+    pub boards: Vec<BoardId>,
+}
+
+impl UnifiedColumnQuery {
+    /// Rejects the unknown category, too many boards and an out-of-range page
+    /// size before querying a backend.
+    pub fn validate(&self, page: &PageRequest) -> Result<(), StoreError> {
+        if self.category == board_core::StatusCategory::Unknown {
+            return Err(StoreError::Invalid(
+                "category must be a known category".into(),
+            ));
+        }
+        if self.boards.len() > board_core::limits::MAX_UNIFIED_BOARDS {
+            return Err(StoreError::Invalid(format!(
+                "boards: at most {}",
+                board_core::limits::MAX_UNIFIED_BOARDS
+            )));
+        }
+        if page.limit == 0 || page.limit > board_core::limits::MAX_BOARD_PER_STATUS {
+            return Err(StoreError::Invalid(format!(
+                "limit must be between 1 and {}",
+                board_core::limits::MAX_BOARD_PER_STATUS
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A `query_items` request: a scope, a kind, a
+/// filter with every name already resolved to ids, and an order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterQuery {
+    /// Only these boards. An empty list means every board. The caller
+    /// resolves slugs. A `board:` condition narrows this scope and never widens it.
+    pub boards: Vec<BoardId>,
+    /// Only items of this kind.
+    pub kind: ItemKind,
+    /// Every term must hold. `@me`, names and relative times are resolved.
+    pub filter: ResolvedFilter,
+    /// The order of the cards.
+    pub order: QueryOrder,
+    /// The time `stale` counts back from (the backend never reads the clock).
+    pub now: Timestamp,
+}
+
+impl FilterQuery {
+    /// The query behind `unified_column`: one category's tasks, unified order.
+    pub fn unified_column(query: &UnifiedColumnQuery) -> Self {
+        use board_core::filter::{
+            FilterField, FilterOp, PredicateClass, ResolvedCondition, ResolvedTerm, ResolvedValues,
+        };
+        Self {
+            boards: query.boards.clone(),
+            kind: ItemKind::Task,
+            filter: ResolvedFilter {
+                all: vec![ResolvedTerm::Condition(ResolvedCondition {
+                    field: FilterField::StatusCategory,
+                    key: None,
+                    op: FilterOp::Is,
+                    values: ResolvedValues::Categories(vec![query.category]),
+                    class: PredicateClass::Card,
+                })],
+            },
+            order: QueryOrder::Unified,
+            now: Timestamp(0),
+        }
+    }
+
+    /// Rejects an unknown kind, too many boards, an out-of-range page size and
+    /// `rank` across boards before querying a backend.
+    pub fn validate(&self, page: &PageRequest) -> Result<(), StoreError> {
+        if self.kind == ItemKind::Unknown {
+            return Err(StoreError::Invalid("kind must be task or project".into()));
+        }
+        if self.boards.len() > board_core::limits::MAX_UNIFIED_BOARDS {
+            return Err(StoreError::Invalid(format!(
+                "boards: at most {}",
+                board_core::limits::MAX_UNIFIED_BOARDS
+            )));
+        }
+        if page.limit == 0 || page.limit > board_core::limits::MAX_BOARD_PER_STATUS {
+            return Err(StoreError::Invalid(format!(
+                "limit must be between 1 and {}",
+                board_core::limits::MAX_BOARD_PER_STATUS
+            )));
+        }
+        if self.order.needs_one_board() {
+            let distinct: BTreeSet<BoardId> = self.boards.iter().copied().collect();
+            if distinct.len() != 1 {
+                return Err(StoreError::Invalid(
+                    "rank order needs exactly one board: manual order exists only within one status column of one board".into(),
+                ));
+            }
+        }
+        // The waiting order reads only the waits of some agents.
+        // A top-level term must limit the rows to waits
+        // on agents: a `waiting:` condition that names agents, or an OR group
+        // of only such conditions. So every card of the page has a wait.
+        if self.order.needs_waiting_on() {
+            use board_core::filter::{
+                FilterField, FilterOp, ResolvedCondition, ResolvedTerm, ResolvedValues,
+            };
+            let names_agents = |condition: &ResolvedCondition| {
+                matches!(
+                    condition,
+                    ResolvedCondition {
+                        field: FilterField::WaitingOn,
+                        op: FilterOp::Is | FilterOp::AnyOf,
+                        values: ResolvedValues::Agents(ids),
+                        ..
+                    } if !ids.is_empty()
+                )
+            };
+            let waits = self.filter.all.iter().any(|term| match term {
+                ResolvedTerm::Condition(condition) => names_agents(condition),
+                ResolvedTerm::Any { any } => !any.is_empty() && any.iter().all(names_agents),
+            });
+            if !waits {
+                return Err(StoreError::Invalid(
+                    "waiting order needs a waiting: condition with agents (for example waiting:@me): it orders the waits of those agents".into(),
+                ));
+            }
+        }
+        let conditions: usize = self
+            .filter
+            .all
+            .iter()
+            .map(|term| match term {
+                board_core::filter::ResolvedTerm::Condition(_) => 1,
+                board_core::filter::ResolvedTerm::Any { any } => any.len(),
+            })
+            .sum();
+        // Two more than the language allows: a group's page adds the
+        // conditions of its group and sub-group to a full filter.
+        if conditions > board_core::limits::MAX_FILTER_CONDITIONS + 2 {
+            return Err(StoreError::Invalid(format!(
+                "a filter has at most {} conditions",
+                board_core::limits::MAX_FILTER_CONDITIONS
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A grouped `query_items` request.
+///
+/// The group order:
+///
+/// - `status`: board slug and id, then the board's status order. Every status
+///   of the scope that the filter's status, category and board conditions
+///   allow is a group, also when it is empty.
+/// - `status_category`: backlog, queued, active, review, blocked, done, then
+///   unknown. Every category of those statuses is a group.
+/// - `board`: board slug and id. Every board of those statuses is a group.
+/// - `priority`: urgent, high, medium, low, then unknown, then none.
+/// - `owner`: the agent handle without case, then the id.
+/// - `label_group`: the member label's name without case, then its id. A
+///   card with two member labels is in both groups.
+/// - `project` and `parent`: the item's board slug and id, then its number.
+/// - The `none` group comes last.
+/// - Only `status`, `status_category` and `board` list empty groups. Under
+///   a group on the status, a sub-grouping on the status lists only the
+///   values that the group's statuses have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupQuery {
+    /// The scope, kind, filter and order of every page.
+    pub query: FilterQuery,
+    /// The first level.
+    pub group_by: board_core::filter::Grouping,
+    /// The second level, optional.
+    pub sub_group_by: Option<board_core::filter::Grouping>,
+}
+
+impl GroupQuery {
+    /// Rejects what [`FilterQuery::validate`] rejects, a token, two equal
+    /// levels, and the `rank` order with a grouping other than `status`.
+    pub fn validate(&self, page: &PageRequest) -> Result<(), StoreError> {
+        self.query.validate(page)?;
+        if page.after.is_some() {
+            return Err(StoreError::Invalid(
+                "a grouped request lists first pages: page one group with its key instead".into(),
+            ));
+        }
+        if self.sub_group_by.as_ref() == Some(&self.group_by) {
+            return Err(StoreError::Invalid(
+                "sub_group_by must differ from group_by".into(),
+            ));
+        }
+        let only_status =
+            self.group_by == board_core::filter::Grouping::Status && self.sub_group_by.is_none();
+        if self.query.order.needs_one_board() && !only_status {
+            return Err(StoreError::Invalid(
+                "rank order needs a grouping by status only: manual order exists only within one status column".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The scope of a filter catalog read ([`Store::filter_catalog`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogQuery {
+    /// These boards (ids or slugs), in this order. `None` means every board.
+    pub boards: Option<Vec<BoardRef>>,
+    /// Also read the statuses of the boards.
+    pub statuses: bool,
+    /// Also read the labels of the boards.
+    pub labels: bool,
+}
+
+impl CatalogQuery {
+    /// Rejects too many board references before a backend reads them.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self
+            .boards
+            .as_ref()
+            .is_some_and(|boards| boards.len() > board_core::limits::MAX_UNIFIED_BOARDS)
+        {
+            return Err(StoreError::Invalid(format!(
+                "boards: at most {}",
+                board_core::limits::MAX_UNIFIED_BOARDS
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// What [`Store::filter_catalog`] reads from one snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeCatalog {
+    /// The boards of the scope.
+    pub boards: Vec<board_core::filter::CatalogBoard>,
+    /// Their statuses, when the query asks for them. Else empty.
+    pub statuses: Vec<board_core::filter::CatalogStatus>,
+    /// Their labels, when the query asks for them. Else empty.
+    pub labels: Vec<board_core::filter::CatalogLabel>,
+}
+
+/// Makes the [`FilterQuery`] of a page from the catalog of the page's own
+/// snapshot ([`Store::query_items_in_scope`]).
+pub type ScopeResolver =
+    Box<dyn FnOnce(ScopeCatalog) -> Result<FilterQuery, ScopedQueryError> + Send>;
+
+/// Makes the [`GroupQuery`] of a grouped read from the catalog of the
+/// read's own snapshot ([`Store::query_groups_in_scope`]).
+pub type GroupResolver =
+    Box<dyn FnOnce(ScopeCatalog) -> Result<GroupQuery, ScopedQueryError> + Send>;
+
+/// Makes the [`FacetQuery`] of a facet count from the catalog of the read's
+/// own snapshot ([`Store::facet_counts_in_scope`]).
+pub type FacetResolver =
+    Box<dyn FnOnce(ScopeCatalog) -> Result<FacetQuery, ScopedQueryError> + Send>;
+
+/// A `facet_counts` request: the counts of `property` under `query`
+/// ([`Store::facet_counts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FacetQuery {
+    /// The scope, kind and filter. The order is not used.
+    pub query: FilterQuery,
+    /// The property to count.
+    pub property: board_core::filter::Grouping,
+}
+
+/// The failure of a scoped read: [`Store::query_items_in_scope`],
+/// [`Store::query_groups_in_scope`] or [`Store::facet_counts_in_scope`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScopedQueryError {
+    /// The store failed, or it refused the request.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// A name in the filter names nothing in the scope.
+    #[error(transparent)]
+    Resolve(#[from] board_core::filter::ResolveError),
+    /// The page of one group names a key that the grouping does not have.
+    #[error(transparent)]
+    Group(#[from] board_core::filter::UnknownGroupKey),
+}
+
+/// Cross-board search plus optional owner-liveness filters and ordering.
+/// Every given criterion must hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindItemsQuery {
+    /// Optional pull request or repository selector.
+    pub selector: Option<FindItemsSelector>,
+    /// Only owned items whose activity is older than this timestamp.
+    pub active_before: Option<Timestamp>,
+    /// Only items whose owner agent is in this state.
+    pub owner_state: Option<AgentState>,
+    /// Field, link, owner, subscriber, waited-on agent, category, mention
+    /// and title criteria.
+    pub search: ItemSearch,
+    /// Result ordering.
+    pub sort: ItemSort,
+    /// Only items of this kind (not a criterion on its own).
+    pub kind: Option<ItemKind>,
+    /// This board's matches first, then the other boards' (rank sort only):
+    /// the picker order, the viewer's board before the rest.
+    pub prefer_board: Option<BoardId>,
+}
+
+impl FindItemsQuery {
+    /// A search by fields, link, owner, subscriber, waited-on agent or category alone, in
+    /// board/number order.
+    pub fn from_search(search: ItemSearch) -> Self {
+        Self {
+            selector: None,
+            active_before: None,
+            owner_state: None,
+            search,
+            sort: ItemSort::Rank,
+            kind: None,
+            prefer_board: None,
+        }
+    }
+
+    /// Rejects unknown owner states and unbounded searches before querying a
+    /// backend.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.owner_state == Some(AgentState::Unknown) {
+            return Err(StoreError::Invalid(
+                "owner_state must be active or disabled".into(),
+            ));
+        }
+        if self.search.fields.len() > board_core::limits::MAX_FIELD_FILTERS {
+            return Err(StoreError::Invalid(format!(
+                "field: at most {} filters",
+                board_core::limits::MAX_FIELD_FILTERS
+            )));
+        }
+        if self.search.title.is_some() && self.sort != ItemSort::Rank {
+            return Err(StoreError::Invalid(
+                "title orders by board and number; it does not combine with sort activity".into(),
+            ));
+        }
+        if self.prefer_board.is_some() && self.sort != ItemSort::Rank {
+            return Err(StoreError::Invalid(
+                "prefer_board orders by board and number; it does not combine with sort activity"
+                    .into(),
+            ));
+        }
+        if self.kind == Some(ItemKind::Unknown) {
+            return Err(StoreError::Invalid("kind must be task or project".into()));
+        }
+        if self.selector.is_none()
+            && self.active_before.is_none()
+            && self.owner_state.is_none()
+            && self.search.is_empty()
+        {
+            return Err(StoreError::Invalid(
+                "find_items requires a pull request, repository, stale cutoff, owner state, field, link, owner, subscriber, waiting_on, category, mentioned agent or title"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Cross-board item criteria for `FindItemsQuery::search`; empty when unused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemSearch {
+    /// Item must carry every one of these exact fields.
+    pub fields: Vec<board_core::FieldFilter>,
+    /// Item must carry this exact link.
+    pub link: Option<board_core::LinkFilter>,
+    /// Item owned by this agent.
+    pub owner: Option<AgentId>,
+    /// Item this agent subscribes to.
+    pub subscriber: Option<AgentId>,
+    /// Item waiting on this agent.
+    pub waiting_on: Option<AgentId>,
+    /// Item whose current status has this category.
+    pub category: Option<board_core::StatusCategory>,
+    /// Item with a current mention of this agent.
+    pub mentioned: Option<AgentId>,
+    /// Item whose title contains this text, ignoring case
+    /// ([`board_core::TitleQuery::matches`]). A store reads a bounded number
+    /// of items per request ([`board_core::limits::TITLE_SCAN_BUDGET`]); a page
+    /// that reached the bound may be short and still carry a `next` token.
+    pub title: Option<board_core::TitleQuery>,
+}
+
+impl ItemSearch {
+    /// Whether no criterion is set.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+            && self.link.is_none()
+            && self.owner.is_none()
+            && self.subscriber.is_none()
+            && self.waiting_on.is_none()
+            && self.category.is_none()
+            && self.mentioned.is_none()
+            && self.title.is_none()
+    }
+}
+
+/// A failure returned by the storage abstraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ForbiddenReason {
+    /// The caller is a board member but lacks administrator privileges.
+    #[error("board {board} requires an admin")]
+    AdminRequired {
+        /// Board requiring an administrator.
+        board: BoardId,
+    },
+    /// Only the uploader, the item's owner or a board admin may remove an
+    /// attachment.
+    #[error(
+        "only the uploader, the item's owner or a board admin of {board} may remove this attachment"
+    )]
+    AttachmentRemoval {
+        /// The attachment's board.
+        board: BoardId,
+    },
+    /// Only the agent currently being waited on may submit structured answers.
+    #[error("only the agent being waited on may answer this wait")]
+    WaitTargetOnly,
+    /// The actor is not permitted to move a task out of its source board.
+    #[error("moving a task needs an admin of {source_slug}, its creator or its owner")]
+    MoveBoardSource {
+        /// Source board slug for actionable CLI output.
+        #[serde(rename = "source")]
+        source_slug: String,
+    },
+    /// Only a comment's author may edit it. A board admin and the
+    /// local administrator are refused too.
+    #[error("only the comment's author may edit it")]
+    AuthorRequired,
+    /// A structured wait answer cannot be edited: its answers are applied.
+    #[error("a structured wait answer cannot be edited")]
+    StructuredAnswer,
+    /// Only the comment's author, a board admin or the local administrator
+    /// may delete a comment or purge its revisions.
+    #[error(
+        "only the comment's author, a board admin of {board} or the local administrator may delete this comment"
+    )]
+    CommentDeleteRequired {
+        /// The comment's board.
+        board: BoardId,
+    },
+    /// Only the agents in the `delivery.urgent_senders` setting may mark a
+    /// direct message urgent, also through the local administrator on their
+    /// behalf.
+    #[error("only the agents in delivery.urgent_senders may send an urgent message")]
+    UrgentSenderRequired,
+    /// A forbidden reason this build does not know.
+    #[serde(other)]
+    #[error("forbidden")]
+    Unknown,
+}
+
+/// A failure returned by the storage abstraction.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    /// The agent is absent, disabled, or no longer holds this credential.
+    #[error("agent credential is no longer valid")]
+    Unauthorized,
+    /// The requested entity does not exist.
+    #[error("{what} not found")]
+    NotFound {
+        /// The kind of entity that was not found.
+        what: &'static str,
+    },
+    /// The request conflicts with the current domain state.
+    #[error(transparent)]
+    Conflict(#[from] ConflictReason),
+    /// The request is authenticated but the actor lacks board authority.
+    #[error(transparent)]
+    Forbidden(#[from] ForbiddenReason),
+    /// The authenticated agent may not change this field without local administration.
+    #[error("this agent change requires the local administrator")]
+    LocalAdminRequired,
+    /// The request or its cross-entity references are invalid.
+    #[error("invalid request: {0}")]
+    Invalid(String),
+    /// The requested event cursor cannot be served; take a new snapshot.
+    #[error("snapshot required")]
+    SnapshotRequired,
+    /// The backend cannot currently serve operations; retry may succeed.
+    #[error("store unavailable: {0}")]
+    Unavailable(String),
+    /// A `query_items` page used all of its time budget
+    /// ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]) and stopped. The same
+    /// request will probably stop again: the caller narrows the filter or
+    /// the scope.
+    #[error("{0}")]
+    QueryBudget(String),
+    /// A `query_items` page waited for a free read connection until its
+    /// deadline, and did not start. The page never ran: the caller sends the
+    /// same request again after a short wait.
+    #[error("{0}")]
+    QueryBusy(String),
+    /// An unexpected internal storage failure.
+    #[error("internal store error: {0}")]
+    Internal(String),
+}
+
+impl From<CoreError> for StoreError {
+    fn from(error: CoreError) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
+mod delivery;
+pub use delivery::{
+    BATCH_FAILING_LIMIT_MS, CHANNEL_PROBE_INTERVAL_MS, ChannelExclusion, ChannelProbe,
+    DeliveryBatch, DeliveryOutcome, HookMessages, WAIT_BACKOFF_CAP_MS,
+};

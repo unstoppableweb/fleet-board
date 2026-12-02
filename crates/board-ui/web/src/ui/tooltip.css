@@ -1,0 +1,28 @@
+/* Tooltip: --bg-tooltip-inverse with --fg-tooltip-inverse and
+   --shadow-tooltip, on the tooltip layer (docs/design/overlays.md). */
+.ui-tooltip {
+  box-sizing: border-box;
+  position: fixed;
+  z-index: var(--z-index-tooltip);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-inline);
+  max-width: 280px;
+  padding: var(--space-tight) var(--space-inline);
+  border-radius: var(--radius-md);
+  background: var(--bg-tooltip-inverse);
+  color: var(--fg-tooltip-inverse);
+  box-shadow: var(--shadow-tooltip);
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.ui-tooltip:not([data-placed]) {
+  visibility: hidden;
+}
+
+.ui-tooltip-shortcut {
+  font-family: var(--font-sans);
+  opacity: 0.7;
+}

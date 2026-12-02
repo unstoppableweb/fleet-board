@@ -1,0 +1,153 @@
+/* ---- Instructions editor, settings, drop message ------------------------- */
+
+.instructions-editor .notice {
+  margin: 0 0 var(--space-inline);
+}
+
+.settings {
+  position: relative;
+}
+
+.settings-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: 280px;
+  padding: var(--space-inline) var(--space-item);
+  background: var(--bg-secondary);
+  border: 1px solid var(--line-primary);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-surface-lg);
+  z-index: var(--z-index-dropdown);
+}
+
+.setting {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-inline);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+/* Every dialog's scrim, on the modal layer. The token switch question
+   (TokenSwitch.tsx, also .dialog-backdrop) can open over another dialog (an
+   attachment preview): portalled after it, the same layer puts it on top. */
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-group);
+  background: var(--overlay-scrim);
+  z-index: var(--z-index-modal);
+}
+
+/* The kit's dialog surface (ui/dialog.css): popover background, extra-large radius and shadow. */
+.dialog {
+  width: min(480px, 100%);
+  padding: var(--space-block);
+  background: var(--bg-popover);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-surface-xl);
+}
+
+.dialog h2 {
+  margin: 0 0 var(--space-item);
+  font-size: var(--text-m);
+  line-height: var(--text-m--line-height);
+  font-weight: var(--font-weight-bold);
+  overflow-wrap: anywhere;
+}
+
+.dialog p {
+  margin: 0 0 var(--space-item);
+  overflow-wrap: anywhere;
+}
+
+.create-field {
+  display: flex;
+  flex: 1 1 160px;
+  flex-direction: column;
+  gap: var(--space-tight);
+  min-width: 0;
+  margin: 0 0 var(--space-inline);
+  font-size: var(--text-xs);
+}
+
+.create-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-inline);
+}
+
+/* The unified view (`UnifiedView.tsx`). */
+.board-chip {
+  /* A long board slug truncates within its space; the
+     full name is the chip's title. */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  font-weight: var(--font-weight-bold);
+}
+
+.status-note {
+  font-size: var(--text-2xs);
+  color: var(--fg-secondary);
+}
+
+.column-head:has(.column-partial) {
+  flex-wrap: wrap;
+}
+
+.column-partial {
+  flex-basis: 100%;
+  font-size: var(--text-2xs);
+}
+
+.column.no-drop {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.board-filter {
+  position: relative;
+}
+
+.column-new {
+  border: 0;
+  background: none;
+  color: var(--fg-secondary);
+  font: inherit;
+  cursor: pointer;
+  padding: 0 var(--space-tight);
+}
+
+.column-new:hover,
+.column-new:focus-visible {
+  color: var(--fg-primary);
+}
+
+.page-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  margin: 0 0 var(--space-inline);
+}
+
+.item-missing {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+}
+
+.item-missing p {
+  margin: 0;
+}
+
