@@ -10585,3 +10585,56 @@ async fn first_run_reply_after_an_unread_count_failure_is_sent() -> TestResult {
     assert_eq!(count, 1, "U2: the comment count");
     h.finish().await
 }
+
+/// A token rotation and an agent update answer HTTP 200, and the rotation's new token works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_and_update_reply_shape() -> TestResult {
+    let (h, gate) = start_reply_gated(1024).await?;
+    // The rotation comes last: it replaces the harness token.
+    for request in [
+        json!({"method":"update_agent","params":{"display_name":"Unread Failure"}}),
+        json!({"method":"rotate_agent_token","params":{}}),
+    ] {
+        let method = request["method"].clone();
+        gate.fail_next_unread();
+        let response = h
+            .uds(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Host", "localhost")
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&request)?)))?,
+            )
+            .await?;
+        let status = response.status();
+        let unread_header = response.headers().contains_key("x-board-unread");
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "U3 {method}: the reply is not HTTP 200 (error code {}, retryable {})",
+            reply["error"]["code"],
+            reply["error"]["retryable"]
+        );
+        assert!(
+            !unread_header,
+            "U3 {method}: the reply has an unread header"
+        );
+        if method == "rotate_agent_token" {
+            let rotated = reply["result"]["token"]
+                .as_str()
+                .ok_or("U3: the reply has no new token")?;
+            let (new, _) = h
+                .rpc_as(true, Some(rotated), json!({"method":"whoami","params":{}}))
+                .await?;
+            assert_eq!(new, StatusCode::OK, "U3: the new token does not work");
+            let (old, _) = h
+                .rpc_as(true, Some(&h.token), json!({"method":"whoami","params":{}}))
+                .await?;
+            assert_eq!(old, StatusCode::UNAUTHORIZED, "U3: the old token works");
+        }
+    }
+    h.finish().await
+}
