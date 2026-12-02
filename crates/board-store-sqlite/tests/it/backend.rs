@@ -11966,7 +11966,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     assert!(
         refused
             .to_string()
-            .contains("this step needs user_version 41"),
+            .contains("this step needs user_version 41: run the steps above it first"),
         "{refused}"
     );
     assert_eq!(user_version(&above)?, 42);
