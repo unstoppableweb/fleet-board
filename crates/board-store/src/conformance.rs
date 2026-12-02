@@ -30,6 +30,12 @@ use crate::{
 
 mod urgency;
 pub use urgency::delivery_urgency_contract;
+mod lanes;
+pub use lanes::{
+    delivery_lanes_always_immediate_contract, delivery_lanes_contract,
+    delivery_lanes_failure_contract, delivery_lanes_order_contract, delivery_lanes_quiet_contract,
+    delivery_lanes_race_contract,
+};
 mod delivery;
 pub use delivery::{
     delivery_batch_cap_contract, delivery_degrade_escalation_contract,
@@ -2417,7 +2423,7 @@ where
     let _elapsed = claim_next_concurrency_contract(factory().await).await?;
     events_feed_cursor_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
-    item_key_precondition_contract(factory().await).await?;
+    Box::pin(item_key_precondition_contract(factory().await)).await?;
     idempotency_contract(factory().await).await?;
     idempotency_lookup_contract(factory().await).await?;
     Ok(())
@@ -2817,6 +2823,48 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::delivery_urgency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_lanes_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_lanes_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_lanes_failure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_lanes_failure_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_lanes_always_immediate_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_lanes_always_immediate_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_lanes_race_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_lanes_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_lanes_order_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_lanes_order_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_lanes_quiet_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_lanes_quiet_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

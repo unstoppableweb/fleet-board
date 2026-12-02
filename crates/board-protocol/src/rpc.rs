@@ -309,6 +309,11 @@ pub struct UpdateAgentParams {
     /// Replace every channel; an empty array removes all channels. Local administrator only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_channels: Option<Vec<board_core::DeliveryChannelRegistration>>,
+    /// Change delivery lanes and digests (feature `delivery.lanes`): each
+    /// present field replaces that field. The agent itself or the local
+    /// administrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_prefs: Option<board_core::DeliveryPrefsPatch>,
 }
 
 /// Parameters for `rotate_agent_token`.

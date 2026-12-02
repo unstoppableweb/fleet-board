@@ -1004,6 +1004,12 @@ pub struct DeliveryPayload {
     /// Included only in summary mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<DeliverySummary>,
+    /// The lane of this batch (feature `delivery.lanes`):
+    /// every member is in it. Only a digest batch sets it, so an immediate
+    /// payload, and every payload with digests off, keeps the shape it had
+    /// before lanes (PR #201 review R2-D02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<crate::DeliveryLane>,
 }
 /// The frame put before any message text shown to an agent: who it is from
 /// (an agent's id, or fleet-board itself for notifications) and that it is
@@ -1142,6 +1148,7 @@ impl DeliveryPayload {
                 .collect(),
             notice: format!("You have {unread} unread fleet-board messages. Run `board inbox`."),
             summary,
+            lane: None,
         }
     }
     /// Synthetic probe with no real message text or ids.

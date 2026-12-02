@@ -4144,6 +4144,11 @@ expression: listed
                   "const": "reaction",
                   "description": "An agent reacted to the recipient's comment.",
                   "type": "string"
+                },
+                {
+                  "const": "role_changed",
+                  "description": "The recipient's role on a board changed.",
+                  "type": "string"
                 }
               ]
             },
@@ -4538,6 +4543,11 @@ expression: listed
                 {
                   "const": "reaction",
                   "description": "An agent reacted to the recipient's comment.",
+                  "type": "string"
+                },
+                {
+                  "const": "role_changed",
+                  "description": "The recipient's role on a board changed.",
                   "type": "string"
                 }
               ]
@@ -6883,11 +6893,255 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Change your own display name (null clears it).",
+    "description": "Change your own display name (null clears it) or delivery preferences (lanes and digests).",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Arguments of `board_agent_update`: the caller's own display name only.",
+      "description": "Arguments of `board_agent_update`: the caller's own display name and\ndelivery preferences only.",
       "properties": {
+        "delivery_prefs": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "Delivery lanes and digests: `digest_secs` (0 = off, else 60 to\n86400), `immediate_topics`, `digest_topics`; each present field\nreplaces that field. A preference never drops a notice.",
+          "properties": {
+            "digest_secs": {
+              "description": "New digest period in seconds: 0 turns digests off; else 60 to 86400.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "digest_topics": {
+              "description": "New list of topics that may wait for the digest (an empty list clears it).",
+              "items": {
+                "description": "A leaf category for board-generated notifications.",
+                "oneOf": [
+                  {
+                    "const": "comment",
+                    "description": "A comment or progress note was added.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "status",
+                    "description": "An item changed status.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "owner",
+                    "description": "An item's owner changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "deps_cleared",
+                    "description": "All of an item's open dependencies were cleared.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "waiting_on",
+                    "description": "An item began or stopped waiting on an agent.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "subscribe",
+                    "description": "An agent was added as a subscriber.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board_joined",
+                    "description": "An agent was automatically added to a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "instructions_changed",
+                    "description": "Board instructions changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "overflow",
+                    "description": "Notifications were folded into an overflow digest.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_degraded",
+                    "description": "An agent's delivery channel degraded (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_recovered",
+                    "description": "A degraded delivery channel recovered (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repointed",
+                    "description": "A fleet delivery channel accepted a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repoint_refused",
+                    "description": "A fleet delivery channel refused a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "mentioned",
+                    "description": "An agent was named in an item's title, description or comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "item_created",
+                    "description": "A new item was created on a watched board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "duplicate",
+                    "description": "A task was marked as a duplicate.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board",
+                    "description": "An item moved to another board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "member_removed",
+                    "description": "An administrator removed the recipient from a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "reaction",
+                    "description": "An agent reacted to the recipient's comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "role_changed",
+                    "description": "The recipient's role on a board changed.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "immediate_topics": {
+              "description": "New list of topics delivered at once (an empty list clears it).",
+              "items": {
+                "description": "A leaf category for board-generated notifications.",
+                "oneOf": [
+                  {
+                    "const": "comment",
+                    "description": "A comment or progress note was added.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "status",
+                    "description": "An item changed status.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "owner",
+                    "description": "An item's owner changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "deps_cleared",
+                    "description": "All of an item's open dependencies were cleared.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "waiting_on",
+                    "description": "An item began or stopped waiting on an agent.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "subscribe",
+                    "description": "An agent was added as a subscriber.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board_joined",
+                    "description": "An agent was automatically added to a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "instructions_changed",
+                    "description": "Board instructions changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "overflow",
+                    "description": "Notifications were folded into an overflow digest.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_degraded",
+                    "description": "An agent's delivery channel degraded (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_recovered",
+                    "description": "A degraded delivery channel recovered (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repointed",
+                    "description": "A fleet delivery channel accepted a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repoint_refused",
+                    "description": "A fleet delivery channel refused a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "mentioned",
+                    "description": "An agent was named in an item's title, description or comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "item_created",
+                    "description": "A new item was created on a watched board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "duplicate",
+                    "description": "A task was marked as a duplicate.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board",
+                    "description": "An item moved to another board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "member_removed",
+                    "description": "An administrator removed the recipient from a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "reaction",
+                    "description": "An agent reacted to the recipient's comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "role_changed",
+                    "description": "The recipient's role on a board changed.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "display_name": {
           "default": null,
           "description": "New display name; null clears it; absent leaves it unchanged.",

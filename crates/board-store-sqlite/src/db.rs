@@ -45,9 +45,12 @@ const QUERY_OWNER_RANK_INDEX_SCHEMA_VERSION: u32 = 40;
 /// Migration 0041 indexes one agent's waits in the waiting order, so a page
 /// of that order seeks to its token.
 const WAITING_ORDER_INDEX_SCHEMA_VERSION: u32 = 41;
+/// Migration 0042 adds the delivery lane of each outbox row and a lane-aware
+/// live head index.
+const DELIVERY_LANES_SCHEMA_VERSION: u32 = 42;
 
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = WAITING_ORDER_INDEX_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = DELIVERY_LANES_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -963,6 +966,31 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.execute_batch(include_str!("../migrations/0041_waiting_order_index.sql"))
             .map_err(error)?;
         conn.pragma_update(None, "user_version", WAITING_ORDER_INDEX_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < DELIVERY_LANES_SCHEMA_VERSION {
+        // As for `0039`: a database that already has the column (one an
+        // older test stepped down without the 42 → 41 step) keeps it.
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deliveries') WHERE name='lane')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if present {
+            // Its index statements still run (they are safe to run again):
+            // every claim names the lane index (PR #201 pre-merge gate).
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS deliveries_live_head;
+                 CREATE INDEX IF NOT EXISTS deliveries_live_head_lane ON deliveries(channel_id,lane,seq) WHERE state IN ('pending','retrying','in_flight');",
+            )
+            .map_err(error)?;
+        } else {
+            conn.execute_batch(include_str!("../migrations/0042_delivery_lanes.sql"))
+                .map_err(error)?;
+        }
+        conn.pragma_update(None, "user_version", DELIVERY_LANES_SCHEMA_VERSION)
             .map_err(error)?;
     }
     Ok(())

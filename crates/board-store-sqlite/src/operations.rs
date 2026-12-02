@@ -3850,7 +3850,7 @@ impl Store for SqliteStore {
                 id: board_core::AgentId::new(), parent: parent.as_ref().map(board_core::AgentRef::from), expires_at,
                 name: new.name, kind: new.kind,
                 display_name: new.display_name, harness: new.harness, harness_ref: new.harness_ref,
-                state: board_core::AgentState::Active, created_at: m.ctx.now, last_seen_at: None, delivery_channels:Vec::new(), delivery: None,
+                state: board_core::AgentState::Active, created_at: m.ctx.now, last_seen_at: None, delivery_channels:Vec::new(), delivery: None, delivery_prefs: board_core::DeliveryPrefs::default(),
             };
             m.conn.execute("INSERT INTO agents(id,name,token_sha256,kind,display_name,harness,harness_ref,state,created_at,parent,expires_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![agent.id.to_string(),agent.name.as_str(),digest.as_bytes().as_slice(), db::enum_text(&agent.kind)?,agent.display_name,agent.harness.map(|h|db::enum_text(&h)).transpose()?,agent.harness_ref,db::enum_text(&agent.state)?,agent.created_at.0,agent.parent.as_ref().map(|parent|parent.id.to_string()),agent.expires_at.map(|at|at.0),db::encode(&agent)?]).map_err(|e| if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation) {StoreError::Conflict(ConflictReason::NameTaken)} else {db::error(e)})?;
             agent.delivery_channels=crate::delivery::replace(m,agent.id,new.delivery_channels)?;
@@ -4044,6 +4044,21 @@ impl Store for SqliteStore {
             }
             if let Some(v) = patch.harness_ref {
                 agent.harness_ref = v;
+            }
+            // The agent itself or the local administrator (the daemon lets an
+            // agent update only itself). Pending rows keep their lane
+            // (delivery lanes); a new `digest_secs` only moves a pending
+            // digest row earlier, to the next digest time (now when off).
+            if let Some(prefs) = patch.delivery_prefs {
+                agent.delivery_prefs = prefs.apply(&agent.delivery_prefs).map_err(db::invalid)?;
+                if agent.delivery_prefs.digest_secs != old.delivery_prefs.digest_secs {
+                    crate::delivery::lower_digest_rows(
+                        m.conn,
+                        id,
+                        &agent.delivery_prefs,
+                        m.ctx.now,
+                    )?;
+                }
             }
             if agent != old {
                 save_agent(m.conn, &agent)?;

@@ -75,6 +75,7 @@ pub const TOPICS: &[&str] = &[
     "item_created",
     "member_removed",
     "reaction",
+    "role_changed",
 ];
 
 /// Optional protocol behavior advertised during the handshake.
@@ -84,6 +85,13 @@ pub mod feature {
     /// payload message also `event_id` and `seq`; `send_message` takes
     /// `urgent`; `delivery_report`. Delivery timing does not change.
     pub const DELIVERY_URGENCY: &str = "delivery.urgency";
+    /// Delivery lanes and digests: an agent's
+    /// `delivery_prefs` (`digest_secs`, `immediate_topics`, `digest_topics`)
+    /// set through `update_agent`; each outbox row is in the `immediate` or
+    /// the `digest` lane, a delivery payload carries `lane`; the
+    /// `role_changed` topic. With `digest_secs` 0 (the default) delivery
+    /// does not change.
+    pub const DELIVERY_LANES: &str = "delivery.lanes";
     /// Comment replies, thread paging, resolution and reopening.
     pub const COMMENT_THREADS: &str = "comment.threads";
     /// `edit_comment` (author only, with saved revisions) and
@@ -397,6 +405,7 @@ impl Manifest {
                 feature::TEXT_TOKEN_GUARD,
                 feature::QUERY_WAITING_ORDER,
                 feature::WAIT_IDENTITY,
+                feature::DELIVERY_LANES,
             ]
             .into_iter()
             .map(str::to_owned)

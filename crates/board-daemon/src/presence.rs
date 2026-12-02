@@ -635,6 +635,7 @@ mod tests {
             last_seen_at,
             delivery_channels: Vec::new(),
             delivery: None,
+            delivery_prefs: board_core::DeliveryPrefs::default(),
         }
     }
 

@@ -1194,6 +1194,11 @@ pub async fn delivery_outbox_contract(store: Arc<dyn Store>) -> CaseResult {
         .or(b)
         .ok_or_else(|| crate::StoreError::Internal("no batch".into()))?;
     assert_eq!(first.payload.message_ids.len(), 2);
+    // B6 (PR #201 review R2-D02): with digests off, the default, the payload
+    // keeps the shape it had before lanes: it has no `lane` key.
+    let shape = serde_json::to_value(&first.payload)
+        .map_err(|error| crate::StoreError::Internal(error.to_string()))?;
+    assert_eq!(shape.get("lane"), None, "a default-off payload has no lane");
     send(store.as_ref(), &ctx).await?;
     store
         .finish_delivery(

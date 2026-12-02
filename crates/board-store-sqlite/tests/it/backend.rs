@@ -6976,6 +6976,7 @@ async fn v2_reset_preserves_agents_and_wal_backup_rotates_timeline() -> TestResu
         created_at: Timestamp(1),
         last_seen_at: None,
         delivery: None,
+        delivery_prefs: board_core::DeliveryPrefs::default(),
     };
     conn.execute("INSERT INTO agents(id,name,token_sha256,kind,state,created_at,data) VALUES(?,?,?,'agent','active',1,?)",rusqlite::params![agent.id.to_string(),agent.name.as_str(),[77_u8;32].as_slice(),serde_json::to_string(&agent)?])?;
     conn.execute_batch("INSERT INTO projects(id,slug,name,description,version,created_at,updated_at,data) VALUES('old','old','Old','',1,0,0,'{}'); INSERT INTO events(tag,at,project_id,actor_name,kind,data) VALUES(7,1,'old','retained','project_created','{}');")?;
@@ -9275,6 +9276,8 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
 
     // Back to version 38: the documented 40 → 39 and 39 → 38 downgrades,
     // read from ARCHITECTURE (no `due` column or indexes).
+    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
     Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
     Connection::open(&path)?.execute_batch(&runbook_39_to_38()?)?;
     assert_eq!(
@@ -11775,6 +11778,8 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
     };
     // Back to version 39: the documented 40 → 39 downgrade, read from
     // ARCHITECTURE.
+    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
     Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
     assert_eq!(
         Connection::open(&path)?
@@ -11941,8 +11946,9 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
-    // Back to version 40: the documented 41 → 40 downgrade, read from
-    // ARCHITECTURE.
+    // Back to version 40: the documented 42 → 41 (delivery lanes) and
+    // 41 → 40 downgrades, read from ARCHITECTURE.
+    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_step(
         "  -- 41 → 40: drop the 0041 waiting order index.",
     )?)?;
@@ -11999,6 +12005,454 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     Ok(())
 }
 
+/// B5 (delivery lanes): version 41 to 42 adds `deliveries.lane` and the
+/// lane-aware live head index. Existing rows become `immediate`, the store id
+/// and the cursor stay. The documented 42 → 41 step releases a pending digest
+/// row at once and removes the column; its guard refuses a database that is
+/// not at version 42. The schema-41 database it leaves keeps `0041`'s index.
+#[tokio::test(flavor = "multi_thread")]
+async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v41-delivery-lanes.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let store_id = store.store_id();
+    store
+        .update_agent(
+            &WriteCtx {
+                actor: board_core::ActorRef::LocalAdmin,
+                now: Timestamp(10),
+                idempotency: None,
+                surface: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".to_owned()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: board_core::DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    let mut sent = Vec::new();
+    for now in [20, 30] {
+        sent.extend(
+            store
+                .send_message(
+                    &WriteCtx {
+                        actor: actor.clone(),
+                        now: Timestamp(now),
+                        idempotency: None,
+                        surface: None,
+                    },
+                    board_store::SendMessage {
+                        recipients: vec![agent],
+                        subject: None,
+                        body: board_core::MessageBody::parse("lane upgrade")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?
+                .value
+                .ids,
+        );
+    }
+    store.close().await?;
+    // One row waits in the digest lane.
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET lane='digest',next_at=9000000 WHERE message_id=?",
+        [sent[1].to_string()],
+    )?;
+    let has_lane = |path: &std::path::Path| -> Result<bool, rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deliveries') WHERE name='lane')",
+            [],
+            |row| row.get(0),
+        )
+    };
+    let index_count = |path: &std::path::Path, name: &str| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    let version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
+    };
+
+    let digest_row = |path: &std::path::Path| -> Result<(String, i64), rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT lane,next_at FROM deliveries WHERE message_id=?",
+            [sent[1].to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    };
+
+    // The guard refuses a database that is not at version 42 (here one a
+    // newer binary wrote) in the operator's sqlite3 shell, its error names
+    // the step to run first, and nothing changes: not the version, the
+    // schema or the data.
+    Connection::open(&path)?.pragma_update(None, "user_version", 43)?;
+    refused_42_to_41(&path, "run_the_43_to_42_step_first_or_store_is_not_at_42")?;
+    assert_eq!(version(&path)?, 43);
+    assert!(has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 0);
+    assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
+    Connection::open(&path)?.pragma_update(None, "user_version", 42)?;
+
+    // PR #201 review R4-D04: the guard also refuses while a frozen digest
+    // batch is live, since a schema-41 binary would retry its payload without
+    // `lane` under the same key. Nothing changes; once the batch is gone the
+    // step runs.
+    let freeze = |state: &str, key: Option<&str>| -> Result<usize, rusqlite::Error> {
+        Connection::open(&path)?.execute(
+            "UPDATE deliveries SET state=?,batch_key=? WHERE message_id=?",
+            params![state, key, sent[1].to_string()],
+        )
+    };
+    for state in ["pending", "retrying", "in_flight"] {
+        freeze(state, Some("batch_frozen_digest"))?;
+        refused_42_to_41(&path, "wait_for_the_live_frozen_digest_batches")?;
+        assert_eq!(version(&path)?, 42);
+        assert!(has_lane(&path)?);
+        assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+        assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
+    }
+    freeze("pending", None)?;
+
+    // PR #201 review R5-D01: the guard also refuses while a live frozen batch
+    // of either lane holds a `role_changed` notice, since a schema-41 binary
+    // reads its topic as unknown and would resend another body under the
+    // same key. Here a frozen immediate batch holds one; nothing changes.
+    // Once the batch is gone the step runs.
+    let role = sent[0].to_string();
+    Connection::open(&path)?.execute(
+        "UPDATE messages SET topic='role_changed',data=json_set(data,'$.topic','role_changed') WHERE id=?",
+        [&role],
+    )?;
+    let frozen = SqliteStore::open(&path)?;
+    let batch = frozen
+        .claim_delivery(Timestamp(35), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("no immediate batch to freeze")?;
+    assert_eq!(batch.payload.message_ids, [sent[0]]);
+    frozen.close().await?;
+    let row = |path: &std::path::Path| -> Result<(String, String, String), rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT state,lane,batch_data FROM deliveries WHERE message_id=?",
+            [&role],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    };
+    let before = row(&path)?;
+    assert_eq!(before.0, "in_flight");
+    refused_42_to_41(&path, "wait_for_the_live_batches_with_role_changed_notices")?;
+    assert_eq!(version(&path)?, 42);
+    assert!(has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+    assert_eq!(row(&path)?, before);
+    assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,started_at=NULL,interval_at=NULL,failing_ms=0 WHERE message_id=?",
+        [&role],
+    )?;
+
+    // PR #201 pre-merge gate: the guard also refuses while an agent has
+    // non-default `delivery_prefs`, which a schema-41 binary drops. Nothing
+    // changes; once the agent resets them the step runs. A topic list alone
+    // (digests off) is non-default too.
+    let prefs = |digest_topics: Vec<board_core::Topic>| board_core::AgentPatch {
+        delivery_prefs: Some(board_core::DeliveryPrefsPatch {
+            digest_secs: Some(0),
+            immediate_topics: Some(vec![]),
+            digest_topics: Some(digest_topics),
+        }),
+        ..board_core::AgentPatch::default()
+    };
+    let set_prefs = |digest_topics: Vec<board_core::Topic>| {
+        let path = path.clone();
+        let actor = actor.clone();
+        async move {
+            let store = SqliteStore::open(&path)?;
+            let ctx = WriteCtx {
+                actor,
+                now: Timestamp(36),
+                idempotency: None,
+                surface: None,
+            };
+            store
+                .update_agent(&ctx, agent, prefs(digest_topics))
+                .await?;
+            store.close().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+    };
+    set_prefs(vec![board_core::Topic::Comment]).await?;
+    refused_42_to_41(&path, "reset_the_agents_delivery_prefs_first")?;
+    assert_eq!(version(&path)?, 42);
+    assert!(has_lane(&path)?);
+    assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
+    set_prefs(vec![]).await?;
+    // The two updates are events: the cursor the upgrade keeps is this one.
+    let head = {
+        let store = SqliteStore::open(&path)?;
+        let head = store.head().await?;
+        store.close().await?;
+        head
+    };
+
+    // PR #201 pre-merge gate: a frozen immediate batch that is retrying with
+    // an open interval (one a degrade of the digest lane left open) keeps its
+    // key and payload, and the step closes its interval, since schema 41
+    // would charge the whole wait to its retry budget.
+    let frozen_row = |path: &std::path::Path| -> Result<
+        (String, String, String, i64, Option<i64>),
+        rusqlite::Error,
+    > {
+        Connection::open(path)?.query_row(
+            "SELECT state,batch_key,batch_data,failing_ms,interval_at FROM deliveries WHERE message_id=?",
+            [&role],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+    };
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='retrying',batch_key='batch_frozen_immediate',batch_data='{\"payload\":{\"messages\":[]}}',attempt=1,failing_ms=7,interval_at=37 WHERE message_id=?",
+        [&role],
+    )?;
+    let open = frozen_row(&path)?;
+    assert_eq!(open.4, Some(37));
+
+    // Back to version 41: the documented 42 → 41 step, read from ARCHITECTURE.
+    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+    assert_eq!(
+        frozen_row(&path)?,
+        (open.0, open.1, open.2, open.3, None),
+        "the step closes the interval and keeps the batch"
+    );
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,failing_ms=0 WHERE message_id=?",
+        [&role],
+    )?;
+    assert_eq!(version(&path)?, 41);
+    assert!(!has_lane(&path)?);
+    assert_eq!(index_count(&path, "items_waiting_since")?, 1, "0041 stays");
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 1);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 0);
+    let released: i64 = Connection::open(&path)?.query_row(
+        "SELECT next_at FROM deliveries WHERE message_id=?",
+        [sent[1].to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(released, 0, "the digest row is due at once");
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    let batch = upgraded
+        .claim_delivery(Timestamp(40), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("no batch after the upgrade")?;
+    assert_eq!(batch.payload.message_ids, sent);
+    // An immediate batch names no lane, as before lanes (B6).
+    assert_eq!(batch.payload.lane, None);
+    upgraded.close().await?;
+    assert_eq!(version(&path)?, SCHEMA_VERSION);
+    assert!(has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 0);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+    let lanes: Vec<String> = {
+        let connection = Connection::open(&path)?;
+        let mut statement = connection.prepare("SELECT DISTINCT lane FROM deliveries")?;
+        statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    assert_eq!(lanes, ["immediate"]);
+
+    // PR #201 pre-merge gate: a database at version 41 that already has the
+    // `lane` column (a partial manual change) but not the lane index gets
+    // the index on open, which every claim needs by name, and loses the old
+    // head index.
+    {
+        let connection = Connection::open(&path)?;
+        connection.execute_batch(
+            "DROP INDEX deliveries_live_head_lane;
+             CREATE INDEX deliveries_live_head ON deliveries(channel_id,seq) WHERE state IN ('pending','retrying','in_flight');",
+        )?;
+        connection.pragma_update(None, "user_version", 41)?;
+    }
+    SqliteStore::open(&path)?.close().await?;
+    assert_eq!(version(&path)?, SCHEMA_VERSION);
+    assert!(has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 0);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+    Ok(())
+}
+
+/// PR #201 review R4-D03: a `digest_secs` change moves only the pending,
+/// unbatched digest rows whose due time is earlier, in one statement per
+/// channel inside the agent update's transaction. Of 300 rows, 5 can move:
+/// they move to the next digest time; the overdue rows, the rows already due
+/// before it, an immediate row and a frozen digest row keep their `next_at`.
+/// A refused update moves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_prefs_change_moves_only_movable_rows() -> TestResult {
+    const ROWS: usize = 300;
+    const NOW: i64 = 1_000_000_000;
+    const FAR: i64 = NOW + 2 * 86_400_000;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("digest-lower.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let ctx = |actor: board_core::ActorRef, now: i64| WriteCtx {
+        actor,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    };
+    store
+        .update_agent(
+            &ctx(board_core::ActorRef::LocalAdmin, 10),
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".to_owned()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: board_core::DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    for n in 0..ROWS {
+        store
+            .send_message(
+                &ctx(actor.clone(), 20 + i64::try_from(n)?),
+                board_store::SendMessage {
+                    recipients: vec![agent],
+                    subject: None,
+                    body: board_core::MessageBody::parse("digest backlog")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+    }
+    // Rows in `seq` order: 290 overdue digest rows, 5 movable ones, one
+    // immediate row and one frozen digest row due as late, and 3 digest rows
+    // due before the next digest time.
+    let movable = 290..295;
+    {
+        let connection = Connection::open(&path)?;
+        let seqs: Vec<i64> = connection
+            .prepare("SELECT seq FROM deliveries ORDER BY seq")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(seqs.len(), ROWS);
+        for (n, seq) in seqs.iter().enumerate() {
+            let (lane, next_at, state, key) = match n {
+                0..290 => ("digest", NOW - 1_000, "pending", None),
+                290..295 => ("digest", FAR, "pending", None),
+                295 => ("immediate", FAR, "pending", None),
+                296 => ("digest", FAR, "retrying", Some("batch_frozen")),
+                _ => ("digest", NOW + 1, "pending", None),
+            };
+            connection.execute(
+                "UPDATE deliveries SET lane=?,next_at=?,state=?,batch_key=? WHERE seq=?",
+                params![lane, next_at, state, key, seq],
+            )?;
+        }
+    }
+    let next_at = || -> Result<Vec<i64>, rusqlite::Error> {
+        Connection::open(&path)?
+            .prepare("SELECT next_at FROM deliveries ORDER BY seq")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    let before = next_at()?;
+    let patch = |digest_secs| board_core::AgentPatch {
+        delivery_prefs: Some(board_core::DeliveryPrefsPatch {
+            digest_secs: Some(digest_secs),
+            ..board_core::DeliveryPrefsPatch::default()
+        }),
+        ..board_core::AgentPatch::default()
+    };
+    assert!(matches!(
+        store
+            .update_agent(&ctx(actor.clone(), NOW), agent, patch(59))
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(next_at()?, before, "a refused update moves nothing");
+    let prefs = store
+        .update_agent(&ctx(actor.clone(), NOW), agent, patch(600))
+        .await?
+        .value
+        .delivery_prefs;
+    let due = prefs.next_digest_at(agent, Timestamp(NOW)).0;
+    assert!(NOW + 1 < due && due < FAR);
+    let after = next_at()?;
+    for (n, (old, new)) in before.iter().zip(&after).enumerate() {
+        let expected = if movable.contains(&n) { due } else { *old };
+        assert_eq!(*new, expected, "row {n}");
+    }
+    store.close().await?;
+    Ok(())
+}
+
+/// Runs a runbook script the way the `sqlite3` shell runs it: statement by
+/// statement, and after a failed statement it goes on with the next one
+/// unless `.bail on` came first. With bail on it stops and closes the
+/// connection, which rolls back an open transaction.
+// shortcut: a statement ends at a line that ends in `;`, as in every runbook
+// step; use a real SQL splitter if a step puts `;` inside a string.
+fn run_in_sqlite3_shell(
+    path: &std::path::Path,
+    script: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let connection = Connection::open(path)?;
+    let mut bail = false;
+    let mut first_error = None;
+    let mut statement = String::new();
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed == ".bail on" {
+            bail = true;
+            continue;
+        }
+        if statement.is_empty() && (trimmed.is_empty() || trimmed.starts_with("--")) {
+            continue;
+        }
+        statement.push_str(line);
+        statement.push('\n');
+        if !trimmed.ends_with(';') {
+            continue;
+        }
+        if let Err(error) = connection.execute_batch(&statement) {
+            if bail {
+                return Err(error.into());
+            }
+            first_error.get_or_insert(error);
+        }
+        statement.clear();
+    }
+    first_error.map_or(Ok(()), |error| Err(error.into()))
+}
+
 /// One SQL step of the ARCHITECTURE runbook, from its first line to the end
 /// of its code block, read from the file so a test runs what an operator runs.
 fn runbook_step(first_line: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -12033,6 +12487,32 @@ fn runbook_39_to_38() -> Result<String, Box<dyn std::error::Error>> {
 /// The 40 → 39 step, which runs before 39 → 38.
 fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
+}
+
+/// The 42 → 41 step (delivery lanes), which runs before 41 → 40.
+fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 42 → 41: release digest rows and remove the delivery lane.")
+}
+
+/// Runs the 42 → 41 step as the operator's `sqlite3` shell does and checks
+/// that its guard refuses it with the named constraint.
+fn refused_42_to_41(
+    path: &std::path::Path,
+    constraint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let error = run_in_sqlite3_shell(path, &runbook_42_to_41()?)
+        .err()
+        .ok_or("the guard let the 42 → 41 step run")?;
+    assert!(
+        error.to_string().contains(constraint),
+        "refused, but not by {constraint}: {error}"
+    );
+    Ok(())
+}
+
+/// The 41 → 40 step (the waiting order index), which runs before 40 → 39.
+fn runbook_41_to_40() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 41 → 40: drop the 0041 waiting order index.")
 }
 
 /// The 38 → 37 downgrade runs only before any comment-history data exists:
@@ -12104,8 +12584,10 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
                 .await?;
         }
         store.close().await?;
-        // The runbook steps down newest first: 40 → 39, then 39 → 38 (due
-        // dates), before 38 → 37.
+        // The runbook steps down newest first: 42 → 41, 41 → 40, 40 → 39,
+        // then 39 → 38 (due dates), before 38 → 37.
+        run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+        Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
         Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
         Connection::open(&path)?.execute_batch(&runbook_39_to_38()?)?;
         Ok::<_, Box<dyn std::error::Error>>((dir, path))

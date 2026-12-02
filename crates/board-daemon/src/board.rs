@@ -1779,6 +1779,7 @@ impl Board {
                             harness: p.harness,
                             harness_ref: p.harness_ref,
                             delivery_channels: p.delivery_channels,
+                            delivery_prefs: p.delivery_prefs,
                         },
                     )
                     .await

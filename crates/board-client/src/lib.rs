@@ -2308,6 +2308,7 @@ mod tests {
             created_at: Timestamp(123),
             last_seen_at: None,
             delivery: None,
+            delivery_prefs: board_core::DeliveryPrefs::default(),
         }
     }
 

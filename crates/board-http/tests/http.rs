@@ -1592,6 +1592,7 @@ async fn presence_frames_are_global_ephemeral_and_share_streams_across_listeners
             last_seen_at: None,
             delivery_channels: Vec::new(),
             delivery: None,
+            delivery_prefs: board_core::DeliveryPrefs::default(),
         };
         let (guard, _receiver) = h.board.presence_stream(&agent, Timestamp::now());
         drop(guard);
@@ -1610,6 +1611,7 @@ async fn presence_frames_are_global_ephemeral_and_share_streams_across_listeners
         last_seen_at: None,
         delivery_channels: Vec::new(),
         delivery: None,
+        delivery_prefs: board_core::DeliveryPrefs::default(),
     };
     let (post_lag_guard, _receiver) = h.board.presence_stream(&post_lag_agent, Timestamp::now());
     let post_lag_id = post_lag_agent.id.to_string();

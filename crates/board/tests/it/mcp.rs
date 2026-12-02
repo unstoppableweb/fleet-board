@@ -103,15 +103,16 @@ impl Home {
 
     /// `board mcp` as `agent`, or as the sole local credential for `None`.
     fn mcp(&self, agent: Option<&str>) -> Result<Mcp> {
-        self.mcp_env(agent, &[])
+        self.mcp_env(agent, &[], &[])
     }
 
-    /// [`Home::mcp`] with more environment variables.
-    fn mcp_env(&self, agent: Option<&str>, env: &[(&str, &str)]) -> Result<Mcp> {
+    /// [`Home::mcp`] with more environment variables and `board mcp` arguments.
+    fn mcp_env(&self, agent: Option<&str>, env: &[(&str, &str)], args: &[&str]) -> Result<Mcp> {
         let mut child = self
             .command(agent)
             .envs(env.iter().copied())
             .arg("mcp")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1156,7 +1157,11 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
         &["settings", "set", "delivery.urgent-senders", "alice"],
     )?;
     // A deadline under the proxy's stall, for the stalled reconnect below.
-    let mut mcp = home.mcp_env(Some("alice"), &[("BOARD_REQUEST_TIMEOUT", "2s")])?;
+    let mut mcp = home.mcp_env(
+        Some("alice"),
+        &[("BOARD_REQUEST_TIMEOUT", "2s")],
+        &["--toolsets", "core,agents"],
+    )?;
     let older = OlderDaemon::replace(home.path())?;
 
     // `unsupported` reaches the client as JSON-RPC `invalid_params`.
@@ -1180,6 +1185,29 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
             .iter()
             .any(|request| request.contains("send_message")),
         "the older daemon got the urgent send: {requests:?}"
+    );
+    // The same check for `delivery_prefs` (feature `delivery.lanes`) on
+    // board_agent_update: `unsupported`, and nothing changes.
+    let update = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_agent_update",
+            "arguments": { "display_name": "Older", "delivery_prefs": { "digest_secs": 60 } }
+        }),
+    )?;
+    assert_eq!(update["error"]["code"], -32602, "{update}");
+    assert!(
+        update["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("delivery.lanes")),
+        "{update}"
+    );
+    let requests = older.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("update_agent")),
+        "the older daemon got the update: {requests:?}"
     );
 
     // A guarded comment (`if_version`) checks `comment.if_version` on the
@@ -1527,16 +1555,30 @@ fn sends(older: &OlderDaemon) -> usize {
 }
 
 /// The same check on the CLI (review R3-D01): `inbox send --urgent` and
-/// `settings set delivery.urgent-senders` read `delivery.urgency` in the
-/// welcome of the connection that sends them. The daemon is replaced by an
-/// older one after each command's connect: the command exits 1 with
-/// `unsupported`, and nothing changes. Plain commands read one welcome only.
+/// `settings set delivery.urgent-senders` read `delivery.urgency`, and
+/// `agent update` with delivery preferences reads `delivery.lanes` (PR #201
+/// review R1-D02: self-service, local administrator and the profile update
+/// before a fleet repoint), in the welcome of the connection that sends
+/// them. The daemon is replaced by an older one after each command's
+/// connect: the command exits 1 with `unsupported`, and nothing changes.
+/// Plain commands read one welcome only.
 #[test]
 fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
     let home = setup()?;
     home.ok(
         None,
         &["settings", "set", "delivery.urgent-senders", "alice"],
+    )?;
+    home.ok(
+        None,
+        &[
+            "agent",
+            "register",
+            "carol",
+            "--deliver",
+            "fleet:ses_original",
+            "--yes",
+        ],
     )?;
     let older = OlderDaemon::replace(home.path())?;
     let refused = |agent: Option<&str>, args: &[&str], feature: &str| -> Result<()> {
@@ -1561,6 +1603,28 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
         None,
         &["settings", "set", "delivery.urgent-senders", "alice,bob"],
         "delivery.urgency",
+    )?;
+    refused(
+        Some("alice"),
+        &["agent", "update", "--digest", "1h"],
+        "delivery.lanes",
+    )?;
+    refused(
+        None,
+        &["agent", "update", "alice", "--digest", "1h"],
+        "delivery.lanes",
+    )?;
+    refused(
+        Some("carol"),
+        &[
+            "agent",
+            "update",
+            "--deliver",
+            "fleet:ses_repointed",
+            "--digest",
+            "1h",
+        ],
+        "delivery.lanes",
     )?;
     // A guarded comment (`comment add --if-version`) reads
     // `comment.if_version` in the welcome of the connection that sends it,
@@ -1612,12 +1676,14 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
     )?;
     let requests = older.requests();
     assert!(
-        !requests
-            .iter()
-            .any(|request| request.contains("send_message")
+        !requests.iter().any(|request| {
+            request.contains("send_message")
                 || request.contains("set_settings")
                 || request.contains("add_comment")
-                || request.contains("clear_waiting")),
+                || request.contains("clear_waiting")
+                || request.contains("update_agent")
+                || request.contains("repoint_fleet_channel")
+        }),
         "the older daemon got a request: {requests:?}"
     );
 
@@ -1628,6 +1694,10 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
         json!(["alice"]),
         "{settings}"
     );
+    for agent in ["alice", "carol"] {
+        let shown = home.ok(None, &["agent", "show", agent])?;
+        assert!(shown["agent"]["delivery_prefs"].is_null(), "{shown}");
+    }
     let hellos = older.hellos();
     home.ok(Some("alice"), &["inbox", "send", "bob", "fyi"])?;
     home.ok(None, &["settings", "set", "inbox.notify-self", "true"])?;
@@ -1713,10 +1783,11 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
     Ok(())
 }
 
-/// A daemon without `delivery.urgency` on the running daemon's socket path:
-/// a proxy to the real daemon, moved to another path, that drops the
-/// feature from each hello ([`OlderDaemon::pass_next`] lets hellos through
-/// unchanged). It logs the request line and body of each request it relays.
+/// A daemon without `delivery.urgency` and `delivery.lanes` on the running
+/// daemon's socket path: a proxy to the real daemon, moved to another path,
+/// that drops the features from each hello ([`OlderDaemon::pass_next`]
+/// lets hellos through unchanged). It logs the request line and body of
+/// each request it relays.
 struct OlderDaemon {
     shared: Arc<Relayed>,
 }
@@ -1908,8 +1979,13 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                 .as_array_mut()
                 .context("manifest features")?
                 .retain(|feature| {
-                    !["delivery.urgency", "comment.if_version", "wait.identity"]
-                        .contains(&feature.as_str().unwrap_or_default())
+                    ![
+                        "delivery.urgency",
+                        "comment.if_version",
+                        "wait.identity",
+                        "delivery.lanes",
+                    ]
+                    .contains(&feature.as_str().unwrap_or_default())
                 });
             reply = serde_json::to_vec(&welcome)?;
             reply_head = reply_head
