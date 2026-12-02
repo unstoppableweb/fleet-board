@@ -56,7 +56,6 @@ import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
-import { Popover } from "../ui/Popover";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
@@ -1004,9 +1003,11 @@ const AnsweredQuestions = lazyPanel(() => import("./QuestionSummary").then((m) =
 const AskedQuestions = lazyPanel(() => import("./QuestionSummary").then((m) => m.AskedQuestions), "the questions");
 const SubTasksSection = lazyPanel(() => import("./SubTasks").then((m) => m.default), "the sub-tasks");
 
-/** The inline title editor, loaded the first time Rename is used. */
-const LazyDuePicker = lazyPanel(() => import("./DuePicker").then((m) => m.default), "the date picker");
+// With its popover: the menu kit's chunk loads with it, not with the task. Pointing at or
+// focusing the due button preloads it, so the picker opens at once.
+const LazyDuePopover = lazyPanel(() => import("./DuePicker").then((m) => m.DuePopover), "the date picker");
 const DUE_KEY = "Shift+d";
+/** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");
 
 function Title(p: { card: ItemCard; controller: ItemController; track: () => void; write: Write; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
@@ -1450,6 +1451,8 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
               ref={dueButton}
               type="button"
               class="picker-select due-button"
+              onPointerEnter={LazyDuePopover.preload}
+              onFocus={LazyDuePopover.preload}
               data-testid="item-due"
               data-mark={dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done")}
               aria-haspopup="dialog"
@@ -1463,9 +1466,9 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
                 {keyLabel(DUE_KEY)}
               </span>
             </button>
-            <Popover open={dueOpen()} anchor={() => dueButton} onClose={() => setDueOpen(false)} role="dialog" label={dueNoun()} testid="due-popover">
-              <LazyDuePicker value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
-            </Popover>
+            <Show when={dueOpen()}>
+              <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
+            </Show>
           </dd>
         </Show>
         <dt>Labels</dt>

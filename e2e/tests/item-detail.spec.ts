@@ -1120,6 +1120,41 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
   await expect(button).toContainText("No date");
 });
 
+// The due picker and the menu kit are a lazy chunk; focusing the due button starts its load, so a
+// keyboard open shows the picker in its first frame, never "Loading the date picker…".
+test("due dates: focus preloads the picker, so Enter opens it with no loading line", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "due-preload");
+  const created = await createTask(state, board, "Dated by keyboard");
+  await openItem(page, state, board, created.item.number);
+  const button = itemPanel(page).getByTestId("item-due");
+  await button.focus();
+  // A person presses Enter later than this: wait until the preloaded module has run.
+  const chunk = (): Promise<string | undefined> =>
+    page.evaluate(() => performance.getEntriesByType("resource").find((entry) => /\/DuePicker-[\w-]+\.js$/.test(new URL(entry.name).pathname))?.name);
+  await expect.poll(chunk, { message: "focusing the due button loads the picker's chunk" }).toBeDefined();
+  await page.evaluate(async (url) => {
+    await import(url);
+    await new Promise((settled) => requestAnimationFrame(() => setTimeout(settled)));
+  }, (await chunk()) as string);
+  // What the first frame after Enter shows.
+  await page.evaluate(() => {
+    document.addEventListener(
+      "keydown",
+      () =>
+        requestAnimationFrame(() => {
+          const row = document.querySelector('[data-testid="item-due"]')?.closest("dd");
+          const shown = row?.querySelector('[data-testid="lazy-loading"]') ? "loading" : document.querySelector('[data-testid="due-picker"]') ? "picker" : "nothing";
+          document.body.dataset.dueFirstFrame = shown;
+        }),
+      { capture: true, once: true },
+    );
+  });
+  await page.keyboard.press("Enter");
+  await expect(page.locator("body")).toHaveAttribute("data-due-first-frame", "picker");
+  await expect(page.getByTestId("due-input")).toBeFocused();
+});
+
 test("estimates: the settings scale, the panel row, the card text and history; a value off the scale shows its points; off hides them", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "estimates");

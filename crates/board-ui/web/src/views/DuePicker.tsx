@@ -2,9 +2,11 @@
 // that reads natural input ("fri", "in 2w", "dec 3") and a month grid. In the
 // grid the arrows move one day or one week, Page Up and Page Down one month,
 // Home and End to the week's start and end, and Enter or Space picks. Esc
-// closes it (the popover). Linear's picker works the same way.
+// closes it (the popover). Linear's picker works the same way. The popover
+// comes with this chunk (`DuePopover`), so a task open loads no overlay code.
 import { createMemo, createSignal, For, onMount, Show, type JSX } from "solid-js";
 import { dueDays, dueFromDays, dueLabel } from "../due";
+import { Popover } from "../ui/Popover";
 import { parseDueInput } from "../dueInput";
 import "../styles/due-picker.css";
 
@@ -214,5 +216,14 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
         </button>
       </Show>
     </div>
+  );
+}
+
+/** The picker in its popover beside `anchor`: the item panel renders it while the picker is open. */
+export function DuePopover(props: DuePickerProps & { anchor: () => HTMLElement | undefined; onClose: () => void }): JSX.Element {
+  return (
+    <Popover open anchor={props.anchor} onClose={props.onClose} role="dialog" label={props.noun} testid="due-popover">
+      <DuePicker value={props.value} today={props.today} noun={props.noun} onPick={props.onPick} />
+    </Popover>
   );
 }
