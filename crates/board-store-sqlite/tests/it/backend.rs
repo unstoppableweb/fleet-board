@@ -11955,10 +11955,14 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         [above.to_str().ok_or("a temporary path that is not UTF-8")?],
     )?;
     Connection::open(&above)?.pragma_update(None, "user_version", 42)?;
-    let refused = Connection::open(&above)?
+    // The step refuses a store at 42 also with check constraints off.
+    let above_conn = Connection::open(&above)?;
+    above_conn.pragma_update(None, "ignore_check_constraints", true)?;
+    let refused = above_conn
         .execute_batch(&step)
         .err()
-        .ok_or("the 41 → 40 step must refuse a store at 42")?;
+        .ok_or("the step refuses a store at 42 with check constraints off")?;
+    drop(above_conn);
     assert!(
         refused
             .to_string()

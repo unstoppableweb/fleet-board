@@ -3468,11 +3468,12 @@ One database file `$BOARD_HOME/board.db`.
   adds only an index. Stop the daemon and every agent that can start it, in
   the launchd order above, and keep the backup from before the upgrade. Run
   the block below only as a file, with
-  `sqlite3 -batch -bail "$BOARD_HOME/board.db" < downgrade-41-to-40.sql`;
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-41-to-40.sql`;
   never paste it into an interactive `sqlite3` prompt.
 
   ```sql
   -- 41 → 40: drop the 0041 waiting order index.
+  PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_guard (v INTEGER CONSTRAINT "this step needs user_version 41: run the steps above it first" CHECK (v = 41));
   INSERT INTO downgrade_guard SELECT user_version FROM pragma_user_version;
