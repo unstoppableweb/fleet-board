@@ -266,11 +266,8 @@ impl<B: Backend> McpServer<B> {
         let key = match arguments.remove("idempotency_key") {
             None | Some(Value::Null) => None,
             Some(raw) => Some(
-                serde_json::from_value::<IdempotencyKey>(raw).map_err(|error| {
-                    ApiError::invalid_request(format!(
-                        "invalid argument `idempotency_key`: {error}"
-                    ))
-                })?,
+                serde_json::from_value::<IdempotencyKey>(raw)
+                    .map_err(|_| ApiError::malformed_request(Some("idempotency_key")))?,
             ),
         };
         match spec.kind {
@@ -505,8 +502,7 @@ fn request_body(method: &str, params: Value) -> Result<RequestBody, ApiError> {
     let mut request = JsonObject::new();
     request.insert("method".to_owned(), Value::String(method.to_owned()));
     request.insert("params".to_owned(), params);
-    serde_json::from_value(Value::Object(request))
-        .map_err(|error| ApiError::invalid_request(format!("invalid arguments: {error}")))
+    serde_json::from_value(Value::Object(request)).map_err(|_| ApiError::malformed_request(None))
 }
 
 impl<B: Backend> ServerHandler for McpServer<B> {

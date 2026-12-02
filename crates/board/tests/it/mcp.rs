@@ -316,6 +316,23 @@ fn mcp_stdio_smoke() -> Result<()> {
         "a read shows presence: {read}"
     );
 
+    // A rejected argument gets a fixed text: no part of the input (built at
+    // run time) comes back, only the schema field.
+    let marker = format!("decode-echo-{}", std::process::id());
+    let rejected = mcp.call(
+        "board_item_create",
+        json!({ "board": "web", "kind": "task", "title": "t", "fields": marker }),
+    )?;
+    assert!(
+        !rejected.to_string().contains(&marker),
+        "the reply holds the rejected input"
+    );
+    let error = &rejected["structuredContent"]["error"];
+    assert_eq!(rejected["isError"], true);
+    assert_eq!(error["code"], "invalid_request");
+    assert_eq!(error["details"]["reason"], "malformed_request");
+    assert_eq!(error["details"]["field"], "fields");
+
     let stale = mcp.call(
         "board_item_move",
         json!({ "item": item, "to": { "status": "done" }, "if_version": version - 1 }),
@@ -364,37 +381,32 @@ fn mcp_stdio_smoke() -> Result<()> {
     assert_eq!(timed_out, json!({ "matched": false, "reason": "timeout" }));
 
     // Arguments are checked against the schema: an unknown field is refused
-    // (the wire params would ignore it) and a bad value names its field.
-    let extra = mcp.call("board_whoami", json!({ "surprise": 1 }))?;
-    assert_eq!(
-        extra["structuredContent"]["error"]["code"], "invalid_request",
-        "{extra}"
-    );
-    assert!(
-        extra["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("surprise"))
-    );
-    let nested = mcp.call(
-        "board_item_move",
-        json!({ "item": item, "to": { "status": "done", "bogus": true } }),
-    )?;
-    assert!(
-        nested["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("to.bogus")),
-        "{nested}"
-    );
-    let bad = mcp.call(
-        "board_item_move",
-        json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
-    )?;
-    assert!(
-        bad["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("if_version")),
-        "{bad}"
-    );
+    // (the wire params would ignore it) and a bad value names its field. The
+    // unknown name is caller text: the field is the object that holds it.
+    for (arguments, tool, field) in [
+        (json!({ "surprise": 1 }), "board_whoami", None),
+        (
+            json!({ "item": item, "to": { "status": "done", "bogus": true } }),
+            "board_item_move",
+            Some("to"),
+        ),
+        (
+            json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
+            "board_item_move",
+            Some("if_version"),
+        ),
+    ] {
+        let refused = mcp.call(tool, arguments)?;
+        let error = &refused["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(error["details"]["reason"], "malformed_request");
+        assert_eq!(error["details"]["field"].as_str(), field);
+        let text = refused.to_string();
+        assert!(
+            !text.contains("surprise") && !text.contains("bogus") && !text.contains("two"),
+            "{tool}: the reply holds the rejected input"
+        );
+    }
 
     let unknown = mcp.request(
         "tools/call",

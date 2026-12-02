@@ -1288,9 +1288,8 @@ fn parse_declared_type(raw: Option<&str>) -> Result<Option<ContentType>, ApiErro
     raw.map(|raw| {
         let essence = raw.split(';').next().unwrap_or_default().trim();
         let normalized = essence.to_ascii_lowercase();
-        ContentType::parse(&normalized).map_err(|error| {
-            ApiError::invalid_request(format!("invalid Content-Type header: {error}"))
-        })
+        ContentType::parse(&normalized)
+            .map_err(|_| ApiError::malformed_request(Some("Content-Type")))
     })
     .transpose()
 }

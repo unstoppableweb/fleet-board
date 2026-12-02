@@ -262,19 +262,67 @@ pub(crate) struct TaskWaitArgs {
     pub(crate) timeout_secs: Option<u64>,
 }
 
-/// Decodes `arguments` as `T`; a failure names the field it is in.
-pub(crate) fn decode<T: DeserializeOwned>(arguments: JsonObject) -> Result<T, ApiError> {
+/// Decodes `arguments` as `T`. A failure is `malformed_request` with the
+/// field's schema path, and never the decoder's text, which quotes values.
+pub(crate) fn decode<T: DeserializeOwned + JsonSchema>(
+    arguments: JsonObject,
+) -> Result<T, ApiError> {
     serde_path_to_error::deserialize(Value::Object(arguments)).map_err(|error| {
-        let path = error.path().to_string();
-        if path == "." {
-            ApiError::invalid_request(format!("invalid arguments: {}", error.inner()))
-        } else {
-            ApiError::invalid_request(format!("invalid argument `{path}`: {}", error.inner()))
-        }
+        let field = schema_path(error.path(), schema_for::<T>().as_value());
+        ApiError::malformed_request(field.as_deref())
     })
 }
 
-fn validate_as<T: DeserializeOwned>(arguments: &JsonObject) -> Result<(), ApiError> {
+/// The part of `path` that `schema` declares, as `a.b[0].c`: it stops at the
+/// first key the schema does not name (a caller's map key or an unknown
+/// field), so it never holds caller text. `None` when nothing is declared.
+pub(crate) fn schema_path(path: &serde_path_to_error::Path, schema: &Value) -> Option<String> {
+    use serde_path_to_error::Segment;
+    let mut shown = String::new();
+    let mut at = schema;
+    for segment in path {
+        let next = match segment {
+            Segment::Map { key } => {
+                let Some(next) = declared(at, |schema| schema.get("properties")?.get(key)) else {
+                    break;
+                };
+                if !shown.is_empty() {
+                    shown.push('.');
+                }
+                shown.push_str(key);
+                next
+            }
+            Segment::Seq { index } if !shown.is_empty() => {
+                let Some(next) = declared(at, |schema| schema.get("items")) else {
+                    break;
+                };
+                shown.push('[');
+                shown.push_str(&index.to_string());
+                shown.push(']');
+                next
+            }
+            _ => break,
+        };
+        at = next;
+    }
+    (!shown.is_empty()).then_some(shown)
+}
+
+/// `find` in `schema` or in one of its `anyOf`/`oneOf` branches.
+fn declared<'a>(
+    schema: &'a Value,
+    find: impl Fn(&'a Value) -> Option<&'a Value> + Copy,
+) -> Option<&'a Value> {
+    find(schema).or_else(|| {
+        ["anyOf", "oneOf"]
+            .iter()
+            .filter_map(|key| schema.get(*key).and_then(Value::as_array))
+            .flatten()
+            .find_map(|branch| declared(branch, find))
+    })
+}
+
+fn validate_as<T: DeserializeOwned + JsonSchema>(arguments: &JsonObject) -> Result<(), ApiError> {
     decode::<T>(arguments.clone()).map(drop)
 }
 
@@ -291,9 +339,11 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
         .collect()
 });
 
-/// The path of the first field in `value` that `schema` does not declare,
-/// at any depth: object properties, array items, and the branches of an
-/// `anyOf`/`oneOf` (a value is fine when some branch accepts all its keys).
+/// The path of the object that holds the first field in `value` that
+/// `schema` does not declare (empty at the top level), at any depth: object
+/// properties, array items, and the branches of an `anyOf`/`oneOf` (a value
+/// is fine when some branch accepts all its keys). The unknown name is
+/// caller text, so it is not part of the path.
 /// Values a schema does not describe as an object are left to decoding.
 fn unknown_field(value: &Value, schema: &Value, path: &str) -> Option<String> {
     let branches = ["anyOf", "oneOf"]
@@ -320,7 +370,7 @@ fn unknown_field(value: &Value, schema: &Value, path: &str) -> Option<String> {
                     format!("{path}.{key}")
                 };
                 match properties.get(key) {
-                    None => Some(at),
+                    None => Some(path.to_owned()),
                     Some(property) => unknown_field(inner, property, &at),
                 }
             })
@@ -377,12 +427,11 @@ impl ToolSpec {
             )));
         }
         if let Some(schema) = SCHEMAS.get(self.name)
-            && let Some(unknown) = unknown_field(&Value::Object(arguments.clone()), schema, "")
+            && let Some(holder) = unknown_field(&Value::Object(arguments.clone()), schema, "")
         {
-            return Err(ApiError::invalid_request(format!(
-                "unknown argument `{unknown}` for {}",
-                self.name
-            )));
+            return Err(ApiError::malformed_request(
+                Some(holder.as_str()).filter(|holder| !holder.is_empty()),
+            ));
         }
         let mut params = arguments.clone();
         params.remove("idempotency_key");

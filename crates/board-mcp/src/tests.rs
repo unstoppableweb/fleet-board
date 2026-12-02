@@ -824,8 +824,9 @@ mod served {
     }
 
     /// M2: an events validation error never echoes an agent token on
-    /// stdio (ADR 0002): serde diagnostics quote the rejected value, and
-    /// stdio has no HTTP response filter after the server.
+    /// stdio (ADR 0002): serde diagnostics quote the rejected value, so the
+    /// error is the fixed decode error, and stdio has no HTTP response
+    /// filter after the server.
     #[tokio::test]
     async fn events_errors_never_echo_a_token() {
         let mut manifest = Manifest::current();
@@ -851,11 +852,9 @@ mod served {
                 !reply.to_string().contains(fake),
                 "case {id}: an events error echoed a token"
             );
-            assert!(
-                reply["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("<redacted>")),
-                "case {id}: the message was not the redacted diagnostic"
+            assert_eq!(
+                reply["error"]["data"]["reason"], "malformed_request",
+                "case {id}: not the fixed decode error"
             );
         }
     }
@@ -2182,10 +2181,9 @@ fn event_cursors_are_bound_to_stream_agent_and_filter() {
 /// arrives, so a stream's live events never expire while it is open.
 #[test]
 fn the_max_age_floor_is_fixed_when_the_request_arrives() {
-    let request = crate::events::Request::parse(
-        "events/stream",
-        Some(json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 })),
-    )
+    let request = crate::events::Request::parse(Some(
+        json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 }),
+    ))
     .unwrap();
     let first = request.floor();
     // Wait until the clock moves (a condition, not a sleep).

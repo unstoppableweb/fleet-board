@@ -1610,8 +1610,8 @@ impl Backend for HttpBackend {
         let mut value = serde_json::to_value(&body)
             .map_err(|error| ApiError::internal(format!("encode request: {error}")))?;
         board_core::strip_agent_presence(&mut value);
-        let body: RequestBody = serde_json::from_value(value)
-            .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))?;
+        let body: RequestBody =
+            serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
         let request = Request {
             body,

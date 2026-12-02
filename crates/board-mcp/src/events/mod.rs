@@ -73,6 +73,13 @@ fn invalid(message: impl Into<String>) -> ErrorData {
     ErrorData::invalid_params(message.into(), None)
 }
 
+/// `-32602` for params or arguments that do not decode: the fixed message
+/// and `data` of `malformed_request`, never the decoder's text.
+pub(crate) fn malformed(field: Option<&str>) -> ErrorData {
+    let error = ApiError::malformed_request(field);
+    ErrorData::invalid_params(error.message, error.details)
+}
+
 /// Removes credentials from an events error before it reaches the client
 /// (ADR 0002): serde diagnostics can quote a rejected value, and that value
 /// can be an agent token. The server sends every events error through this.
@@ -185,9 +192,9 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub(crate) fn parse(method: &str, params: Option<Value>) -> Result<Self, ErrorData> {
-        let params: PollParams = serde_json::from_value(params.unwrap_or(Value::Null))
-            .map_err(|error| invalid(format!("invalid {method} params: {error}")))?;
+    pub(crate) fn parse(params: Option<Value>) -> Result<Self, ErrorData> {
+        let params: PollParams =
+            serde_json::from_value(params.unwrap_or(Value::Null)).map_err(|_| malformed(None))?;
         let parsed = Subscription::parse(&params.name, params.arguments)?
             .ok_or_else(|| unknown_event(&params.name))?;
         let limit = match params.max_events {
@@ -332,7 +339,7 @@ pub(crate) async fn poll<B: Backend>(
     backend: &B,
     params: Option<Value>,
 ) -> Result<Value, ErrorData> {
-    let request = Request::parse("events/poll", params)?;
+    let request = Request::parse(params)?;
     let opened = open(backend, &request, Bound::No).await?;
     if opened.minted {
         return Ok(page(Vec::new(), opened.cursor.encode(), false, false));
