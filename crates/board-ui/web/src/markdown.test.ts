@@ -2539,6 +2539,32 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     expect(withheldTail(capped(text), "text"), "an unfinished construct: the exact safe prefix").toBe(`${"x".repeat(fill)} ${words}`);
   });
 
+  it("cuts a capped preview before a token that a blank and an inline mark split from a line break at the read's end", () => {
+    const head = `${PREFIX}${BODY.slice(0, 26)}${GAP.repeat(1000)}`;
+    // The read ends after a blank and an inline mark; the next line holds the rest of the body.
+    const end = " *";
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}${end}`).length;
+    const text = `${"x".repeat(fill)} ${head}${end}\n${BODY.slice(26)} done\n${"y".repeat(4000)}`;
+    const read = capped(text);
+    expect.soft(read.endsWith(end), "a blank and a mark: the read ends after them").toBe(true);
+    expect.soft(leaks(redactTracked(text, true).text), "a blank and a mark: whole").toBe(false);
+    expect.soft(withheldTail(read, "text"), "a blank and a mark: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}`);
+  });
+
+  it("cuts a capped preview before a token that starts inside a complete one, from the read as it is", () => {
+    // A complete token whose last body character, after an invisible
+    // character, starts a second token that the read cuts.
+    const first = seededBody(0x417, 51);
+    const second = `${PREFIX.charAt(0)}${GAP}${PREFIX.slice(1)}`;
+    const head = `${PREFIX}${first}${GAP}${second}${BODY.slice(0, 30)}${GAP.repeat(1000)}`;
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}`).length;
+    const text = `${"x".repeat(fill)} ${head}${GAP.repeat(500)}${BODY.slice(30)} done\n${"y".repeat(4000)}`;
+    const read = capped(text);
+    const whole = redactTracked(text, true).text;
+    expect.soft([leaks(whole), whole.includes(first.slice(0, 20))], "overlapping tokens: whole").toEqual([false, false]);
+    expect.soft(withheldTail(read, "text"), "overlapping tokens: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${GAP}${PREFIX.slice(1)}`);
+  });
+
   it("reads a decoded marker value as text, never as a pending reference", () => {
     for (const form of ["numeric", "percent"] as const) {
       const text = buildVector([["text", "see "], ["body", 60, 5], ["text", String.fromCodePoint(0xfdd1)], ["encode", form], ["text", " done"]], `a decoded marker, ${form}`);

@@ -74,13 +74,19 @@ function markdownCut(text: string, at: number): number {
   return cut;
 }
 
-/** A cut preview's text: redacted whole (both readings), then at most the preview's 256 KB, never its withheld tail; Markdown at a safe boundary. */
+/**
+ * A cut preview's text: redacted whole (both readings), then at most the
+ * preview's 256 KB, never its withheld tail; Markdown at a safe boundary.
+ * The cut is decided on the read as it is, before any redaction (a redacted
+ * token can be the start of one that the read cuts), then mapped into the
+ * redacted text.
+ */
 export function withheldTail(text: string, kind: PreviewKind): string {
   // Markdown with its line endings unified to LF first (the renderer reads CRLF and CR as LF).
+  const read = kind === "markdown" ? text.replace(/\r\n?/g, "\n") : text;
   // Both readings, as the daemon reads all text: a body that inline marks split is hidden in plain text too.
-  const redacted = redactTracked(text, true).text;
-  const shown = kind === "markdown" ? redacted.replace(/\r\n?/g, "\n") : redacted;
-  const open = openToken(shown);
-  const at = Math.max(0, Math.min(TEXT_PREVIEW_MAX, shown.length - PREVIEW_WITHHELD, open ?? Number.POSITIVE_INFINITY));
-  return shown.slice(0, kind === "markdown" ? markdownCut(shown, at) : at);
+  const redacted = redactTracked(read, true);
+  const end = Math.min(read.length - PREVIEW_WITHHELD, openToken(read) ?? Number.POSITIVE_INFINITY);
+  const at = Math.max(0, Math.min(TEXT_PREVIEW_MAX, redacted.at(Math.max(0, end))));
+  return redacted.text.slice(0, kind === "markdown" ? markdownCut(redacted.text, at) : at);
 }
