@@ -6683,6 +6683,14 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
             json!({"method":"add_comment","params":{"item":item,"body":format!("{GUARD_MARKER} bat_{}{}{}\n{} {GUARD_MARKER}", &GUARD_BODY[..26], '\\', " ".repeat(2), &GUARD_BODY[26..])}}),
             "body",
         ),
+        // A Markdown-escaped backslash before a line break: the shown
+        // backslash and the break are a hard break, as the web reads them
+        // (built at run time).
+        (
+            false,
+            json!({"method":"add_comment","params":{"item":item,"body":format!("{GUARD_MARKER} bat_{}{}\n{} {GUARD_MARKER}", &GUARD_BODY[..26], "\\".repeat(2), &GUARD_BODY[26..])}}),
+            "body",
+        ),
         // R4-D06: a duplicate clean entry before the one that holds the
         // token: the path names the position as sent.
         (
@@ -6850,11 +6858,10 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         assert_eq!(status, StatusCode::OK, "{context}");
     }
 
-    // The two known notes by design (ARCHITECTURE §9), each pinned by a
-    // shared vector too: a list marker after the line break, or a
-    // Markdown-escaped backslash before it, stays between the two parts. The
-    // write runs, and no reader output holds a contiguous token (the text is
-    // built at run time).
+    // The known note by design (ARCHITECTURE §9), pinned by shared vectors
+    // too: a list marker after the line break stays between the two parts.
+    // The write runs, and no reader output holds a contiguous token (the
+    // text is built at run time).
     assert!(
         shows_token(&guard_token("plain")) && !shows_token(&format!("bat_{GUARD_BODY}a")),
         "the contiguous-token check"
@@ -6869,10 +6876,6 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         (
             "\n1. ".to_owned(),
             "an ordered list marker after the line break",
-        ),
-        (
-            format!("{}\n", "\\".repeat(2)),
-            "an escaped backslash before the line break",
         ),
     ] {
         let body = format!("bat_{first}{between}{rest}");

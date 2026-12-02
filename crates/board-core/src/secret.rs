@@ -59,11 +59,12 @@
 //!    `>`) after it. Blanks between the `\` and the break are left out
 //!    before the hard break is read, as the web's parser trims each line's
 //!    end first (#173 review run 4). Two breaks (a blank line) never join
-//!    two blocks. Two known notes by design, each pinned by a shared vector
-//!    and a control row: a list marker after the break, and a
-//!    Markdown-escaped backslash right before it, stay between the two
-//!    parts, so they do not join them. The raw text holds no whole token
-//!    there; the web hides the second case (it is stricter), so the parity
+//!    two blocks. In the Markdown reading, a Markdown-escaped backslash
+//!    (`\\`, shown as `\`) right before the break is a hard break too, as
+//!    the web reads the shown text. A known note by design, pinned by
+//!    shared vectors and a control row: a list marker after the break stays
+//!    between the two parts, so it does not join them. The raw text holds
+//!    no whole token there, and the web shows the parts apart too, so the parity
 //!    rule holds. As the web reads it since #164: blanks right before a
 //!    line break are left out (they hang unseen), and U+2028 and U+2029 are
 //!    left out like invisible characters (any number), with a line start
@@ -744,6 +745,17 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
                 character = escaped;
                 character_made = escaped_made;
                 literal = true;
+                // The shown backslash before a line break is a hard break,
+                // as the web reads the shown text (its `BREAK`: `\\?` and
+                // one break).
+                if escaped == '\\'
+                    && let Some(index) = break_after_blanks(symbols, at)
+                {
+                    keep_held(&mut held, &mut chars, &mut separators, &mut made);
+                    separator.gap |= index > at;
+                    at = index;
+                    continue;
+                }
             }
         }
         if is_break(character) {
