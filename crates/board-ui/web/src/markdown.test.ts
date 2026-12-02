@@ -2565,6 +2565,29 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     expect.soft(withheldTail(read, "text"), "overlapping tokens: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${GAP}${PREFIX.slice(1)}`);
   });
 
+  it("cuts a capped preview before a token that stands alone once an earlier token is redacted", () => {
+    // A complete token, then a token whose first letter is an escape: the
+    // redacted text reads the second one as a token, and the page redacts
+    // the cut text again.
+    const first = seededBody(0x501, 52);
+    const escaped = `%${PREFIX.charCodeAt(0).toString(16)}`;
+    const head = `${PREFIX}${first}${escaped}${PREFIX.slice(1)}${BODY.slice(0, 30)}${GAP.repeat(1000)}`;
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}`).length;
+    const text = `${"x".repeat(fill)} ${head}${GAP.repeat(500)}${BODY.slice(30)} done\n${"y".repeat(4000)}`;
+    const page = (shown: string): string => redactTracked(shown, true).text;
+    expect.soft(leaks(page(page(text))), "a token alone after a redaction: whole").toBe(false);
+    expect.soft(page(withheldTail(capped(text), "text")), "a token alone after a redaction: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${escaped}${PREFIX.slice(1)}`);
+  });
+
+  it("redacts a capped Markdown preview in the shared reading of a literal CR and an escaped LF", () => {
+    // A literal CR and an escaped LF read as one line break, so the token is whole.
+    const line = `see ${PREFIX}${BODY.slice(0, 26)}\r%0A${BODY.slice(26)} done`;
+    const text = `intro\n\n${line}\n\n${"plain line\n\n".repeat(25000)}`;
+    const shown = withheldTail(capped(text), "markdown");
+    expect.soft(leaks(redactTracked(text, true).text), "a CR and an escaped LF: whole").toBe(false);
+    expect.soft([leaks(shown), shown.includes(`see ${PREFIX}`)], "a CR and an escaped LF: capped Markdown, ordinary text kept").toEqual([false, true]);
+  });
+
   it("reads a decoded marker value as text, never as a pending reference", () => {
     for (const form of ["numeric", "percent"] as const) {
       const text = buildVector([["text", "see "], ["body", 60, 5], ["text", String.fromCodePoint(0xfdd1)], ["encode", form], ["text", " done"]], `a decoded marker, ${form}`);

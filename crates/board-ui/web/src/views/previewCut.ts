@@ -77,15 +77,17 @@ function markdownCut(text: string, at: number): number {
 /**
  * A cut preview's text: redacted whole (both readings), then at most the
  * preview's 256 KB, never its withheld tail; Markdown at a safe boundary.
- * The cut is decided on the read as it is, before any redaction, then
- * mapped into the redacted text.
+ * The text is redacted as it was read, and the cut comes before any token
+ * that the read ends inside, as the read reads it and as the redacted text
+ * reads it; the earlier cut wins.
  */
 export function withheldTail(text: string, kind: PreviewKind): string {
-  // Markdown with its line endings unified to LF first (the renderer reads CRLF and CR as LF).
-  const read = kind === "markdown" ? text.replace(/\r\n?/g, "\n") : text;
   // Both readings, as the daemon reads all text: a body that inline marks split is hidden in plain text too.
-  const redacted = redactTracked(read, true);
-  const end = Math.min(read.length - PREVIEW_WITHHELD, openToken(read) ?? Number.POSITIVE_INFINITY);
-  const at = Math.max(0, Math.min(TEXT_PREVIEW_MAX, redacted.at(Math.max(0, end))));
-  return redacted.text.slice(0, kind === "markdown" ? markdownCut(redacted.text, at) : at);
+  const redacted = redactTracked(text, true);
+  const end = Math.min(text.length - PREVIEW_WITHHELD, openToken(text) ?? Number.POSITIVE_INFINITY);
+  const at = Math.max(0, Math.min(TEXT_PREVIEW_MAX, redacted.at(Math.max(0, end)), openToken(redacted.text) ?? Number.POSITIVE_INFINITY));
+  if (kind !== "markdown") return redacted.text.slice(0, at);
+  // Markdown with its line endings unified to LF after the redaction (the renderer reads CRLF and CR as LF).
+  const shown = redacted.text.slice(0, at).replace(/\r\n?/g, "\n");
+  return shown.slice(0, markdownCut(shown, shown.length));
 }
