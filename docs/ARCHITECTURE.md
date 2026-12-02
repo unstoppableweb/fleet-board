@@ -3503,8 +3503,10 @@ One database file `$BOARD_HOME/board.db`.
   kind is never added to it (version 41 cannot decode it). A change that
   adds a kind with its own downgrade step removes its rows in that step,
   which runs before this one. Stop the daemon and every agent that can
-  start it, in the launchd order above, keep the backup, rehearse on a
-  copy, and run with `sqlite3 -bail "$BOARD_HOME/board.db"`. The step has
+  start it, in the launchd order above, keep the backup, and rehearse on a
+  copy. Run the block below only as a file, with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-42-to-41.sql`;
+  never paste it into an interactive `sqlite3` prompt. The step has
   two guards, and each refusal leaves the database unchanged and names
   what to do. The version guard runs first: a database that is not at
   exactly version 42 is refused with "CHECK constraint failed: downgrade
@@ -3516,12 +3518,13 @@ One database file `$BOARD_HOME/board.db`.
 
   ```sql
   -- 42 → 41: only version-41 inbox kinds; set the version back.
+  PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
-  CREATE TEMP TABLE downgrade_version_guard (safe INTEGER NOT NULL,
+  CREATE TEMP TABLE downgrade_version_guard (v INTEGER NOT NULL,
     CONSTRAINT "downgrade 42 to 41 needs user_version 42: a newer store runs its newer downgrade steps first; an older store does not need this step"
-    CHECK(safe=1));
+    CHECK (v = 42));
   INSERT INTO downgrade_version_guard SELECT
-    (SELECT user_version FROM pragma_user_version)=42;
+    (SELECT user_version FROM pragma_user_version);
   CREATE TEMP TABLE downgrade_kinds_guard (safe INTEGER NOT NULL,
     CONSTRAINT "inbox holds a kind that version 41 cannot read: restore the upgrade backup or a board backup instead"
     CHECK(safe=1));
@@ -3535,8 +3538,11 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
-  The v41 upgrade test runs this block from this file. To go further back,
-  run it first, then the 41 → 40 step below.
+  The guard reads the version once and refuses any value other than 42.
+  The step drops its guard tables before `COMMIT`, so the next step can run
+  in the same session. The v41 upgrade test runs this block from this file,
+  at 42, and at 40 and 43 (refused). To go further back, run it first, then
+  the 41 → 40 step below.
 
   **40 → 39 downgrade (the owner seek index).** It is lossless: `0040`
   changes only an index. Stop the daemon and every agent that can start it,
