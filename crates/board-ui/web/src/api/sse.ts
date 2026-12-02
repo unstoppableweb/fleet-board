@@ -2,7 +2,7 @@
 // the bearer token, so this reads `text/event-stream` itself, resumes with
 // `Last-Event-ID` and reconnects with backoff. Framework-agnostic.
 import type { EventEnvelope, PresenceFrame } from "./types";
-import { PROTOCOL } from "./client";
+import { errorCode, errorReason, isApiError, PROTOCOL } from "./client";
 
 export interface SseMessage {
   id: string | null;
@@ -105,25 +105,38 @@ export interface StreamOptions<E = EventEnvelope> {
    */
   presence?: boolean;
   handlers: StreamHandlers<E>;
+  poll?(after: string, limit: number, signal: AbortSignal): Promise<{ events: E[]; cursor: string }>;
   /** Backoff bounds in ms. */
   minDelay?: number;
   maxDelay?: number;
   fetch?: typeof fetch;
 }
 
+const SSE_SLOTS = ["board.sse.0", "board.sse.1", "board.sse.2", "board.sse.3"];
+const POLL_LIMIT = 100;
+const READ_TIMEOUT_MS = 5_000;
+const SLOT_RETRY_MS = 5_000;
+const PRESENCE_POLL_MS = 15_000;
+type StreamEnd = "reset" | "unauthorized" | "retry";
+
 /** One live event stream with resume and reconnect; `close()` ends it for good. */
-export class EventStream<E = EventEnvelope> {
+export class EventStream<E extends { cursor: string } = EventEnvelope> {
   private lastId: string;
   private readonly opts: StreamOptions<E>;
   private abort: AbortController | null = null;
   private closed = false;
   private attempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private releaseSlot: (() => void) | null = null;
+  private trySlotAfter = 0;
+  private presenceAfter = 0;
+  private polled = false;
 
   constructor(opts: StreamOptions<E>) {
     this.opts = opts;
     this.lastId = opts.after;
-    void this.connect();
+    if (opts.poll) void this.connectOrPoll();
+    else void this.connect();
   }
 
   get resumePoint(): string {
@@ -134,16 +147,87 @@ export class EventStream<E = EventEnvelope> {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);
     this.abort?.abort();
+    this.release();
+  }
+
+  private release(): void {
+    this.releaseSlot?.();
+    this.releaseSlot = null;
+  }
+
+  private async connectOrPoll(): Promise<void> {
+    try {
+      const locks = navigator.locks;
+      if (locks) for (const name of SSE_SLOTS) {
+        if (this.closed) return;
+        const used = await locks.request(name, { ifAvailable: true }, async (lock) => {
+          if (!lock || this.closed) return false;
+          const held = new Promise<void>((resolve) => { this.releaseSlot = resolve; });
+          void this.connect();
+          await held;
+          return true;
+        });
+        if (used) return;
+      }
+    } catch {
+      // A browser can restrict access to Web Locks.
+    }
+    this.trySlotAfter = Date.now() + SLOT_RETRY_MS;
+    void this.poll();
+  }
+
+  private nextPoll = (): void => {
+    if (this.closed) return;
+    if (Date.now() >= this.trySlotAfter) void this.connectOrPoll();
+    else void this.poll();
+  };
+
+  private startRead() {
+    const abort = this.abort = new AbortController();
+    return [abort, setTimeout(() => abort.abort(), READ_TIMEOUT_MS)] as const;
+  }
+
+  private async poll(retryGuard = true): Promise<void> {
+    const { poll, handlers, presence } = this.opts;
+    if (!poll || this.closed) return;
+    const [abort, deadline] = this.startRead();
+    try {
+      const batch = await poll(this.lastId, POLL_LIMIT, abort.signal);
+      if (this.closed) return;
+      const now = Date.now();
+      if (!this.polled || this.attempt > 0 || (presence && now >= this.presenceAfter)) {
+        this.presenceAfter = now + PRESENCE_POLL_MS;
+        handlers.connected?.();
+      }
+      this.polled = true;
+      this.attempt = 0;
+      handlers.state("live");
+      for (const event of batch.events) {
+        if (this.closed) return;
+        this.lastId = event.cursor;
+        handlers.event(event);
+      }
+      this.lastId = batch.cursor;
+      if (!this.closed) this.timer = setTimeout(this.nextPoll, batch.events.length >= POLL_LIMIT ? 0 : 1_000 + Math.random() * 500);
+    } catch (error) {
+      const code = errorCode(error);
+      const reason = errorReason(error);
+      const reset = code === "snapshot_required" || reason === "query_budget";
+      const guardStopped = retryGuard && code === "unavailable" && reason === undefined
+        && isApiError(error) && error.status === 503 && error.retryable;
+      this.finish(reset ? "reset" : code === "unauthorized" ? "unauthorized" : "retry", guardStopped ? () => void this.poll(false) : this.nextPoll);
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   private async connect(): Promise<void> {
     if (this.closed) return;
     const { handlers, token, board, path } = this.opts;
-    handlers.state(this.attempt === 0 ? "connecting" : "reconnecting");
-    const abort = new AbortController();
-    this.abort = abort;
+    if (!this.polled || this.attempt > 0) handlers.state(this.attempt === 0 ? "connecting" : "reconnecting");
+    const [abort, deadline] = this.startRead();
     const doFetch = this.opts.fetch ?? fetch;
-    let finished: "reset" | "unauthorized" | "retry" = "retry";
+    let finished: StreamEnd = "retry";
     try {
       const base = path ?? `/api/v1/events?board=${encodeURIComponent(board ?? "")}`;
       const url = this.opts.presence ? `${base}${base.includes("?") ? "&" : "?"}presence=1` : base;
@@ -158,6 +242,8 @@ export class EventStream<E = EventEnvelope> {
         credentials: "omit",
         signal: abort.signal,
       });
+      clearTimeout(deadline);
+      if (this.closed) return;
       if (response.status === 401) {
         finished = "unauthorized";
       } else if (response.status === 410) {
@@ -169,17 +255,29 @@ export class EventStream<E = EventEnvelope> {
         finished = await this.read(response.body);
       }
     } catch {
-      finished = "retry";
+      clearTimeout(deadline);
     }
+    if (finished === "retry" && this.opts.poll && !this.closed) {
+      abort.abort();
+      this.release();
+      this.trySlotAfter = Date.now() + SLOT_RETRY_MS;
+      this.finish(finished, this.nextPoll);
+      return;
+    }
+    this.finish(finished, () => void this.connect());
+  }
+
+  private finish(finished: StreamEnd, retry: () => void): void {
     if (this.closed) return;
+    const { handlers } = this.opts;
     if (finished === "unauthorized") {
-      this.closed = true;
+      this.close();
       handlers.state("offline");
       handlers.unauthorized();
       return;
     }
     if (finished === "reset") {
-      this.closed = true;
+      this.close();
       handlers.reset();
       return;
     }
@@ -188,7 +286,7 @@ export class EventStream<E = EventEnvelope> {
     const max = this.opts.maxDelay ?? 10_000;
     const delay = Math.min(max, min * 2 ** Math.min(this.attempt - 1, 10));
     handlers.state(this.attempt > 4 ? "offline" : "reconnecting");
-    this.timer = setTimeout(() => void this.connect(), delay * (0.75 + Math.random() * 0.5));
+    this.timer = setTimeout(retry, delay * (0.75 + Math.random() * 0.5));
   }
 
   private async read(body: ReadableStream<Uint8Array>): Promise<"reset" | "retry"> {

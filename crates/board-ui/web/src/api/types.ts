@@ -1510,6 +1510,8 @@ export interface Methods {
     result: { ids: MessageId[]; cursor: Cursor; inbox_cursor?: Cursor; replayed: boolean };
   };
   inbox_counts: { params: Record<string, never>; result: InboxCounts };
+  inbox_after: { params: { after: Cursor; limit: number }; result: { events: InboxEventEnvelope[]; cursor: Cursor } };
+  events_after: { params: { after: Cursor; boards: BoardId[]; limit: number; budgeted: true }; result: { events: EventEnvelope[]; cursor: Cursor } };
   /** With `comment` absent: the item's own attachments and its comments', ordered by id (upload order). */
   list_attachments: { params: { item: string; comment?: CommentId; limit?: number; after?: PageToken }; result: Paged<Attachment> };
   get_attachment: { params: { attachment: AttachmentId }; result: { attachment: Attachment; cursor: Cursor } };

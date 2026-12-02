@@ -3,6 +3,7 @@ import { test, expect } from "../backstop";
 import {
   admin,
   authorize,
+  blockLiveUpdates,
   boardUrl,
   column,
   createBoard,
@@ -26,6 +27,81 @@ const card = (page: Page, reference: string) => page.locator(`article.card[data-
 const total = (page: Page, name: string) => column(page, name).locator(".column-total");
 const columnNames = (page: Page) =>
   page.locator("section.column").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-status-name")));
+
+test("tabs share event streams and receive board and inbox updates", async ({ page, context }) => {
+  const state = readState();
+  const slug = await createBoard(state, "shared-streams");
+  const { item } = await createTask(state, slug, "Before update", { status: "Queued" });
+  const reader = await newAgent(state, "shared-streams-reader", "human");
+  const sender = await newAgent(state, "shared-streams-sender");
+  await joinBoard(state, slug, reader);
+  const reference = `${slug}#${item.number}`;
+  const tabs = [page];
+  const inbox = (tab: Page) => tab.getByTestId("inbox-toggle");
+  const ready = async (tab: Page) => {
+    await expect(tab.getByTestId("connection")).toHaveAttribute("data-state", "live");
+    await expect(inbox(tab)).toHaveAttribute("data-stream", "live");
+  };
+
+  for (let index = 0; index < 3; index += 1) {
+    const tab = tabs[index] ?? await context.newPage();
+    if (tab !== page) tabs.push(tab);
+    await openBoard(tab, state, slug, reader);
+    await ready(tab);
+  }
+
+  await page.evaluate((boardId: string) => {
+    localStorage.setItem("board.unified.boards", JSON.stringify([boardId]));
+  }, item.board_id);
+  for (let index = 3; index < 8; index += 1) {
+    const tab = await context.newPage();
+    tabs.push(tab);
+    const url = index % 2 === 0 ? `${state.httpUrl}/#/unified` : `${boardUrl(state, slug)}/i/${item.number}`;
+    await tab.goto(url, { timeout: 8_000 });
+    await expect(card(tab, reference)).toHaveText(/Before update/);
+    if (index % 2 !== 0) await expect(tab.getByTestId("item-title")).toHaveText("Before update");
+    await ready(tab);
+  }
+
+  for (const tab of tabs) {
+    await inbox(tab).click();
+    await expect(tab.getByTestId("inbox-panel")).toBeVisible();
+  }
+
+  const { unread } = await rpc(state, "inbox_counts", {}, reader);
+  await rpc(state, "update_item", { item: reference, title: "After update" });
+  await rpc(state, "send_message", { recipients: [reader.agent.name], subject: "Shared streams", body: "One inbox event." }, sender);
+  await Promise.all(tabs.map(async (tab, index) => {
+    await expect(card(tab, reference)).toHaveText(/After update/);
+    if (index >= 3 && index % 2 !== 0) await expect(tab.getByTestId("item-title")).toHaveText("After update");
+    await expect(inbox(tab)).toHaveAttribute("data-unread", String(unread + 1));
+    await expect(tab.getByTestId("inbox-panel").getByText("Shared streams", { exact: true })).toBeVisible();
+  }));
+
+  const isStream = (url: URL) => url.pathname === "/api/v1/events" || url.pathname === "/api/v1/inbox/events";
+  const reopened = context.waitForEvent("response", {
+    predicate: (response) => response.ok() && isStream(new URL(response.url())),
+    timeout: 10_000,
+  });
+  await page.close();
+  const response = await reopened;
+  const replacement = response.frame().page();
+  expect(tabs.slice(2)).toContain(replacement);
+  // No short read and no snapshot reload on this tab: only the observed stream can show the update.
+  await replacement.route("**/api/v1/rpc", (route) => route.abort());
+  if (new URL(response.url()).pathname === "/api/v1/inbox/events") {
+    await rpc(state, "send_message", { recipients: [reader.agent.name], subject: "After slot reuse", body: "Another inbox event." }, sender);
+    await expect(replacement.getByTestId("inbox-panel").getByText("After slot reuse", { exact: true })).toBeVisible();
+    // The board feed of this tab is not the observed stream: let it read again.
+    await replacement.unroute("**/api/v1/rpc");
+  }
+  await rpc(state, "update_item", { item: reference, title: "After slot reuse" });
+  await Promise.all(tabs.map(async (tab, index) => {
+    if (tab === page) return;
+    await expect(card(tab, reference)).toHaveText(/After slot reuse/);
+    if (index >= 3 && index % 2 !== 0) await expect(tab.getByTestId("item-title")).toHaveText("After slot reuse");
+  }));
+});
 
 test("the task view renders the task columns, seeded cards and literal text", async ({ page }) => {
   const state = readState();
@@ -328,7 +404,7 @@ test("rejects a stale drag, refreshes the card and shows a conflict toast", asyn
   const board = await createBoard(state, "stale");
   const created = await createTask(state, board, "Stale drag source", { status: "Backlog" });
   const reference = `${board}#${created.item.number}`;
-  await page.route("**/api/v1/events**", (route) => route.abort());
+  await blockLiveUpdates(page);
   await authorize(page, state);
   await page.goto(boardUrl(state, board));
   await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible();
@@ -392,7 +468,7 @@ test("a not_a_member refusal puts the card back and shows the join prompt", asyn
   const visitor = await newAgent(state, "leaver", "human");
   await joinBoard(state, board, visitor);
   // No live stream: the UI cannot hear about the leave below until it moves.
-  await page.route("**/api/v1/events**", (route) => route.abort());
+  await blockLiveUpdates(page);
   await authorize(page, state, visitor);
   await page.goto(boardUrl(state, board));
   await expect(page.locator('main.board[data-loaded="true"][data-member="true"]')).toBeVisible();

@@ -2676,15 +2676,24 @@ appends `comment_revisions_purged` when it removed anything.
 
 Updates flow one way (server → client); every mutation is an ordinary RPC
 with an ordinary response. SSE is plain HTTP on the same router and auth,
-needs no extra protocol or dependency, resumes through the standard
-`Last-Event-ID` (our cursor), is trivial for the CLI and `curl` to consume,
-and passes through proxies. (The browser reads it with `fetch` rather than
-`EventSource`, so it can send the bearer token, §9; the parser and
-reconnect loop are a few dozen lines.) WebSocket would add a second framing, its own
-auth handshake and reconnect logic, for a bidirectional channel we do not
-need. The HTTP/1.1 limit of six connections per origin is the known cost:
-one stream per tab is all the UI opens, and it is shared by every view in
-the tab.
+needs no extra protocol or dependency, resumes through `Last-Event-ID`,
+and works with the CLI, `curl` and proxies. The browser reads SSE with `fetch`
+so it can send the bearer token (§9). A WebSocket would require a separate
+authentication exchange. Browser HTTP/2 would require HTTPS on the listener.
+
+A signed-in board or unified tab can open two SSE requests: one for the
+board views and one for the private inbox. The web UI uses four
+origin-scoped Web Locks as SSE slots. A feed without a slot uses short
+reads (`events_after` or `inbox_after`) from the same cursor.
+A failed stream releases its slot and uses short reads from its last cursor.
+A retryable redaction stop keeps that cursor and repeats the short read once
+before the next slot check. The feed aborts a short read after five seconds.
+It also aborts an SSE request that has not received headers in five seconds.
+An open stream has no deadline. Success, timeout or another retryable
+failure returns to the slot check on its normal schedule. If Web Locks are
+unavailable, every feed uses short reads. This keeps normal RPCs moving
+without sharing credentials or private events between tabs. The CLI still
+uses SSE as before.
 
 ### Activity history
 
