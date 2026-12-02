@@ -77,9 +77,8 @@ function markdownCut(text: string, at: number): number {
 /**
  * A cut preview's text: redacted whole (both readings), then at most the
  * preview's 256 KB, never its withheld tail; Markdown at a safe boundary.
- * The cut is decided on the read as it is, before any redaction (a redacted
- * token can be the start of one that the read cuts), then mapped into the
- * redacted text.
+ * The cut is decided on the read as it is, before any redaction, then
+ * mapped into the redacted text.
  */
 export function withheldTail(text: string, kind: PreviewKind): string {
   // Markdown with its line endings unified to LF first (the renderer reads CRLF and CR as LF).
