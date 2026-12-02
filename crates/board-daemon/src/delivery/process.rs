@@ -596,9 +596,8 @@ fn kill_own(child: &mut std::process::Child) {
 /// said it is not our child any more (`ECHILD`), so it never gets a signal
 /// from us after that. It returns only then: any other read error is
 /// recoverable and read again, so a return confirms that the child is gone.
-/// The SIGCHLD listener is registered before the first
-/// read, so an exit between the two still wakes the next wait; the tick
-/// bounds a missed signal. If the listener cannot register (or its stream
+/// The SIGCHLD listener is registered before the first read, so each exit
+/// wakes a wait; the tick bounds a missed signal. If the listener cannot register (or its stream
 /// ends), the tick alone paces the reads: never a blocking wait. `faults`
 /// reads fail with a recoverable error first (tests; 0 in production).
 pub(super) async fn reap(
@@ -780,9 +779,9 @@ pub(super) async fn run_with_pipes(
         tracing::warn!(kind, error_class = ?error.kind(), "delivery.spawn_failed");
         RunError::Spawn
     })?;
-    // std spawns the child, so we hold it from the start:
-    // tokio's spawn set up the pipes after the start, and on an error there
-    // it dropped the started child with no kill and no reap.
+    // std spawns the child, so we hold it from the start; the pipes are
+    // converted for tokio only after the spawn, and an error there stops and
+    // reaps the child.
     let mut command = command.into_std();
     command
         .stdin(Stdio::piped())

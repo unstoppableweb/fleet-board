@@ -990,9 +990,9 @@ fn start_probe(
 }
 
 /// Takes queued `test_delivery` probes while a probe slot is free, at most
-/// [`PROBE_SLOTS`] in one scheduler pass. A busy answer takes no slot, so it
-/// counts toward that bound: a stream of probes of busy channels cannot
-/// hold back the claims and completions that the pass handles next.
+/// [`PROBE_SLOTS`] in one scheduler pass. A busy answer takes no slot, but it
+/// counts toward that bound, so the pass always goes on to its claims and
+/// completions.
 fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
@@ -1055,8 +1055,8 @@ struct Reservations {
     channels: HashMap<String, Reservation>,
     /// The channel of each job and each reap task.
     tasks: HashMap<tokio::task::Id, String>,
-    /// The overdue reaps of `Held` channels. The scheduler polls this set, so
-    /// a release that ends between its due query and its sleep still wakes it.
+    /// The overdue reaps of `Held` channels. The scheduler polls this set in
+    /// its wait, so each confirmed reap wakes it.
     reaps: JoinSet<bool>,
     cap: usize,
     /// Whether the cap was reached at the last check (logged once).

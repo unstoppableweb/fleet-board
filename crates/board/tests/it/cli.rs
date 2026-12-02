@@ -66,10 +66,9 @@ struct StreamingCli {
 }
 
 /// Installs a SIGCHLD handler once for this test process, before its first
-/// child. An inherited ignored SIGCHLD makes the kernel
-/// reap exited children by itself, so a kill after `try_wait` could reach a
-/// reused pid. With a handler, the kernel keeps each exited child until its
-/// own handle reaps it. tokio's handler stays after its runtime drops.
+/// child. With the handler, the kernel keeps each exited child until its own
+/// handle reaps it, so a kill after `try_wait` reaches only that child.
+/// tokio's handler stays after its runtime drops.
 fn keep_children_until_reaped() -> Result<()> {
     static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     INSTALLED

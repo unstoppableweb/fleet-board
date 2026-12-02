@@ -2596,10 +2596,9 @@ async fn a_pipe_error_after_the_spawn_kills_and_reaps_the_started_child() -> Tes
     Ok(())
 }
 
-/// A program that std cannot start stays `Spawn`: no
-/// program runs.
+/// A program that std cannot start is `Spawn`: no program runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missing_program_is_still_a_spawn_failure() -> TestResult {
+async fn a_missing_program_is_a_spawn_failure() -> TestResult {
     let result = process::run(
         "test",
         tokio::process::Command::new("/nonexistent/fleet-board-182"),
@@ -2878,9 +2877,8 @@ async fn the_pin_exits_when_its_feed_closes() -> TestResult {
 }
 
 /// One exec delivery whose child records its pid in `child.pid` and then
-/// runs until it is killed, with a 5 s channel timeout (so a 7 s backstop;
-/// a shorter one can end before a slow shell start under a parallel test
-/// load records the pid).
+/// runs until it is killed, with a 5 s channel timeout (so a 7 s backstop,
+/// long enough for a slow shell start under a parallel test load).
 /// Returns the store, the agent, the claimed batch and the pid file.
 async fn backstop_case(
     dir: &Path,
@@ -3574,8 +3572,8 @@ async fn the_reservation_cap_counts_running_and_held() -> TestResult {
 /// A store with two agents, each with one exec channel. `held` runs a relay
 /// that, while `<dir>/hang` exists, records its pid in `<dir>/h.pid` and a
 /// line in `<dir>/h-runs`, then waits until it is killed (5 s channel
-/// timeout, so a 7 s backstop: a shorter one can end before a slow shell
-/// start under a parallel test load); otherwise it appends to
+/// timeout, so a 7 s backstop, long enough for a slow shell start under a
+/// parallel test load); otherwise it appends to
 /// `<dir>/h-delivered` and exits. `other` appends to `<dir>/o-delivered` and
 /// exits. Both relays run once first, as the fake `fleet` does.
 struct HeldCase {
@@ -3889,14 +3887,13 @@ async fn a_held_channel_never_holds_a_slot_and_shutdown_ends() -> TestResult {
     Ok(())
 }
 
-/// A release that lands between the scheduler's due query and its wait,
-/// below the reservation cap and with no other wake pending, still resumes
-/// the worker: the reap completion is retained and polled in the wait, so
-/// the held channel's batch is delivered promptly. A seam pauses the worker
-/// once in that gap, at a quiet pass with the held batch due; the test
-/// releases the reap during the pause. No sleep orders the steps.
+/// A confirmed reap resumes the worker with no other wake, below the
+/// reservation cap: the reap completion is retained and polled in the wait,
+/// so the held channel's batch is delivered promptly. A seam pauses the
+/// worker once before its wait, at a quiet pass with the held batch due; the
+/// test releases the reap during the pause. No sleep orders the steps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_release_in_the_wait_gap_resumes_claims_with_no_other_wake() -> TestResult {
+async fn a_confirmed_reap_resumes_claims_with_no_other_wake() -> TestResult {
     let dir = tempfile::tempdir()?;
     let case = HeldCase::new(dir.path()).await?;
     let (mut seams, release, _held) = overdue_reap_seams();

@@ -4801,8 +4801,8 @@ pending | retrying → cancelled
   (`maybe_started`) and the private event `delivery_maybe_started`
   (`channel`, `batch`, `attempt`, `message_ids`) in one transaction, so the
   agent sees that the same messages may arrive again (feature
-  `delivery.maybe_started`). A batch that boardd reclaims after a restart
-  or an expired lease is not marked this way (a separate task).
+  `delivery.maybe_started`). Only an attempt that the worker stopped and
+  reaped is marked this way; a reclaimed batch follows the reclaim rule.
 - **The reap barrier**. The worker's
   backstop (the channel's timeout, the drain grace and a margin) wraps the
   whole attempt, also the stop that kills and reaps a child. Each attempt
@@ -4831,8 +4831,8 @@ pending | retrying → cancelled
   nor a stopped run. Past the bound, for a batch and for both probes, the
   job hands the remaining reaps to the scheduler, which moves the channel
   from `Running` to `Held` and polls the reaps (no bound: each child got
-  SIGKILL; the completion is retained, so a release between the due query
-  and the sleep still wakes the worker). The channel is `Available` again
+  SIGKILL; the scheduler retains each completion and polls it in its wait,
+  so each confirmed reap wakes the worker). The channel is `Available` again
   only when each reap is confirmed: the child's own pid was reaped, or a
   read gave `ECHILD` for it (a definite loss of ownership); any other wait
   error is read again. A reap or a job that panicked, was cancelled or
@@ -4844,10 +4844,8 @@ pending | retrying → cancelled
   The children in a channel's reap scope are the delivery child (exec and
   fleet) and the probe transports; the process-group pin has its own
   clean-up (below).
-  The barrier is process-local. A child that is not reaped when boardd
-  exits can outlive it; the next daemon's startup reclaim decides its
-  batch's outcome, by the same reclaim rule (a restart exception, with the
-  lease reclaims, for a separate task). A
+  The barrier is process-local: at startup, boardd decides the outcome of
+  each batch in flight by the reclaim rule. A
   graceful stop stops claiming and joins only the active jobs, which are
   bounded because none waits for a channel; it does not join the reaps of
   `Held` channels, which end with the process.
@@ -5051,9 +5049,8 @@ pending | retrying → cancelled
     **The worker owns the child from its spawn to its reap**. It starts the
     child with `std::process::Command` (`process_group` of the pin, or a new
     group), holds the std `Child` at
-    all times, and only then converts the pipes for tokio. tokio's own spawn
-    did that set-up after the start and, on an error there, dropped the
-    started child with no kill and no reap. Any error after the std spawn
+    all times, and only then converts the pipes for tokio. Any error after
+    the std spawn
     is `maybe_started` (above): the group kill, the child's own kill
     (std's `Child::kill`, one pid, and std sends nothing after its own
     reap), then the reap, which waits at most `REAP_BOUND`. A cancelled
