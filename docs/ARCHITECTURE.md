@@ -3484,8 +3484,8 @@ One database file `$BOARD_HOME/board.db`.
   failed: this step needs user_version 41: run the steps above it first`)
   and changes nothing. The v40 upgrade test runs this block from this file,
   at 41 and on a copy at 42 (refused). To go further back, run it first,
-  then the 40 → 39 step above. The older steps have no such guard; each
-  step added from now on has one for its own version.
+  then the 40 → 39 step above. Each downgrade step added from now on
+  refuses a store that is not at its own version.
 
   **39 → 38 downgrade (due dates).** Stop the daemon and every agent that
   can start it, in the launchd order above, keep the backup from before the

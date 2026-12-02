@@ -11958,7 +11958,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     let refused = Connection::open(&above)?
         .execute_batch(&step)
         .err()
-        .ok_or("the 41 → 40 step ran on a store at 42")?;
+        .ok_or("the 41 → 40 step must refuse a store at 42")?;
     assert!(
         refused
             .to_string()
