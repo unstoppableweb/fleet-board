@@ -1155,6 +1155,45 @@ test("due dates: focus preloads the picker, so Enter opens it with no loading li
   await expect(page.getByTestId("due-input")).toBeFocused();
 });
 
+// While the picker's chunk loads, Escape cancels the open and keeps the item panel; a press outside
+// the due row cancels it too. A cancelled open never shows the picker when the chunk arrives.
+test("due dates: Escape or a press outside cancels a picker that is still loading", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "due-pending");
+  const created = await createTask(state, board, "Dated later");
+  let release = (): void => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/\/DuePicker-[\w-]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const loading = panel.locator('dd:has([data-testid="item-due"]) [data-testid="lazy-loading"]');
+
+  // Escape: the open is cancelled and the item panel stays.
+  await panel.click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(loading).toHaveCount(0);
+  await expect(panel).toBeVisible();
+
+  // A press outside the due row: the open is cancelled too.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await panel.click({ position: { x: 5, y: 5 } });
+  await expect(loading).toHaveCount(0);
+
+  // The chunk arrives: no picker opens and nothing takes the focus.
+  const arrived = page.waitForResponse((response) => /\/DuePicker-[\w-]+\.js$/.test(new URL(response.url()).pathname));
+  release();
+  await arrived;
+  await page.evaluate(() => new Promise((settled) => requestAnimationFrame(() => setTimeout(settled, 200))));
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(panel).toBeVisible();
+});
+
 test("estimates: the settings scale, the panel row, the card text and history; a value off the scale shows its points; off hides them", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "estimates");
