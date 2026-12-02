@@ -263,7 +263,7 @@ pub(crate) struct TaskWaitArgs {
 }
 
 /// Decodes `arguments` as `T`. A failure is `malformed_request` with the
-/// field's schema path, and never the decoder's text, which quotes values.
+/// field's schema path, and never the decoder's text.
 pub(crate) fn decode<T: DeserializeOwned + JsonSchema>(
     arguments: JsonObject,
 ) -> Result<T, ApiError> {

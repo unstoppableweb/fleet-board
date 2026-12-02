@@ -824,9 +824,8 @@ mod served {
     }
 
     /// M2: an events validation error never echoes an agent token on
-    /// stdio (ADR 0002): serde diagnostics quote the rejected value, so the
-    /// error is the fixed decode error, and stdio has no HTTP response
-    /// filter after the server.
+    /// stdio (ADR 0002): the error is the fixed decode error, and stdio has
+    /// no HTTP response filter after the server.
     #[tokio::test]
     async fn events_errors_never_echo_a_token() {
         let mut manifest = Manifest::current();

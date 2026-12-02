@@ -1351,8 +1351,7 @@ enum Refusal {
 }
 
 /// Every surface that decodes a request answers a rejected body, header,
-/// query or argument with a fixed text: never the decoder's text, which can
-/// quote the input, and so never caller text before the token guard runs.
+/// query or argument with the fixed reply, which holds no part of the input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
     // Attachments on, for the upload rows; MCP and MCP Events on.
@@ -1365,7 +1364,7 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
     .await?;
     let item = create_item(&h, "web").await?;
     // Built at run time: no reply may repeat any of it.
-    let marker = format!("decode-echo-{}", std::process::id());
+    let marker = format!("decode-marker-{}", std::process::id());
     let token = guard_token("plain");
     let rpc = |tcp: bool, body: String| -> TestResult<(bool, Request<Full<Bytes>>)> {
         let mut builder = Request::builder()
@@ -1394,7 +1393,7 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
         }
         Ok((false, builder.body(Full::new(Bytes::from_static(b"x")))?))
     };
-    // Params of the wrong type: the decoder's text quotes them.
+    // Params of the wrong type.
     let create = |params: &str| json!({"method":"create_item","params":params}).to_string();
     let bad_item = format!("{marker}#!");
     let bad_key = format!("{marker} !");

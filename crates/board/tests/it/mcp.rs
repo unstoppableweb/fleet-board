@@ -318,7 +318,7 @@ fn mcp_stdio_smoke() -> Result<()> {
 
     // A rejected argument gets a fixed text: no part of the input (built at
     // run time) comes back, only the schema field.
-    let marker = format!("decode-echo-{}", std::process::id());
+    let marker = format!("decode-marker-{}", std::process::id());
     let rejected = mcp.call(
         "board_item_create",
         json!({ "board": "web", "kind": "task", "title": "t", "fields": marker }),

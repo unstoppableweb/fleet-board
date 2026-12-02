@@ -1400,9 +1400,7 @@ unauthenticated local-administrator Unix socket.
   to the schema: a header name (`X-Board-Item`), a query parameter
   (`board`), the path parameter `id`, or an MCP argument's schema path
   (`fields`, `idempotency_key`). The message and the details hold no part
-  of the input and never the decoder's own text, which can quote a
-  rejected value (a token too) and would reach the caller before the text
-  token guard (`token_in_text`) runs. A caller's map key or an unknown
+  of the input and never the decoder's own text. A caller's map key or an unknown
   argument name is caller text, so the field stops at the object that
   holds it. An unknown method is `unsupported` with a fixed message that
   does not repeat the name. MCP Events answer the same decode errors as

@@ -237,9 +237,8 @@ impl ApiError {
 
     /// Builds the refusal of a request that does not decode: `invalid_request`
     /// with a fixed message, `details.reason` `malformed_request` and, when
-    /// known, `details.field`. A decoder's own text can quote the rejected
-    /// value (a token too) and reaches the caller before any text guard, so
-    /// it is never used. `field` is a schema position (a header name, a query
+    /// known, `details.field`. The reply never holds the decoder's text or
+    /// any part of the input. `field` is a schema position (a header name, a query
     /// parameter, an argument's schema path), never caller text.
     pub fn malformed_request(field: Option<&str>) -> Self {
         let details = match field {

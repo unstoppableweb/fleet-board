@@ -1165,8 +1165,8 @@ async fn download_attachment(
     Extension(identity): Extension<Identity>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    // Parsed here, not by the extractor: its rejection is plain text that
-    // quotes the path.
+    // The handler parses the id itself, so the error reply stays the fixed
+    // reply.
     let Ok(id) = id.parse::<AttachmentId>() else {
         return api_error(ApiError::malformed_request(Some("id")));
     };
@@ -1423,7 +1423,7 @@ fn decode_request(body: &[u8]) -> Result<Request, ApiError> {
     if let Some(method) = value.get("method").and_then(serde_json::Value::as_str)
         && !board_protocol::rpc::METHOD_NAMES.contains(&method)
     {
-        // The name is caller text: the reply does not repeat it.
+        // The reply never repeats the method name.
         return Err(ApiError::unsupported("unsupported method"));
     }
     // Schema 2 rotates the timeline and renames its prefix. A saved cursor
