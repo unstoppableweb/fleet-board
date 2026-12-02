@@ -672,7 +672,7 @@ fn spawn_attachment_collector(board: Arc<Board>) -> tokio::task::JoinHandle<()> 
                 tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+            Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
         }
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_mins(10),
@@ -708,7 +708,7 @@ async fn collect_or_shutdown(
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow_and_update(),
         result = attachments.collect_garbage() => {
             if let Err(error) = result {
-                tracing::warn!(error = %error, "attachment.collector.failed");
+                tracing::warn!(error_class = ?error.code, "attachment.collector.failed");
             }
             false
         }

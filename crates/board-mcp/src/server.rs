@@ -18,7 +18,9 @@ use std::task::{Context, Poll};
 
 use tokio::sync::{Notify, Semaphore};
 
-use crate::backend::{Backend, InboxWaitFilter, TaskCondition, TaskWaitEnd, TaskWaitTarget};
+use crate::backend::{
+    Backend, InboxWaitFilter, MissedFlag, TaskCondition, TaskWaitEnd, TaskWaitTarget,
+};
 use crate::events::{self, StreamTiming};
 use crate::result;
 use crate::tools::{
@@ -312,7 +314,8 @@ impl<B: Backend> McpServer<B> {
         };
         let _permit = self.wait_permit()?;
         let backend = Arc::clone(&self.backend);
-        bounded(&*self.backend, timeout, context, async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        bounded(&*self.backend, deadline, context, async move {
             let found = backend.inbox_wait(filter).await?;
             Ok(json!({ "matched": true, "message": found.message, "cursor": found.cursor }))
         })
@@ -335,21 +338,37 @@ impl<B: Backend> McpServer<B> {
                 ));
             }
         };
+        // One deadline for the backend and for `bounded`, so a retry that
+        // the backend times by it comes before the outer timeout.
+        let deadline = tokio::time::Instant::now() + timeout;
         let target = TaskWaitTarget {
             item: args.item,
             condition,
+            deadline,
         };
         let _permit = self.wait_permit()?;
         let backend = Arc::clone(&self.backend);
-        bounded(&*self.backend, timeout, context, async move {
-            Ok(match backend.task_wait(target).await? {
+        let missed = MissedFlag::default();
+        let flag = missed.clone();
+        let outcome = bounded(&*self.backend, deadline, context, async move {
+            Ok(match backend.task_wait(target, flag).await? {
                 TaskWaitEnd::Matched { item, cursor } => {
                     json!({ "matched": true, "item": item, "cursor": cursor })
                 }
                 TaskWaitEnd::Deleted => json!({ "matched": false, "reason": "item_deleted" }),
             })
         })
-        .await
+        .await?;
+        // A timeout after the wait skipped events (a reset or
+        // `snapshot_required`) says the task may have passed the status in
+        // that gap: an optional field, announced as `task.wait_missed`.
+        Ok(match outcome {
+            Outcome::Value(mut value) if missed.get() && value["reason"] == "timeout" => {
+                value["may_have_missed"] = json!(true);
+                Outcome::Value(value)
+            }
+            other @ Outcome::Value(_) => other,
+        })
     }
 
     /// The permits an open wait holds: the agent's, and the daemon's when
@@ -469,11 +488,10 @@ const UNREAD_REFRESH_LIMIT: Duration = Duration::from_secs(2);
 /// timeout or a cancellation returns at once with the cached count.
 async fn bounded<B: Backend>(
     backend: &B,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     context: &RequestContext<RoleServer>,
     wait: impl Future<Output = Result<Value, ApiError>>,
 ) -> Result<Outcome, ApiError> {
-    let deadline = tokio::time::Instant::now() + timeout;
     let result = tokio::select! {
         result = wait => result,
         () = tokio::time::sleep_until(deadline) => {

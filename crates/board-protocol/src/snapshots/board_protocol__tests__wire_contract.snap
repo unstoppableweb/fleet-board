@@ -7543,6 +7543,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "text.token_guard",
         "query.waiting_order",
         "wait.identity",
+        "task.wait_missed",
         "delivery.lanes"
       ],
       "limits": {

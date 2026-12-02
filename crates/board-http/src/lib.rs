@@ -1798,6 +1798,16 @@ pub mod test_support {
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
 
+    /// The task wait's backoff after a stopped read, with `deadline` as the
+    /// wait's deadline.
+    #[must_use]
+    pub fn task_wait_backoff(deadline: tokio::time::Instant) -> std::time::Duration {
+        super::mcp::task_wait_backoff(deadline)
+    }
+
+    /// The task wait's longest backoff after a stopped read.
+    pub const TASK_WAIT_BACKOFF: std::time::Duration = super::mcp::TASK_WAIT_BACKOFF;
+
     /// [`crate::serve`] with its own `/mcp` body deadline, so a test checks
     /// the deadline, the caps and the shutdown without racing real time.
     pub async fn serve_with_mcp_body_timeout(

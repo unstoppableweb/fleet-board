@@ -3647,6 +3647,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ERROR_READ_FIRST,
         feature::QUERY_WAITING_ORDER,
         feature::WAIT_IDENTITY,
+        feature::TASK_WAIT_MISSED,
     ] {
         assert!(manifest.has_feature(value));
     }

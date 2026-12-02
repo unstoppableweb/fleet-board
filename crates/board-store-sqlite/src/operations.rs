@@ -7157,6 +7157,15 @@ impl Store for SqliteStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
+        #[cfg(feature = "test-support")]
+        if let Some(error) = self
+            .next_events_after_error
+            .lock()
+            .ok()
+            .and_then(|mut next| next.take())
+        {
+            return Err(error);
+        }
         let cursor = *cursor;
         let filter = filter.clone();
         // The progress handler stops the scan at the deadline: a selective
