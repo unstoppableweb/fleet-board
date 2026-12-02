@@ -181,6 +181,12 @@ pub(crate) struct SendCheck<'a> {
     /// `None`: the payload holds no comment text (a channel probe).
     store: Option<Arc<dyn Store>>,
     generation: u64,
+    /// The receiver's disable epoch and the value the worker noted before
+    /// its store check: a disable that began after that note makes the
+    /// attempt stale. `None` for a channel probe.
+    disable: Option<(watch::Receiver<DisableState>, u64)>,
+    /// When the receiver's credential expires: from then on, nothing is sent.
+    expires_at: Option<Timestamp>,
     pause: Option<&'a SendPause>,
 }
 
@@ -188,6 +194,8 @@ impl SendCheck<'_> {
     pub(crate) const ALWAYS: SendCheck<'static> = SendCheck {
         store: None,
         generation: 0,
+        disable: None,
+        expires_at: None,
         pause: None,
     };
 
@@ -201,22 +209,31 @@ impl SendCheck<'_> {
     }
 
     /// Whether the payload is still current: no comment delete or purge
-    /// began since the worker noted the generation. No await.
+    /// began since the worker noted the generation, no disable of the
+    /// receiver began since the worker noted its epoch, and the receiver's
+    /// credential has not expired. No await.
     pub(crate) fn is_current(&self) -> bool {
         self.store
             .as_ref()
             .is_none_or(|store| store.redaction_generation().started == self.generation)
+            && self
+                .disable
+                .as_ref()
+                .is_none_or(|(epochs, noted)| epochs.borrow().epoch == *noted)
+            && self.expires_at.is_none_or(|at| Timestamp::now() < at)
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
     /// transport polls the body.
     pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let (store, generation) = (self.store.clone(), self.generation);
-        move || {
-            store
-                .as_ref()
-                .is_none_or(|store| store.redaction_generation().started == generation)
-        }
+        let check = SendCheck {
+            store: self.store.clone(),
+            generation: self.generation,
+            disable: self.disable.clone(),
+            expires_at: self.expires_at,
+            pause: None,
+        };
+        move || check.is_current()
     }
 
     /// The pause's hold for the webhook body, when it holds there: the body
@@ -234,6 +251,71 @@ impl SendCheck<'_> {
             pause.hold().await;
         }
     }
+}
+
+/// The disable epochs of the agents, kept in memory by the daemon. A disable
+/// raises its agent's epoch, and marks it pending, before its store commit;
+/// it ends pending when the store call returns. The delivery worker notes
+/// the epoch, once no disable is pending, before it reads the agent's state
+/// in the store, and [`SendCheck`] compares it at each hand-off: so a disable
+/// that commits after that read is seen there, with no await. A restart
+/// loses the epochs; the store's own check (a disable cancels the agent's
+/// deliveries in its transaction) covers a disable committed before it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Disables(Arc<std::sync::Mutex<HashMap<AgentId, watch::Sender<DisableState>>>>);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DisableState {
+    epoch: u64,
+    pending: usize,
+}
+
+impl Disables {
+    fn sender(&self, agent: AgentId) -> watch::Sender<DisableState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(agent)
+            .or_insert_with(|| watch::channel(DisableState::default()).0)
+            .clone()
+    }
+
+    /// The agent's epochs, for the worker.
+    pub(crate) fn watch(&self, agent: AgentId) -> watch::Receiver<DisableState> {
+        self.sender(agent).subscribe()
+    }
+
+    /// Starts one disable of `agent`, before its store call. Drop the guard
+    /// when the store call returns, committed or not.
+    pub(crate) fn begin(&self, agent: AgentId) -> DisableGuard {
+        let sender = self.sender(agent);
+        sender.send_modify(|state| {
+            state.epoch += 1;
+            state.pending += 1;
+        });
+        DisableGuard(sender)
+    }
+}
+
+/// One disable in flight ([`Disables::begin`]).
+#[derive(Debug)]
+pub(crate) struct DisableGuard(watch::Sender<DisableState>);
+
+impl Drop for DisableGuard {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|state| state.pending = state.pending.saturating_sub(1));
+    }
+}
+
+/// The agent's epoch once no disable of it is pending; `None` if the
+/// registry is gone.
+async fn settled_epoch(epochs: &mut watch::Receiver<DisableState>) -> Option<u64> {
+    epochs
+        .wait_for(|state| state.pending == 0)
+        .await
+        .ok()
+        .map(|state| state.epoch)
 }
 
 /// Where a test's [`SendPause`] holds an attempt.
@@ -340,6 +422,10 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(rand::random_range(0..=cap))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one batch needs both transports, its lock, the noted state and the test pause"
+)]
 async fn deliver_batch(
     store: Arc<dyn Store>,
     webhook: WebhookChannel,
@@ -347,6 +433,7 @@ async fn deliver_batch(
     lock: Arc<Mutex<()>>,
     mut batch: DeliveryBatch,
     mut generation: u64,
+    mut epochs: watch::Receiver<DisableState>,
     pause: Option<Arc<SendPause>>,
 ) {
     let _guard = lock.lock().await;
@@ -378,6 +465,19 @@ async fn deliver_batch(
         RepointSettlement::Ready(Some(session)) => batch.payload.session = session,
         RepointSettlement::Ready(None) => {}
     }
+    // Noted before the store reads the agent's state (below and in
+    // `delivery_is_current`), so a disable that commits after them is seen
+    // at the hand-off. The expiry never changes after the registration.
+    let Some(mut epoch) = settled_epoch(&mut epochs).await else {
+        return;
+    };
+    let expires_at = match store
+        .get_agent(&board_core::AgentLookup::Id(batch.agent.id))
+        .await
+    {
+        Ok(agent) if agent.state == board_core::AgentState::Active => agent.expires_at,
+        _ => return,
+    };
     if !store.delivery_is_current(&batch).await.unwrap_or(false) {
         return;
     }
@@ -410,6 +510,10 @@ async fn deliver_batch(
         // cancelled batch is never sent, and a reclaimed one is sent only by
         // its new claim.
         if std::mem::replace(&mut retry, true) {
+            let Some(noted) = settled_epoch(&mut epochs).await else {
+                return;
+            };
+            epoch = noted;
             let unchanged = store
                 .renew_delivery(&batch, Timestamp::now())
                 .await
@@ -427,9 +531,17 @@ async fn deliver_batch(
                 return;
             }
         }
+        // An expired receiver gets nothing more. The expiry sweep cancels
+        // its deliveries in its disable transaction, but only when it runs:
+        // from `expires_at` on, this check and the send check stop it first.
+        if expires_at.is_some_and(|at| Timestamp::now() >= at) {
+            return;
+        }
         let check = SendCheck {
             store: Some(Arc::clone(&store)),
             generation,
+            disable: Some((epochs.clone(), epoch)),
+            expires_at,
             pause: pause.as_deref(),
         };
         if let Ok(result) = attempt_checked(
@@ -900,6 +1012,7 @@ const RECOVERY_SLOTS: usize = 4;
 /// exist only for due retries and minute-scale lease/retention maintenance.
 pub(crate) async fn run(
     store: Arc<dyn Store>,
+    disables: Disables,
     config: DeliveryConfig,
     mut probes: mpsc::Receiver<Probe>,
     mut nudges: mpsc::Receiver<AgentId>,
@@ -967,6 +1080,7 @@ pub(crate) async fn run(
             {
                 Ok(Some(batch)) => {
                     let lock = transports.lock(&batch.channel.id);
+                    let epochs = disables.watch(batch.agent.id);
                     tasks.spawn(deliver_batch(
                         Arc::clone(&store),
                         transports.webhook.clone(),
@@ -974,6 +1088,7 @@ pub(crate) async fn run(
                         lock,
                         batch,
                         generation,
+                        epochs,
                         None,
                     ));
                 }
@@ -1067,6 +1182,7 @@ impl crate::Board {
         self.start_expiry_sweeper();
         Ok(tokio::spawn(run(
             Arc::clone(self.store()),
+            self.disables.clone(),
             config,
             receiver,
             nudges,

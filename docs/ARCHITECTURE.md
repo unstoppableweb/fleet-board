@@ -2298,6 +2298,45 @@ generation right before they send:
   retry can send the whole payload again, so the session can get the
   prompt a second time. This is a known window; a follow-up change closes
   it.
+  The same checks stop a payload after the receiver's disable or expiry.
+  The daemon keeps a disable epoch per agent in memory: a disable raises it,
+  and marks it pending, before its store commit, and the mark ends when the
+  store call returns. Before it reads the agent's state in the store (at the
+  claim check, and before each retry's lease renewal), the worker waits
+  until no disable of the receiver is pending and notes the epoch. It also
+  reads the agent's `expires_at` there. Each check above (before the
+  transport starts, and when the transport takes the payload) also compares
+  the epoch and refuses at or after `expires_at`, with no await. So a
+  disable that commits after the worker's store read makes the attempt
+  stale; the retry then finds the batch cancelled (a disable cancels the
+  agent's deliveries in its transaction) and sends nothing. A disable that
+  the store refuses makes one attempt stale, and the retry delivers the
+  batch. An expired receiver gets nothing from its `expires_at` on: the
+  expiry sweep disables the agent and cancels its deliveries in that
+  disable transaction, but the sweep can commit after `expires_at`, and an
+  attempt that passed its store checks before the sweep commit does not
+  read the store again. The clock check stops such a hand-off without the
+  sweep. The sweep also raises the epoch of each agent that it expired,
+  right after its store call returns, so an attempt in progress stays
+  stale when the clock then steps back before `expires_at`. Known limit:
+  a backward clock step inside the microsecond window between the
+  sweep's commit and its epoch raise can let the send check of an
+  attempt in progress pass. The sweep cannot raise before its commit,
+  because the store picks the expired agents in the sweep's own
+  transaction; the raise comes right after the store call returns, with
+  no other await between them. This is inside the accepted clock-step
+  limit (the clock checks use the daemon's wall clock). A disable has no
+  such window: `disable_agent` raises its epoch before its store commit.
+  A restart loses the epochs, and a disable committed before it is
+  in the stored agent state, which the worker reads first.
+  The check and the transport's acceptance of the bytes are not one atomic
+  step: a disable never waits on outbound network I/O, so no lock holds
+  it off. The window is between the last epoch check and the moment the
+  transport accepts the first bytes of a write, and it is at most one
+  stdin write (`process::write_checked` checks right before each
+  `poll_write`) or one webhook body frame (the body checks in the same
+  `poll_frame` that hands the frame to hyper). A disable that commits in
+  that window does not stop that write or frame; it stops the next one.
 
 So, except for the known open paths below, nothing that boardd hands to a
 socket, a pipe or a relay after a delete commits holds the removed text,
@@ -2330,9 +2369,6 @@ follow-up change closes these open paths:
 - **`hello`.** Its reply (the caller's own agent row, the manifest, the
   head cursor and the unread count; no board text) has no last credential
   check, and can go out after the caller's credential change commits.
-- **A delivery after an agent disable.** A channel checks only `started`
-  right before it hands off a payload: a disable of the agent that commits
-  after the claim check does not stop that send.
 - **The SSE stream after a token expiry.** An expiry commits before its
   revocation signal, and when the signal does not follow (a failed read
   after the commit), an open SSE stream of the expired credential is not
@@ -4764,7 +4800,10 @@ pending | retrying → cancelled
 - **Cancellation.** A batch is `cancelled` when all its messages were read
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
-  agent is disabled.
+  agent is disabled. A disable that commits during an attempt stops it at
+  its next check (at most one stdin write or one webhook body frame that
+  was already checked goes out after the commit), and an expired agent
+  gets nothing from its expiry time on (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. All of them go back to
   `retrying`, whatever their age. While running, a delivery whose attempt

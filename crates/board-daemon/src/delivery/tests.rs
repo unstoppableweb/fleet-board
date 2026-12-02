@@ -279,6 +279,62 @@ async fn server(
     Ok((url, handle))
 }
 
+/// A listener for the rows whose receiver must get nothing. It never
+/// answers, and it counts the body bytes (the bytes after the request head)
+/// of every connection as they arrive, also of a request that never
+/// completes. Send on the returned sender to stop it; it then reads each
+/// open connection to its end, and its result is the count.
+async fn body_counter() -> TestResult<(
+    String,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<TestResult<usize>>,
+)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!(
+        "http://localhost:{}/session/session_123/prompt_async",
+        listener.local_addr()?.port()
+    );
+    let (stop, mut stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut stopped => break,
+                accepted = listener.accept() => {
+                    let (mut socket, _) = accepted?;
+                    connections.spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buffer = [0; 4096];
+                        loop {
+                            let n = tokio::time::timeout(
+                                Duration::from_secs(30),
+                                socket.read(&mut buffer),
+                            )
+                            .await
+                            .map_err(|_| "a connection stayed open")??;
+                            if n == 0 {
+                                break;
+                            }
+                            request.extend_from_slice(&buffer[..n]);
+                        }
+                        let body = request
+                            .windows(4)
+                            .position(|value| value == b"\r\n\r\n")
+                            .map_or(0, |end| request.len() - end - 4);
+                        TestResult::Ok(body)
+                    });
+                }
+            }
+        }
+        let mut body = 0;
+        while let Some(joined) = connections.join_next().await {
+            body += joined??;
+        }
+        TestResult::Ok(body)
+    });
+    Ok((url, stop, handle))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_formats_signatures_status_and_secret_permissions() -> TestResult {
     let home = tempfile::tempdir()?;
@@ -614,6 +670,7 @@ async fn repoint_worker_case(
         Arc::new(Mutex::new(())),
         batch,
         store.redaction_generation().finished,
+        Disables::default().watch(agent.id),
         None,
     )
     .await;
@@ -636,6 +693,7 @@ async fn repoint_worker_case(
             Arc::new(Mutex::new(())),
             retry,
             store.redaction_generation().finished,
+            Disables::default().watch(agent.id),
             None,
         )
         .await;
@@ -1236,6 +1294,7 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
     let (shutdown, stop) = watch::channel(false);
     let task = tokio::spawn(run(
         Arc::clone(&reopened),
+        Disables::default(),
         DeliveryConfig {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -1401,6 +1460,7 @@ esac
     let (shutdown, stop) = watch::channel(false);
     let task = tokio::spawn(run(
         Arc::clone(&store),
+        Disables::default(),
         DeliveryConfig {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -1495,6 +1555,7 @@ esac
     let (shutdown, stop) = watch::channel(false);
     let task = tokio::spawn(run(
         Arc::clone(&store),
+        Disables::default(),
         DeliveryConfig {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -1622,6 +1683,7 @@ async fn probes_never_hold_back_deliveries_and_a_stale_requester_runs_nothing() 
     let (shutdown, stop) = watch::channel(false);
     let task = tokio::spawn(run(
         Arc::clone(&store),
+        Disables::default(),
         DeliveryConfig {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -1852,7 +1914,78 @@ async fn a_stale_retry_cancelled_during_its_channel_lookup_sends_nothing() -> Te
     delete_across_a_claimed_batch(DeleteAt::AfterTheFleetStartThenMarkRead).await
 }
 
-/// Where the delete commits in a claimed batch's delivery.
+/// Security boundary: a disable of the receiver that commits while the
+/// webhook connects must not see the payload sent after it. The disable
+/// goes through the daemon (`disable_agent`), which raises the receiver's
+/// epoch before its commit, so the body's check fails when hyper takes it,
+/// and the retry finds the batch cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_during_the_webhook_connect_stops_the_body() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::DisableAtTheWebhookBody).await
+}
+
+/// Security boundary: a disable (through the daemon) that commits while
+/// the fleet `send` starts must not see the payload written to it. The
+/// scripted runner runs the production stdin driver on an in-memory pipe:
+/// no process, no signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_after_the_fleet_start_stops_the_send() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::DisableAfterTheFleetStart).await
+}
+
+/// A disable that the store refuses makes one attempt stale and nothing
+/// more: no byte goes before the retry, and the retry delivers the batch
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_disable_delivers_the_batch_on_the_retry() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RefusedDisableAfterTheFleetStart).await
+}
+
+/// Security boundary, timing row: the receiver's credential expires after
+/// the webhook's check, before any sweep runs. Only the body's own clock
+/// check can stop the send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expiry_after_the_webhook_check_stops_the_body() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::ExpiryAfterTheCheck).await
+}
+
+/// A restart loses the in-memory epochs: a disable committed before it
+/// still stops the receiver's deliveries. The store is closed and opened
+/// again, and a new worker with new epochs runs on it: it delivers to a
+/// control receiver, and the disabled receiver gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_committed_before_a_restart_still_stops_the_delivery() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::DisabledBeforeARestart).await
+}
+
+/// Security boundary: the expiry sweep commits while an attempt is in
+/// progress, and then the clock steps back before the receiver's
+/// `expires_at` (the sweep reads a clock two hours ahead; the send check
+/// reads the real one). The sweep raised the receiver's epoch, so the body's
+/// check still fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_stops_the_body_also_after_the_clock_steps_back() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::SweepThenClockStepBack).await
+}
+
+/// A stale retry does not wait for a disable's post-commit reads: the
+/// pending mark ends when the store call returns, and the retry finds the
+/// batch cancelled while those reads are still held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_retry_does_not_wait_for_the_disable_post_commit_reads() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::DisableHeldAfterItsCommit).await
+}
+
+/// The daemon's `disable_agent` request for the claimed batch's receiver.
+fn disable_receiver() -> TestResult<board_protocol::Request> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "method": "disable_agent",
+        "params": {"agent": "claimed-receiver"}
+    }))?)
+}
+
+/// Where the delete (or the receiver's disable or expiry) commits in a
+/// claimed batch's delivery.
 #[derive(Clone, Copy)]
 enum DeleteAt {
     /// After the claim, before the worker's own check.
@@ -1876,6 +2009,26 @@ enum DeleteAt {
     /// As `AfterTheFleetStart`, and the receiver marks the message read
     /// during the retry's channel lookup.
     AfterTheFleetStartThenMarkRead,
+    /// No delete: the receiver's disable commits in the webhook body's
+    /// first poll.
+    DisableAtTheWebhookBody,
+    /// No delete: the receiver's disable commits while the fleet `send`
+    /// starts.
+    DisableAfterTheFleetStart,
+    /// As `DisableAfterTheFleetStart`, but the store refuses the disable.
+    RefusedDisableAfterTheFleetStart,
+    /// No delete: the receiver's credential expires after the webhook's
+    /// check, and no sweep runs before the send.
+    ExpiryAfterTheCheck,
+    /// No delete: the receiver's disable commits, then the store is opened
+    /// again and a new worker runs on it.
+    DisabledBeforeARestart,
+    /// As `DisableAfterTheFleetStart`, and the disable stops after its
+    /// commit, before its post-commit reads, until the retry ended.
+    DisableHeldAfterItsCommit,
+    /// No delete: the expiry sweep commits after the webhook's check, and
+    /// the clock then steps back before the receiver's `expires_at`.
+    SweepThenClockStepBack,
 }
 
 impl DeleteAt {
@@ -1889,6 +2042,21 @@ impl DeleteAt {
                 | Self::MidStdinWriteOnAnOlderFleet
                 | Self::AfterTheFleetStartThenCancel
                 | Self::AfterTheFleetStartThenMarkRead
+                | Self::DisableAfterTheFleetStart
+                | Self::RefusedDisableAfterTheFleetStart
+                | Self::DisableHeldAfterItsCommit
+        )
+    }
+
+    /// Whether the receiver must get nothing (a disable or an expiry).
+    const fn stops(self) -> bool {
+        matches!(
+            self,
+            Self::DisableAtTheWebhookBody
+                | Self::DisableAfterTheFleetStart
+                | Self::ExpiryAfterTheCheck
+                | Self::DisableHeldAfterItsCommit
+                | Self::SweepThenClockStepBack
         )
     }
 
@@ -2023,19 +2191,27 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     const SECRET: &str = "ghp_LVP08ClaimedSecret0123456789";
     let dir = tempfile::tempdir()?;
     let (url, received) = server(204).await?;
+    let (quiet_url, quiet_stop, quiet) = body_counter().await?;
     let db_path = dir.path().join("claimed.db");
-    let store: Arc<dyn Store> = Arc::new(
+    // Kept concrete as well, so the restart row can close it.
+    let concrete = Arc::new(
         tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&db_path))
             .await??,
     );
+    let store: Arc<dyn Store> = Arc::clone(&concrete) as Arc<dyn Store>;
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
     };
-    let register = |name: &'static str, digest: u8, channels| {
-        let (store, admin) = (Arc::clone(&store), admin.clone());
+    let register = |name: &'static str, digest: u8, channels, ttl_secs: Option<u64>| {
+        let (store, mut admin) = (Arc::clone(&store), admin.clone());
+        if ttl_secs == Some(60) {
+            // The store's shortest ttl is 60 s: register 57 s in the past,
+            // so the agent expires about 3 s from now.
+            admin.now = Timestamp(Timestamp::now().0.saturating_sub(57_000));
+        }
         async move {
             let agent = store
                 .register_agent(
@@ -2043,7 +2219,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     NewAgent {
                         name: AgentName::parse(name)?,
                         parent: None,
-                        ttl_secs: None,
+                        ttl_secs,
                         kind: AgentKind::Agent,
                         display_name: None,
                         harness: None,
@@ -2071,12 +2247,38 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             "wake":["idle"],"content":"summary"
         })
     } else {
+        let target = if at.stops() || matches!(at, DeleteAt::DisabledBeforeARestart) {
+            &quiet_url
+        } else {
+            &url
+        };
         serde_json::json!({
-            "kind":"webhook","url":url,"timeout_secs":20,"content":"summary"
+            "kind":"webhook","url":target,"timeout_secs":20,"content":"summary"
         })
     };
-    let receiver = register("claimed-receiver", 61, vec![registration(channel)]).await?;
-    let author = register("claimed-author", 62, Vec::new()).await?;
+    // The expiry row's receiver expires a few seconds after the start, so
+    // its batch is claimed and held before then. The sweep row's receiver
+    // expires in an hour, before the sweep's clock.
+    let ttl = match at {
+        DeleteAt::ExpiryAfterTheCheck => Some(60),
+        DeleteAt::SweepThenClockStepBack => Some(3600),
+        _ => None,
+    };
+    let receiver = register("claimed-receiver", 61, vec![registration(channel)], ttl).await?;
+    let author = register("claimed-author", 62, Vec::new(), None).await?;
+    let receiver_id = receiver.actor.id().ok_or("receiver id")?;
+    // The disable rows go through the daemon, whose epochs the worker reads.
+    let daemon = crate::Board::new(
+        Arc::clone(&store),
+        crate::DaemonMeta {
+            version: "test".to_owned(),
+            build: "delivery-test".to_owned(),
+            pid: std::process::id(),
+            started_at: Timestamp(1),
+            http_url: None,
+            fleet_bin: None,
+        },
+    );
     let board = store
         .create_board(
             &author,
@@ -2155,11 +2357,16 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .ok_or("no batch was claimed")?;
     assert!(serde_json::to_string(&batch.payload)?.contains(SECRET));
     let (pause, due, resume) = match at {
-        DeleteAt::AtTheWebhookBody => SendPause::at_the_body(),
+        DeleteAt::AtTheWebhookBody | DeleteAt::DisableAtTheWebhookBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
-        | DeleteAt::AfterTheFleetStartThenMarkRead => SendPause::after_the_check(),
+        | DeleteAt::AfterTheFleetStartThenMarkRead
+        | DeleteAt::DisableAfterTheFleetStart
+        | DeleteAt::RefusedDisableAfterTheFleetStart
+        | DeleteAt::DisableHeldAfterItsCommit
+        | DeleteAt::SweepThenClockStepBack
+        | DeleteAt::ExpiryAfterTheCheck => SendPause::after_the_check(),
         _ => SendPause::new(),
     };
     let paused = matches!(
@@ -2170,9 +2377,18 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
             | DeleteAt::AfterTheFleetStartThenMarkRead
+            | DeleteAt::DisableAtTheWebhookBody
+            | DeleteAt::DisableAfterTheFleetStart
+            | DeleteAt::RefusedDisableAfterTheFleetStart
+            | DeleteAt::DisableHeldAfterItsCommit
+            | DeleteAt::SweepThenClockStepBack
+            | DeleteAt::ExpiryAfterTheCheck
     );
-    let retry_hold =
-        matches!(at, DeleteAt::AfterTheFleetStartThenMarkRead).then(|| pause.hold_the_retry());
+    let retry_hold = matches!(
+        at,
+        DeleteAt::AfterTheFleetStartThenMarkRead | DeleteAt::RefusedDisableAfterTheFleetStart
+    )
+    .then(|| pause.hold_the_retry());
     let pause = paused.then(|| Arc::new(pause));
     let (inside_show, show_entered) = oneshot::channel();
     let (leave_show, show_released) = oneshot::channel();
@@ -2202,7 +2418,89 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     if matches!(at, DeleteAt::BeforeTheWorker) {
         store.delete_comment(&author, comment.id).await?;
     }
-    let worker = tokio::spawn(deliver_batch(
+    if matches!(at, DeleteAt::DisabledBeforeARestart) {
+        // A control receiver, subscribed after the claim, gets the next
+        // comment: the new worker's delivery to it shows that it ran. The
+        // receiver gets that comment too, as a pending batch.
+        let (control_url, control_received) = server(204).await?;
+        let control_channel = serde_json::json!({
+            "kind":"webhook","url":control_url,"timeout_secs":20,"content":"summary"
+        });
+        let control = register(
+            "claimed-control",
+            63,
+            vec![registration(control_channel)],
+            None,
+        )
+        .await?;
+        store.join_board(&control, board.id).await?;
+        store
+            .add_subscribers(
+                &control,
+                item.id,
+                vec![control.actor.id().ok_or("control id")?],
+                Some(board_core::SubscriptionLevel::All),
+                board_core::input::Precondition::default(),
+            )
+            .await?;
+        store
+            .add_comment(
+                &author,
+                item.id,
+                board_core::CommentBody::parse("a later comment")?,
+                board_core::CommentKind::Comment,
+                None,
+                board_core::input::Precondition::default(),
+            )
+            .await?;
+        daemon
+            .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
+            .await?;
+        // The restart: the daemon and its epochs go, the store is closed and
+        // opened again (its start-up recovery runs), and a new worker with
+        // new epochs runs on it.
+        drop(daemon);
+        drop(batch);
+        drop(store);
+        Arc::try_unwrap(concrete)
+            .map_err(|_| "the store is still shared")?
+            .close()
+            .await?;
+        let path = dir.path().join("claimed.db");
+        let reopened: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path))
+                .await??,
+        );
+        let (_probe_sender, probes) = mpsc::channel(4);
+        let (_nudge_sender, nudges) = mpsc::channel(4);
+        let (shutdown, stop) = watch::channel(false);
+        let task = tokio::spawn(run(
+            Arc::clone(&reopened),
+            Disables::default(),
+            DeliveryConfig {
+                home: dir.path().to_path_buf(),
+                allow_remote_https: false,
+                fleet_bin: None,
+            },
+            probes,
+            nudges,
+            stop,
+        ));
+        tokio::time::timeout(Duration::from_secs(30), control_received).await??;
+        // The worker claims every due batch in one pass and finishes its
+        // attempts before it stops: a receiver batch it could claim has
+        // completed its request by now.
+        let _ = shutdown.send(true);
+        tokio::time::timeout(Duration::from_secs(30), task).await??;
+        let _ = quiet_stop.send(());
+        let body = tokio::time::timeout(Duration::from_secs(60), quiet).await???;
+        assert_eq!(
+            body, 0,
+            "body bytes went to the disabled receiver after the restart"
+        );
+        return Ok(());
+    }
+    let mut worker = tokio::spawn(deliver_batch(
         Arc::clone(&store),
         WebhookChannel {
             home: dir.path().to_path_buf(),
@@ -2212,6 +2510,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         Arc::new(Mutex::new(())),
         batch,
         generation,
+        daemon.disables.watch(receiver_id),
         pause,
     ));
     if paused {
@@ -2220,7 +2519,86 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         // where the process start runs, or in the webhook body's first poll,
         // after the connect): the delete commits there.
         tokio::time::timeout(Duration::from_secs(30), due).await??;
-        store.delete_comment(&author, comment.id).await?;
+        match at {
+            DeleteAt::DisableAtTheWebhookBody | DeleteAt::DisableAfterTheFleetStart => {
+                daemon
+                    .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
+                    .await?;
+            }
+            DeleteAt::RefusedDisableAfterTheFleetStart => {
+                crate::test_support::refuse_next_credential_change(&daemon);
+                let refused = daemon
+                    .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
+                    .await;
+                assert!(refused.is_err(), "the store refused the disable");
+            }
+            DeleteAt::DisableHeldAfterItsCommit => {
+                let (committed, release) =
+                    crate::test_support::hold_next_credential_commit(&daemon);
+                let request = disable_receiver()?;
+                let caller = {
+                    let daemon = daemon.clone();
+                    tokio::spawn(
+                        async move { daemon.dispatch(request, &ActorRef::LocalAdmin).await },
+                    )
+                };
+                tokio::time::timeout(Duration::from_secs(30), committed).await??;
+                let _ = resume.send(());
+                // The disable committed and holds before its post-commit
+                // reads: the stale retry must end without them.
+                let ended = tokio::time::timeout(Duration::from_secs(10), &mut worker).await;
+                assert!(
+                    ended.is_ok(),
+                    "the stale retry waited for the disable's post-commit reads"
+                );
+                assert!(
+                    ended.is_ok_and(|joined| joined.is_ok()),
+                    "the worker task panicked"
+                );
+                let _ = release.send(());
+                tokio::time::timeout(Duration::from_secs(30), caller).await???;
+                let sent = scripted
+                    .sent
+                    .lock()
+                    .map_err(|_| "the scripted runner is poisoned")?
+                    .len();
+                assert_eq!(sent, 0, "the cancelled batch was sent");
+                return Ok(());
+            }
+            DeleteAt::SweepThenClockStepBack => {
+                crate::test_support::set_sweep_clock_offset(&daemon, Duration::from_secs(7200));
+                let expired = daemon.expire_due_agents(16).await?;
+                assert_eq!(expired, vec![receiver_id], "the sweep expired the receiver");
+                assert!(
+                    Timestamp::now()
+                        < store
+                            .get_agent(&board_core::AgentLookup::Id(receiver_id))
+                            .await?
+                            .expires_at
+                            .ok_or("no expiry")?,
+                    "the send check's clock is before the receiver's expiry"
+                );
+            }
+            DeleteAt::ExpiryAfterTheCheck => {
+                let expires_at = store
+                    .get_agent(&board_core::AgentLookup::Id(receiver_id))
+                    .await?
+                    .expires_at
+                    .ok_or("no expiry")?;
+                assert!(
+                    Timestamp::now() < expires_at,
+                    "the set-up outlasted the receiver's ttl"
+                );
+                // No sweep runs: only the send check's clock check can stop
+                // the send.
+                while Timestamp::now() < expires_at {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            _ => {
+                store.delete_comment(&author, comment.id).await?;
+            }
+        }
         if matches!(at, DeleteAt::AfterTheFleetStartThenCancel) {
             // Removing the channel cancels its batch.
             store
@@ -2237,10 +2615,24 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         let _ = resume.send(());
     }
     if let Some((due, resume)) = retry_hold {
-        // The retry renewed its lease and looked its channel up: the
-        // receiver reads its inbox there, which cancels the batch.
-        tokio::time::timeout(Duration::from_secs(30), due).await??;
-        store.mark_read(&receiver, None).await?;
+        let reached = tokio::time::timeout(Duration::from_secs(30), due).await?;
+        if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
+            assert!(
+                reached.is_ok(),
+                "the first attempt went on: no stale retry after the refused disable"
+            );
+            let before = scripted
+                .sent
+                .lock()
+                .map_err(|_| "the scripted runner is poisoned")?
+                .len();
+            assert_eq!(before, 0, "a payload went out before the retry");
+        } else {
+            // The retry renewed its lease and looked its channel up: the
+            // receiver reads its inbox there, which cancels the batch.
+            reached?;
+            store.mark_read(&receiver, None).await?;
+        }
         let _ = resume.send(());
     }
     if at.mid_stdin() {
@@ -2281,10 +2673,16 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             assert!(sent.is_empty(), "a cut prompt was sent again");
             return Ok(());
         }
-        if matches!(
-            at,
-            DeleteAt::AfterTheFleetStartThenCancel | DeleteAt::AfterTheFleetStartThenMarkRead
-        ) {
+        if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
+            assert_eq!(sent.len(), 1, "the retry did not deliver the batch once");
+            return Ok(());
+        }
+        if at.stops()
+            || matches!(
+                at,
+                DeleteAt::AfterTheFleetStartThenCancel | DeleteAt::AfterTheFleetStartThenMarkRead
+            )
+        {
             assert!(
                 sent.is_empty(),
                 "the cancelled batch was sent ({} inputs)",
@@ -2300,6 +2698,14 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         return Ok(());
     }
     tokio::time::timeout(Duration::from_secs(30), worker).await??;
+    if at.stops() {
+        // The worker ended and dropped its client: the counter reads each
+        // connection to its end.
+        let _ = quiet_stop.send(());
+        let body = tokio::time::timeout(Duration::from_secs(60), quiet).await???;
+        assert_eq!(body, 0, "body bytes went out after the disable or expiry");
+        return Ok(());
+    }
     let sent = String::from_utf8(tokio::time::timeout(Duration::from_secs(30), received).await??)?;
     assert!(
         sent.contains("summary"),

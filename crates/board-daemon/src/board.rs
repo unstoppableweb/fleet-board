@@ -71,6 +71,8 @@ pub struct Board {
     presence_window: Duration,
     shutdown: tokio::sync::watch::Sender<bool>,
     identities: Arc<Mutex<HashMap<AgentId, IdentityState>>>,
+    /// The agents' disable epochs, read by the delivery worker.
+    pub(crate) disables: crate::delivery::Disables,
     pub(crate) delivery:
         Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::delivery::Probe>>>,
     pub(crate) delivery_nudges: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentId>>>,
@@ -397,6 +399,7 @@ impl Board {
             presence_window,
             shutdown,
             identities: Arc::new(Mutex::new(HashMap::new())),
+            disables: crate::delivery::Disables::default(),
             delivery: Arc::new(std::sync::OnceLock::new()),
             delivery_nudges: Arc::new(std::sync::OnceLock::new()),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
@@ -807,6 +810,9 @@ impl Board {
             // Flags set before the commit, so a check after it never passes.
             let mut pending = PendingRevocation::begin(&board, agent)?;
             let disabling = matches!(&change, CredentialChange::Disable);
+            // Raised before the commit, so no delivery hands a payload off
+            // after it; pending until the store call returns.
+            let delivery_stop = disabling.then(|| board.disables.begin(agent));
             #[cfg(feature = "test-support")]
             if let Some((held, release)) = board.hooks().take_change_hold() {
                 let _ = held.send(());
@@ -828,6 +834,10 @@ impl Board {
                     CredentialChange::Disable => board.store.disable_agent(&ctx, agent).await,
                 }
             };
+            // The store call returned (committed, refused or failed): a
+            // retry reads the outcome in the store, so it does not wait for
+            // the post-commit reads below.
+            drop(delivery_stop);
             let written = match written {
                 Ok(written) => written,
                 // A refusal rolls the transaction back: nothing committed.
@@ -850,6 +860,11 @@ impl Board {
                 Err(error) => return Err(map_store_error(error)),
             };
             #[cfg(feature = "test-support")]
+            if let Some((committed, release)) = board.hooks().take_commit_hold() {
+                let _ = committed.send(());
+                let _ = release.await;
+            }
+            #[cfg(feature = "test-support")]
             assert!(
                 !board.hooks().take_panic_after_commit(),
                 "test hook: a panic after the credential commit"
@@ -870,9 +885,17 @@ impl Board {
     }
 
     pub(crate) async fn expire_due_agents(&self, limit: u32) -> Result<Vec<AgentId>, ApiError> {
+        #[cfg(feature = "test-support")]
+        let now = Timestamp(
+            Timestamp::now()
+                .0
+                .saturating_add(self.hooks().sweep_clock_ms()),
+        );
+        #[cfg(not(feature = "test-support"))]
+        let now = Timestamp::now();
         let ctx = WriteCtx {
             actor: ActorRef::LocalAdmin,
-            now: Timestamp::now(),
+            now,
             idempotency: None,
             surface: None,
         };
@@ -882,6 +905,13 @@ impl Board {
             .await
             .map_err(map_store_error)?
             .value;
+        // The sweep disabled these agents and cancelled their deliveries:
+        // raise their epochs at once, as a disable does, so an attempt in
+        // progress does not pass its clock check again after the clock
+        // steps back before `expires_at`.
+        for agent_id in &expired {
+            drop(self.disables.begin(*agent_id));
+        }
         for agent_id in &expired {
             let agent = self
                 .store

@@ -55,6 +55,8 @@ pub mod test_support {
         fail_events_after: Mutex<Option<StoreError>>,
         fail_credential_check: Mutex<Option<StoreError>>,
         hold_change: Mutex<Option<ChangeHold>>,
+        hold_commit: Mutex<Option<ChangeHold>>,
+        sweep_clock_ms: std::sync::atomic::AtomicI64,
     }
 
     /// The pending signal and the release of [`hold_next_credential_change`].
@@ -95,6 +97,19 @@ pub mod test_support {
         /// Takes the hold of the next credential change, if one is set.
         pub(crate) fn take_change_hold(&self) -> Option<ChangeHold> {
             self.hold_change
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+        }
+
+        /// The offset of the expiry sweep's clock, in milliseconds.
+        pub(crate) fn sweep_clock_ms(&self) -> i64 {
+            self.sweep_clock_ms.load(Ordering::SeqCst)
+        }
+
+        /// Takes the post-commit hold of the next credential change.
+        pub(crate) fn take_commit_hold(&self) -> Option<ChangeHold> {
+            self.hold_commit
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take())
@@ -152,6 +167,33 @@ pub mod test_support {
             *slot = Some((pending, released));
         }
         (reached, release)
+    }
+
+    /// The next credential change stops after its store commit, before its
+    /// post-commit reads and its revocation signal, until the returned
+    /// sender sends or drops. The returned receiver fires at the stop.
+    pub fn hold_next_credential_commit(
+        board: &Board,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (committed, reached) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        if let Ok(mut slot) = board.hooks().hold_commit.lock() {
+            *slot = Some((committed, released));
+        }
+        (reached, release)
+    }
+
+    /// The expiry sweep reads its clock `offset` ahead of the real time;
+    /// the send checks keep the real time. So a test can show a clock that
+    /// steps back after a sweep, with no change of the system clock.
+    pub fn set_sweep_clock_offset(board: &Board, offset: std::time::Duration) {
+        board.hooks().sweep_clock_ms.store(
+            i64::try_from(offset.as_millis()).unwrap_or(i64::MAX),
+            Ordering::SeqCst,
+        );
     }
 
     /// The next credential change sets no revocation flag before its commit
