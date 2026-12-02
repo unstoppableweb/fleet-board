@@ -76,6 +76,9 @@ pub struct Board {
     pub(crate) delivery_nudges: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentId>>>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
+    /// A test's hold on a delete after its store write and before its
+    /// erase; `None` in production.
+    delete_committed_hook: Option<crate::attachments::HookSlot>,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
@@ -401,6 +404,7 @@ impl Board {
             delivery_nudges: Arc::new(std::sync::OnceLock::new()),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
+            delete_committed_hook: None,
             mcp_http: false,
             mcp_events: false,
             #[cfg(feature = "test-support")]
@@ -450,6 +454,50 @@ impl Board {
                         }
                     }
                     _ = interval.tick() => presence.sweep(Timestamp::now()),
+                }
+            }
+        })
+    }
+
+    /// Starts the attachment collector until shutdown: it first completes
+    /// each erase that an earlier daemon did not finish, then runs
+    /// the garbage collector when an upload asks for it and each hour. It
+    /// ends at once without attachments. `boardd` calls it at start.
+    pub fn start_attachment_collector(&self) -> tokio::task::JoinHandle<()> {
+        let attachments = self.attachments.clone();
+        let mut shutdown = self.shutdown_receiver();
+        tokio::spawn(async move {
+            let Some(attachments) = attachments else {
+                return;
+            };
+            match attachments.erase_pending_blobs().await {
+                Ok(report) if report.failed > 0 => {
+                    tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+            }
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_mins(10),
+                Duration::from_hours(1),
+            );
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow_and_update() {
+                            break;
+                        }
+                    }
+                    () = attachments.wait_for_collection() => {
+                        if collect_or_shutdown(&mut shutdown, &attachments).await {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if collect_or_shutdown(&mut shutdown, &attachments).await {
+                            break;
+                        }
+                    }
                 }
             }
         })
@@ -513,6 +561,15 @@ impl Board {
         if let Some(service) = self.attachments.as_mut().and_then(Arc::get_mut) {
             service.set_admitted_hook(hook);
         }
+        self
+    }
+
+    /// Test only: a hook that a comment, item, board or attachment delete
+    /// awaits after its store write commits and before its erase starts.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_delete_committed_hook(mut self, hook: crate::attachments::UploadHook) -> Self {
+        self.delete_committed_hook = Some(crate::attachments::HookSlot(hook));
         self
     }
 
@@ -1109,6 +1166,9 @@ impl Board {
                     ReplayedDelete::FromEvent(board_store::DeletedKind::Board)
                 }
             }),
+            RequestBody::DeleteAttachment(params) => Some(ReplayedDelete::Named(
+                board_store::ErasureSource::Attachment(params.attachment),
+            )),
             _ => None,
         };
         let rpc::Request { mut body, meta } = request;
@@ -1140,13 +1200,8 @@ impl Board {
             }
             tracing::debug!(method, actor = ctx.actor.name(), seq = %stored.cursor.seq, "daemon.dispatch.replayed");
             // A replay read again only reads: the first replay ran the erasure.
-            if let Some(deleted) = deleted
-                && again.is_none()
-            {
-                self.erase_after_replayed_delete(deleted, &stored.cursor, true)
-                    .await?;
-            }
-            return replay_result(&method, stored);
+            let deleted = deleted.filter(|_| again.is_none());
+            return self.replay(deleted, stored, &method, &ctx).await;
         }
         if is_mutating {
             // Sizes and counts first, with their usual errors: each text
@@ -1193,13 +1248,7 @@ impl Board {
                 ) && ctx.idempotency.is_some() =>
             {
                 match self.lookup(&ctx, false).await? {
-                    Some(stored) => {
-                        if let Some(deleted) = deleted {
-                            self.erase_after_replayed_delete(deleted, &stored.cursor, true)
-                                .await?;
-                        }
-                        replay_result(&method, stored)
-                    }
+                    Some(stored) => self.replay(deleted, stored, &method, &ctx).await,
                     None => Err(error),
                 }
             }
@@ -1218,17 +1267,74 @@ impl Board {
         result
     }
 
-    /// [`Self::erase_after_delete`] for a delete or its keyed replay. A
-    /// replay that named the item or board by number, key or slug, or that
-    /// the writer answered after the reference was resolved again (R3-D05),
-    /// finds it from the delete's own event at the stored cursor:
-    /// the replay then fails while one of that delete's
-    /// erasures stays pending, as a replay by id does.
+    /// Answers a keyed replay. A delete's replay first finishes its erase
+    /// ([`Self::erase_after_replayed_delete`]). A redacting commit (an item,
+    /// board or comment delete) can rewrite the stored result during that
+    /// wait, so the answer is the stored result read again after it, with
+    /// no await between that read and the reply.
+    async fn replay(
+        &self,
+        deleted: Option<ReplayedDelete>,
+        stored: StoredResult,
+        method: &str,
+        ctx: &WriteCtx,
+    ) -> Result<Value, ApiError> {
+        // Without attachments no erase runs, so nothing waits between the
+        // read and the reply.
+        let Some(deleted) = deleted.filter(|_| self.attachments.is_some()) else {
+            return replay_result(method, stored);
+        };
+        let original = (stored.cursor, Some(stored.created_at));
+        // By number, key or slug, a new delete under the same key could
+        // name another item or board, so only a delete by id is retryable.
+        let retryable = matches!(deleted, ReplayedDelete::Named(_));
+        self.erase_after_replayed_delete(deleted, &stored, method)
+            .await?;
+        let stored = self.read_again(ctx, original, retryable).await?;
+        replay_result(method, stored)
+    }
+
+    /// The stored result of `ctx`'s keyed request read again after its
+    /// erase, only while the ledger row is still the one read before the
+    /// erase: the same cursor and the same
+    /// `created_at`. A new row under the key comes only after the original
+    /// expired, so it has another `created_at`, also with the same
+    /// cursor; a concurrent request that committed the key first wrote the
+    /// row that this one read, so it compares equal. The result
+    /// itself is not compared: a redaction rewrites it in place during the
+    /// wait, and the answer is that rewritten result. Method and
+    /// fingerprint are exact through the lookup: a row written by a request
+    /// with another one is the read-first answer ([`stored_result_gone`]).
+    /// A row that is gone or another fails closed: `unavailable`
+    /// with no result.
+    async fn read_again(
+        &self,
+        ctx: &WriteCtx,
+        (cursor, created_at): (Cursor, Option<Timestamp>),
+        retryable: bool,
+    ) -> Result<StoredResult, ApiError> {
+        self.lookup(ctx, true)
+            .await?
+            .filter(|again| again.cursor == cursor && Some(again.created_at) == created_at)
+            .ok_or_else(|| {
+                ApiError::unavailable(
+                    "the stored result of this request expired or changed during its file \
+                     erase; read the current state before you repeat the request",
+                    retryable,
+                )
+            })
+    }
+
+    /// [`Self::erase_after_delete`] for a keyed replay of a delete. A
+    /// request that named the item or board by number, key or slug finds
+    /// it from the delete's own event at the stored cursor:
+    /// the replay then fails while one of that
+    /// delete's erasures stays pending, as a replay by id does.
     async fn erase_after_replayed_delete(
         &self,
         deleted: ReplayedDelete,
-        cursor: &board_core::Cursor,
-        keyed: bool,
+        stored: &StoredResult,
+        method: &str,
     ) -> Result<(), ApiError> {
         if self.attachments.is_none() {
             return Ok(());
@@ -1237,89 +1343,113 @@ impl Board {
             ReplayedDelete::Named(source) => Some(source),
             ReplayedDelete::FromEvent(kind) => self
                 .store
-                .deleted_at(cursor, kind)
+                .deleted_at(&stored.cursor, kind)
                 .await
                 .map_err(map_store_error)?,
         };
-        self.erase_after_delete(source, keyed).await
+        let what = method.strip_prefix("delete_").unwrap_or("comment");
+        self.erase_after_delete(source, what).await
     }
 
-    /// Erases the files that only a deleted comment, item or board used,
-    /// before the delete answers; a keyed replay
-    /// of the delete runs it too. The pass also tries every other pending
-    /// erasure (an earlier delete's, a failed upload's), but only the
-    /// delete's own erasures decide the answer: a file of another delete
-    /// that keeps failing is logged by the pass and never blocks this one.
-    /// `None` (a replay whose stored cursor's event the log no longer
-    /// holds) runs the pass and checks nothing.
-    /// The pass and the check run in their own task, so a client that drops
-    /// the request after the commit does not stop them. While an erasure of
-    /// this delete stays pending, the answer is `unavailable`: the delete
-    /// itself committed, and the daemon also erases a pending file at its
-    /// next start and at each collector pass. It is retryable when a retry
-    /// runs the erase again on the same deleted object: a `keyed` delete
-    /// (the key replays its result) or a comment delete (a second delete of
-    /// the comment id changes nothing). An unkeyed item or board delete
-    /// would resolve its number, key or slug again, which can now name
-    /// another item or board, so its answer is not retryable and says that
-    /// the delete committed (R4-D03).
+    /// Runs [`erase_for_delete`] for a keyed replay in its own task, so a
+    /// client that drops the request does not stop it.
     async fn erase_after_delete(
         &self,
         source: Option<board_store::ErasureSource>,
-        keyed: bool,
+        what: &str,
     ) -> Result<(), ApiError> {
         let Some(attachments) = self.attachments.as_ref() else {
             return Ok(());
         };
         let service = Arc::clone(attachments);
         let store = Arc::clone(&self.store);
-        let finished = tokio::spawn(async move {
-            match service.erase_pending_blobs().await {
-                Ok(report) if report.failed > 0 => {
-                    tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
-            }
-            match source {
-                Some(source) => store.delete_blob_erasures(source).await,
-                None => Ok(Vec::new()),
-            }
+        let owned = what.to_owned();
+        tokio::spawn(async move {
+            erase_for_delete(&service, store.as_ref(), source, &owned, true).await
         })
-        .await;
-        let what = match source {
-            Some(board_store::ErasureSource::Comment(_)) | None => "comment",
-            Some(board_store::ErasureSource::Item(_)) => "item",
-            Some(board_store::ErasureSource::Board(_)) => "board",
-        };
-        let retry = keyed || matches!(source, Some(board_store::ErasureSource::Comment(_)) | None);
-        let next = if retry {
-            "retry the delete".to_owned()
-        } else {
-            format!(
-                "the daemon erases it at its next collector pass; do not repeat the delete \
-                 without an idempotency key, because the reference can now name another {what}"
-            )
-        };
-        match finished {
-            Ok(Ok(own)) if own.is_empty() => Ok(()),
-            Ok(Ok(_)) | Err(_) => Err(ApiError::unavailable(
-                format!(
-                    "the {what} is deleted, but a file that only it used could not be erased \
-                     yet; {next}"
-                ),
-                retry,
-            )),
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error, "attachment.erase.check_failed");
-                Err(ApiError::unavailable(
-                    format!(
-                        "the {what} is deleted, but its file erase could not be checked; {next}"
-                    ),
-                    retry,
-                ))
+        .await
+        .unwrap_or_else(|_| Err(unfinished_erase(what, true)))
+    }
+
+    /// Runs a delete's store write and then the erase of the files that only
+    /// it used (see [`erase_for_delete`]) in one detached task, and waits
+    /// for both. Before the write it adopts a blob root
+    /// with no `store_id` yet. The writer can commit after the request
+    /// future is dropped: in one task, a dropped request cannot skip the
+    /// erase. `source` names the delete's erasure records from its result;
+    /// for a writer-level replay of an item or board delete, `replayed`
+    /// names the kind whose id comes from the delete's own event at the
+    /// stored cursor instead. `keyed` (the request has an
+    /// idempotency key) decides with `what` if a failed erase is retryable.
+    /// The second value is the erase's answer, for the caller to
+    /// return after its own bookkeeping.
+    async fn delete_and_erase<T, W, S>(
+        &self,
+        what: &'static str,
+        keyed: bool,
+        replayed: Option<board_store::DeletedKind>,
+        write: W,
+        source: S,
+    ) -> Result<(Written<T>, Result<(), ApiError>), ApiError>
+    where
+        T: Send + 'static,
+        W: std::future::Future<Output = Result<Written<T>, StoreError>> + Send + 'static,
+        S: FnOnce(&Written<T>) -> board_store::ErasureSource + Send + 'static,
+    {
+        let attachments = self.attachments.clone();
+        let store = Arc::clone(&self.store);
+        let hook = self.delete_committed_hook.clone();
+        // A spawned task is outside the caller's commit note scope: the
+        // write records its commit in a scope of its own, which goes back
+        // with the result (as for an upload).
+        let (result, note) = tokio::spawn(async move {
+            let mut note = board_store::commit_note::CommitNote::default();
+            let result = async {
+                if let Some(service) = &attachments {
+                    service.adopt_blob_root().await?;
+                }
+                let (written, own) = board_store::commit_note::scope(write).await;
+                note = own;
+                let written = written.map_err(map_store_error)?;
+                if let Some(crate::attachments::HookSlot(hook)) = &hook {
+                    hook().await;
+                }
+                let Some(service) = attachments else {
+                    return Ok((written, Ok(())));
+                };
+                let source = match replayed.filter(|_| written.replayed) {
+                    Some(kind) => store
+                        .deleted_at(&written.cursor, kind)
+                        .await
+                        .map_err(map_store_error),
+                    None => Ok(Some(source(&written))),
+                };
+                let erased = match source {
+                    Ok(source) => {
+                        erase_for_delete(&service, store.as_ref(), source, what, keyed).await
+                    }
+                    Err(error) => Err(error),
+                };
+                Ok((written, erased))
             }
+            .await;
+            (result, note)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Err(unfinished_erase(what, keyed)),
+                board_store::commit_note::CommitNote::default(),
+            )
+        });
+        if let (Some(generation), Ok((written, _))) = (note.expected(), &result) {
+            // A first-run comment, item or board delete raised the
+            // generation in its own commit; an attachment delete and a
+            // replay did not.
+            let raised = what != "attachment" && !written.replayed;
+            board_store::commit_note::record(generation, raised);
         }
+        result
     }
 
     /// The stored result of `ctx`'s key. `again`: a replay read again, for
@@ -1987,25 +2117,21 @@ impl Board {
                     .resolve_board(&params.board)
                     .await
                     .map_err(map_store_error)?;
-                let written = self
-                    .store
-                    .delete_board(ctx, board)
-                    .await
-                    .map_err(map_store_error)?;
-                // The board's attachment files go before the answer (#112).
-                // A writer-level replay finds its board from the delete's own
-                // event, never from the slug resolved again (R3-D05).
-                let deleted = if written.replayed {
-                    ReplayedDelete::FromEvent(board_store::DeletedKind::Board)
-                } else {
-                    ReplayedDelete::Named(board_store::ErasureSource::Board(board))
-                };
-                self.erase_after_replayed_delete(
-                    deleted,
-                    &written.cursor,
-                    ctx.idempotency.is_some(),
-                )
-                .await?;
+                // The board's attachment files go before the answer, in the
+                // same task as the write. A writer-level replay
+                // finds its board from the delete's own event, never from the
+                // slug resolved again.
+                let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
+                let (written, erased) = self
+                    .delete_and_erase(
+                        "board",
+                        ctx.idempotency.is_some(),
+                        Some(board_store::DeletedKind::Board),
+                        async move { store.delete_board(&ctx, board).await },
+                        move |_| board_store::ErasureSource::Board(board),
+                    )
+                    .await?;
+                erased?;
                 let Written {
                     value: deleted,
                     cursor,
@@ -3536,35 +3662,31 @@ impl Board {
             }
             RequestBody::DeleteItem(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
-                let written = self
-                    .store
-                    .delete_item(
-                        ctx,
-                        item,
-                        params.cascade,
-                        params.detach,
-                        Precondition {
-                            if_version: params.if_version,
-                            if_status: None,
-                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
-                        },
-                    )
-                    .await
-                    .map_err(map_store_error)?;
-                // The attachment files of the item and of its deleted
-                // descendants go before the answer (#112). A writer-level
-                // replay finds its item from the delete's own event (R3-D05).
-                let deleted = if written.replayed {
-                    ReplayedDelete::FromEvent(board_store::DeletedKind::Item)
-                } else {
-                    ReplayedDelete::Named(board_store::ErasureSource::Item(item))
+                let precondition = Precondition {
+                    if_version: params.if_version,
+                    if_status: None,
+                    if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
                 };
-                self.erase_after_replayed_delete(
-                    deleted,
-                    &written.cursor,
-                    ctx.idempotency.is_some(),
-                )
-                .await?;
+                let (cascade, detach) = (params.cascade, params.detach);
+                // The attachment files of the item and of its deleted
+                // descendants go before the answer, in the same task as the
+                // write. A writer-level replay finds its item
+                // from the delete's own event.
+                let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
+                let (written, erased) = self
+                    .delete_and_erase(
+                        "item",
+                        ctx.idempotency.is_some(),
+                        Some(board_store::DeletedKind::Item),
+                        async move {
+                            store
+                                .delete_item(&ctx, item, cascade, detach, precondition)
+                                .await
+                        },
+                        move |_| board_store::ErasureSource::Item(item),
+                    )
+                    .await?;
+                erased?;
                 let Written {
                     value: deleted,
                     cursor,
@@ -3805,11 +3927,17 @@ impl Board {
                 })
             }
             RequestBody::DeleteComment(params) => {
-                let written = self
-                    .store
-                    .delete_comment(ctx, params.comment)
-                    .await
-                    .map_err(map_store_error)?;
+                let comment = params.comment;
+                let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
+                let (written, erased) = self
+                    .delete_and_erase(
+                        "comment",
+                        ctx.idempotency.is_some(),
+                        None,
+                        async move { store.delete_comment(&ctx, comment).await },
+                        move |_| board_store::ErasureSource::Comment(comment),
+                    )
+                    .await?;
                 if !written.replayed
                     && let Some(attachments) = self.attachments.as_ref()
                 {
@@ -3823,11 +3951,7 @@ impl Board {
                         attachments.note_released(released);
                     }
                 }
-                self.erase_after_delete(
-                    Some(board_store::ErasureSource::Comment(params.comment)),
-                    ctx.idempotency.is_some(),
-                )
-                .await?;
+                erased?;
                 comment_delete_result(written)
             }
             RequestBody::PurgeCommentRevisions(params) => {
@@ -3971,15 +4095,50 @@ impl Board {
                     .attachments
                     .as_ref()
                     .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
-                let written = attachments
-                    .delete(
-                        ctx,
-                        params.attachment,
-                        params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                let attachment = params.attachment;
+                let if_owner = params.if_owner.map(|owner| owner.map(|owner| owner.id));
+                // A file whose last use this removes goes before the answer,
+                // in the same task as the write.
+                let (store, owned) = (Arc::clone(&self.store), ctx.clone());
+                let (written, erased) = self
+                    .delete_and_erase(
+                        "attachment",
+                        ctx.idempotency.is_some(),
+                        None,
+                        async move {
+                            let written = store
+                                .delete_attachment(&owned, attachment, if_owner)
+                                .await?;
+                            let row =
+                                ledger_row_created_at(store.as_ref(), &owned, written.replayed)
+                                    .await?;
+                            Ok(Written {
+                                value: (written.value, row),
+                                events: written.events,
+                                cursor: written.cursor,
+                                inbox_cursor: written.inbox_cursor,
+                                replayed: written.replayed,
+                            })
+                        },
+                        move |_| board_store::ErasureSource::Attachment(attachment),
                     )
                     .await?;
+                let (deleted, row) = written.value;
+                if !written.replayed {
+                    attachments.note_released(deleted.size);
+                }
+                erased?;
+                // An item or comment delete can redact the keyed result while
+                // the erase runs: a keyed delete answers that result read
+                // again, with no await before the reply.
+                let attachment = if ctx.idempotency.is_some() {
+                    let stored = self.read_again(ctx, (written.cursor, row), true).await?;
+                    restored::<board_core::Attachment>(stored)?.value
+                } else {
+                    deleted
+                };
                 value(&AttachmentDeleted {
-                    attachment: written.value,
+                    attachment,
                     cursor: written.cursor,
                     replayed: written.replayed,
                 })
@@ -5297,11 +5456,134 @@ fn restored<T: serde::de::DeserializeOwned>(stored: StoredResult) -> Result<Writ
 /// The delete that a keyed replay finishes the erasures of.
 #[derive(Debug, Clone, Copy)]
 enum ReplayedDelete {
-    /// The request named the comment, item or board by id.
+    /// The request named the comment, item, board or attachment by id.
     Named(board_store::ErasureSource),
     /// The request named the item or board by number, key or slug: the
     /// delete's own event names it.
     FromEvent(board_store::DeletedKind),
+}
+
+/// One collector pass, or `true` when shutdown comes first.
+async fn collect_or_shutdown(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    attachments: &AttachmentService,
+) -> bool {
+    tokio::select! {
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow_and_update(),
+        result = attachments.collect_garbage() => {
+            if let Err(error) = result {
+                tracing::warn!(error = %error, "attachment.collector.failed");
+            }
+            false
+        }
+    }
+}
+
+/// The answer when a delete's task ended before it reported (it panicked).
+fn unfinished_erase(what: &str, keyed: bool) -> ApiError {
+    let (retry, next) = erase_retry(what, keyed);
+    ApiError::unavailable(
+        format!("the {what} delete did not finish its file erase; {next}"),
+        retry,
+    )
+}
+
+/// Whether a delete whose erase failed is retryable, and what the answer
+/// tells the caller to do. A retry is safe when it acts on the same deleted
+/// object: a keyed retry replays the result, and a comment or attachment
+/// delete names its target by id. An unkeyed item or board delete would
+/// resolve its number, key or slug again, which can now name another item
+/// or board, so it is not retryable.
+fn erase_retry(what: &str, keyed: bool) -> (bool, String) {
+    if keyed || !matches!(what, "item" | "board") {
+        (true, "retry the delete".to_owned())
+    } else {
+        (
+            false,
+            format!(
+                "the daemon erases it at its next collector pass; do not repeat the delete \
+                 without an idempotency key, because the reference can now name another {what}"
+            ),
+        )
+    }
+}
+
+/// Erases the files that only a deleted comment, item, board or attachment
+/// used, before the delete answers; a
+/// keyed replay of the delete runs it too. The pass also tries every other
+/// pending erasure (an earlier delete's, a failed upload's), but only the
+/// delete's own erasures decide the answer: a file of another delete that
+/// keeps failing is logged by the pass and never blocks this one. `None` (a
+/// replay whose stored cursor's event the log no longer holds) runs the
+/// pass and checks nothing. The caller runs it in a detached task, so a
+/// client that drops the request does not stop it. While an erasure of this
+/// delete stays pending, the answer is `unavailable`: the delete itself
+/// committed, and the daemon also erases a pending file at its next start
+/// and at each collector pass. [`erase_retry`] decides if it is retryable.
+async fn erase_for_delete(
+    service: &AttachmentService,
+    store: &dyn Store,
+    source: Option<board_store::ErasureSource>,
+    what: &str,
+    keyed: bool,
+) -> Result<(), ApiError> {
+    match service.erase_pending_blobs().await {
+        Ok(report) if report.failed > 0 => {
+            tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+    }
+    let own = match source {
+        Some(source) => store.delete_blob_erasures(source).await,
+        None => Ok(Vec::new()),
+    };
+    let (retry, next) = erase_retry(what, keyed);
+    match own {
+        Ok(own) if own.is_empty() => Ok(()),
+        Ok(_) => Err(ApiError::unavailable(
+            format!(
+                "the {what} is deleted, but a file that only it used could not be erased \
+                 yet; {next}"
+            ),
+            retry,
+        )),
+        Err(error) => {
+            tracing::warn!(error = %error, "attachment.erase.check_failed");
+            Err(ApiError::unavailable(
+                format!("the {what} is deleted, but its file erase could not be checked; {next}"),
+                retry,
+            ))
+        }
+    }
+}
+
+/// The `created_at` of the ledger row that a keyed write answers from,
+/// read right after the write and before its erase: its own row
+/// (written at `ctx.now`), or for a writer-level replay the row of the request that committed the key first. `None`
+/// without a key, or when that row is gone already (the re-read then fails
+/// closed).
+async fn ledger_row_created_at(
+    store: &dyn Store,
+    ctx: &WriteCtx,
+    replayed: bool,
+) -> Result<Option<Timestamp>, StoreError> {
+    let (Some(identity), Some(agent)) = (&ctx.idempotency, ctx.actor.id()) else {
+        return Ok(None);
+    };
+    if !replayed {
+        return Ok(Some(ctx.now));
+    }
+    Ok(store
+        .lookup_idempotency(
+            agent,
+            &identity.key,
+            &identity.method,
+            &identity.fingerprint,
+            ctx.now,
+        )
+        .await?
+        .map(|row| row.created_at))
 }
 
 /// [`Board::replay_stored`]'s answer when the stored result is gone or

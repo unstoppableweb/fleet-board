@@ -8,7 +8,7 @@ use board_core::{
 };
 
 use super::{CaseResult, context, context_as, item_input, make_board, make_item};
-use crate::{BlobErasure, Idempotency, NewAttachment, Store, StoreError, WriteCtx};
+use crate::{BlobErasure, ErasureSource, Idempotency, NewAttachment, Store, StoreError, WriteCtx};
 
 #[expect(
     clippy::option_option,
@@ -52,6 +52,7 @@ pub async fn attachment_total_usage_contract(store: Arc<dyn Store>) -> CaseResul
         .await?
         .item;
     assert_eq!(store.attachment_bytes_total().await?, 0);
+    assert!(!store.has_attachments().await?);
 
     let first = store
         .add_attachment(
@@ -114,6 +115,28 @@ pub async fn attachment_total_usage_contract(store: Arc<dyn Store>) -> CaseResul
     );
     store.delete_attachment(&actor, second.id, None).await?;
     assert_eq!(store.attachment_bytes_total().await?, 0);
+    assert!(!store.has_attachments().await?);
+
+    // A zero-byte attachment adds no bytes but is a row (the adoption rule).
+    let empty = store
+        .add_attachment(
+            &actor,
+            attachment_input(
+                second_item.id,
+                None,
+                "total-empty",
+                "empty.bin",
+                0,
+                100,
+                None,
+            )?,
+        )
+        .await?
+        .value;
+    assert_eq!(store.attachment_bytes_total().await?, 0);
+    assert!(store.has_attachments().await?);
+    store.delete_attachment(&actor, empty.id, None).await?;
+    assert!(!store.has_attachments().await?);
     Ok(())
 }
 
@@ -304,6 +327,79 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         used(store.attachment_admission(item.id, None, agent).await?),
         11
     );
+    // A standalone attachment delete records the file whose last use it
+    // removed, owned by that attachment delete and by the
+    // attachment's item here (it has no comment), so that delete and a
+    // later item delete answer for it.
+    assert_eq!(
+        store.pending_blob_erasures().await?,
+        vec!["usage-first".to_owned()]
+    );
+    for source in [
+        ErasureSource::Attachment(first.value.id),
+        ErasureSource::Item(item.id),
+    ] {
+        assert_eq!(
+            store.delete_blob_erasures(source).await?,
+            vec!["usage-first".to_owned()],
+            "{source:?}"
+        );
+    }
+    store
+        .finish_blob_erasures(vec![BlobErasure::Erased("usage-first".to_owned())])
+        .await?;
+    // On a comment, the record is the comment's; a shared key is never
+    // recorded.
+    let holder = add_comment(store.as_ref(), &actor, item.id, 17).await?;
+    let mut removed = Vec::new();
+    for (key, name) in [
+        ("usage-standalone", "standalone.bin"),
+        ("usage-second", "shared.bin"),
+    ] {
+        removed.push(
+            store
+                .add_attachment(
+                    &actor,
+                    attachment_input(item.id, Some(holder), key, name, 3, 100, None)?,
+                )
+                .await?
+                .value
+                .id,
+        );
+    }
+    for id in &removed {
+        store.delete_attachment(&actor, *id, None).await?;
+    }
+    assert_eq!(
+        store.pending_blob_erasures().await?,
+        vec!["usage-standalone".to_owned()],
+        "the exclusive key only"
+    );
+    assert_eq!(
+        store.comment_blob_erasures(holder).await?,
+        vec!["usage-standalone".to_owned()]
+    );
+    // Each attachment delete answers only for its own file: the delete of
+    // the shared one owns no record.
+    assert_eq!(
+        store
+            .delete_blob_erasures(ErasureSource::Attachment(removed[0]))
+            .await?,
+        vec!["usage-standalone".to_owned()]
+    );
+    assert_eq!(
+        store
+            .delete_blob_erasures(ErasureSource::Attachment(removed[1]))
+            .await?,
+        Vec::<String>::new()
+    );
+    store
+        .finish_blob_erasures(vec![BlobErasure::Erased("usage-standalone".to_owned())])
+        .await?;
+    assert_eq!(
+        used(store.attachment_admission(item.id, None, agent).await?),
+        11
+    );
 
     // An upload staged for a comment that is deleted before the publish:
     // admission refuses the tombstone, and so does the write.
@@ -462,7 +558,7 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
-async fn add_comment(
+pub(super) async fn add_comment(
     store: &dyn Store,
     ctx: &WriteCtx,
     item: ItemId,

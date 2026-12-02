@@ -7011,11 +7011,13 @@ impl Store for SqliteStore {
         source: board_store::ErasureSource,
     ) -> Result<Vec<String>> {
         // `blob_erasure_sources.comment_id` holds the id of the delete that
-        // recorded the key: a comment, or a deleted item or board (#112).
+        // recorded the key: a comment, a deleted item or board, or a
+        // removed attachment.
         let id = match source {
             board_store::ErasureSource::Comment(comment) => comment.to_string(),
             board_store::ErasureSource::Item(item) => item.to_string(),
             board_store::ErasureSource::Board(board) => board.to_string(),
+            board_store::ErasureSource::Attachment(attachment) => attachment.to_string(),
         };
         self.read(move |conn, _| {
             let mut statement = conn
@@ -7114,6 +7116,16 @@ impl Store for SqliteStore {
     async fn attachment_bytes_total(&self) -> Result<u64> {
         self.read(|connection, _| attachments::total_bytes(connection))
             .await
+    }
+    async fn has_attachments(&self) -> Result<bool> {
+        self.read(|connection, _| {
+            connection
+                .query_row("SELECT EXISTS(SELECT 1 FROM attachments)", [], |row| {
+                    row.get(0)
+                })
+                .map_err(db::error)
+        })
+        .await
     }
     async fn backup(&self, dest: &std::path::Path) -> Result<Vec<board_core::BlobDigest>> {
         let path = self.path.clone();

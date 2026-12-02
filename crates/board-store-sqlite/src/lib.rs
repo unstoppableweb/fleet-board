@@ -130,6 +130,8 @@ struct Outcome {
     replayed: bool,
     /// The writer truncates the WAL after this job's commit.
     checkpoint: bool,
+    /// The writer syncs this job's commit before the reply.
+    durable: bool,
     /// The redaction generation `started` right after this job's commit
     /// (the writer sets it).
     generation: u64,
@@ -262,6 +264,12 @@ impl SqliteStore {
             vacuum == db::PendingVacuum::Truncate,
             Arc::clone(&compaction),
         );
+        // SQLite names the WAL file after the database file.
+        let wal = {
+            let mut name = path.as_os_str().to_owned();
+            name.push("-wal");
+            std::path::PathBuf::from(name)
+        };
         let writer = thread::Builder::new()
             .name("board-sqlite-writer".into())
             .spawn(move || {
@@ -274,6 +282,7 @@ impl SqliteStore {
                     &writer_redaction,
                     writer_truncate,
                     writer_compaction,
+                    &wal,
                 );
             })
             .map_err(|e| StoreError::Unavailable(e.to_string()))?;
@@ -450,6 +459,7 @@ impl SqliteStore {
                 mention_notices: Vec::new(),
                 replayed: false,
                 checkpoint: false,
+                durable: false,
             };
             let value = f(&mut mutation)?;
             let inbox_cursor = if let Some(agent) = ctx.actor.id() {
@@ -479,6 +489,7 @@ impl SqliteStore {
                 inbox_events: mutation.inbox_events,
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
+                durable: mutation.durable,
                 generation: 0,
             };
             db::remember(conn, &ctx, &outcome)?;
@@ -538,6 +549,7 @@ fn writer_loop(
     redaction: &RedactionCounters,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
+    wal: &Path,
 ) {
     let mut last_pruned = None;
     // A job that must run alone and arrived while a batch was collecting:
@@ -648,6 +660,11 @@ fn writer_loop(
         let redacting = replies
             .iter()
             .any(|(_, result)| result.as_ref().is_ok_and(|outcome| outcome.checkpoint));
+        // A batch with a write that records a blob erasure syncs the WAL
+        // after its commit (below).
+        let durable = replies
+            .iter()
+            .any(|(_, result)| result.as_ref().is_ok_and(|outcome| outcome.durable));
         if redacting {
             redaction
                 .started
@@ -662,6 +679,17 @@ fn writer_loop(
         }
         match committed {
             Ok(()) => {
+                // The daemon unlinks a freed file after the reply, so an
+                // erasure write must be on disk first: with WAL and
+                // synchronous=NORMAL, a commit is synced only at a
+                // checkpoint. A failed sync answers those writes
+                // `unavailable`; their records stay for the next sweep.
+                let unsynced = durable
+                    && sync_wal(wal)
+                        .inspect_err(|error| {
+                            tracing::error!(error = %error, "sqlite.wal_sync.failed");
+                        })
+                        .is_err();
                 if let Some(now) = prune_at {
                     last_pruned = Some(now);
                 }
@@ -696,6 +724,11 @@ fn writer_loop(
                             let _ = feed.send(Arc::clone(event));
                         }
                     }
+                    if unsynced && result.as_ref().is_ok_and(|outcome| outcome.durable) {
+                        result = Err(StoreError::Unavailable(
+                            "the change committed but is not on disk yet; retry it".into(),
+                        ));
+                    }
                     let _ = reply.send(result);
                 }
                 if checkpoint {
@@ -716,6 +749,18 @@ fn writer_loop(
             start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         );
     }
+}
+
+/// Syncs the WAL file to disk (what synchronous=FULL does at a commit).
+/// It opens the file by its path at each call: while the store is open,
+/// SQLite keeps that file (a checkpoint truncates it, never removes it),
+/// so the path names the file that the commit wrote. A missing file
+/// cannot be shown to hold the commit: an error, so the caller fails
+/// closed.
+fn sync_wal(wal: &Path) -> std::io::Result<()> {
+    let file = std::fs::File::open(wal)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Waits for the next job. While a WAL truncate or a compaction is pending

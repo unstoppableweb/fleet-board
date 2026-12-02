@@ -1058,6 +1058,9 @@ impl Store for GateStore {
     async fn attachment_bytes_total(&self) -> Result<u64, StoreError> {
         self.inner.attachment_bytes_total().await
     }
+    async fn has_attachments(&self) -> Result<bool, StoreError> {
+        self.inner.has_attachments().await
+    }
     async fn backup(
         &self,
         dest: &std::path::Path,

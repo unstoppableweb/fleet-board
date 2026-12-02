@@ -392,7 +392,7 @@ async fn run_owned(
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let collector = spawn_attachment_collector(Arc::clone(&board));
+    let collector = board.start_attachment_collector();
     // The first heartbeat lands before readiness, so a running daemon always
     // has a record.
     let first_beat = Arc::clone(&liveness);
@@ -657,62 +657,6 @@ fn parse_presence_window(raw: &str) -> Result<std::time::Duration, String> {
         return Err("must be between 1m and 24h".to_owned());
     }
     Ok(std::time::Duration::from_secs(seconds))
-}
-
-fn spawn_attachment_collector(board: Arc<Board>) -> tokio::task::JoinHandle<()> {
-    let mut shutdown = board.shutdown_receiver();
-    tokio::spawn(async move {
-        let Some(attachments) = board.attachments().cloned() else {
-            return;
-        };
-        // An erase that an earlier daemon did not finish (it stopped after a
-        // comment delete committed) completes at start.
-        match attachments.erase_pending_blobs().await {
-            Ok(report) if report.failed > 0 => {
-                tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
-        }
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_mins(10),
-            Duration::from_hours(1),
-        );
-        loop {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow_and_update() {
-                        break;
-                    }
-                }
-                () = attachments.wait_for_collection() => {
-                    if collect_or_shutdown(&mut shutdown, &attachments).await {
-                        break;
-                    }
-                }
-                _ = interval.tick() => {
-                    if collect_or_shutdown(&mut shutdown, &attachments).await {
-                        break;
-                    }
-                }
-            }
-        }
-    })
-}
-
-async fn collect_or_shutdown(
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
-    attachments: &board_daemon::AttachmentService,
-) -> bool {
-    tokio::select! {
-        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow_and_update(),
-        result = attachments.collect_garbage() => {
-            if let Err(error) = result {
-                tracing::warn!(error = %error, "attachment.collector.failed");
-            }
-            false
-        }
-    }
 }
 
 fn parse_byte_count(value: &str) -> Result<u64, String> {

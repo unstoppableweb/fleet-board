@@ -101,6 +101,7 @@ async fn attempt(
     key: &str,
 ) -> Attempt {
     attempt_checked(
+        &ExecChannel::default(),
         webhook,
         fleet,
         registration,
@@ -119,9 +120,10 @@ async fn attempt(
 /// worker checked it. A stale attempt sends nothing.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one attempt needs both transports, the batch fields and the check"
+    reason = "one attempt needs the transports, the batch fields and the check"
 )]
 async fn attempt_checked(
+    exec: &ExecChannel,
     webhook: &WebhookChannel,
     fleet: &FleetChannel,
     registration: &DeliveryChannelRegistration,
@@ -142,8 +144,7 @@ async fn attempt_checked(
             // after it, right before it writes the payload.
             DeliveryChannelRegistration::Exec { .. } => {
                 check.current().await?;
-                ExecChannel
-                    .deliver_checked(registration, agent, payload, check)
+                exec.deliver_checked(registration, agent, payload, check)
                     .await
             }
             DeliveryChannelRegistration::Webhook { .. } => {
@@ -340,8 +341,13 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(rand::random_range(0..=cap))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one batch needs the transports, its lock, the generation and a test pause"
+)]
 async fn deliver_batch(
     store: Arc<dyn Store>,
+    exec: ExecChannel,
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
     lock: Arc<Mutex<()>>,
@@ -433,6 +439,7 @@ async fn deliver_batch(
             pause: pause.as_deref(),
         };
         if let Ok(result) = attempt_checked(
+            &exec,
             &webhook,
             &fleet,
             &batch.channel.registration,
@@ -969,6 +976,7 @@ pub(crate) async fn run(
                     let lock = transports.lock(&batch.channel.id);
                     tasks.spawn(deliver_batch(
                         Arc::clone(&store),
+                        ExecChannel::default(),
                         transports.webhook.clone(),
                         Arc::clone(&transports.fleet),
                         lock,

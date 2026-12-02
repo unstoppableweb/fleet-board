@@ -69,7 +69,7 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
         serde_json::json!({"kind":"exec","argv":[path,output,"{agent}","{count}","{session}"],"timeout_secs":30}),
     );
     assert_eq!(
-        ExecChannel
+        ExecChannel::default()
             .deliver(&channel, "test-channel", &agent, &payload, "key")
             .await,
         Attempt::Delivered
@@ -95,7 +95,7 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
     for code in [75, 1] {
         script(&path, &format!("#!/bin/sh\nexit {code}\n")).await?;
         assert!(matches!(
-            ExecChannel
+            ExecChannel::default()
                 .deliver(&channel, "test-channel", &agent, &payload, "key")
                 .await,
             Attempt::Retry { .. }
@@ -606,6 +606,7 @@ async fn repoint_worker_case(
     let fleet = Arc::new(fake_fleet(dir.path()).await?);
     deliver_batch(
         Arc::clone(&store),
+        ExecChannel::default(),
         WebhookChannel {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -628,6 +629,7 @@ async fn repoint_worker_case(
             .ok_or("waited repoint batch was not reclaimed")?;
         deliver_batch(
             Arc::clone(&store),
+            ExecChannel::default(),
             WebhookChannel {
                 home: dir.path().to_path_buf(),
                 allow_remote_https: false,
@@ -1779,6 +1781,31 @@ async fn a_delete_during_the_older_fleet_show_is_reloaded_before_the_send() -> T
     delete_across_a_claimed_batch(DeleteAt::DuringTheFleetShow).await
 }
 
+/// Security boundary: the exec runner checks the
+/// generation right before it writes the command's input. A delete that
+/// commits after the worker's check, while the command starts, must not see
+/// its text written to that input: the runner's final check refuses the
+/// stale attempt (no bytes go out) and the worker reloads the rewritten
+/// payload. A test pause holds the attempt after the worker's check (where
+/// the process start runs), and a recording runner replaces the command, so
+/// the test spawns no process and sends no signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_before_the_exec_start_is_reloaded_before_the_start() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::BeforeTheExecStart).await
+}
+
+/// Security boundary: the exec channel checks the generation before it
+/// starts the command. A delete that commits after the worker's check and
+/// before that pre-start check must not start the command with the stale
+/// payload: the stale attempt never reaches the runner, and only the
+/// reloaded attempt starts it. A test pause holds the attempt right before
+/// the pre-start check, and a recording runner replaces the command, so the
+/// test spawns no process and sends no signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_before_the_exec_check_never_starts_the_stale_attempt() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::BeforeTheExecCheck).await
+}
+
 /// G4: the webhook's connect (and a TLS handshake) sit
 /// between the check before the send and the body write. A delete that
 /// commits there must not see its text sent after it: the body checks the
@@ -1876,6 +1903,50 @@ enum DeleteAt {
     /// As `AfterTheFleetStart`, and the receiver marks the message read
     /// during the retry's channel lookup.
     AfterTheFleetStartThenMarkRead,
+    /// After the worker's check, while the exec command starts: before the
+    /// runner's checked write of its input.
+    BeforeTheExecStart,
+    /// After the worker's check, right before the exec channel's pre-start
+    /// check.
+    BeforeTheExecCheck,
+}
+
+/// An exec command with no process: it takes its input through the
+/// production checked write, records the bytes and succeeds.
+#[derive(Debug, Default)]
+struct RecordedExec {
+    /// Each call of the runner: a command start.
+    starts: std::sync::atomic::AtomicUsize,
+    inputs: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl super::channels::ExecRunner for RecordedExec {
+    async fn run(
+        &self,
+        _command: tokio::process::Command,
+        input: super::process::Input<'_>,
+        _timeout: Duration,
+    ) -> Result<super::process::ProcessOutput, super::process::RunError> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut written = Vec::new();
+        let feed = super::process::write_checked(&mut written, input)
+            .await
+            .map_err(|_| super::process::RunError::Spawn)?;
+        if let Ok(mut inputs) = self.inputs.lock() {
+            inputs.push(written);
+        }
+        super::process::settle(
+            feed,
+            Ok(super::process::ProcessOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cut: false,
+            }),
+        )
+    }
 }
 
 impl DeleteAt {
@@ -1890,6 +1961,10 @@ impl DeleteAt {
                 | Self::AfterTheFleetStartThenCancel
                 | Self::AfterTheFleetStartThenMarkRead
         )
+    }
+
+    const fn exec(self) -> bool {
+        matches!(self, Self::BeforeTheExecStart | Self::BeforeTheExecCheck)
     }
 
     const fn mid_stdin(self) -> bool {
@@ -2070,6 +2145,12 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             "kind":"fleet","session":"ses_claimed","fleet_home":dir.path(),
             "wake":["idle"],"content":"summary"
         })
+    } else if at.exec() {
+        // The recording runner replaces this command: nothing runs it.
+        serde_json::json!({
+            "kind":"exec","argv":["/nonexistent/board-exec-not-run"],
+            "timeout_secs":20,"content":"summary"
+        })
     } else {
         serde_json::json!({
             "kind":"webhook","url":url,"timeout_secs":20,"content":"summary"
@@ -2159,12 +2240,15 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         DeleteAt::AfterTheFleetStart
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
-        | DeleteAt::AfterTheFleetStartThenMarkRead => SendPause::after_the_check(),
+        | DeleteAt::AfterTheFleetStartThenMarkRead
+        | DeleteAt::BeforeTheExecStart => SendPause::after_the_check(),
         _ => SendPause::new(),
     };
     let paused = matches!(
         at,
         DeleteAt::BeforeTheSend
+            | DeleteAt::BeforeTheExecStart
+            | DeleteAt::BeforeTheExecCheck
             | DeleteAt::AtTheWebhookBody
             | DeleteAt::AfterTheFleetStart
             | DeleteAt::AfterTheFleetStartThenTimeout
@@ -2174,6 +2258,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     let retry_hold =
         matches!(at, DeleteAt::AfterTheFleetStartThenMarkRead).then(|| pause.hold_the_retry());
     let pause = paused.then(|| Arc::new(pause));
+    let recorded = Arc::new(RecordedExec::default());
     let (inside_show, show_entered) = oneshot::channel();
     let (leave_show, show_released) = oneshot::channel();
     let (pipe, mut piped) = tokio::io::duplex(PIPE_BYTES);
@@ -2204,6 +2289,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     }
     let worker = tokio::spawn(deliver_batch(
         Arc::clone(&store),
+        ExecChannel::with_runner(Arc::clone(&recorded) as Arc<dyn super::channels::ExecRunner>),
         WebhookChannel {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -2216,9 +2302,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     ));
     if paused {
         // The worker checked the payload (no delete yet), set up the client
-        // and stopped right before the send (or after the channel's check,
-        // where the process start runs, or in the webhook body's first poll,
-        // after the connect): the delete commits there.
+        // and stopped right before the send or the exec start (or after the
+        // channel's check, where the process start runs, or in the webhook
+        // body's first poll, after the connect): the delete commits there.
         tokio::time::timeout(Duration::from_secs(30), due).await??;
         store.delete_comment(&author, comment.id).await?;
         if matches!(at, DeleteAt::AfterTheFleetStartThenCancel) {
@@ -2256,6 +2342,34 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             !written.contains(SECRET),
             "the payload went on after the delete"
         );
+    }
+    if at.exec() {
+        tokio::time::timeout(Duration::from_secs(30), worker).await??;
+        let starts = recorded.starts.load(std::sync::atomic::Ordering::SeqCst);
+        let inputs = recorded
+            .inputs
+            .lock()
+            .map_err(|_| "the recording runner is poisoned")?
+            .iter()
+            .map(|input| String::from_utf8_lossy(input).into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            inputs.iter().all(|input| !input.contains(SECRET)),
+            "the exec input held removed text"
+        );
+        if matches!(at, DeleteAt::BeforeTheExecCheck) {
+            // The pre-start check refused the stale attempt: only the
+            // reloaded attempt started the command.
+            assert_eq!(starts, 1, "the stale attempt reached the runner");
+            assert_eq!(inputs.len(), 1, "only the reloaded attempt ran");
+            assert!(inputs[0].contains("summary"), "the summary payload");
+            return Ok(());
+        }
+        assert_eq!(starts, 2, "the stale start, then the reloaded one");
+        assert_eq!(inputs.len(), 2, "the stale start, then the reloaded one");
+        assert_eq!(inputs[0], "", "the stale start got no bytes");
+        assert!(inputs[1].contains("summary"), "the summary payload");
+        return Ok(());
     }
     if matches!(at, DeleteAt::DuringTheFleetShow) {
         // The worker checked the payload, the guarded send found an older

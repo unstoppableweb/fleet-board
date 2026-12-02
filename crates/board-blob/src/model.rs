@@ -279,6 +279,17 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
         Ok(())
     }
 
+    /// Deletes a blob only while the root records `store_id`; any other
+    /// recorded id (or none) is `Unavailable` and deletes nothing. A
+    /// backend overrides this to check and delete in one step, so a root
+    /// replaced after an earlier check (a restore) keeps its files.
+    async fn delete_if_store_id(&self, key: &BlobKey, store_id: &str) -> Result<(), BlobError> {
+        if self.read_store_id().await?.as_deref() != Some(store_id) {
+            return Err(not_this_store());
+        }
+        self.delete(key).await
+    }
+
     /// Copies a blob to `dest_root/sha256/<shard>/<digest>` using streaming.
     ///
     /// A local backend may override this to use a hard link when possible.
@@ -292,6 +303,12 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
 
     /// Returns a signed download URL when the backend supports one.
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<Option<Url>, BlobError>;
+}
+
+/// The error of [`BlobStore::delete_if_store_id`] when the root records
+/// another store's id, or none.
+pub(crate) fn not_this_store() -> BlobError {
+    BlobError::Unavailable("the blob root records another store id".to_owned())
 }
 
 pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
