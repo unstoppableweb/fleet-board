@@ -132,8 +132,8 @@ pub(crate) fn enqueue(m: &Mutation<'_>, message: &Message, human: bool) -> Resul
     // when the head is read and cancelled the next row keeps its own window
     // instead of becoming due at once. The window bounds a digest row too:
     // it waits for the first digest time at or after the window's end, so
-    // the administrator's quiet window holds for every push (PR #201 review
-    // R3-D04). The registration count is bounded and the new row is found by
+    // the administrator's quiet window holds for every push. The
+    // registration count is bounded and the new row is found by
     // its channel and message.
     let channels = {
         let mut statement = m
@@ -360,7 +360,7 @@ const MAX_BATCH: i64 = 100;
 /// The first `?3` live rows of a channel's lane (`?1`, `?2`) in `seq` order,
 /// each with its message when unread. The lane's live head index gives them
 /// in order, so the `LIMIT` ends the scan: a new batch reads a bounded prefix
-/// of its lane, however long the lane is (PR #201 review R3-D03).
+/// of its lane, however long the lane is.
 const LANE_PREFIX: &str = "SELECT d.seq,d.state,d.next_at,m.data FROM deliveries d INDEXED BY deliveries_live_head_lane LEFT JOIN messages m ON m.id=d.message_id AND m.read_at IS NULL WHERE d.channel_id=?1 AND d.lane=?2 AND d.state IN ('pending','retrying','in_flight') ORDER BY d.seq LIMIT ?3";
 /// Freezes the pending rows of that prefix through `seq` `?4` as batch `?1`.
 const LANE_ASSIGN: &str = "UPDATE deliveries INDEXED BY deliveries_live_head_lane SET batch_key=?1 WHERE channel_id=?2 AND lane=?3 AND state IN ('pending','retrying','in_flight') AND seq<=?4 AND state='pending'";
@@ -540,10 +540,10 @@ fn set_health(
         // batch of the channel opens a new interval at its next claim, however
         // it came to be retrying during the degrade (it was in backoff when the
         // other lane degraded the channel, its lease expired, or it failed
-        // after the degrade). PR #201 review R3-D01. A batch still in flight
-        // was claimed before the degrade, which charged its interval up to
-        // the degrade (R4-D02): its interval opens again now, so a renew
-        // after the recovery charges none of the degraded wait (R5-D02).
+        // after the degrade). A batch still in flight was claimed before the
+        // degrade, which charged its interval up to the degrade: its interval
+        // opens again now, so a renew after the recovery charges none of the
+        // degraded wait.
         m.conn
             .execute(
                 "UPDATE deliveries SET interval_at=CASE state WHEN 'retrying' THEN NULL ELSE ?1 END WHERE channel_id=?2 AND state IN ('retrying','in_flight')",
@@ -557,7 +557,7 @@ fn set_health(
         // before the degrade. Charge its open interval up to the degrade and
         // restart the interval here: a renew that runs later then charges
         // none of the degraded wait, and an attempt that already started
-        // keeps its total (PR #201 review R4-D02).
+        // keeps its total.
         m.conn
             .execute(
                 "UPDATE deliveries SET failing_ms=failing_ms+MAX(0,?1-COALESCE(interval_at,?1)),interval_at=MAX(COALESCE(interval_at,?1),?1) WHERE channel_id=?2 AND state='in_flight'",
@@ -978,7 +978,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         // due head, as before lanes, up to the first row that a batch holds.
         // The digest lane takes only its due prefix: it stops at the first
         // unread row that is not due, so a row never goes out before an older
-        // one (review R1-D03 of PR #201).
+        // one.
         let digest = lane == DeliveryLane::Digest.as_str();
         let mut messages: Vec<Message> = Vec::new();
         let mut last = None;
@@ -998,7 +998,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                 let (seq, state, next_at, data) = row.map_err(db::error)?;
                 // A batch of this lane holds the row already: stop there, so
                 // a row that a recovery re-armed in front of a frozen batch
-                // never takes newer rows out before it (PR #201 review R3-D02).
+                // never takes newer rows out before it.
                 if state != "pending" {
                     break;
                 }
@@ -1026,7 +1026,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         enrich_payload(m.conn, &mut payload)?;
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         // Only a digest batch names its lane: an immediate payload stays
-        // byte for byte what it was before lanes (B6, PR #201 review R2-D02).
+        // byte for byte what it was before lanes.
         payload.lane = digest.then_some(DeliveryLane::Digest);
         let key = format!("batch_{}", MessageId::new());
         m.conn
@@ -1064,11 +1064,10 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
 }
 /// After a `digest_secs` change, moves each pending digest row of the agent
 /// that no batch holds to its due time under `prefs` when that is earlier,
-/// never later; the lane stays (review R1-D04 of PR #201). The due time
-/// keeps the quiet window of the row's channel from the row's creation
-/// (PR #201 review R3-D04). One statement per channel moves only the rows
-/// whose due time is earlier, inside SQLite: no row is loaded into memory
-/// (PR #201 review R4-D03).
+/// never later; the lane stays. The due time keeps the quiet window of the
+/// row's channel from the row's creation. One statement per channel moves
+/// only the rows whose due time is earlier, inside SQLite: no row is loaded
+/// into memory.
 pub(crate) fn lower_digest_rows(
     conn: &Connection,
     agent: AgentId,
@@ -1115,10 +1114,10 @@ pub(crate) fn renew(m: &mut Mutation<'_>, batch: &DeliveryBatch) -> Result<bool>
     // A batch claimed before its channel degraded (in the other lane) does
     // not start: it goes back to retrying with its frozen key, members and
     // failing budget, as a reclaimed lease does, and runs after the recovery
-    // (review R1-D05 of PR #201). The degrade charged its open interval
-    // up to the degrade (R4-D02); the renew closes it and charges nothing,
-    // so the degraded wait does not count toward the retry budget, also
-    // when the renew runs late. The next claim opens a new one (R2-D01).
+    // The degrade charged its open interval up to the degrade; the renew
+    // closes it and charges nothing, so the degraded wait does not count
+    // toward the retry budget, also when the renew runs late. The next claim
+    // opens a new one.
     let degraded: bool = m
         .conn
         .query_row(
@@ -1182,9 +1181,9 @@ pub(crate) fn finish(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db::error)?;
-    // The degrade charged this batch's interval up to the degrade (R4-D02),
-    // so a result recorded during the degrade charges nothing more, whatever
-    // order the daemon runs it in (PR #201 pre-merge gate).
+    // The degrade charged this batch's interval up to the degrade, so a
+    // result recorded during the degrade charges nothing more, whatever
+    // order the daemon runs it in.
     let interval_ms = if degraded {
         0
     } else {

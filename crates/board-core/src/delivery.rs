@@ -1007,7 +1007,7 @@ pub struct DeliveryPayload {
     /// The lane of this batch (feature `delivery.lanes`):
     /// every member is in it. Only a digest batch sets it, so an immediate
     /// payload, and every payload with digests off, keeps the shape it had
-    /// before lanes (PR #201 review R2-D02).
+    /// before lanes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<crate::DeliveryLane>,
 }

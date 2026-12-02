@@ -5421,7 +5421,7 @@ fn delivery_lanes_cli_golden_and_real_digest_batch() -> Result<()> {
         1,
         "only the direct message came before the digest"
     );
-    // Only a digest batch names its lane (PR #201 review R2-D02).
+    // Only a digest batch names its lane.
     assert_eq!(first[0].get("lane"), None);
     assert_eq!(first[0]["messages"][0]["kind"], "direct");
     assert_eq!(first[0]["message_ids"].as_array().context("ids")?.len(), 1);

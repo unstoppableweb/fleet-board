@@ -651,7 +651,7 @@ fn delivery_payload() -> board_core::DeliveryPayload {
     payload.messages[0].status_from = Some("Queued".to_owned());
     payload.messages[0].status_to = Some("Active".to_owned());
     payload.messages[1].sender_name = Some("builder".to_owned());
-    // Only a digest batch names its lane (PR #201 review R2-D02).
+    // Only a digest batch names its lane.
     payload.lane = Some(board_core::DeliveryLane::Digest);
     payload
 }

@@ -5174,36 +5174,35 @@ default is a later step.
   due before `quiet_secs` after it was queued (its quiet bound), and when
   the next digest time is earlier than that bound, the row waits for the
   first digest time at or after it, so it still goes out with a digest
-  batch (review R3-D04 of PR #201, the orchestrator's option A). A change
+  batch. A change
   of `digest_secs` moves each pending digest row of the agent that no batch
   holds to min(its `next_at`, the first digest time after now under the
   new `digest_secs` and the same anchor that is not before the row's quiet
   bound), in the transaction that writes `agent_updated`: a shorter period
   makes a row due earlier, a longer one never makes it later, and turning
   digests off (`digest_secs` 0) makes every pending digest row due at once,
-  or at its quiet bound when that is later. The row keeps its lane (review
-  R1-D04 of PR #201).
+  or at its quiet bound when that is later. The row keeps its lane.
 - *Per-lane heads, claims and batches.* Each lane of a channel has its own
   live head (`deliveries_live_head_lane (channel_id, lane, seq)`, migration
   `0042`). A due head freezes the pending unread rows of its own lane only
   (still at most 100), so a batch holds one lane and an immediate row is
   never behind a digest row. A claim reads only the first 100 live rows of
   the lane, in `seq` order through that index, so its work is bounded
-  however long the lane is (review R3-D03 of PR #201). A batch stops at the
+  however long the lane is. A batch stops at the
   first row of its lane that a batch holds already: when a recovery
   re-arms older rows in front of a retrying or in-flight batch, the
   re-armed rows go out first, and the newer rows wait behind that batch, so
-  each lane stays in `seq` order (review R3-D02). A batch that is frozen
+  each lane stays in `seq` order. A batch that is frozen
   already keeps its payload and its order: a row that a recovery re-arms
   into the immediate lane with a `seq` inside that batch's span goes out in
   the next batch, right after the frozen one and before any newer row. A
-  new `seq` for that row would send it behind newer rows instead (review
-  R4-D01 of PR #201, by design). A digest batch takes only
+  new `seq` for that row would send it behind newer rows instead (by
+  design). A digest batch takes only
   the due prefix of its lane: the channel's pending unread digest rows in
   `seq` order, up to
   the first one that is not due (`next_at` after now), so a row queued
   after a longer `digest_secs` waits for its own digest time and no row
-  goes out before an older one (review R1-D03 of PR #201; a clock that
+  goes out before an older one (a clock that
   steps back is the case that still needs it). A
   retrying or in-flight head holds back only its own lane. Retries, the
   failing budget, lease reclaim and recovery work per batch as before, so
@@ -5218,15 +5217,15 @@ default is a later step.
   it runs after the recovery; the degraded wait does not count toward that
   budget: the degrade charges each in-flight batch of the channel its open
   interval up to the degrade and restarts the interval there, so a renew
-  that runs late charges nothing more, review R4-D02). A recovery also
+  that runs late charges nothing more). A recovery also
   closes the open retry interval of each retrying batch of the channel, so
   the degraded wait never counts toward a retry budget, also for a batch
   that was in retry backoff when the other lane degraded the channel, whose
   lease expired or that failed during the degrade: its next claim opens a
-  new interval (review R3-D01). A recovery also restarts the interval of
+  new interval. A recovery also restarts the interval of
   each batch of the channel that is still in flight (claimed before the
   degrade, its renew not yet run) at the recovery, so a renew after the
-  recovery charges none of the degraded wait (review R5-D02). Recovery
+  recovery charges none of the degraded wait. Recovery
   re-arms the unread messages in the
   `immediate` lane (they are late already); a fleet repoint re-arms the
   same way. The two lanes of one channel share its transport lock, so

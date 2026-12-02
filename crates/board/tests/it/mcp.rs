@@ -1605,9 +1605,9 @@ fn sends(older: &OlderDaemon) -> usize {
 
 /// The same check on the CLI (review R3-D01): `inbox send --urgent` and
 /// `settings set delivery.urgent-senders` read `delivery.urgency`, and
-/// `agent update` with delivery preferences reads `delivery.lanes` (PR #201
-/// review R1-D02: self-service, local administrator and the profile update
-/// before a fleet repoint), in the welcome of the connection that sends
+/// `agent update` with delivery preferences reads `delivery.lanes`
+/// (self-service, local administrator and the profile update before a
+/// fleet repoint), in the welcome of the connection that sends
 /// them. The daemon is replaced by an older one after each command's
 /// connect: the command exits 1 with `unsupported`, and nothing changes.
 /// Plain commands read one welcome only.

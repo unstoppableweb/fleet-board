@@ -980,7 +980,7 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
             .map_err(error)?;
         if present {
             // Its index statements still run (they are safe to run again):
-            // every claim names the lane index (PR #201 pre-merge gate).
+            // every claim names the lane index.
             conn.execute_batch(
                 "DROP INDEX IF EXISTS deliveries_live_head;
                  CREATE INDEX IF NOT EXISTS deliveries_live_head_lane ON deliveries(channel_id,lane,seq) WHERE state IN ('pending','retrying','in_flight');",

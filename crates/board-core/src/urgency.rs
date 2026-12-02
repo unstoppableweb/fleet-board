@@ -374,7 +374,7 @@ impl DeliveryPrefs {
     /// the first digest time after `now` that is not before `quiet_until`,
     /// so the quiet window is a lower bound and the row still goes out with
     /// a digest batch. With digests off, the later of `now` and
-    /// `quiet_until` (PR #201 review R3-D04).
+    /// `quiet_until`.
     #[must_use]
     pub fn digest_due_at(
         &self,

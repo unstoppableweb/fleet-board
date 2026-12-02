@@ -55,8 +55,7 @@ fn digest_on(digest_topics: Vec<Topic>) -> DeliveryPrefsPatch {
 }
 
 /// The payload `lane` of a batch in `lane`: only a digest batch names it, so
-/// an immediate payload keeps the shape it had before lanes (B6, PR #201
-/// review R2-D02).
+/// an immediate payload keeps the shape it had before lanes.
 fn payload_lane(lane: DeliveryLane) -> Option<DeliveryLane> {
     (lane == DeliveryLane::Digest).then_some(lane)
 }
@@ -331,8 +330,8 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
     lanes.nothing_due(digest + 1).await?;
 
     // The lane is fixed at enqueue: turning digests off keeps the pending
-    // digest row in the digest lane but makes it due at once (review
-    // R1-D04); the next notice is immediate.
+    // digest row in the digest lane but makes it due at once; the next
+    // notice is immediate.
     let c4 = lanes.comment(digest + 5).await?;
     lanes
         .set_prefs(
@@ -392,7 +391,7 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
     let second_due = long.next_digest_at(id, Timestamp(t0 + 3)).0;
     assert!(second_due > first_due, "the test needs a later second row");
     let c7 = lanes.comment(t0 + 3).await?;
-    // The longer period did not move c6 later (review R1-D04).
+    // The longer period did not move c6 later.
     lanes.nothing_due(first_due - 1).await?;
     lanes
         .deliver(first_due, DeliveryLane::Digest, &[c6])
@@ -402,7 +401,7 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
         .deliver(second_due, DeliveryLane::Digest, &[c7])
         .await?;
 
-    // Review R1-D04: a shorter `digest_secs` moves a pending digest row
+    // A shorter `digest_secs` moves a pending digest row
     // earlier, to the next digest time under the new period; the row keeps
     // its lane.
     let mut t1 = second_due + 10;
@@ -417,7 +416,7 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
         .deliver(short_due, DeliveryLane::Digest, &[c8])
         .await?;
 
-    // Review R1-D03: a digest batch takes only the due prefix of its lane,
+    // A digest batch takes only the due prefix of its lane,
     // in `seq` order, so a row never goes out before an older one. A clock
     // that steps back queues a row due earlier behind one due later: the
     // batch stops at the first row that is not due.
@@ -533,7 +532,7 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
     lanes.direct(now, false).await?;
     lanes.nothing_due(now + 1).await?;
 
-    // PR #201 review R1-D05: a batch of the other lane that was claimed
+    // A batch of the other lane that was claimed
     // before the degrade, but whose attempt has not started, does not start
     // on the degraded channel. Its renew defers it (no attempt, no failure),
     // and after the recovery it runs with its frozen key and members.
@@ -598,7 +597,7 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
     assert!(!store.delivery_is_current(&sibling).await?);
     assert_eq!(lanes.channel_state().await?, DeliveryChannelState::Degraded);
     lanes.nothing_due(due + 3).await?;
-    // PR #201 review R2-D01: the outage lasts longer than the retry budget.
+    // The outage lasts longer than the retry budget.
     // The degraded wait does not count toward it, so after the recovery one
     // transient failure retries the deferred batch; it does not die.
     let recovered = due + 4 + crate::BATCH_FAILING_LIMIT_MS;
@@ -628,13 +627,13 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
     })?;
     assert_eq!(retry.key, sibling.key);
     // Only the 1 ms between the first claim and the degrade counts, not the
-    // 1 ms from the degrade to the deferral (PR #201 review R4-D02).
+    // 1 ms from the degrade to the deferral.
     assert_eq!(retry.failing_ms, sibling.failing_ms + 1);
     store
         .finish_delivery(&retry, DeliveryOutcome::Delivered, Timestamp(retry_at))
         .await?;
 
-    // PR #201 review R3-D01: an immediate batch is already retrying when the
+    // An immediate batch is already retrying when the
     // digest lane's third dead batch degrades the channel. The outage lasts
     // longer than the retry budget; after the probe recovery one transient
     // failure retries the batch. The degraded wait does not count, so it does
@@ -700,7 +699,7 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
         .finish_delivery(&retry, DeliveryOutcome::Delivered, Timestamp(retry_at))
         .await?;
 
-    // PR #201 review R4-D02: an immediate batch 10 ms short of its retry
+    // An immediate batch 10 ms short of its retry
     // budget is claimed again; the digest lane degrades the channel 6 ms
     // into that interval, and the batch's renew runs 1 s late. Only the
     // time before the degrade counts, so after the probe recovery one
@@ -797,7 +796,7 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
         .deliver(recovered + 2, DeliveryLane::Immediate, &[c])
         .await?;
 
-    // PR #201 review R5-D02: an immediate batch claimed before the degrade
+    // An immediate batch claimed before the degrade
     // still waits for the channel lock at the probe recovery, and its renew
     // runs only after it. The outage lasts as long as the retry budget. The
     // recovery restarts the batch's interval, so one transient failure
@@ -872,7 +871,7 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
         .deliver(recovered + 1, DeliveryLane::Immediate, &[c])
         .await?;
 
-    // PR #201 pre-merge gate: the store, not the daemon's channel lock, keeps
+    // The store, not the daemon's channel lock, keeps
     // the degraded wait out of the budget when a Retry is recorded during the
     // degrade. An immediate batch 10 ms short of its retry budget is claimed
     // again; the digest lane degrades the channel 6 ms into that interval,
@@ -966,14 +965,14 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
     Ok(())
 }
 
-/// PR #201 review R3-D02 and R3-D03: each lane delivers in `seq` order, also
+/// Each lane delivers in `seq` order, also
 /// after a recovery and past the 100-row cap. A recovery re-arms an older
 /// dead row (A) in front of a frozen retry (B) of its lane, with a newer row
 /// (C) behind B: the batch of A stops at B, and C goes out only after B. A
 /// digest lane with more than 100 due rows before a row that is not due
 /// delivers them 100 at a time, in `seq` order, and stops at that row.
 pub async fn delivery_lanes_order_contract(store: Arc<dyn Store>) -> CaseResult {
-    // R3-D02: A dies, B retries, and two dead digest batches degrade the
+    // A dies, B retries, and two dead digest batches degrade the
     // channel; C is queued during the degrade.
     let lanes = Lanes::new(&store, "lane-order", digest_on(Vec::new())).await?;
     let now = lanes.start()?;
@@ -1053,7 +1052,7 @@ pub async fn delivery_lanes_order_contract(store: Arc<dyn Store>) -> CaseResult 
         .await?;
     lanes.nothing_due(b_retry + PERIOD).await?;
 
-    // R3-D03: a batch reads at most the first 100 live rows of its lane.
+    // A batch reads at most the first 100 live rows of its lane.
     // 101 due digest rows, a row that is not due, then a due row behind it
     // (a clock that steps back): 100 rows, then the 101st alone, then the
     // last two at the next digest time.
@@ -1076,7 +1075,7 @@ pub async fn delivery_lanes_order_contract(store: Arc<dyn Store>) -> CaseResult 
         .deliver(digest + PERIOD, DeliveryLane::Digest, &[later, behind])
         .await?;
 
-    // The order guard (review R4-D01 of PR #201, by design): an immediate
+    // The order guard (by design): an immediate
     // batch freezes A and C; the digest row B between them dies, and a
     // recovery re-arms it into the immediate lane. The frozen batch keeps
     // its payload: A and C go out first, then B before D, a row queued
@@ -1140,7 +1139,7 @@ pub async fn delivery_lanes_order_contract(store: Arc<dyn Store>) -> CaseResult 
     Ok(())
 }
 
-/// PR #201 review R3-D04 (the orchestrator's option A): a channel's
+/// A channel's
 /// `quiet_secs` is a lower bound for every push, so a digest row is never
 /// due before `quiet_secs` after it was queued. It goes out at the first
 /// digest time at or after that bound, at enqueue and when a `delivery_prefs`
@@ -1424,7 +1423,7 @@ pub async fn delivery_lanes_race_contract(store: Arc<dyn Store>) -> CaseResult {
     let mut delivered = HashSet::new();
     let mut last = HashMap::new();
     for batch in &batches {
-        // Only a digest batch names its lane (B6).
+        // Only a digest batch names its lane.
         let lane = batch.payload.lane.unwrap_or(DeliveryLane::Immediate);
         for message in &batch.payload.message_ids {
             assert!(delivered.insert(*message), "{message} delivered twice");

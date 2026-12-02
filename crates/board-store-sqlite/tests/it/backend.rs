@@ -12165,7 +12165,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
     Connection::open(&path)?.pragma_update(None, "user_version", 42)?;
 
-    // PR #201 review R4-D04: the guard also refuses while a frozen digest
+    // The guard also refuses while a frozen digest
     // batch is live, since a schema-41 binary would retry its payload without
     // `lane` under the same key. Nothing changes; once the batch is gone the
     // step runs.
@@ -12185,7 +12185,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     }
     freeze("pending", None)?;
 
-    // PR #201 review R5-D01: the guard also refuses while a live frozen batch
+    // The guard also refuses while a live frozen batch
     // of either lane holds a `role_changed` notice, since a schema-41 binary
     // reads its topic as unknown and would resend another body under the
     // same key. Here a frozen immediate batch holds one; nothing changes.
@@ -12222,7 +12222,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         [&role],
     )?;
 
-    // PR #201 pre-merge gate: the guard also refuses while an agent has
+    // The guard also refuses while an agent has
     // non-default `delivery_prefs`, which a schema-41 binary drops. Nothing
     // changes; once the agent resets them the step runs. A topic list alone
     // (digests off) is non-default too.
@@ -12266,7 +12266,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         head
     };
 
-    // PR #201 pre-merge gate: a frozen immediate batch that is retrying with
+    // A frozen immediate batch that is retrying with
     // an open interval (one a degrade of the digest lane left open) keeps its
     // key and payload, and the step closes its interval, since schema 41
     // would charge the whole wait to its retry budget.
@@ -12319,7 +12319,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         .await?
         .ok_or("no batch after the upgrade")?;
     assert_eq!(batch.payload.message_ids, sent);
-    // An immediate batch names no lane, as before lanes (B6).
+    // An immediate batch names no lane, as before lanes.
     assert_eq!(batch.payload.lane, None);
     upgraded.close().await?;
     assert_eq!(version(&path)?, SCHEMA_VERSION);
@@ -12335,7 +12335,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     };
     assert_eq!(lanes, ["immediate"]);
 
-    // PR #201 pre-merge gate: a database at version 41 that already has the
+    // A database at version 41 that already has the
     // `lane` column (a partial manual change) but not the lane index gets
     // the index on open, which every claim needs by name, and loses the old
     // head index.
@@ -12355,7 +12355,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     Ok(())
 }
 
-/// PR #201 review R4-D03: a `digest_secs` change moves only the pending,
+/// A `digest_secs` change moves only the pending,
 /// unbatched digest rows whose due time is earlier, in one statement per
 /// channel inside the agent update's transaction. Of 300 rows, 5 can move:
 /// they move to the next digest time; the overdue rows, the rows already due
