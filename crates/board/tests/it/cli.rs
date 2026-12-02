@@ -4837,11 +4837,20 @@ fn inbox_and_task_waits_exit_two_when_met_and_zero_on_timeout() -> Result<()> {
         while reset_proxy_resumes()?.is_empty() && Instant::now() < held {
             thread::sleep(POLL_INTERVAL);
         }
+        assert!(
+            !reset_proxy_resumes()?.is_empty(),
+            "the proxy holds no first event-stream request"
+        );
         board.json(&["-b", "web", "comment", "add", reset_id, "moves the log"])?;
         let moved = board.json(&["daemon", "status"])?["cursor"]
             .as_str()
             .context("moved daemon cursor")?
             .to_owned();
+        assert_ne!(
+            reset_proxy_resumes()?[0],
+            moved,
+            "the first event-stream request already resumes from the moved cursor"
+        );
         RESET_PROXY_RELEASE.store(true, Ordering::SeqCst);
         let resumed = Instant::now() + Duration::from_secs(5);
         while reset_proxy_resumes()?.len() < 2 && Instant::now() < resumed {
@@ -6735,8 +6744,6 @@ fn future_field(
     reply_with(&mut client, status, &serde_json::to_vec(&reply)?)
 }
 
-/// Writes a response: the status line and headers of `status` with a new
-/// `content-length` for `body`.
 /// One event-stream request of `ProxyMode::ResetFirstEvents`: records its
 /// `Last-Event-ID`; the first one gets a `reset` frame and the connection
 /// ends (`true`); a later one goes upstream (`false`).
@@ -6778,6 +6785,8 @@ fn reset_first_events(
     Ok(true)
 }
 
+/// Writes a response: the status line and headers of `status` with a new
+/// `content-length` for `body`.
 fn reply_with(
     client: &mut std::os::unix::net::UnixStream,
     status: &[u8],

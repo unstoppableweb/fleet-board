@@ -602,10 +602,21 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
     )?;
-    // The wait follows the event stream by now; the rotation revokes the
-    // token that the stream uses, so the stream ends and the wait re-reads
-    // the credential file.
-    thread::sleep(Duration::from_secs(1));
+    // Rotate only once the wait follows the event stream (the daemon counts
+    // its subscriber): the rotation revokes the token that the stream uses,
+    // so the stream ends and the wait re-reads the credential file.
+    let following = std::time::Instant::now() + Duration::from_secs(5);
+    while home.ok(None, &["daemon", "status"])?["subscribers"]
+        .as_u64()
+        .unwrap_or(0)
+        == 0
+    {
+        ensure!(
+            std::time::Instant::now() < following,
+            "the wait does not follow the event stream"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     home.ok(Some("alice"), &["agent", "rotate-token"])?;
     let result = mcp.reply(pending)?["result"].clone();
     assert_eq!(
