@@ -4802,6 +4802,82 @@ fn inbox_and_task_waits_exit_two_when_met_and_zero_on_timeout() -> Result<()> {
         Some(2)
     );
 
+    // After a reset, the wait takes a new snapshot and follows again from
+    // its cursor with a new stream, never from the reset frame's cursor
+    // (#217 review run 3, R3-D01). A proxy holds the first event-stream
+    // request, the log moves on (a comment that does not complete the task),
+    // and then the proxy answers with a reset to an older cursor. The wait's
+    // new snapshot is at the moved head, so the next event-stream request
+    // must resume from exactly that cursor, not from the reset frame's
+    // cursor or the first snapshot's (#217 review run 5, R5-D01).
+    {
+        let old = board.json(&["daemon", "status"])?["cursor"]
+            .as_str()
+            .context("daemon cursor")?
+            .to_owned();
+        let reset_task = board.json(&["-b", "web", "task", "create", "Reset while waiting"])?;
+        let reset_id = reset_task["item"]["id"].as_str().context("reset task id")?;
+        *RESET_PROXY
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reset proxy lock poisoned"))? = (old.clone(), Vec::new());
+        RESET_PROXY_RELEASE.store(false, Ordering::SeqCst);
+        let _proxy = TestProxy::start(board.home.path(), ProxyMode::ResetFirstEvents)?;
+        let mut waiter = board.cli().spawn_streaming(&[
+            "-b",
+            "web",
+            "task",
+            "wait",
+            reset_id,
+            "--category",
+            "done",
+            "--timeout",
+            "10s",
+        ])?;
+        let held = Instant::now() + Duration::from_secs(5);
+        while reset_proxy_resumes()?.is_empty() && Instant::now() < held {
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(
+            !reset_proxy_resumes()?.is_empty(),
+            "the proxy holds no first event-stream request"
+        );
+        board.json(&["-b", "web", "comment", "add", reset_id, "moves the log"])?;
+        let moved = board.json(&["daemon", "status"])?["cursor"]
+            .as_str()
+            .context("moved daemon cursor")?
+            .to_owned();
+        assert_ne!(
+            reset_proxy_resumes()?[0],
+            moved,
+            "the first event-stream request already resumes from the moved cursor"
+        );
+        RESET_PROXY_RELEASE.store(true, Ordering::SeqCst);
+        let resumed = Instant::now() + Duration::from_secs(5);
+        while reset_proxy_resumes()?.len() < 2 && Instant::now() < resumed {
+            thread::sleep(POLL_INTERVAL);
+        }
+        board.json(&["-b", "web", "task", "move", reset_id, "Done"])?;
+        assert_eq!(
+            waiter.wait_for_exit(Duration::from_secs(5))?.code(),
+            Some(2),
+            "the wait did not end after the reset"
+        );
+        let resumes = reset_proxy_resumes()?;
+        assert!(
+            resumes.len() >= 2,
+            "{} event-stream requests (expected 2 or more)",
+            resumes.len()
+        );
+        assert_ne!(
+            resumes[1], old,
+            "the wait resumed from the reset frame's cursor, not from its new snapshot"
+        );
+        assert_eq!(
+            resumes[1], moved,
+            "the wait did not resume from its new snapshot's cursor"
+        );
+    }
+
     let waiting = board.json(&["-b", "web", "task", "create", "Timeout"])?;
     let waiting_id = waiting["item"]["id"].as_str().context("timeout task id")?;
     board.output(
@@ -6394,6 +6470,27 @@ enum ProxyMode {
     /// `field.team` condition with a new op, and a `query_items` request whose
     /// `params.filter` has none of them is refused.
     FutureField,
+    /// Answers the first event-stream request with a `reset` frame to the
+    /// cursor in `RESET_PROXY`, and records the `Last-Event-ID` of each
+    /// event-stream request there; the other requests are copied.
+    ResetFirstEvents,
+}
+
+/// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
+/// frame, and the `Last-Event-ID` of each event-stream request, in order.
+static RESET_PROXY: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+
+/// Lets `ProxyMode::ResetFirstEvents` answer the first event-stream request
+/// it holds (set by the test once the log has moved on).
+static RESET_PROXY_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// The `Last-Event-ID` values that `ProxyMode::ResetFirstEvents` saw.
+fn reset_proxy_resumes() -> Result<Vec<String>> {
+    Ok(RESET_PROXY
+        .lock()
+        .map_err(|_| anyhow::anyhow!("reset proxy lock poisoned"))?
+        .1
+        .clone())
 }
 
 /// The filter term of `ProxyMode::FutureField` for a field this CLI does not know.
@@ -6427,6 +6524,7 @@ impl TestProxy {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::FutureField => "run/future.sock",
+            ProxyMode::ResetFirstEvents => "run/reset.sock",
         });
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
@@ -6501,6 +6599,13 @@ fn proxy(
         if matches!(mode, ProxyMode::FutureField) {
             return future_field(client, server, &head);
         }
+        if matches!(mode, ProxyMode::ResetFirstEvents)
+            && head.starts_with(b"GET ")
+            && target.contains("/api/v1/events")
+            && reset_first_events(&mut client, &head)?
+        {
+            return Ok(());
+        }
         server.write_all(&head)?;
         let (mut from_client, mut to_server) = (client.try_clone()?, server.try_clone()?);
         let forward = thread::spawn(move || {
@@ -6526,7 +6631,7 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
-        ProxyMode::FutureField => None,
+        ProxyMode::FutureField | ProxyMode::ResetFirstEvents => None,
     };
     if let (Some(removed), Some(features)) =
         (removed, welcome["manifest"]["features"].as_array_mut())
@@ -6637,6 +6742,47 @@ fn future_field(
         }
     }
     reply_with(&mut client, status, &serde_json::to_vec(&reply)?)
+}
+
+/// One event-stream request of `ProxyMode::ResetFirstEvents`: records its
+/// `Last-Event-ID`; the first one gets a `reset` frame and the connection
+/// ends (`true`); a later one goes upstream (`false`).
+fn reset_first_events(
+    client: &mut std::os::unix::net::UnixStream,
+    head: &[u8],
+) -> std::io::Result<bool> {
+    let text = String::from_utf8_lossy(head);
+    let resume = text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("last-event-id")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default();
+    let (first, cursor) = {
+        let mut state = RESET_PROXY
+            .lock()
+            .map_err(|_| std::io::Error::other("reset proxy lock poisoned"))?;
+        state.1.push(resume);
+        (state.1.len() == 1, state.0.clone())
+    };
+    if !first {
+        return Ok(false);
+    }
+    // Held until the test releases it (at most 10 s).
+    let held = Instant::now() + Duration::from_secs(10);
+    while !RESET_PROXY_RELEASE.load(Ordering::SeqCst) && Instant::now() < held {
+        thread::sleep(POLL_INTERVAL);
+    }
+    let data = format!("event: reset\ndata: {}\n\n", json!({ "cursor": cursor }));
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+        data.len()
+    );
+    client.write_all(reply.as_bytes())?;
+    Ok(true)
 }
 
 /// Writes a response: the status line and headers of `status` with a new

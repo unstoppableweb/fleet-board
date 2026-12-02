@@ -21,8 +21,8 @@ use board_core::{
 };
 use board_daemon::{Authenticated, Board, InboxHubItem};
 use board_mcp::{
-    Backend, DaemonLimits, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, SharedLimits,
-    StreamTiming, TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
+    Backend, DaemonLimits, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, MissedFlag,
+    SharedLimits, StreamTiming, TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
 };
 use board_protocol::rpc::{
     GetAgentMethod, GetAgentParams, GetBoardMethod, GetBoardParams, GetItemMethod, GetItemParams,
@@ -464,13 +464,13 @@ async fn wait_expiry(expires_at: Option<board_core::Timestamp>) {
 
 /// A store error of a stream's wake read, as the client sees it. The client
 /// never gets the store's own text: a SQLite message is a diagnostic.
-/// `Unavailable` keeps a fixed text and stays retryable, and its detail is
+/// `Unavailable` keeps a fixed text and stays retryable, and its class is
 /// logged on the server; the other errors map as every store read does
 /// (#174 review run 3, R3-D06; #174 gate, item 4).
 pub(crate) fn wake_error(error: board_store::StoreError) -> ApiError {
     match error {
-        board_store::StoreError::Unavailable(detail) => {
-            tracing::warn!(error = %detail, "mcp.events.wake_unavailable");
+        board_store::StoreError::Unavailable(_) => {
+            tracing::warn!(error_class = "unavailable", "mcp.events.wake_unavailable");
             ApiError::unavailable("the board store is unavailable; retry the stream", true)
         }
         other => board_daemon::map_store_error(other),
@@ -1027,7 +1027,11 @@ impl HttpBackend {
         }
     }
 
-    async fn task_match(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+    async fn task_match(
+        &self,
+        target: TaskWaitTarget,
+        missed: MissedFlag,
+    ) -> Result<TaskWaitEnd, ApiError> {
         // Follow the task by its stable id: a reference such as `web#3` stops
         // naming it once it moves to another board.
         let card = self
@@ -1076,8 +1080,11 @@ impl HttpBackend {
                 .await
             {
                 Ok(page) => page,
-                // The cursor left the retained range: a new snapshot.
+                // The cursor left the retained range: a new snapshot. The
+                // events in between are skipped, so a timeout says the task
+                // may have passed the status (#217 review run 2, R2-D01).
                 Err(board_store::StoreError::SnapshotRequired) => {
+                    missed.set();
                     match self.snapshot(id).await? {
                         None => return Ok(TaskWaitEnd::Deleted),
                         Some((now, at)) => {
@@ -1104,17 +1111,20 @@ impl HttpBackend {
                         "budgeted read stopped"
                     );
                     // The whole backoff: an event does not end it (the
-                    // feed keeps it, and the next read catches up).
-                    tokio::time::sleep(TASK_WAIT_BACKOFF).await;
+                    // feed keeps it, and the next read catches up). It is
+                    // cut to the time left, so a short wait still reads
+                    // again before its deadline.
+                    tokio::time::sleep(task_wait_backoff(target.deadline)).await;
                     continue;
                 }
                 // Any other store error ends the wait as the hub path did:
-                // unavailable and retryable, never the store's own text
-                // (the detail is logged here).
+                // unavailable and retryable. Neither the reply nor the log
+                // carries the store's own text; the log names a fixed class
+                // only.
                 Err(error) => {
                     tracing::warn!(
                         operation = "task_wait",
-                        error = %error,
+                        error_class = board_daemon::store_error_class(&error),
                         "budgeted page read failed"
                     );
                     return Err(ApiError::unavailable(
@@ -1145,19 +1155,20 @@ impl HttpBackend {
                             if event.seq <= cursor.seq {
                                 continue;
                             }
-                            let next = cursor.seq.0.checked_add(1) == Some(event.seq.0);
-                            if !observed.may_change(id, event.board, &event.body) {
-                                if next {
-                                    cursor = Cursor {
-                                        store_id: cursor.store_id,
-                                        seq: event.seq,
-                                        tag: event.tag,
-                                    };
-                                }
-                                continue;
-                            }
-                            if !next {
+                            // A gap before this event: the missing event can
+                            // be the match or a move, whatever this one is,
+                            // so read a page from the cursor. Continuity
+                            // comes before relevance.
+                            if cursor.seq.0.checked_add(1) != Some(event.seq.0) {
                                 break;
+                            }
+                            if !observed.may_change(id, event.board, &event.body) {
+                                cursor = Cursor {
+                                    store_id: cursor.store_id,
+                                    seq: event.seq,
+                                    tag: event.tag,
+                                };
+                                continue;
                             }
                             let mut after = observed.clone();
                             match after.apply(id, event.board, &event.body) {
@@ -1364,7 +1375,23 @@ const TASK_WAIT_PAGE: u32 = 128;
 
 /// How long a task wait waits before it reads again after its budgeted read
 /// stopped. An event does not end the wait early.
-const TASK_WAIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const TASK_WAIT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The shortest backoff after a stopped read while there is time for it,
+/// so that the reads near a deadline do not come back to back.
+const TASK_WAIT_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The backoff after a stopped read: [`TASK_WAIT_BACKOFF`], but at most half
+/// of the time left before `deadline`, so that one more read starts before
+/// the wait times out. [`TASK_WAIT_MIN_BACKOFF`] applies only while half of
+/// the time left is at least that long: the backoff never reaches the
+/// deadline.
+pub(crate) fn task_wait_backoff(deadline: tokio::time::Instant) -> std::time::Duration {
+    let half_left = deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+    TASK_WAIT_BACKOFF
+        .min(half_left)
+        .max(TASK_WAIT_MIN_BACKOFF.min(half_left))
+}
 
 /// What a task wait knows: the task's board, kind and status, and the
 /// statuses it has seen, from the snapshot and from recorded changes.
@@ -1643,8 +1670,12 @@ impl Backend for HttpBackend {
         self.while_valid(self.inbox_match(filter)).await
     }
 
-    async fn task_wait(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
-        self.while_valid(self.task_match(target)).await
+    async fn task_wait(
+        &self,
+        target: TaskWaitTarget,
+        missed: MissedFlag,
+    ) -> Result<TaskWaitEnd, ApiError> {
+        self.while_valid(self.task_match(target, missed)).await
     }
 
     async fn log_moved(&self, watch: LogWatch) -> Result<(), ApiError> {

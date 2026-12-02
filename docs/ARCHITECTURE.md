@@ -2670,7 +2670,10 @@ appends `comment_revisions_purged` when it removed anything.
   sorted filter, O(log k).
 - `get_board_view` and every list return the `cursor` their snapshot is consistent
   with (read in the same read transaction), so "pull, then follow from the
-  pull's cursor" never misses or double-applies a change.
+  pull's cursor" never double-applies a change, and misses none unless the
+  stream sends `reset`. A `reset` (a cursor that left the retained log, or a
+  lag the replay cannot cover) is a gap: the client takes a new snapshot and
+  follows again from that snapshot's cursor.
 
 ### Why SSE, not WebSocket
 
@@ -3466,18 +3469,31 @@ One database file `$BOARD_HOME/board.db`.
 
   **41 → 40 downgrade (the waiting order index).** It is lossless: `0041`
   adds only an index. Stop the daemon and every agent that can start it, in
-  the launchd order above, keep the backup from before the upgrade, and run:
+  the launchd order above, and keep the backup from before the upgrade. Run
+  the block below only as a file, with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-41-to-40.sql`;
+  never paste it into an interactive `sqlite3` prompt.
 
   ```sql
   -- 41 → 40: drop the 0041 waiting order index.
+  PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_guard (v INTEGER NOT NULL CONSTRAINT "this step needs user_version 41: run the steps above it first" CHECK (v = 41));
+  INSERT INTO downgrade_guard SELECT (SELECT user_version FROM pragma_user_version);
   DROP INDEX items_waiting_since;
   PRAGMA user_version=40;
+  DROP TABLE downgrade_guard;
   COMMIT;
   ```
 
-  The v40 upgrade test runs this block from this file. To go further back,
-  run it first, then the 40 → 39 step above.
+  The step refuses a store that is not at version 41 (`CHECK constraint
+  failed: this step needs user_version 41: run the steps above it first`)
+  and changes nothing. The guard reads the version once and refuses any
+  value other than 41. It drops its guard table before `COMMIT`, so the
+  next step can run in the same session. The v40 upgrade test runs this block from this file,
+  at 41 and on a copy at 42 (refused). To go further back, run it first,
+  then the 40 → 39 step above. Each downgrade step added from now on
+  refuses a store that is not at its own version.
 
   **39 → 38 downgrade (due dates).** Stop the daemon and every agent that
   can start it, in the launchd order above, keep the backup from before the
@@ -4442,9 +4458,17 @@ its 250 ms budget is left out of that reply).
   normal `{matched: false}` result; they end on cancellation, revocation and
   shutdown and store nothing. On HTTP the task wait reads the log in
   budgeted pages, woken by the store feed, with no hub subscription (a
-  feed event right after its cursor is applied from memory, so a live
-  change costs no page read);
-  on stdio it follows the SSE stream, whose hub replay has no budget yet.
+  feed event right after its cursor is applied from memory, so most live
+  changes cost no page read; a gap, a lag, a status list to refresh or a
+  deletion to confirm still reads a page);
+  on stdio it follows the SSE stream, whose hub replay has no budget yet. A
+  task wait that skipped events and took a new snapshot (a `reset`,
+  `snapshot_required`, or on stdio a new watch round after a credential
+  retry or a resume) and then times out says so: the result carries
+  `may_have_missed: true` (feature `task.wait_missed`), because the task
+  may have reached and left the status in that gap. A timeout without the
+  flag says that the wait saw no match. After a `reset` the CLI and stdio
+  wait reopen their stream from the new snapshot's cursor.
   Durable waits are M3's operations.
 - **stdio, `board mcp` (Phase 13).** An rmcp server in the `board` binary
   over `board-client` and the Unix socket. It always acts as a registered
