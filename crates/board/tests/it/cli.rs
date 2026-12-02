@@ -5281,18 +5281,38 @@ fn inbox_hook_daemon_down_is_silent_and_never_autostarts() -> Result<()> {
     Ok(())
 }
 
+/// Writes an executable stub script. The test process never holds the stub
+/// open for write: a child writes it to a temporary name in the same directory
+/// and the test renames it, so no forked child of a test can keep it busy.
+fn write_script(path: &std::path::Path, source: impl AsRef<[u8]>) -> Result<()> {
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".writing");
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", r#"umask 077; cat > "$1" && chmod 700 "$1""#, "sh"])
+        .arg(&temp)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut stdin = writer.stdin.take().context("the writer has no stdin")?;
+    stdin.write_all(source.as_ref())?;
+    drop(stdin);
+    let status = writer.wait()?;
+    if !status.success() {
+        bail!("the stub writer failed: {status}");
+    }
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
 #[test]
 fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let board = Board::new()?;
     board.board()?;
     let script = board.home.path().join("relay");
     let payload = board.home.path().join("relay.payload");
-    fs::write(
+    write_script(
         &script,
         "#!/bin/sh\ncat >> \"$0.payload\"\nprintf '\\n' >> \"$0.payload\"\n",
     )?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
     let spec = format!("exec:{}", json!([script]));
     for rejected in [
         spec.as_str(),
@@ -5678,14 +5698,12 @@ fn attachments_upload_replay_download_and_remove() -> Result<()> {
 /// secret in fleet's stderr never reaches the output.
 #[test]
 fn delivery_failure_reason_goldens() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let board = Board::new()?;
     let fleet = board.home.path().join("fake-fleet");
-    fs::write(
+    write_script(
         &fleet,
         "#!/bin/sh\ncat >/dev/null\necho 'fleet: send turn: Unauthorized: Refused to act on session ses_0abcdefghijklmnopqrstuv999 (target mode full_access, caller floor plan): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.' >&2\nexit 1\n",
     )?;
-    fs::set_permissions(&fleet, fs::Permissions::from_mode(0o700))?;
     let fleet_bin = fleet.to_str().context("fake fleet path")?;
     // The first command starts the daemon, which resolves `fleet` once.
     let out = board.cli().with_identity_env(
@@ -5778,14 +5796,13 @@ fn delivery_failure_reason_goldens() -> Result<()> {
 /// `agent show` and `agent test-delivery` output, or the daemon log.
 #[test]
 fn delivery_failure_detail_never_holds_secrets_or_message_text() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let board = Board::new()?;
     let dir = board.home.path();
     // A fake fleet that fails with whatever line the test writes next.
     let stderr_line = dir.join("fleet-stderr");
     let exit_code = dir.join("fleet-exit-code");
     let fleet = dir.join("fake-fleet");
-    fs::write(
+    write_script(
         &fleet,
         format!(
             "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit \"$(cat '{}')\"\n",
@@ -5794,7 +5811,6 @@ fn delivery_failure_detail_never_holds_secrets_or_message_text() -> Result<()> {
         ),
     )?;
     fs::write(&exit_code, "1")?;
-    fs::set_permissions(&fleet, fs::Permissions::from_mode(0o700))?;
     fs::write(&stderr_line, "fleet: starting")?;
     board.cli().with_identity_env(
         &[
@@ -5949,8 +5965,7 @@ fn delivery_failure_detail_never_holds_secrets_or_message_text() -> Result<()> {
     // An exec relay with content=summary echoes its input, which holds the
     // message excerpt, to stderr and fails: no stderr text is kept.
     let relay = dir.join("echo-relay");
-    fs::write(&relay, "#!/bin/sh\ncat >&2\nexit 1\n")?;
-    fs::set_permissions(&relay, fs::Permissions::from_mode(0o700))?;
+    write_script(&relay, "#!/bin/sh\ncat >&2\nexit 1\n")?;
     let spec = format!("exec:{}", json!({"argv": [relay], "content": "summary"}));
     board.json(&["agent", "register", "reader", "--deliver", &spec, "--yes"])?;
     board.json_as(
@@ -6182,7 +6197,6 @@ fn exec_env_naming_fleet_or_claude_variables_is_refused() -> Result<()> {
 /// text, also when the channels have a real `last_error`.
 #[test]
 fn delivery_summary_is_board_scoped_and_never_leaks_channel_specs() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let board = Board::new()?;
     // A fake fleet that refuses the caller with fleet's exact text, so the
     // fleet channel gets a real `unauthorized_caller` failure with a detail.
@@ -6193,14 +6207,13 @@ fn delivery_summary_is_board_scoped_and_never_leaks_channel_specs() -> Result<()
         &refusal,
         "fleet: send turn: Unauthorized: Refused to act on session ses_markfleetsessionaaaaaaaaaa (target mode full_access, caller floor plan): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.\n",
     )?;
-    fs::write(
+    write_script(
         &fleet_bin,
         format!(
             "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit 1\n",
             refusal.display()
         ),
     )?;
-    fs::set_permissions(&fleet_bin, fs::Permissions::from_mode(0o700))?;
     // The exec channel must start, so its working directory exists.
     let exec_cwd = dir.join("markexeccwd");
     fs::create_dir(&exec_cwd)?;
