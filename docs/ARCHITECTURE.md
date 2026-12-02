@@ -3466,9 +3466,10 @@ One database file `$BOARD_HOME/board.db`.
 
   **41 → 40 downgrade (the waiting order index).** It is lossless: `0041`
   adds only an index. Stop the daemon and every agent that can start it, in
-  the launchd order above, keep the backup from before the upgrade, and run
-  this block with `sqlite3 -bail` (the shell then stops at the first error
-  and commits nothing):
+  the launchd order above, and keep the backup from before the upgrade. Run
+  the block below only as a file, with
+  `sqlite3 -batch -bail "$BOARD_HOME/board.db" < downgrade-41-to-40.sql`;
+  never paste it into an interactive `sqlite3` prompt.
 
   ```sql
   -- 41 → 40: drop the 0041 waiting order index.
@@ -3477,12 +3478,14 @@ One database file `$BOARD_HOME/board.db`.
   INSERT INTO downgrade_guard SELECT user_version FROM pragma_user_version;
   DROP INDEX items_waiting_since;
   PRAGMA user_version=40;
+  DROP TABLE downgrade_guard;
   COMMIT;
   ```
 
   The step refuses a store that is not at version 41 (`CHECK constraint
   failed: this step needs user_version 41: run the steps above it first`)
-  and changes nothing. The v40 upgrade test runs this block from this file,
+  and changes nothing. It drops its guard table before `COMMIT`, so the
+  next step can run in the same session. The v40 upgrade test runs this block from this file,
   at 41 and on a copy at 42 (refused). To go further back, run it first,
   then the 40 → 39 step above. Each downgrade step added from now on
   refuses a store that is not at its own version.

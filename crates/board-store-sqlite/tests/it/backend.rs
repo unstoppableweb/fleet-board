@@ -11967,9 +11967,21 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     );
     assert_eq!(user_version(&above)?, 42);
     assert_eq!(index_count(&above)?, 1);
-    // Back to version 40 from exactly 41.
+    // Back to version 40 from exactly 41. The step leaves no temporary
+    // table, so the next step can run on the same connection.
     assert_eq!(user_version(&path)?, 41, "run the steps above 41 first");
-    Connection::open(&path)?.execute_batch(&step)?;
+    let downgrade = Connection::open(&path)?;
+    downgrade.execute_batch(&step)?;
+    let guard_tables: u32 = downgrade.query_row(
+        "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='downgrade_guard'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        guard_tables, 0,
+        "the step drops its guard table before COMMIT"
+    );
+    drop(downgrade);
     assert_eq!(
         Connection::open(&path)?
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
