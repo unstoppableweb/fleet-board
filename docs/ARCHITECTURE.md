@@ -1910,6 +1910,22 @@ activity and is never reused:
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
 stream) and `inbox_after`.
+- **An `inbox_after` page** (feature `inbox.more`). A stored row of a kind
+  that this build does not know (a newer boardd wrote it) is skipped, and
+  only returned events count toward
+  `limit`. The call reads store pages after the requested cursor until it
+  has `limit` events, reaches the end of the stream, or has read the scan
+  cap (`INBOX_SCAN_CAP`, 1,000 rows: two of the largest pages, so a full
+  page of known events always fits and a skipped run costs one call per
+  1,000 rows). The batch's `cursor` is that of the last row read, returned
+  or skipped (the requested cursor when it read none), so a skipped row is
+  never read again. `more` is `true` when the call stopped at the limit or
+  at the cap, not at the end: more rows may follow, and the client polls
+  again at once from `cursor`. So an empty batch can carry an advanced
+  cursor: with `more`, a run of unknown rows longer than the cap; without
+  it, a skipped tail at the end of the stream. `more` is omitted when
+  `false`; a daemon without the feature never sends it, and a client then
+  treats a full page as "more may follow".
 - **Cursors** are positions in the recipient's own log:
   `<store_id>.<seq>.<tag>`, validated against the store, the agent's counter
   and the row's tag.
@@ -3406,7 +3422,21 @@ One database file `$BOARD_HOME/board.db`.
     It changes no data. The migration keeps the
     `store_id` and cursors, and its upgrade test starts at version 40. Its
     downgrade is lossless: see "41 → 40" below.
-    `CURRENT_SCHEMA_VERSION = 41` (exported as
+  - `0042` changes no table, column, index or data: it only raises the
+    version. A binary before it decodes every stored private inbox event
+    into a closed set of kinds, so its private inbox replay stops at a row
+    of a kind it does not know (the stream closes without moving its
+    cursor). With the higher version that binary refuses the store at start
+    ("database schema is newer than this binary") instead. Binaries from
+    this version on decode an inbox event kind they do not know as
+    `Unknown`, and replay (the stream and `inbox_after`, see "An
+    `inbox_after` page" in §5) skips it and moves the cursor past it, so a
+    later kind needs no version raise for this reason. The migration keeps
+    the `store_id` and cursors, and its upgrade test starts at version 41.
+    Its downgrade: see "42 → 41" below. The number is provisional until
+    merge: a branch that merges after another one that adds `0042`
+    renumbers.
+    `CURRENT_SCHEMA_VERSION = 42` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -3486,6 +3516,73 @@ One database file `$BOARD_HOME/board.db`.
   DROP TABLE downgrade_guard;
   COMMIT;
   ```
+
+  **42 → 41 downgrade (inbox event kinds).** A version-41 binary refuses
+  a version-42 store at start. `0042` changes no data, so the step only sets
+  the version back, but a version-41 binary cannot replay an inbox kind
+  outside the kinds it decodes. A version-42 binary can write such a kind
+  (a later change adds it with no version raise, see `0042` above). So the
+  guard refuses a store whose `inbox_events` holds any kind outside the
+  version-41 set. For such a store, the way back is the backup of the most
+  recent upgrade: the newest `board.db.pre-*.bak` by modification time
+  (for example `ls -t "$BOARD_HOME"/board.db.pre-*.bak | head -1`). Before
+  the restore, check its version with
+  `sqlite3 <file> 'PRAGMA user_version;'`, and restore it only if a
+  version-41 binary opens that version: 41 or lower, as a version-41
+  binary migrates an older one, but version 1 or 2 is the legacy archive,
+  which no binary migrates (a version-41 binary that opens it gives an
+  empty store with a new store id). A restore discards every write made
+  after that backup (the restore steps for `pre-32` above apply, with that
+  file; the warning about old comment text below applies too). With no
+  such backup, this step is the only way down, and while the store holds a
+  later kind it refuses, so fix forward or restore a `board backup` copy
+  taken before the store held that kind. The version-41 set is exactly the
+  kinds that the version-41 code decodes:
+  `message_received`, `messages_read`, `messages_removed`,
+  `delivery_failed` and `hook_acknowledged`. This list is fixed: a later
+  kind is never added to it (version 41 cannot decode it). A change that
+  adds a kind with its own downgrade step removes its rows in that step,
+  which runs before this one. Stop the daemon and every agent that can
+  start it, in the launchd order above, keep the backup, and rehearse on a
+  copy. Run the block below only as a file, with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-42-to-41.sql`;
+  never paste it into an interactive `sqlite3` prompt. The step has
+  two guards, and each refusal leaves the database unchanged and names
+  what to do. The version guard runs first: a database that is not at
+  exactly version 42 is refused with "CHECK constraint failed: downgrade
+  42 to 41 needs user_version 42: a newer store runs its newer downgrade
+  steps first; an older store does not need this step". The kinds guard
+  then refuses a database that holds another kind with "CHECK constraint
+  failed: inbox holds a kind that version 41 cannot read: restore the
+  upgrade backup or a board backup instead":
+
+  ```sql
+  -- 42 → 41: only version-41 inbox kinds; set the version back.
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (v INTEGER NOT NULL,
+    CONSTRAINT "downgrade 42 to 41 needs user_version 42: a newer store runs its newer downgrade steps first; an older store does not need this step"
+    CHECK (v = 42));
+  INSERT INTO downgrade_version_guard SELECT
+    (SELECT user_version FROM pragma_user_version);
+  CREATE TEMP TABLE downgrade_kinds_guard (safe INTEGER NOT NULL,
+    CONSTRAINT "inbox holds a kind that version 41 cannot read: restore the upgrade backup or a board backup instead"
+    CHECK(safe=1));
+  INSERT INTO downgrade_kinds_guard SELECT
+    NOT EXISTS (SELECT 1 FROM inbox_events WHERE kind NOT IN (
+      'message_received', 'messages_read', 'messages_removed',
+      'delivery_failed', 'hook_acknowledged'));
+  PRAGMA user_version=41;
+  DROP TABLE downgrade_version_guard;
+  DROP TABLE downgrade_kinds_guard;
+  COMMIT;
+  ```
+
+  The guard reads the version once and refuses any value other than 42.
+  The step drops its guard tables before `COMMIT`, so the next step can run
+  in the same session. The v41 upgrade test runs this block from this file,
+  at 42, and at 40 and 43 (refused). To go further back, run it first, then
+  the 41 → 40 step below.
 
   **40 → 39 downgrade (the owner seek index).** It is lossless: `0040`
   changes only an index. Stop the daemon and every agent that can start it,
@@ -3578,7 +3675,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
+  above. To return to the schema-37 binary, run 42 → 41, 41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use SQLite 3.35 or later and
   `sqlite3 -bail "$BOARD_HOME/board.db"`, and rehearse on a copy first:
