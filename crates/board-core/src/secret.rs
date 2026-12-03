@@ -125,9 +125,14 @@ pub fn holds_token(text: &str) -> bool {
         }
         let symbols = to_symbols(&decoded);
         seen.push(decoded);
-        [Reading::Plain, Reading::Markdown]
-            .into_iter()
-            .any(|reading| reading_holds_token(&symbols, reading))
+        // The Markdown reading runs in the two forms the web reads.
+        [
+            (Reading::Plain, false),
+            (Reading::Markdown, false),
+            (Reading::Markdown, true),
+        ]
+        .into_iter()
+        .any(|(reading, shown_break)| reading_holds_token(&symbols, reading, shown_break))
     })
 }
 
@@ -678,7 +683,12 @@ impl Separator {
 /// The kept characters of a reading (ASCII folded to lowercase, any other
 /// character as 0xFF), the separator before each of them, and whether each
 /// starts what a construct made or the form of a character that NFKC changes.
-fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<bool>) {
+/// With `shown_break`, a shown backslash before a line break is a hard break.
+fn kept(
+    symbols: &[Symbol],
+    reading: Reading,
+    shown_break: bool,
+) -> (Vec<u8>, Vec<Separator>, Vec<bool>) {
     let markdown = reading == Reading::Markdown;
     let mut chars = Vec::with_capacity(symbols.len());
     let mut separators = Vec::with_capacity(symbols.len());
@@ -748,7 +758,8 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
                 // The shown backslash before a line break is a hard break,
                 // as the web reads the shown text (its `BREAK`: `\\?` and
                 // one break).
-                if escaped == '\\'
+                if shown_break
+                    && escaped == '\\'
                     && let Some(index) = break_after_blanks(symbols, at)
                 {
                     keep_held(&mut held, &mut chars, &mut separators, &mut made);
@@ -846,8 +857,8 @@ fn drop_held(held: &mut Vec<Separator>, separator: &mut Separator) {
 }
 
 /// Whether one reading of the normalized text holds a token.
-fn reading_holds_token(symbols: &[Symbol], reading: Reading) -> bool {
-    let (chars, separators, made) = kept(symbols, reading);
+fn reading_holds_token(symbols: &[Symbol], reading: Reading, shown_break: bool) -> bool {
+    let (chars, separators, made) = kept(symbols, reading, shown_break);
     let len = chars.len();
     // `run[j]`: how many body characters go on from `j` (at most 53).
     let mut run = vec![0_u8; len];
