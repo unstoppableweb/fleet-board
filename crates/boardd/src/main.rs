@@ -24,7 +24,11 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 mod liveness;
+mod log_queue;
 mod startup;
+
+/// How long an exit waits for queued log lines to reach stderr.
+const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
 /// The fleet-board daemon. Always runs in the foreground.
 #[derive(Debug, Parser)]
@@ -198,7 +202,9 @@ async fn serve() -> ExitCode {
             }
         };
     }
-    match run(cli).await {
+    let result = run(cli).await;
+    log_queue::flush(LOG_FLUSH_WAIT);
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error)
             if error
@@ -254,8 +260,9 @@ fn warn_fleet_session_env() {
 async fn run(cli: Cli) -> Result<()> {
     // Logging comes first, so even startup and its signals leave a line.
     // Colour only on a terminal: an autostarted daemon's stderr is its log
-    // file, which escape codes make hard to read and grep. Write errors are
-    // ignored: a closed stderr must never stop the daemon.
+    // file, which escape codes make hard to read and grep. Lines go through a
+    // bounded queue to one writer thread: a full queue drops lines (counted),
+    // and a closed stderr never stops the daemon.
     // `log_allowed` runs next to the `--log` filter, so no directive can
     // turn on rmcp's request and result payloads (message text).
     let filter = EnvFilter::try_new(&cli.log)
@@ -265,11 +272,12 @@ async fn run(cli: Cli) -> Result<()> {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-                .with_writer(|| QuietStderr)
+                .with_writer(|| log_queue::QuietStderr)
                 .with_filter(filter),
         )
         .try_init()
         .map_err(|error| anyhow::anyhow!("initialize tracing: {error}"))?;
+    log_queue::start();
     warn_fleet_session_env();
     let attachment_limits = AttachmentLimits::with_total_bytes(
         cli.attachment_max_bytes,
@@ -504,21 +512,6 @@ fn spawn_heartbeat(
     })
 }
 
-/// stderr for the log, ignoring write errors: a daemon whose stderr was
-/// closed keeps running, and keeps shutting down cleanly.
-struct QuietStderr;
-
-impl std::io::Write for QuietStderr {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        Ok(std::io::stderr().write(buf).unwrap_or(buf.len()))
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        let _ = std::io::stderr().flush();
-        Ok(())
-    }
-}
-
 /// `boardd redact-tokens --count DB`: counts the agent tokens in a database
 /// copy read-only and prints counts only. Refuses a path inside the data
 /// root (`--home`, and the default `~/.fleet-board`), where the live
@@ -631,6 +624,7 @@ fn spawn_startup_signals(alive: PathBuf) -> Result<tokio::task::JoinHandle<()>> 
             };
             tracing::info!(cause, phase = "startup", "daemon.shutdown_requested");
             liveness::remove_if_owned(&alive, std::process::id());
+            log_queue::flush(LOG_FLUSH_WAIT);
             std::process::exit(code);
         }
     }))
