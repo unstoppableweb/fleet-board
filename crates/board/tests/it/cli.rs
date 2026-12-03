@@ -5311,20 +5311,16 @@ fn inbox_hook_daemon_down_is_silent_and_never_autostarts() -> Result<()> {
 /// error's code, after all the output.
 #[test]
 fn test_delivery_of_all_channels_goes_on_after_an_error() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let board = Board::new()?;
     let dir = board.home.path();
     let gate = dir.join("gate");
     let slow = dir.join("slow");
     let fast = dir.join("fast");
-    fs::write(
+    write_script(
         &slow,
         "#!/bin/sh\ncat > /dev/null\n: > \"$1/started\"\nwhile [ -f \"$1/gate\" ]; do sleep 0.05; done\n",
     )?;
-    fs::write(&fast, "#!/bin/sh\ncat > /dev/null\n")?;
-    for relay in [&slow, &fast] {
-        fs::set_permissions(relay, fs::Permissions::from_mode(0o700))?;
-    }
+    write_script(&fast, "#!/bin/sh\ncat > /dev/null\n")?;
     fs::write(&gate, "")?;
     let spec =
         |relay: &PathBuf| format!("exec:{}", json!({"argv": [relay, dir], "timeout_secs": 60}));
