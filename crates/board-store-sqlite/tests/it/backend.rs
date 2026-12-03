@@ -11985,6 +11985,8 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         .ok_or("The step refuses a store at 42 that has an extra schema object.")?;
     assert_eq!(user_version(&extra)?, 42);
     assert_eq!(index_count(&extra)?, 1);
+    // The 42 → 41 step runs first.
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     // Back to version 40 from exactly 41. The step leaves no temporary
     // table, so the next step can run on the same connection.
     assert_eq!(user_version(&path)?, 41, "run the steps above 41 first");
