@@ -23,7 +23,10 @@ use board_store::{
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -184,7 +187,7 @@ pub(crate) struct SendCheck<'a> {
     /// The receiver's disable epoch and the value the worker noted before
     /// its store check: a disable that began after that note makes the
     /// attempt stale. `None` for a channel probe.
-    disable: Option<(watch::Receiver<DisableState>, u64)>,
+    disable: Option<(Arc<AtomicU64>, u64)>,
     /// When the receiver's credential expires: from then on, nothing is sent.
     expires_at: Option<Timestamp>,
     pause: Option<&'a SendPause>,
@@ -219,7 +222,7 @@ impl SendCheck<'_> {
             && self
                 .disable
                 .as_ref()
-                .is_none_or(|(epochs, noted)| epochs.borrow().epoch == *noted)
+                .is_none_or(|(epoch, noted)| epoch.load(Ordering::SeqCst) == *noted)
             && self.expires_at.is_none_or(|at| Timestamp::now() < at)
     }
 
@@ -261,8 +264,17 @@ impl SendCheck<'_> {
 /// that commits after that read is seen there, with no await. A restart
 /// loses the epochs; the store's own check (a disable cancels the agent's
 /// deliveries in its transaction) covers a disable committed before it.
+/// An agent's entry stays while a worker or a disable holds it.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Disables(Arc<std::sync::Mutex<HashMap<AgentId, watch::Sender<DisableState>>>>);
+pub(crate) struct Disables(Arc<std::sync::Mutex<HashMap<AgentId, Arc<Epochs>>>>);
+
+/// One agent's disable state: the epoch that the send check reads with no
+/// lock, and the same state on a watch channel for a worker that waits.
+#[derive(Debug)]
+struct Epochs {
+    epoch: Arc<AtomicU64>,
+    state: watch::Sender<DisableState>,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DisableState {
@@ -270,52 +282,121 @@ pub(crate) struct DisableState {
     pending: usize,
 }
 
+impl Epochs {
+    /// Raises the epoch, and adds `pending` disables in flight.
+    fn raise(&self, pending: usize) {
+        self.state.send_modify(|state| {
+            state.epoch += 1;
+            state.pending += pending;
+            self.epoch.store(state.epoch, Ordering::SeqCst);
+        });
+    }
+}
+
 impl Disables {
-    fn sender(&self, agent: AgentId) -> watch::Sender<DisableState> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<AgentId, Arc<Epochs>>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(agent)
-            .or_insert_with(|| watch::channel(DisableState::default()).0)
-            .clone()
+    }
+
+    fn hold(&self, agent: AgentId) -> Hold {
+        let epochs = Arc::clone(self.entries().entry(agent).or_insert_with(|| {
+            Arc::new(Epochs {
+                epoch: Arc::default(),
+                state: watch::channel(DisableState::default()).0,
+            })
+        }));
+        Hold {
+            registry: self.clone(),
+            agent,
+            epochs,
+        }
     }
 
     /// The agent's epochs, for the worker.
-    pub(crate) fn watch(&self, agent: AgentId) -> watch::Receiver<DisableState> {
-        self.sender(agent).subscribe()
+    pub(crate) fn watch(&self, agent: AgentId) -> EpochWatch {
+        let hold = self.hold(agent);
+        let state = hold.epochs.state.subscribe();
+        EpochWatch { hold, state }
     }
 
     /// Starts one disable of `agent`, before its store call. Drop the guard
     /// when the store call returns, committed or not.
     pub(crate) fn begin(&self, agent: AgentId) -> DisableGuard {
-        let sender = self.sender(agent);
-        sender.send_modify(|state| {
-            state.epoch += 1;
-            state.pending += 1;
-        });
-        DisableGuard(sender)
+        let hold = self.hold(agent);
+        hold.epochs.raise(1);
+        DisableGuard(hold)
+    }
+
+    /// Raises the epoch of `agent` when a worker or a disable holds it; an
+    /// agent with no entry has no attempt in progress.
+    pub(crate) fn raise(&self, agent: AgentId) {
+        if let Some(epochs) = self.entries().get(&agent) {
+            epochs.raise(0);
+        }
+    }
+
+    /// How many agents have an entry.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries().len()
+    }
+}
+
+/// A hold on one agent's entry. The entry leaves the registry with its
+/// last hold; holds are made and dropped under the registry's lock.
+#[derive(Debug)]
+struct Hold {
+    registry: Disables,
+    agent: AgentId,
+    epochs: Arc<Epochs>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut entries = self.registry.entries();
+        // The registry and this hold are the last two owners.
+        if Arc::strong_count(&self.epochs) == 2 {
+            entries.remove(&self.agent);
+        }
+    }
+}
+
+/// A worker's view of one agent's epochs.
+#[derive(Debug)]
+pub(crate) struct EpochWatch {
+    hold: Hold,
+    state: watch::Receiver<DisableState>,
+}
+
+impl EpochWatch {
+    /// The agent's epoch once no disable of it is pending.
+    async fn settled(&mut self) -> Option<u64> {
+        self.state
+            .wait_for(|state| state.pending == 0)
+            .await
+            .ok()
+            .map(|state| state.epoch)
+    }
+
+    /// The epoch that the send check reads.
+    fn epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.hold.epochs.epoch)
     }
 }
 
 /// One disable in flight ([`Disables::begin`]).
 #[derive(Debug)]
-pub(crate) struct DisableGuard(watch::Sender<DisableState>);
+pub(crate) struct DisableGuard(Hold);
 
 impl Drop for DisableGuard {
     fn drop(&mut self) {
         self.0
+            .epochs
+            .state
             .send_modify(|state| state.pending = state.pending.saturating_sub(1));
     }
-}
-
-/// The agent's epoch once no disable of it is pending; `None` if the
-/// registry is gone.
-async fn settled_epoch(epochs: &mut watch::Receiver<DisableState>) -> Option<u64> {
-    epochs
-        .wait_for(|state| state.pending == 0)
-        .await
-        .ok()
-        .map(|state| state.epoch)
 }
 
 /// Where a test's [`SendPause`] holds an attempt.
@@ -433,7 +514,7 @@ async fn deliver_batch(
     lock: Arc<Mutex<()>>,
     mut batch: DeliveryBatch,
     mut generation: u64,
-    mut epochs: watch::Receiver<DisableState>,
+    mut epochs: EpochWatch,
     pause: Option<Arc<SendPause>>,
 ) {
     let _guard = lock.lock().await;
@@ -468,7 +549,7 @@ async fn deliver_batch(
     // Noted before the store reads the agent's state (below and in
     // `delivery_is_current`), so a disable that commits after them is seen
     // at the hand-off. The expiry never changes after the registration.
-    let Some(mut epoch) = settled_epoch(&mut epochs).await else {
+    let Some(mut epoch) = epochs.settled().await else {
         return;
     };
     let expires_at = match store
@@ -510,7 +591,7 @@ async fn deliver_batch(
         // cancelled batch is never sent, and a reclaimed one is sent only by
         // its new claim.
         if std::mem::replace(&mut retry, true) {
-            let Some(noted) = settled_epoch(&mut epochs).await else {
+            let Some(noted) = epochs.settled().await else {
                 return;
             };
             epoch = noted;
@@ -530,6 +611,14 @@ async fn deliver_batch(
             if !unchanged || !store.delivery_is_current(&batch).await.unwrap_or(false) {
                 return;
             }
+        } else if !store
+            .renew_delivery(&batch, Timestamp::now())
+            .await
+            .unwrap_or(false)
+        {
+            // The first attempt starts on a lease renewed after every wait
+            // above; a batch reclaimed meanwhile is not sent.
+            return;
         }
         // An expired receiver gets nothing more. The expiry sweep cancels
         // its deliveries in its disable transaction, but only when it runs:
@@ -540,7 +629,7 @@ async fn deliver_batch(
         let check = SendCheck {
             store: Some(Arc::clone(&store)),
             generation,
-            disable: Some((epochs.clone(), epoch)),
+            disable: Some((epochs.epoch(), epoch)),
             expires_at,
             pause: pause.as_deref(),
         };

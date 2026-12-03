@@ -298,8 +298,10 @@ async fn body_counter() -> TestResult<(
     let handle = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         loop {
+            // Ready connections come first: the stop ends the loop only when
+            // no connection waits to be accepted.
             tokio::select! {
-                _ = &mut stopped => break,
+                biased;
                 accepted = listener.accept() => {
                     let (mut socket, _) = accepted?;
                     connections.spawn(async move {
@@ -324,6 +326,7 @@ async fn body_counter() -> TestResult<(
                         TestResult::Ok(body)
                     });
                 }
+                _ = &mut stopped => break,
             }
         }
         let mut body = 0;
@@ -1976,6 +1979,74 @@ async fn a_stale_retry_does_not_wait_for_the_disable_post_commit_reads() -> Test
     delete_across_a_claimed_batch(DeleteAt::DisableHeldAfterItsCommit).await
 }
 
+/// The first attempt starts on a lease that is current at the hand-off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_attempt_runs_on_a_current_lease() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RefusedDisable).await
+}
+
+/// The epoch registry holds an entry only while a worker or a disable
+/// holds it: the expiry sweep adds none for an agent with no worker, and
+/// an entry leaves with its last holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult {
+    use board_core::{ActorRef, AgentKind, NewAgent, TokenDigest};
+    use board_store::WriteCtx;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("registry.db");
+    let store: Arc<dyn Store> = Arc::new(
+        tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path)).await??,
+    );
+    let daemon = crate::Board::new(
+        Arc::clone(&store),
+        crate::DaemonMeta {
+            version: "test".to_owned(),
+            build: "delivery-test".to_owned(),
+            pid: std::process::id(),
+            started_at: Timestamp(1),
+            http_url: None,
+            fleet_bin: None,
+        },
+    );
+    let agent = store
+        .register_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+            },
+            NewAgent {
+                name: AgentName::parse("registry-agent")?,
+                parent: None,
+                ttl_secs: Some(3600),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([71; 32]),
+        )
+        .await?
+        .value;
+    crate::test_support::set_sweep_clock_offset(&daemon, Duration::from_secs(7200));
+    let expired = daemon.expire_due_agents(16).await?;
+    assert_eq!(expired, vec![agent.id], "the sweep expired the agent");
+    assert_eq!(daemon.disables.len(), 0, "the sweep adds no registry entry");
+    let watch = daemon.disables.watch(agent.id);
+    let guard = daemon.disables.begin(agent.id);
+    assert_eq!(daemon.disables.len(), 1, "a held agent has one entry");
+    drop(guard);
+    drop(watch);
+    assert_eq!(
+        daemon.disables.len(),
+        0,
+        "the entry leaves with its last holder"
+    );
+    Ok(())
+}
+
 /// The daemon's `disable_agent` request for the claimed batch's receiver.
 fn disable_receiver() -> TestResult<board_protocol::Request> {
     Ok(serde_json::from_value(serde_json::json!({
@@ -2029,6 +2100,8 @@ enum DeleteAt {
     /// No delete: the expiry sweep commits after the webhook's check, and
     /// the clock then steps back before the receiver's `expires_at`.
     SweepThenClockStepBack,
+    /// A refused disable holds the worker before its first attempt.
+    RefusedDisable,
 }
 
 impl DeleteAt {
@@ -2045,6 +2118,7 @@ impl DeleteAt {
                 | Self::DisableAfterTheFleetStart
                 | Self::RefusedDisableAfterTheFleetStart
                 | Self::DisableHeldAfterItsCommit
+                | Self::RefusedDisable
         )
     }
 
@@ -2365,6 +2439,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::DisableAfterTheFleetStart
         | DeleteAt::RefusedDisableAfterTheFleetStart
         | DeleteAt::DisableHeldAfterItsCommit
+        | DeleteAt::RefusedDisable
         | DeleteAt::SweepThenClockStepBack
         | DeleteAt::ExpiryAfterTheCheck => SendPause::after_the_check(),
         _ => SendPause::new(),
@@ -2381,6 +2456,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::DisableAfterTheFleetStart
             | DeleteAt::RefusedDisableAfterTheFleetStart
             | DeleteAt::DisableHeldAfterItsCommit
+            | DeleteAt::RefusedDisable
             | DeleteAt::SweepThenClockStepBack
             | DeleteAt::ExpiryAfterTheCheck
     );
@@ -2500,6 +2576,26 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         );
         return Ok(());
     }
+    let lease_hold = if matches!(at, DeleteAt::RefusedDisable) {
+        crate::test_support::refuse_next_credential_change(&daemon);
+        let (pending, release) = crate::test_support::hold_next_credential_change(&daemon);
+        let request = disable_receiver()?;
+        let caller = {
+            let daemon = daemon.clone();
+            tokio::spawn(async move { daemon.dispatch(request, &ActorRef::LocalAdmin).await })
+        };
+        tokio::time::timeout(Duration::from_secs(30), pending).await??;
+        let (committed, commits) = std::sync::mpsc::channel();
+        let probe: board_store_sqlite::CommitProbe = Arc::new(
+            move |_: &[serde_json::Value], _: &[Arc<board_core::Event>]| {
+                let _ = committed.send(Timestamp::now());
+            },
+        );
+        board_store_sqlite::test_support::set_commit_probe(&concrete, Some(probe));
+        Some((caller, release, commits))
+    } else {
+        None
+    };
     let mut worker = tokio::spawn(deliver_batch(
         Arc::clone(&store),
         WebhookChannel {
@@ -2513,6 +2609,21 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         daemon.disables.watch(receiver_id),
         pause,
     ));
+    // The lease ends 2 minutes after its last renewal.
+    let mut lease_cutoff = None;
+    if let Some((caller, release, commits)) = lease_hold {
+        let renewed =
+            tokio::task::spawn_blocking(move || commits.recv_timeout(Duration::from_secs(30)))
+                .await??;
+        board_store_sqlite::test_support::set_commit_probe(&concrete, None);
+        while Timestamp::now() <= renewed {
+            tokio::task::yield_now().await;
+        }
+        lease_cutoff = Some(Timestamp(renewed.0 + 120_000 + 1));
+        let _ = release.send(());
+        let refused = tokio::time::timeout(Duration::from_secs(30), caller).await??;
+        assert!(refused.is_err(), "the store refused the disable");
+    }
     if paused {
         // The worker checked the payload (no delete yet), set up the client
         // and stopped right before the send (or after the channel's check,
@@ -2531,6 +2642,17 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
                     .await;
                 assert!(refused.is_err(), "the store refused the disable");
+            }
+            DeleteAt::RefusedDisable => {
+                let cutoff = lease_cutoff.ok_or("no lease cutoff")?;
+                store.maintain_deliveries(cutoff).await?;
+                let reclaimed = store
+                    .claim_delivery(cutoff, &board_store::ChannelExclusion::new())
+                    .await?;
+                assert!(
+                    reclaimed.is_none(),
+                    "the worker holds a current lease at the hand-off"
+                );
             }
             DeleteAt::DisableHeldAfterItsCommit => {
                 let (committed, release) =
@@ -2675,6 +2797,10 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         }
         if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
             assert_eq!(sent.len(), 1, "the retry delivers the batch once");
+            return Ok(());
+        }
+        if matches!(at, DeleteAt::RefusedDisable) {
+            assert_eq!(sent.len(), 1, "the batch is sent once");
             return Ok(());
         }
         if at.stops()

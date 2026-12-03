@@ -906,11 +906,10 @@ impl Board {
             .map_err(map_store_error)?
             .value;
         // The sweep disabled these agents and cancelled their deliveries:
-        // raise their epochs at once, as a disable does, so an attempt in
-        // progress does not pass its clock check again after the clock
-        // steps back before `expires_at`.
+        // their epochs rise at once, as for a disable, so the send check of
+        // an attempt in progress fails.
         for agent_id in &expired {
-            drop(self.disables.begin(*agent_id));
+            self.disables.raise(*agent_id);
         }
         for agent_id in &expired {
             let agent = self

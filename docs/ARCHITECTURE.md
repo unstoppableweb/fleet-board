@@ -2316,8 +2316,8 @@ generation right before they send:
   disable transaction, but the sweep can commit after `expires_at`, and an
   attempt that passed its store checks before the sweep commit does not
   read the store again. The clock check stops such a hand-off without the
-  sweep. The sweep also raises the epoch of each agent that it expired,
-  right after its store call returns, with no other await between them;
+  sweep. The sweep also raises the epoch of each agent that it expired
+  and that a worker holds, right after its store call returns, with no other await between them;
   from then on, the send check of an attempt in progress fails also when
   the clock steps back before `expires_at`. A restart loses the epochs, and a disable committed before it is
   in the stored agent state, which the worker reads first.
