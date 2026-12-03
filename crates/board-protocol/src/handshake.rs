@@ -140,6 +140,10 @@ pub mod feature {
     /// finished batch) for the local administrator, the agent itself and an
     /// agent that shares a board with it.
     pub const DELIVERY_SUMMARY: &str = "delivery.summary";
+    /// `inbox_after` counts only known events toward its limit, returns the
+    /// cursor of the last row it read (also on an empty batch) and sets
+    /// `more` when more rows may follow.
+    pub const INBOX_MORE: &str = "inbox.more";
     /// Item owners can report liveness through heartbeats and owner activity events.
     pub const ITEM_OWNER_ACTIVITY: &str = "item.owner_activity";
     /// Board membership roles and owner-only move policies.
@@ -225,6 +229,13 @@ pub mod feature {
     /// wait started), valid only with a `waiting:` condition that names
     /// agents.
     pub const QUERY_WAITING_ORDER: &str = "query.waiting_order";
+    /// A task wait that times out after it skipped events (a `reset` of its
+    /// event stream, `snapshot_required`, or on stdio a new watch round after
+    /// a credential retry or a resume) says so: the MCP
+    /// `board_task_wait` result and `board task wait --json` carry the
+    /// optional `may_have_missed: true`, because the task may have entered
+    /// and left the status in that gap. A plain timeout has no such field.
+    pub const TASK_WAIT_MISSED: &str = "task.wait_missed";
     /// MCP over Streamable HTTP at `/mcp` (`boardd --mcp-http`; ADR 0002).
     /// Announced only by a daemon that serves it.
     pub const MCP_HTTP: &str = "mcp.http";
@@ -391,12 +402,14 @@ impl Manifest {
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
                 feature::DELIVERY_URGENCY,
+                feature::INBOX_MORE,
                 feature::ITEM_DUE,
                 feature::QUERY_DUE,
                 feature::ERROR_READ_FIRST,
                 feature::TEXT_TOKEN_GUARD,
                 feature::QUERY_WAITING_ORDER,
                 feature::WAIT_IDENTITY,
+                feature::TASK_WAIT_MISSED,
             ]
             .into_iter()
             .map(str::to_owned)

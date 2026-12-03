@@ -11941,11 +11941,67 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
-    // Back to version 40: the documented 41 → 40 downgrade, read from
-    // ARCHITECTURE.
-    Connection::open(&path)?.execute_batch(&runbook_step(
-        "  -- 41 → 40: drop the 0041 waiting order index.",
-    )?)?;
+    // The documented 41 → 40 downgrade, read from ARCHITECTURE. The step
+    // refuses unless the store is at exactly 41: a store above 41 must run
+    // the steps above it first. `execute_batch` stops at the first error,
+    // as `sqlite3 -bail` (the runbook's shell) does.
+    let step = runbook_step("  -- 41 → 40: drop the 0041 waiting order index.")?;
+    let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
+    };
+    let above = dir.path().join("above-41.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [above.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    Connection::open(&above)?.pragma_update(None, "user_version", 42)?;
+    // The step refuses a store at 42 also with check constraints off.
+    let above_conn = Connection::open(&above)?;
+    above_conn.pragma_update(None, "ignore_check_constraints", true)?;
+    let refused = above_conn
+        .execute_batch(&step)
+        .err()
+        .ok_or("the step refuses a store at 42 with check constraints off")?;
+    drop(above_conn);
+    assert!(
+        refused
+            .to_string()
+            .contains("this step needs user_version 41: run the steps above it first"),
+        "{refused}"
+    );
+    assert_eq!(user_version(&above)?, 42);
+    assert_eq!(index_count(&above)?, 1);
+    // The step refuses a store at 42 that has an extra schema object.
+    let extra = dir.path().join("extra-42.db");
+    Connection::open(&above)?.execute(
+        "VACUUM INTO ?1",
+        [extra.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    Connection::open(&extra)?
+        .execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
+    Connection::open(&extra)?
+        .execute_batch(&step)
+        .err()
+        .ok_or("The step refuses a store at 42 that has an extra schema object.")?;
+    assert_eq!(user_version(&extra)?, 42);
+    assert_eq!(index_count(&extra)?, 1);
+    // The 42 → 41 step runs first.
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
+    // Back to version 40 from exactly 41. The step leaves no temporary
+    // table, so the next step can run on the same connection.
+    assert_eq!(user_version(&path)?, 41, "run the steps above 41 first");
+    let downgrade = Connection::open(&path)?;
+    downgrade.execute_batch(&step)?;
+    let guard_tables: u32 = downgrade.query_row(
+        "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='downgrade_guard'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        guard_tables, 0,
+        "the step drops its guard table before COMMIT"
+    );
+    drop(downgrade);
     assert_eq!(
         Connection::open(&path)?
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
@@ -12033,6 +12089,201 @@ fn runbook_39_to_38() -> Result<String, Box<dyn std::error::Error>> {
 /// The 40 → 39 step, which runs before 39 → 38.
 fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
+}
+
+/// The 42 → 41 step, which runs before 41 → 40.
+fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 42 → 41: only version-41 inbox kinds; set the version back.")
+}
+
+/// Version 41 to 42 changes only the version, and keeps the data, the store
+/// id and the cursor. The documented 42 → 41 step only sets the version
+/// back; its guard refuses a database that is not at version 42, or that
+/// holds an inbox kind outside the version-41 set, and leaves it unchanged.
+/// A store newer than the binary is refused at start, as a version-41
+/// binary refuses a version-42 store.
+#[tokio::test(flavor = "multi_thread")]
+async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_store_id() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v41-inbox-kinds.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let store_id = store.store_id();
+    store
+        .send_message(
+            &WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp(10),
+                idempotency: None,
+                surface: None,
+            },
+            board_store::SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: board_core::MessageBody::parse("kept through the downgrade")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?;
+    let head = store.head().await?;
+    let start = Cursor::start(store_id);
+    let kept = store.inbox_after(agent, &start, 10).await?;
+    assert_eq!(kept.len(), 1);
+    store.close().await?;
+    let connection = Connection::open(&path)?;
+    let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
+    };
+    let kinds = |connection: &Connection| -> Result<Vec<String>, rusqlite::Error> {
+        connection
+            .prepare("SELECT kind FROM inbox_events WHERE recipient=? ORDER BY seq")?
+            .query_map([agent.to_string()], |row| row.get(0))?
+            .collect()
+    };
+    // Each refusal names its own check, so the operator knows what to do.
+    let version_refusal = "CHECK constraint failed: downgrade 42 to 41 needs user_version 42";
+    let kind_refusal = "CHECK constraint failed: inbox holds a kind that version 41 cannot read";
+    let refusal = |connection: &Connection| -> Result<String, Box<dyn std::error::Error>> {
+        match connection.execute_batch(&runbook_42_to_41()?) {
+            Ok(()) => Err("the 42 → 41 step ran".into()),
+            Err(error) => Ok(error.to_string()),
+        }
+    };
+    assert_eq!(user_version(&path)?, 42);
+    // The guard refuses a database above version 42: its newer downgrade
+    // steps run first.
+    connection.execute_batch("PRAGMA user_version=43;")?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(version_refusal), "{refused}");
+    assert!(!refused.contains(kind_refusal), "{refused}");
+    drop(connection);
+    assert_eq!(user_version(&path)?, 43, "the refused step changed nothing");
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        kinds(&connection)?,
+        ["message_received"],
+        "the refused step changed nothing"
+    );
+    // The step refuses a store above 42.
+    connection.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(version_refusal), "{refused}");
+    drop(connection);
+    assert_eq!(user_version(&path)?, 43, "the refused step changed nothing");
+    // The step refuses a store at 42 that has an extra schema object.
+    let extra = dir.path().join("extra-42.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [extra.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    let extra_connection = Connection::open(&extra)?;
+    extra_connection.pragma_update(None, "user_version", 42)?;
+    extra_connection.execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
+    refusal(&extra_connection)?;
+    drop(extra_connection);
+    assert_eq!(
+        user_version(&extra)?,
+        42,
+        "the refused step changed nothing"
+    );
+    let connection = Connection::open(&path)?;
+    // The guard refuses a database below version 42.
+    connection.execute_batch("PRAGMA user_version=40;")?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(version_refusal), "{refused}");
+    assert!(!refused.contains(kind_refusal), "{refused}");
+    drop(connection);
+    assert_eq!(user_version(&path)?, 40, "the refused step changed nothing");
+    let connection = Connection::open(&path)?;
+    connection.execute_batch("PRAGMA user_version=42;")?;
+    // An inbox kind from after version 41 that a version-41 binary cannot
+    // replay: the guard refuses, and the store keeps its version and every
+    // row.
+    connection.execute(
+        "INSERT INTO inbox_events(recipient,seq,tag,at,kind,data) \
+         SELECT recipient,2,tag,at,'a_later_kind',data FROM inbox_events \
+         WHERE recipient=? AND seq=1",
+        [agent.to_string()],
+    )?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(kind_refusal), "{refused}");
+    assert!(!refused.contains(version_refusal), "{refused}");
+    drop(connection);
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        kinds(&connection)?,
+        ["message_received", "a_later_kind"],
+        "the refused step changed nothing"
+    );
+    assert_eq!(user_version(&path)?, 42, "the refused step changed nothing");
+    connection.execute("DELETE FROM inbox_events WHERE kind='a_later_kind'", [])?;
+    // Back to version 41: the documented 42 → 41 step, read from
+    // ARCHITECTURE.
+    connection.execute_batch(&runbook_42_to_41()?)?;
+    assert_eq!(kinds(&connection)?, ["message_received"]);
+    let guard_tables: u32 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE 'downgrade_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        guard_tables, 0,
+        "the step drops its guard tables before COMMIT"
+    );
+    drop(connection);
+    assert_eq!(user_version(&path)?, 41);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    assert_eq!(upgraded.inbox_after(agent, &start, 10).await?, kept);
+    upgraded.close().await?;
+    assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+    assert!(dir.path().join("v41-inbox-kinds.db.pre-42.bak").exists());
+    // The runbook has one backup rule that cannot go stale: restore the
+    // newest `pre-*.bak` (the most recent upgrade's), after a version check.
+    let doc = std::fs::read_to_string(format!(
+        "{}/../../docs/ARCHITECTURE.md",
+        env!("CARGO_MANIFEST_DIR")
+    ))?;
+    let prose = doc
+        .split("**42 → 41 downgrade (inbox event kinds).**")
+        .nth(1)
+        .and_then(|rest| rest.split("```sql").next())
+        .ok_or("the runbook has no 42 → 41 step")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for text in [
+        "the newest `board.db.pre-*.bak` by modification time",
+        "`ls -t \"$BOARD_HOME\"/board.db.pre-*.bak | head -1`",
+        "Before the restore, check its version with `sqlite3 <file> 'PRAGMA user_version;'`",
+        "version 1 or 2 is the legacy archive, which no binary migrates",
+        "fix forward or restore a `board backup` copy",
+        "`sqlite3 -init /dev/null -batch -bail \"$BOARD_HOME/board.db\" < downgrade-42-to-41.sql`",
+        "never paste it into an interactive `sqlite3` prompt",
+    ] {
+        assert!(prose.contains(text), "the runbook says {text:?}: {prose}");
+    }
+    for stale in ["start version", "first opened"] {
+        assert!(
+            !prose.to_lowercase().contains(stale),
+            "the runbook has no per-start-version list: {prose}"
+        );
+    }
+
+    // A store newer than the binary is refused at start.
+    Connection::open(&path)?.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+    let refused = SqliteStore::open(&path);
+    assert!(
+        matches!(&refused, Err(StoreError::Unavailable(text)) if text.contains("newer than this binary")),
+        "{refused:?}"
+    );
+    Ok(())
 }
 
 /// The 38 → 37 downgrade runs only before any comment-history data exists:

@@ -61,10 +61,11 @@ struct Job {
 #[doc(hidden)]
 pub type CommitProbe = Arc<dyn Fn(&[serde_json::Value], &[Arc<board_core::Event>]) + Send + Sync>;
 
-/// Where the writer finds the test's commit probe (`test-support` only).
+/// Where the writer finds the test's commit probe, and whether it drops
+/// the feed copies of the next batch (`test-support` only).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
-struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>);
+struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>, Arc<AtomicBool>);
 
 #[cfg(feature = "test-support")]
 impl CommitProbeSlot {
@@ -82,6 +83,13 @@ impl CommitProbeSlot {
             probe(&values, &events);
         }
     }
+
+    /// Whether the writer leaves the feed copies of this batch out
+    /// (`test_support::drop_next_feed_batch`): the events are in the log,
+    /// and a feed reader sees a gap.
+    fn drops_feed_batch(&self) -> bool {
+        self.1.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// Without `test-support` the writer has no commit probe: nothing to look
@@ -95,6 +103,11 @@ impl CommitProbeSlot {
     fn observe<'a>(&self, outcomes: impl Iterator<Item = &'a Outcome> + Clone) {
         let _ = self;
         drop(outcomes);
+    }
+
+    fn drops_feed_batch(&self) -> bool {
+        let _ = self;
+        false
     }
 }
 
@@ -166,6 +179,11 @@ pub struct SqliteStore {
     /// (`test_support::set_unread_delay`). Built only with `test-support`.
     #[cfg(feature = "test-support")]
     unread_delay_ms: AtomicU64,
+    /// An error that the next budgeted event read returns instead of
+    /// reading (`test_support::fail_next_events_after_budgeted`). Built only
+    /// with `test-support`.
+    #[cfg(feature = "test-support")]
+    pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
@@ -295,6 +313,8 @@ impl SqliteStore {
             commit_probe,
             #[cfg(feature = "test-support")]
             unread_delay_ms: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            next_events_after_error: Mutex::new(None),
             redaction,
             #[cfg(feature = "test-support")]
             compaction,
@@ -683,6 +703,11 @@ fn writer_loop(
                         .iter()
                         .filter_map(|(_, result)| result.as_ref().ok()),
                 );
+                let drop_feed = replies.iter().any(|(_, result)| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|outcome| !outcome.events.is_empty())
+                }) && commit_probe.drops_feed_batch();
                 // Exact for each job of the batch: only this thread raises
                 // `started`, and a redacting job runs alone in its batch.
                 let generation = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
@@ -692,7 +717,7 @@ fn writer_loop(
                         for event in &outcome.inbox_events {
                             let _ = inbox_feed.send(Arc::clone(event));
                         }
-                        for event in &outcome.events {
+                        for event in outcome.events.iter().filter(|_| !drop_feed) {
                             let _ = feed.send(Arc::clone(event));
                         }
                     }
@@ -1196,6 +1221,16 @@ pub mod test_support {
         }
     }
 
+    /// Leaves the feed copies of the next committed batch with events out
+    /// of the store feed. The events are in the log, and the next batch is
+    /// published again, so a feed reader sees a gap.
+    pub fn drop_next_feed_batch(store: &crate::SqliteStore) {
+        store
+            .commit_probe
+            .1
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Moves the compaction's clock forward by `offset` from the real time,
     /// so a test reaches the interval without sleeping.
     /// The writer sees it at its next idle pass, at most a second later or
@@ -1430,6 +1465,18 @@ pub mod test_support {
         store
             .unread_delay_ms
             .store(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Makes the next budgeted event read (`events_after_budgeted`) return
+    /// `error` instead of reading, once. A test drives a task wait into a
+    /// `snapshot_required` this way.
+    pub fn fail_next_events_after_budgeted(
+        store: &crate::SqliteStore,
+        error: board_store::StoreError,
+    ) {
+        if let Ok(mut next) = store.next_events_after_error.lock() {
+            *next = Some(error);
+        }
     }
 
     /// The open receivers of the store's event feed. A task wait that

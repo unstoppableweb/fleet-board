@@ -9,6 +9,7 @@ use board_core::{
     BoardId, BoardRef, Cursor, EventBody, ItemCard, ItemChange, ItemId, ItemKind, ItemRef, Status,
     StatusCategory, StatusId, StatusName, StatusSnapshot,
 };
+use board_mcp::MissedFlag;
 use board_protocol::{
     ErrorCode,
     rpc::{EventsAfterMethod, EventsAfterParams},
@@ -123,16 +124,44 @@ pub(super) async fn run(
         ),
         None => None,
     };
+    let missed = MissedFlag::default();
     tokio::select! {
-        () = expire(deadline) => Ok(0),
+        () = expire(deadline) => {
+            if let Some(line) = missed_timeout_line(app.json, missed.get()) {
+                if app.json {
+                    println!("{line}");
+                } else {
+                    eprintln!("{line}");
+                }
+            }
+            Ok(0)
+        }
         signal = tokio::signal::ctrl_c() => { signal?; Ok(0) }
-        result = watch(client, item, &condition) => result.map_err(|error| {
+        result = watch(client, item, &condition, &missed) => result.map_err(|error| {
             match error.downcast::<TaskDeleted>() {
                 Ok(deleted) => ApiError::not_found(deleted.0).into(),
                 Err(error) => error,
             }
         }),
     }
+}
+
+/// The line a timed-out wait prints when it skipped events (a reset of its
+/// event stream) and took a new snapshot: the task may have entered and
+/// left the status in that gap. `None` for a plain timeout, which prints
+/// nothing (#217 review run 2, R2-D01).
+fn missed_timeout_line(json: bool, missed: bool) -> Option<String> {
+    if !missed {
+        return None;
+    }
+    Some(if json {
+        serde_json::json!({ "matched": false, "reason": "timeout", "may_have_missed": true })
+            .to_string()
+    } else {
+        "board: task wait timed out after its event stream reset; the task may have reached \
+         and left the status in the gap"
+            .to_owned()
+    })
 }
 
 async fn expire(deadline: Option<tokio::time::Instant>) {
@@ -144,7 +173,14 @@ async fn expire(deadline: Option<tokio::time::Instant>) {
 
 /// Waits, without a deadline, until the task meets `condition`: `Ok(2)`, or
 /// a [`TaskDeleted`] error. Shared by `board task wait` and `board mcp`.
-pub(crate) async fn watch(client: &Client, item: ItemRef, condition: &Condition) -> Result<u8> {
+/// `missed` is set when the event stream resets and the wait takes a new
+/// snapshot: the events in between are skipped.
+pub(crate) async fn watch(
+    client: &Client,
+    item: ItemRef,
+    condition: &Condition,
+    missed: &MissedFlag,
+) -> Result<u8> {
     let snapshot = read(client, &item).await?;
     let item_id = snapshot.item_id;
     let mut board_id = snapshot.board_id;
@@ -328,11 +364,15 @@ pub(crate) async fn watch(client: &Client, item: ItemRef, condition: &Condition)
                     }
                     _ => continue,
                 },
-                // The replay is gone: take a new consistent snapshot and skip the
-                // events it already covers. A move may have changed the board filter.
+                // The replay is gone: take a new consistent snapshot and follow
+                // again from ITS cursor, on its board, with a new stream. The
+                // old stream would resume from the reset frame's cursor, not
+                // from the snapshot that this wait now stands on (#217 review
+                // run 3, R3-D01).
                 ClientEvent::Reset { .. } => {
+                    missed.set();
                     let snapshot = read(client, &item).await?;
-                    rebind = snapshot.board_id != board_id;
+                    rebind = true;
                     board_id = snapshot.board_id;
                     resume = snapshot.cursor;
                     seen = resume.seq;
@@ -574,4 +614,41 @@ async fn read_card(client: &Client, item: &ItemRef) -> Result<ItemCard> {
         return Err(ApiError::invalid_request("task wait requires a task item").into());
     }
     Ok(card)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missed_timeout_line;
+
+    /// A timed-out wait that skipped events says so in both output modes;
+    /// a plain timeout prints nothing (#217 review run 2, R2-D01).
+    #[test]
+    fn a_timeout_after_skipped_events_says_so() {
+        assert_eq!(
+            missed_timeout_line(false, false),
+            None,
+            "a plain timeout printed text"
+        );
+        assert_eq!(
+            missed_timeout_line(true, false),
+            None,
+            "a plain timeout printed JSON"
+        );
+        let text = missed_timeout_line(false, true).expect("no text for a flagged timeout");
+        assert!(
+            text.starts_with("board: task wait timed out"),
+            "the text line changed"
+        );
+        assert!(
+            text.contains("may have reached and left the status"),
+            "the text line changed"
+        );
+        let json = missed_timeout_line(true, true).expect("no JSON for a flagged timeout");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("the JSON line parses");
+        assert_eq!(
+            value,
+            serde_json::json!({ "matched": false, "reason": "timeout", "may_have_missed": true }),
+            "the JSON line changed"
+        );
+    }
 }
