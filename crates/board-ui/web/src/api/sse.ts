@@ -112,10 +112,9 @@ export interface StreamOptions<E = EventEnvelope> {
   fetch?: typeof fetch;
 }
 
-const SSE_SLOTS = ["board.sse.0", "board.sse.1", "board.sse.2", "board.sse.3"];
+const SSE_SLOTS = [0, 1, 2, 3].map((n) => `board.sse.${n}`);
 const POLL_LIMIT = 100;
-const READ_TIMEOUT_MS = 5_000;
-const SLOT_RETRY_MS = 5_000;
+const WAIT_MS = 5_000;
 const PRESENCE_POLL_MS = 15_000;
 type StreamEnd = "reset" | "unauthorized" | "retry";
 
@@ -127,15 +126,15 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
   private closed = false;
   private attempt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private releaseSlot: (() => void) | null = null;
-  private trySlotAfter = 0;
-  private presenceAfter = 0;
+  private unlock: (() => void) | null = null;
+  private slotAt = 0;
+  private presAt = 0;
   private polled = false;
 
   constructor(opts: StreamOptions<E>) {
     this.opts = opts;
     this.lastId = opts.after;
-    if (opts.poll) void this.connectOrPoll();
+    if (opts.poll) void this.open();
     else void this.connect();
   }
 
@@ -151,18 +150,18 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
   }
 
   private release(): void {
-    this.releaseSlot?.();
-    this.releaseSlot = null;
+    this.unlock?.();
+    this.unlock = null;
   }
 
-  private async connectOrPoll(): Promise<void> {
+  private async open(): Promise<void> {
     try {
       const locks = navigator.locks;
       if (locks) for (const name of SSE_SLOTS) {
         if (this.closed) return;
         const used = await locks.request(name, { ifAvailable: true }, async (lock) => {
           if (!lock || this.closed) return false;
-          const held = new Promise<void>((resolve) => { this.releaseSlot = resolve; });
+          const held = new Promise<void>((resolve) => { this.unlock = resolve; });
           void this.connect();
           await held;
           return true;
@@ -172,31 +171,31 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     } catch {
       // A browser can restrict access to Web Locks.
     }
-    this.trySlotAfter = Date.now() + SLOT_RETRY_MS;
+    this.slotAt = Date.now() + WAIT_MS;
     void this.poll();
   }
 
-  private nextPoll = (): void => {
+  private step = (): void => {
     if (this.closed) return;
-    if (Date.now() >= this.trySlotAfter) void this.connectOrPoll();
+    if (Date.now() >= this.slotAt) void this.open();
     else void this.poll();
   };
 
-  private startRead() {
+  private arm() {
     const abort = this.abort = new AbortController();
-    return [abort, setTimeout(() => abort.abort(), READ_TIMEOUT_MS)] as const;
+    return [abort, setTimeout(() => abort.abort(), WAIT_MS)] as const;
   }
 
   private async poll(retryGuard = true): Promise<void> {
     const { poll, handlers, presence } = this.opts;
     if (!poll || this.closed) return;
-    const [abort, deadline] = this.startRead();
+    const [abort, deadline] = this.arm();
     try {
       const batch = await poll(this.lastId, POLL_LIMIT, abort.signal);
       if (this.closed) return;
       const now = Date.now();
-      if (!this.polled || this.attempt > 0 || (presence && now >= this.presenceAfter)) {
-        this.presenceAfter = now + PRESENCE_POLL_MS;
+      if (!this.polled || this.attempt > 0 || (presence && now >= this.presAt)) {
+        this.presAt = now + PRESENCE_POLL_MS;
         handlers.connected?.();
       }
       this.polled = true;
@@ -208,14 +207,14 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
         handlers.event(event);
       }
       this.lastId = batch.cursor;
-      if (!this.closed) this.timer = setTimeout(this.nextPoll, batch.events.length >= POLL_LIMIT ? 0 : 1_000 + Math.random() * 500);
+      if (!this.closed) this.timer = setTimeout(this.step, batch.events.length >= POLL_LIMIT ? 0 : 1_000 + Math.random() * 500);
     } catch (error) {
       const code = errorCode(error);
       const reason = errorReason(error);
       const reset = code === "snapshot_required" || reason === "query_budget";
       const guardStopped = retryGuard && code === "unavailable" && reason === undefined
         && isApiError(error) && error.status === 503 && error.retryable;
-      this.finish(reset ? "reset" : code === "unauthorized" ? "unauthorized" : "retry", guardStopped ? () => void this.poll(false) : this.nextPoll);
+      this.finish(reset ? "reset" : code === "unauthorized" ? "unauthorized" : "retry", guardStopped ? () => void this.poll(false) : this.step);
     } finally {
       clearTimeout(deadline);
     }
@@ -225,7 +224,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     if (this.closed) return;
     const { handlers, token, board, path } = this.opts;
     if (!this.polled || this.attempt > 0) handlers.state(this.attempt === 0 ? "connecting" : "reconnecting");
-    const [abort, deadline] = this.startRead();
+    const [abort, deadline] = this.arm();
     const doFetch = this.opts.fetch ?? fetch;
     let finished: StreamEnd = "retry";
     try {
@@ -260,8 +259,8 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     if (finished === "retry" && this.opts.poll && !this.closed) {
       abort.abort();
       this.release();
-      this.trySlotAfter = Date.now() + SLOT_RETRY_MS;
-      this.finish(finished, this.nextPoll);
+      this.slotAt = Date.now() + WAIT_MS;
+      this.finish(finished, this.step);
       return;
     }
     this.finish(finished, () => void this.connect());
