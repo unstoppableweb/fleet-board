@@ -972,6 +972,8 @@ fn start_probe(
     probe: Probe,
     tasks: &mut Jobs,
 ) {
+    #[cfg(test)]
+    step("probe");
     if reservations.busy(&probe.channel.id) {
         let _ = probe.reply.send(Err(busy()));
         return;
@@ -989,14 +991,16 @@ fn start_probe(
     );
 }
 
-/// Takes queued `test_delivery` probes while a probe slot is free, at most
-/// [`PROBE_SLOTS`] in one scheduler pass. A busy answer takes no slot, but it
-/// counts toward that bound, so the pass always goes on to its claims and
-/// completions.
+/// Takes `test_delivery` probes while a probe slot is free, at most
+/// [`PROBE_SLOTS`] in one scheduler pass: first the probe that the wait
+/// took (`carried`), then queued ones. Each probe taken counts once toward
+/// that bound, also a busy answer, which takes no slot. After shutdown no
+/// probe is taken.
 fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
     reservations: &mut Reservations,
+    carried: &mut Option<Probe>,
     probes: &mut mpsc::Receiver<Probe>,
     tasks: &mut Jobs,
     shutdown: &watch::Receiver<bool>,
@@ -1005,7 +1009,7 @@ fn drain_probes(
         if tasks.len() >= PROBE_SLOTS || *shutdown.borrow() {
             break;
         }
-        let Ok(probe) = probes.try_recv() else {
+        let Some(probe) = carried.take().or_else(|| probes.try_recv().ok()) else {
             break;
         };
         start_probe(store, transports, reservations, probe, tasks);
@@ -1172,6 +1176,14 @@ fn with_seams<F: Future>(job: F) -> impl Future<Output = F::Output> {
     process::SEAMS.scope(process::seams(), job)
 }
 
+/// Records a scheduler step for a test that asks for them.
+#[cfg(test)]
+fn step(name: &'static str) {
+    if let Some(steps) = process::seams().steps {
+        let _ = steps.send(name);
+    }
+}
+
 /// A job (no seams outside tests).
 #[cfg(not(test))]
 const fn with_seams<F: Future>(job: F) -> F {
@@ -1180,6 +1192,9 @@ const fn with_seams<F: Future>(job: F) -> F {
 
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
+/// Each pass runs maintenance (when due), then delivery claims, then
+/// recovery probes, then manual probes, then the due query and the wait, so
+/// a channel freed with a due batch runs that batch before another probe.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
@@ -1209,6 +1224,8 @@ pub(crate) async fn run(
     // Whether due probes may be waiting: set by each maintenance tick, and
     // kept while scheduled claims come back full.
     let mut probes_due = false;
+    // The manual probe that the wait took, for the next pass's probe step.
+    let mut carried: Option<Probe> = None;
     let mut maintenance = Timestamp(0);
     while !*shutdown.borrow() {
         let now = Timestamp::now();
@@ -1219,26 +1236,9 @@ pub(crate) async fn run(
             }
             maintenance = Timestamp(now.0.saturating_add(60_000));
         }
-        drain_probes(
-            &store,
-            &transports,
-            &mut reservations,
-            &mut probes,
-            &mut probe_tasks,
-            &shutdown,
-        );
-        probes_due |= maintenance_due;
-        if probes_due && recovery_queue.is_empty() {
-            probes_due = claim_channel_probes(store.as_ref(), &mut recovery_queue, None).await;
-        }
-        start_channel_probes(
-            &store,
-            &transports,
-            &mut reservations,
-            &mut recovery_queue,
-            &mut recovery_tasks,
-        );
         let mut store_failed = false;
+        #[cfg(test)]
+        step("claims");
         while tasks.len() < DELIVERY_SLOTS && !*shutdown.borrow() && !reservations.full() {
             // Noted before the claim reads the frozen payload.
             let generation = store.redaction_generation().finished;
@@ -1274,6 +1274,26 @@ pub(crate) async fn run(
                 }
             }
         }
+        probes_due |= maintenance_due;
+        if probes_due && recovery_queue.is_empty() {
+            probes_due = claim_channel_probes(store.as_ref(), &mut recovery_queue, None).await;
+        }
+        start_channel_probes(
+            &store,
+            &transports,
+            &mut reservations,
+            &mut recovery_queue,
+            &mut recovery_tasks,
+        );
+        drain_probes(
+            &store,
+            &transports,
+            &mut reservations,
+            &mut carried,
+            &mut probes,
+            &mut probe_tasks,
+            &shutdown,
+        );
         let now = Timestamp::now();
         let due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full() {
             store
@@ -1336,12 +1356,12 @@ pub(crate) async fn run(
             Some(ended) = probe_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = recovery_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = reservations.reaps.join_next_with_id() => reservations.reap_ended(ended),
-            probe = probes.recv(), if probe_tasks.len() < PROBE_SLOTS => {
-                if let Some(probe) = probe {
-                    start_probe(&store, &transports, &mut reservations, probe, &mut probe_tasks);
-                } else {
+            // Only takes the probe: the next pass admits it after its claims.
+            probe = probes.recv(), if carried.is_none() && probe_tasks.len() < PROBE_SLOTS => {
+                if probe.is_none() {
                     break;
                 }
+                carried = probe;
             }
             agent = nudges.recv(), if nudges_open => match agent {
                 Some(agent) => {

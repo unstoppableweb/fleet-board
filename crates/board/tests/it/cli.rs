@@ -5229,6 +5229,93 @@ fn inbox_hook_daemon_down_is_silent_and_never_autostarts() -> Result<()> {
     Ok(())
 }
 
+/// `agent test-delivery` with no `--channel` probes every channel: a channel
+/// whose probe returns an error (here the busy answer) gets an `errors`
+/// entry, the next channel is still probed, and the exit code is the first
+/// error's code, after all the output.
+#[test]
+fn test_delivery_of_all_channels_goes_on_after_an_error() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let board = Board::new()?;
+    let dir = board.home.path();
+    let gate = dir.join("gate");
+    let slow = dir.join("slow");
+    let fast = dir.join("fast");
+    fs::write(
+        &slow,
+        "#!/bin/sh\ncat > /dev/null\n: > \"$1/started\"\nwhile [ -f \"$1/gate\" ]; do sleep 0.05; done\n",
+    )?;
+    fs::write(&fast, "#!/bin/sh\ncat > /dev/null\n")?;
+    for relay in [&slow, &fast] {
+        fs::set_permissions(relay, fs::Permissions::from_mode(0o700))?;
+    }
+    fs::write(&gate, "")?;
+    let spec =
+        |relay: &PathBuf| format!("exec:{}", json!({"argv": [relay, dir], "timeout_secs": 60}));
+    let registered = board.json(&[
+        "agent",
+        "register",
+        "worker",
+        "--deliver",
+        &spec(&slow),
+        "--deliver",
+        &spec(&fast),
+        "--yes",
+    ])?;
+    let channels = &registered["agent"]["delivery_channels"];
+    let busy = channels[0]["id"].as_str().context("busy channel")?;
+    let free = channels[1]["id"].as_str().context("free channel")?;
+    let (held, json_out, text_out) = thread::scope(|scope| -> Result<_> {
+        let held =
+            scope.spawn(|| board.json(&["agent", "test-delivery", "worker", "--channel", busy]));
+        let until = Instant::now() + Duration::from_secs(30);
+        while !dir.join("started").exists() {
+            if Instant::now() >= until {
+                fs::remove_file(&gate)?;
+                bail!("the probe of the first channel did not start");
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+        let json_out = board
+            .cli()
+            .run(&["--json", "agent", "test-delivery", "worker", "--admin"]);
+        let text_out = board
+            .cli()
+            .run(&["agent", "test-delivery", "worker", "--admin"]);
+        fs::remove_file(&gate)?;
+        let held = held
+            .join()
+            .map_err(|_| anyhow::anyhow!("the probe thread panicked"))?;
+        Ok((held?, json_out?, text_out?))
+    })?;
+    assert_eq!(held["results"][0]["outcome"], "delivered");
+    assert_eq!(
+        String::from_utf8(text_out.stdout)?,
+        format!("{busy} error unavailable: the channel is busy; retry later\n{free} delivered\n")
+    );
+    assert_eq!(
+        text_out.status.code(),
+        Some(1),
+        "the busy error's exit code"
+    );
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "the busy error's exit code"
+    );
+    let value: Value = serde_json::from_slice(&json_out.stdout).context("no JSON on stdout")?;
+    assert_eq!(value["errors"][0]["channel"], busy);
+    assert_eq!(value["results"][0]["channel"], free);
+    let masked = serde_json::to_string(&value)?
+        .replace(busy, "<busy>")
+        .replace(free, "<free>");
+    assert_golden(
+        "agent-test-delivery-busy.json",
+        &serde_json::from_str(&masked)?,
+    )?;
+    Ok(())
+}
+
 #[test]
 fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
