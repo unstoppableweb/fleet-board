@@ -490,13 +490,14 @@ export function BoardView(props: {
     const open = section();
     // An attachment previewed over the item (`…/a/<att_…>`) stays in the address,
     // and so does the search (`?q=`), so a filtered board is linkable.
-    const path = open !== null ? settingsHash(slug, open) : item === null ? boardHash(slug, kind) : withAttachment(itemHash(slug, kind, item), attachmentInHash(location.hash));
     // Only an address naming what this view shows (under any slug this board
     // had while mounted) is respelled: one that is ahead of it (a navigation
     // whose hashchange is still to come, such as Back) is App's to route,
     // never overwritten. `parseRoute` ignores the search.
     slugsSeen.add(slug);
     const shown = parseRoute(location.hash);
+    // A project page's tab (`…/activity`, `/tasks`) stays in the address too.
+    const path = open !== null ? settingsHash(slug, open) : item === null ? boardHash(slug, kind) : withAttachment(itemHash(slug, kind, item), attachmentInHash(location.hash)) + (shown?.tab ? `/${shown.tab}` : "");
     const same = shown !== null && slugsSeen.has(shown.slug) && shown.kind === kind && (shown.settings ?? null) === open && (shown.item ?? null) === item;
     if (same) {
       // A route change (Back, Forward, a link) brings the search its address

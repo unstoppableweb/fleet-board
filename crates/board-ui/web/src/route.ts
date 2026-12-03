@@ -14,7 +14,12 @@ export interface BoardRoute {
    * task view's key): its section, "" for the first one.
    */
   settings?: string;
+  /** A project page's tab other than Overview (`…/projects/i/<number>/activity` or `/tasks`). */
+  tab?: ProjectTab;
 }
+
+/** A project page's tabs that have an address of their own (Overview is the item's address). */
+export type ProjectTab = "activity" | "tasks";
 
 /** The address of a board view: tasks at `#/b/<slug>`, projects at `#/b/<slug>/projects`. */
 export function boardHash(slug: string, kind: ItemKind): string {
@@ -72,8 +77,9 @@ const pathOf = (hash: string): string => {
 /** The board view a hash names (with an open item), or null for the board picker. */
 export function parseRoute(rawHash: string): BoardRoute | null {
   const hash = pathOf(rawHash);
-  const match = /^#\/b\/([^/?&#]+)(?:(\/settings)(?:\/([a-z]{1,32}))?|(\/projects)?(?:\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?)\/?$/.exec(hash);
-  if (!match?.[1]) return null;
+  const match = /^#\/b\/([^/?&#]+)(?:(\/settings)(?:\/([a-z]{1,32}))?|(\/projects)?(?:\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64})|\/(activity|tasks))?)?)\/?$/.exec(hash);
+  // Only a project page has tabs.
+  if (!match?.[1] || (match[7] !== undefined && !match[4])) return null;
   try {
     // A slug is lowercase letters, digits and `-`, which redaction never
     // changes; an unknown slug that holds a token reaches no link (gate G3).
@@ -83,6 +89,7 @@ export function parseRoute(rawHash: string): BoardRoute | null {
     if (item !== undefined && Number.isSafeInteger(item)) {
       route.item = item;
       if (match[6]) route.attachment = match[6];
+      if (match[7]) route.tab = match[7] as ProjectTab;
     }
     return route;
   } catch {

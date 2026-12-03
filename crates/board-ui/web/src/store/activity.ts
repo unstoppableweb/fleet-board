@@ -121,6 +121,8 @@ export class ActivityFeed {
     private readonly rpc: Rpc,
     /** The board's `brd_…` id (or slug). */
     private readonly board: string,
+    /** Another scope than the board: a project's tasks (`{ project }`) or one item (`{ item }`). */
+    private readonly scope?: { project: string } | { item: string },
   ) {}
 
   subscribe(fn: () => void): () => void {
@@ -195,7 +197,7 @@ export class ActivityFeed {
     try {
       const page = await this.rpc(
         "activity",
-        { board: this.board, limit: ACTIVITY_PAGE, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
+        { ...(this.scope ?? { board: this.board }), limit: ACTIVITY_PAGE, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
         this.abort.signal,
       );
       if (epoch !== this.epoch) return;
@@ -310,4 +312,18 @@ export class ActivityFeed {
       try { fn(); } catch { /* A view callback cannot interrupt the feed. */ }
     }
   }
+}
+
+/**
+ * Several feeds as one list, newest first, each event once (by seq). A feed
+ * with more pages hides what lies below, so the list stops at the highest
+ * of those feeds' oldest rows; `next` is the feeds whose next page moves
+ * that line (only they need "Load more").
+ */
+export function mergeFeeds(feeds: readonly ActivityFeed[]): { items: EventEnvelope[]; next: ActivityFeed[] } {
+  const floor = (feed: ActivityFeed): number => (feed.more ? (feed.items.at(-1)?.seq ?? Number.POSITIVE_INFINITY) : Number.NEGATIVE_INFINITY);
+  const line = Math.max(...feeds.map(floor));
+  const bySeq = new Map<number, EventEnvelope>();
+  for (const feed of feeds) for (const event of feed.items) if (event.seq >= line && !bySeq.has(event.seq)) bySeq.set(event.seq, event);
+  return { items: [...bySeq.values()].sort((a, b) => b.seq - a.seq), next: feeds.filter((feed) => floor(feed) >= line && feed.more) };
 }

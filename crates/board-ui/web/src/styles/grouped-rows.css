@@ -1,0 +1,137 @@
+/* ---- Grouped rows ------------------------------
+   Task rows grouped by status (views/GroupedRows.tsx): a collapsible header
+   per status with its count, and link rows. Loaded with the chunk that draws
+   them (the project page's Tasks tab). */
+
+.grouped-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-inline);
+}
+
+.grouped {
+  display: flex;
+  flex-direction: column;
+}
+
+.grouped-head {
+  margin: 0;
+}
+
+.grouped-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  padding: 0 var(--space-inline);
+  border: 0;
+  border-radius: var(--radius-row);
+  background: var(--bg-subtle);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  font-weight: var(--font-weight-medium);
+  text-align: left;
+  cursor: pointer;
+}
+
+.grouped-toggle:hover {
+  background: var(--overlay-hover);
+}
+
+.grouped-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+.grouped-chevron {
+  display: inline-flex;
+  color: var(--fg-tertiary);
+}
+
+.grouped-toggle[aria-expanded="false"] .grouped-chevron {
+  transform: rotate(-90deg);
+}
+
+.grouped-count {
+  color: var(--fg-tertiary);
+  font-weight: var(--font-weight-normal);
+  font-variant-numeric: tabular-nums;
+}
+
+.grouped-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* A row opens its task: the hover wash, never a fill of its own (layout.md, "Lists and rows"). */
+.grouped-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  height: 36px;
+  padding: 0 var(--space-inline);
+  border-radius: var(--radius-row);
+  color: var(--fg-primary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-decoration: none;
+}
+
+.grouped-row:hover {
+  background: var(--overlay-hover);
+}
+
+.grouped-row:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
+}
+
+/* Refs, owners and dates keep their width; the title gives way first. */
+.grouped-ref {
+  flex: none;
+  min-width: 64px;
+  color: var(--fg-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.grouped-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.grouped-labels {
+  display: flex;
+  flex: none;
+  gap: var(--space-tight);
+}
+
+.grouped-owner {
+  flex: none;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+.grouped-date {
+  flex: none;
+  min-width: 56px;
+  color: var(--fg-tertiary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Narrow: the labels give way; the ref, status, title, owner and date stay. */
+@media (max-width: 600px) {
+  .grouped-labels {
+    display: none;
+  }
+}

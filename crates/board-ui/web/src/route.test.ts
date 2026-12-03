@@ -22,6 +22,20 @@ describe("routes", () => {
     expect(parseRoute("#/b/web/i/99999999999999999")).toBeNull();
   });
 
+  it("names a project page's tab, only on a project, without changing the view's key", () => {
+    expect(parseRoute("#/b/web/projects/i/3/activity")).toEqual({ kind: "project", slug: "web", item: 3, tab: "activity" });
+    expect(parseRoute("#/b/web/projects/i/3/tasks?q=x")).toEqual({ kind: "project", slug: "web", item: 3, tab: "tasks" });
+    expect(parseRoute("#/b/a%20b/projects/i/3/tasks")?.slug).toBe("a b");
+    expect(parseRoute(`${itemHash("web", "project", 3)}/activity`)?.tab).toBe("activity");
+    expect(parseRoute(itemHash("web", "project", 3))?.tab).toBeUndefined();
+    expect(routeKey(parseRoute("#/b/web/projects/i/3/tasks"))).toBe(routeKey(parseRoute("#/b/web/projects")));
+    expect(withAttachment("#/b/web/projects/i/3/tasks", "att_1")).toBe("#/b/web/projects/i/3/tasks");
+    expect(parseRoute("#/b/web/i/3/tasks")).toBeNull();
+    expect(parseRoute("#/b/web/projects/i/3/overview")).toBeNull();
+    expect(parseRoute("#/b/web/projects/i/3/a/att_1/tasks")).toBeNull();
+    expect(parseRoute("#/b/web/projects/tasks")).toBeNull();
+  });
+
   it("sends anything else to the board picker", () => {
     expect(parseRoute("")).toBeNull();
     expect(parseRoute("#/")).toBeNull();

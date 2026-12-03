@@ -152,7 +152,7 @@ export interface ItemPanelProps {
   layout?: "page" | "peek";
   /** The view the page came from, walked by previous and next ("3 / 89"). */
   walk?: PageWalk;
-  /** Opens this item as the full page (the peek's "Open" button). */
+  /** Opens this item as the full page (the peek's expand button). */
   expand?: () => void;
   /** Told when the panel is up and gone, so the view goes inert under the page only then. */
   shown?: (up: boolean) => void;
@@ -164,6 +164,15 @@ export interface ItemPanelProps {
 }
 
 const KIND_NAME: Record<string, string> = { task: "Task", project: "Project" };
+
+const ProjectPage = lazyPanel(() => import("./ProjectPage").then((m) => m.ProjectPage), "the project page");
+
+/** The peek's "Open as full page" glyph (here, not in ui/icons.tsx, which is in the first load). */
+const ExpandIcon = (): JSX.Element => (
+  <svg class="ui-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 3h4v4M7 13H3V9" />
+  </svg>
+);
 
 /** How many rows a relationship list shows in the page's gutter before "Show N more" (Linear's sidebar). */
 const GUTTER_LIST_CAP = 5;
@@ -709,11 +718,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <span class="spacer" />
           {moveButton()}
           <Show when={props.expand}>
-            {(expand) => (
-              <Button size="sm" shortcut="Enter" testid="item-expand" onClick={() => expand()()}>
-                Open
-              </Button>
-            )}
+            {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
           </Show>
           <IconButton size="sm" label="Close item" shortcut="Escape" icon={CloseIcon} testid="item-close" onClick={() => props.close()} />
         </header>
@@ -779,7 +784,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <Match when={card()}>
             {(c) => {
               const title = <Title card={c()} controller={controller} track={track} write={write} directory={directory} namer={namer} />;
-              const fields = <Fields card={c()} props={props} controller={controller} track={track} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
+              /** A project's page: its own chunk adds tabs and gutter sections around this body. */
+              const projectPage = (): boolean => page() && c().kind === "project";
+              const fields = <Fields lead={projectPage} card={c()} props={props} controller={controller} track={track} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
                   <WaitingShell
@@ -885,7 +892,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               // One DOM for both layouts, in the page's reading order: the peek shows the same
               // containers as a single column (`display: contents`), so expanding a peek moves no
               // node, and the visual order is the DOM's for Tab and screen readers.
-              return (
+              // `extra`: the project page's gutter sections; `lane`: the activity, which the project page shows in its own tab.
+              const grid = (extra?: JSX.Element, lane?: JSX.Element): JSX.Element => (
                 <div class="page-grid">
                   <div class="page-top">
                     {title}
@@ -899,14 +907,29 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     {relations}
                     {itemFields}
                     {links}
+                    {extra}
                   </section>
                   <div class="page-lane" data-testid="page-lane">
                     {description}
                     {subTasks}
                     {attachments}
-                    {activity}
+                    {lane}
                   </div>
                 </div>
+              );
+              return (
+                <Show when={projectPage()} fallback={grid(undefined, activity)}>
+                  <ProjectPage
+                    panel={props}
+                    project={c}
+                    statuses={() => {
+                      track();
+                      return controller.statuses();
+                    }}
+                    grid={grid}
+                    activity={activity}
+                  />
+                </Show>
               );
             }}
           </Match>
@@ -1089,7 +1112,7 @@ const PANEL_WHAT: Record<PropertyKind, string> = {
   parent: "set the parent",
 };
 
-function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
   const [busy, setBusy] = createSignal(false);
   /** A reload's read is in flight: nothing may start a page or a write. */
@@ -1496,7 +1519,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
           </dd>
         </Show>
         <dt>
-          <label for="owner-picker">Owner</label>
+          <label for="owner-picker">{p.lead?.() ? "Lead" : "Owner"}</label>
         </dt>
         <dd>
           <Show when={card().owner}>{(owner) => <PresenceDot ui={props.presence ?? null} agent={owner()} />}</Show>
@@ -1532,7 +1555,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
             )}
           </Show>
         </dd>
-        <dt>Subscribers</dt>
+        <dt>{p.lead?.() ? "Members" : "Subscribers"}</dt>
         <dd class="subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
           <For each={subscribers()}>
             {(id) => (
