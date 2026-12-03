@@ -14,7 +14,8 @@ mod tools;
 mod toolset;
 
 pub use backend::{
-    Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, TaskCondition, TaskWaitEnd, TaskWaitTarget,
+    Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, MissedFlag, TaskCondition, TaskWaitEnd,
+    TaskWaitTarget,
 };
 pub use events::{EVENTS_DRAFT, StreamTiming, event_type_names};
 pub use result::{UNREAD_META_KEY, redact_text, unknown_outcome};

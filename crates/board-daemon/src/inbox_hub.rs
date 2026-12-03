@@ -132,7 +132,11 @@ impl Subscription {
         }
     }
     fn fail(&mut self, error: &StoreError) {
-        tracing::error!(operation="inbox_stream",error=%error,"private stream store read failed");
+        tracing::error!(
+            operation = "inbox_stream",
+            error_class = crate::store_error_class(error),
+            "private stream store read failed"
+        );
         self.done = true;
     }
 }

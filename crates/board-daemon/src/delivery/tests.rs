@@ -18,9 +18,25 @@ fn agent() -> AgentRef {
 fn registration(value: serde_json::Value) -> DeliveryChannelRegistration {
     serde_json::from_value(value).unwrap()
 }
+/// Writes an executable stub script. The test process never holds the stub
+/// open for write: a child writes it to a temporary name in the same directory
+/// and the test renames it, so no forked child of a test can keep it busy.
 async fn script(path: &Path, source: &str) -> TestResult {
-    tokio::fs::write(path, source).await?;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".writing");
+    let mut writer = tokio::process::Command::new("/bin/sh")
+        .args(["-c", r#"umask 077; cat > "$1" && chmod 700 "$1""#, "sh"])
+        .arg(&temp)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdin = writer.stdin.take().ok_or("the writer has no stdin")?;
+    stdin.write_all(source.as_bytes()).await?;
+    drop(stdin);
+    let status = writer.wait().await?;
+    if !status.success() {
+        return Err(format!("the stub writer failed: {status}").into());
+    }
+    tokio::fs::rename(&temp, path).await?;
     Ok(())
 }
 
