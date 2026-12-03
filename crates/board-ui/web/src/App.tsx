@@ -17,6 +17,8 @@ import { pushAddress, replaceAddress } from "./egress";
 const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.InboxPanel), "the inbox");
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
 const UnifiedView = lazyPanel(() => import("./views/UnifiedView").then((m) => m.default), "the unified view");
+/** The left nav (`views/LeftNav.tsx`), its own chunk: it mounts once a view shows with no item open. */
+const LeftNav = lazyPanel(() => import("./views/LeftNav").then((m) => m.default), "the navigation");
 
 /**
  * The switch question and the unsaved-changes question (`views/prompts.ts`):
@@ -173,6 +175,8 @@ export function App(): JSX.Element {
   const unifiedItem = createMemo(() => current().unifiedItem, null, {
     equals: (a, b) => a === b || (a !== null && b !== null && a.slug === b.slug && a.number === b.number),
   });
+  // Once mounted the nav stays (hidden under the task page), so a task opened by its address never fetches it.
+  const navWanted = createMemo((was: boolean) => was || (!item() && !unifiedItem()), false);
   /** The 403 toast's text, null when hidden. */
   const [forbidden, setForbidden] = createSignal<string | null>(null);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */
@@ -678,20 +682,27 @@ export function App(): JSX.Element {
           const waiting = createWaiting(c, inbox, unauthorized);
           return (
             <>
-              <Switch>
-                <Match when={current().view === UNIFIED}>
-                  <UnifiedView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
-                </Match>
-                <Match when={current().view} keyed>
-                  {(view) => {
-                    const { kind, slug } = parseRouteKey(view);
-                    return <BoardView slug={slug} kind={kind} item={item} settings={settings} onSlug={(next) => onRenamed(view, kind, next)} client={c} identity={identity} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />;
-                  }}
-                </Match>
-                <Match when={!current().view}>
-                  <BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />
-                </Match>
-              </Switch>
+              <div class="shell">
+                <div class="nav-slot">
+                  <Show when={navWanted()}>
+                    <LeftNav client={c} view={() => current().view} onUnauthorized={unauthorized} />
+                  </Show>
+                </div>
+                <Switch>
+                  <Match when={current().view === UNIFIED}>
+                    <UnifiedView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
+                  </Match>
+                  <Match when={current().view} keyed>
+                    {(view) => {
+                      const { kind, slug } = parseRouteKey(view);
+                      return <BoardView slug={slug} kind={kind} item={item} settings={settings} onSlug={(next) => onRenamed(view, kind, next)} client={c} identity={identity} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />;
+                    }}
+                  </Match>
+                  <Match when={!current().view}>
+                    <BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />
+                  </Match>
+                </Switch>
+              </div>
               <Show when={inbox}>{(i) => <Show when={i().open()}><InboxPanel inbox={i()} presence={presence} /></Show>}</Show>
             </>
           );

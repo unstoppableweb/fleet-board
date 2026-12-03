@@ -11,7 +11,7 @@ import { withStyles } from "../lazyStyles";
 /** The brand, a link to all boards; below 480 px its icon only. */
 export function Brand(): JSX.Element {
   return (
-    <a class="brand" href="#/" title="All boards">
+    <a class="brand" href="#/" title="Board list">
       <span class="topbar-icon brand-icon" aria-hidden="true">
         <BoardsIcon />
       </span>

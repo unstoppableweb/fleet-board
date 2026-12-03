@@ -1,3 +1,16 @@
+/* ---- Shell (App.tsx): the left nav, a lazy chunk (left-nav.css), and the view */
+.shell {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid: 100% / auto minmax(0, 1fr);
+}
+
+/* Nothing in the nav's place while its chunk loads. */
+.nav-slot > .lazy-loading {
+  display: none;
+}
+
 /* ---- Top bar (P2a): one row at every width -------- */
 /* Below 1280 px the slug hides; below 1100 px the view's actions collapse
    into ⋯ (Topbar.tsx); below 768 px Find PR, Waiting on you and Inbox turn

@@ -1,0 +1,273 @@
+/* ---- Left nav (views/LeftNav.tsx): loaded with its lazy chunk ---------- */
+
+.nav-slot {
+  display: flex;
+  min-height: 0;
+}
+
+.left-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  min-height: 0;
+  padding: var(--space-item) var(--space-inline);
+  overflow-y: auto;
+  border-right: 1px solid var(--line-primary);
+  background: var(--bg-secondary);
+}
+
+.nav-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nav-heading {
+  margin: var(--space-item) var(--space-inline) var(--space-tight);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-bold);
+  color: var(--fg-secondary);
+}
+
+.nav-note {
+  margin: 0 var(--space-inline);
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.nav-row {
+  display: block;
+  padding: var(--space-tight) var(--space-inline);
+  border-radius: var(--radius-row);
+  color: var(--fg-primary);
+  font-size: var(--text-xs);
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .nav-row:hover {
+    background: var(--overlay-hover);
+  }
+}
+
+.nav-row[aria-current="page"] {
+  background: var(--overlay-selected);
+  font-weight: var(--font-weight-bold);
+}
+
+.nav-row:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: -2px;
+}
+
+.topbar .nav-toggle {
+  --z-index-navtoggle: calc(var(--z-index-drawer) + 1);
+  z-index: var(--z-index-navtoggle);
+}
+
+.shell:has(.item-page) :is(.nav-slot, .topbar .nav-toggle) {
+  display: none;
+}
+
+@media (min-width: 768px) {
+  .shell:has(.left-nav) {
+    --nav-width: 240px;
+    --nav-bar-height: 52px;
+    --nav-dock-time: calc(2 * var(--duration-fast));
+    --space-navtop: calc(var(--nav-bar-height) + var(--space-item));
+    --space-navbrand: calc(var(--space-group) + var(--space-page) + var(--space-inline));
+    position: relative;
+  }
+
+  .nav-slot:has(> .left-nav) {
+    width: var(--nav-width);
+    overflow: clip;
+    transition: width var(--nav-dock-time) var(--ease-in-out);
+  }
+
+  .nav-slot:has(> .collapsed) {
+    width: 0;
+  }
+
+  .left-nav {
+    width: var(--nav-width);
+    flex: none;
+    padding-top: var(--space-navtop);
+  }
+
+  .left-nav.collapsed:not(.peeking) {
+    visibility: hidden;
+    transition: visibility 0s var(--nav-dock-time);
+  }
+
+  .left-nav.peeking {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: var(--z-index-drawer);
+    box-shadow: var(--shadow-surface-lg);
+    animation: nav-peek var(--duration-slow) var(--ease-out);
+  }
+
+  .nav-edge {
+    display: none;
+    position: fixed;
+    inset: var(--nav-bar-height) auto 0 0;
+    width: var(--space-tight);
+    z-index: var(--z-index-sticky);
+  }
+
+  @media (any-hover: hover) {
+    .nav-edge {
+      display: block;
+    }
+  }
+
+  .topbar .nav-toggle {
+    position: absolute;
+    inset-inline-start: var(--space-group);
+    width: var(--space-page);
+    justify-content: center;
+  }
+
+  .shell:not(:has(.item-page)):has(.left-nav.collapsed) .topbar {
+    padding-inline-start: var(--space-navbrand);
+  }
+
+  .topbar:has(> .nav-toggle) {
+    transition: padding-inline-start var(--nav-dock-time) var(--ease-in-out);
+  }
+
+  @media (max-width: 1319px) {
+    .topbar:has(> .nav-toggle) .board-slug {
+      display: none;
+    }
+  }
+
+  @media (max-width: 1139px) {
+    .topbar:has(> .nav-toggle) .topbar-actions {
+      display: none;
+    }
+
+    .topbar:has(> .nav-toggle) .topbar-more {
+      display: inline-flex;
+    }
+  }
+
+  @media (max-width: 1519px) {
+    .shell:not(:has(.item-page)):has(.left-nav:not(.collapsed)) .board-slug {
+      display: none;
+    }
+  }
+
+  @media (max-width: 1339px) {
+    .shell:not(:has(.item-page)):has(.left-nav:not(.collapsed)) .topbar-actions {
+      display: none;
+    }
+
+    .shell:not(:has(.item-page)):has(.left-nav:not(.collapsed)) .topbar-more {
+      display: inline-flex;
+    }
+  }
+
+  @media (max-width: 1007px) {
+    .shell:not(:has(.item-page)):has(.left-nav:not(.collapsed)) :is(.topbar .tool .topbar-icon, .signed-in-initials) {
+      display: inline-flex;
+    }
+
+    .shell:not(:has(.item-page)):has(.left-nav:not(.collapsed)) :is(.topbar-label, .signed-in-name, .signed-in-kind, .conn-label) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .shell:not(:has(.item-page)):has(.left-nav:not(.collapsed)) .conn {
+      padding: var(--space-tight);
+      border-color: transparent;
+    }
+  }
+}
+
+@keyframes nav-peek {
+  from {
+    opacity: 0;
+    translate: calc(-1 * var(--space-group));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-slot:has(> .left-nav),
+  .left-nav.collapsed:not(.peeking),
+  .topbar:has(> .nav-toggle) {
+    transition: none;
+  }
+
+  .left-nav.peeking {
+    animation: none;
+  }
+}
+
+/* Narrow: hidden, or a drawer over the view from the menu button (over its
+   scrim, which comes first in the page). */
+@media (max-width: 767px) {
+  .shell:has(.left-nav) {
+    --nav-touch-size: 44px;
+    --space-navtop: calc(var(--nav-touch-size) + 2 * var(--space-inline) + var(--space-item));
+  }
+
+  .shell:not(:has(.item-page)) .topbar .nav-toggle {
+    position: relative;
+    display: inline-flex;
+    justify-content: center;
+    min-width: var(--nav-touch-size);
+    min-height: var(--nav-touch-size);
+  }
+
+  .left-nav:not(.open) {
+    display: none;
+  }
+
+  .left-nav.open {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(280px, 85vw);
+    padding-top: var(--space-navtop);
+    z-index: var(--z-index-drawer);
+    box-shadow: var(--shadow-surface-lg);
+  }
+
+  .nav-row {
+    min-height: var(--nav-touch-size);
+    padding-block: var(--space-item);
+    line-height: var(--text-s--line-height);
+  }
+
+  .nav-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-index-drawer);
+    background: var(--overlay-scrim);
+  }
+}
+
+@media (max-width: 479px) {
+  .shell:not(:has(.item-page)) .topbar:has(> .nav-toggle) {
+    > .tool,
+    > .settings > .tool {
+      padding-inline: var(--space-tight);
+    }
+  }
+}
+
+@media (max-width: 360px) {
+  .topbar .nav-toggle {
+    border: 0;
+  }
+}

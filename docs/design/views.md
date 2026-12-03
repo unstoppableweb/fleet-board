@@ -8,6 +8,7 @@ rules for each view: docs/agents/web.md.
 
 | Linear | fleet-board | Route |
 | --- | --- | --- |
+| Sidebar | Left nav | every view but the task page |
 | Workspace's team list | Board picker | `#/` |
 | Team | Board (`slug`) | `#/b/<slug>` |
 | Team's issues, board layout | Task view | `#/b/<slug>` |
@@ -38,7 +39,7 @@ Every view opens with one top bar, in this order:
 5. Who the tab is signed in as, or the "Not signed in" / "Reconnecting…"
    chip.
 
-The top bar never recreates navigation the switcher already gives, and
+The top bar never recreates navigation the left nav already gives, and
 never adds a speculative utility. A view's own actions (New task, filters,
 sort) go in its toolbar, not the top bar.
 
@@ -48,6 +49,24 @@ A list of boards the viewer can read, with "Unified" first. One row per
 board: its name, its slug in mono, nothing else that does not help choose.
 An empty picker says why (no boards yet) and what to run
 ([feedback](feedback.md#empty-states)).
+
+## Left nav
+
+The left nav (`views/LeftNav.tsx`), labeled "Boards and views":
+"Unified", then each board the viewer can read, with the current entry
+marked (`aria-current`). The brand's "Board list" link opens the picker,
+which shows descriptions. An empty sidebar links to the board list; a
+failed board read offers Retry. On wide screens the toggle, `[` and
+`⌘B` / `Ctrl+B` dock or hide it and save the choice per browser. Hidden
+navigation has no tab stops. Hover the toggle or the left edge below the
+top bar, or focus the toggle with the keyboard, to peek without moving the
+view. Tab moves into the peek. Esc closes it and returns focus to the
+toggle; a click on the toggle docks it. Touch does not peek. Below 768 px
+the toggle and shortcuts open or close a drawer without saving the choice.
+The nav shows on the board, unified and picker views and the item peek, not on
+the full task page, which keeps the whole width. It loads as its own chunk
+once a view shows with no item open, so a task opened by its address does
+not load it.
 
 ## Board view
 

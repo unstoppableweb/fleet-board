@@ -49,7 +49,9 @@ the keyboard can do, and the frequent things take one key.
 - **Choosing a key.** A new shortcut takes Linear's key for the same
   action where Linear has one, and never shadows a browser or assistive
   technology key.
-- **Shortcuts today**: `c` (new item), `/` (the view's search),
+- **Shortcuts today**: `c` (new item), `/` (the view's search), `[` and
+  `⌘B` / `Ctrl+B` (toggle navigation; the modified shortcut leaves text
+  editing alone),
   `⌘K` / `Ctrl+K` (quick open, also from a field), Enter on a focused card or a
   click (open its task page), Space on the focused or hovered card
   (peek: the side panel over the view; Space or Esc closes it, Enter on the peek

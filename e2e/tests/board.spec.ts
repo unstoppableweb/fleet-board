@@ -736,6 +736,7 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
 
   // Every visible top-bar child: inside the viewport, and no two overlapping.
   const fits = async (where: string, width: number): Promise<void> => {
+    await expect(width >= 768 ? page.getByTestId("left-nav") : page.locator(".topbar .nav-toggle")).toBeVisible();
     const report = await page.evaluate(() => {
       const bar = document.querySelector("header.topbar");
       const boxes = [...(bar?.children ?? [])]
@@ -774,13 +775,13 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
     expect(box!.x, `${what} at ${width} px: left edge`).toBeGreaterThanOrEqual(0);
     expect(box!.x + box!.width, `${what} at ${width} px: right edge`).toBeLessThanOrEqual(width);
   };
-  for (const width of [1280, 1100, 1024, 768, 390, 360]) {
+  for (const width of [1340, 1280, 1100, 1024, 768, 390, 360]) {
     await page.setViewportSize({ width, height: 800 });
     await openBoard(page, state, slug, viewer);
     await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAttribute("data-count", "8");
     await fits("board view", width);
-    // Below 768 px the identity is its initials: a 24 px circle, never squeezed.
-    if (width < 768) {
+    // With less than 768 px for the view, the identity is a 24 px circle, never squeezed.
+    if (width < 1008) {
       const badge = await page.locator(".signed-in-initials").boundingBox();
       expect(badge!.width, `initials at ${width} px`).toBeGreaterThanOrEqual(23.5);
     }
@@ -799,7 +800,7 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
       await expect(page.locator('[data-testid="find-pr"]')).toHaveCount(0);
     }
     // The board's actions: inline when there is room, else behind ⋯ (a Menu, keyboard first).
-    if (width >= 1100) {
+    if (width >= 1340) {
       await expect(more).toBeHidden();
       for (const id of ["instructions-toggle", "activity-toggle", "members-toggle", "board-settings-open", "settings-toggle"]) await expect(page.getByTestId(id)).toBeVisible();
     } else {
