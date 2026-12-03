@@ -12061,11 +12061,11 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     Ok(())
 }
 
-/// B5 (delivery lanes): version 41 to 42 adds `deliveries.lane` and the
-/// lane-aware live head index. Existing rows become `immediate`, the store id
-/// and the cursor stay. The documented 42 → 41 step releases a pending digest
-/// row at once and removes the column; its guard refuses a database that is
-/// not at version 42. The schema-41 database it leaves keeps `0041`'s index.
+/// Version 41 to 42 adds `deliveries.lane` and the lane-aware live head
+/// index. Existing rows become `immediate`, the store id and the cursor stay.
+/// The documented 42 → 41 step releases a pending digest row at once and
+/// removes the column; its guard refuses a database that is not at version
+/// 42. The schema-41 database it leaves keeps `0041`'s index.
 #[tokio::test(flavor = "multi_thread")]
 async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -12152,18 +12152,25 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         )
     };
 
-    // The guard refuses a database that is not at version 42 (here one a
-    // newer binary wrote) in the operator's sqlite3 shell, its error names
-    // the step to run first, and nothing changes: not the version, the
-    // schema or the data.
-    Connection::open(&path)?.pragma_update(None, "user_version", 43)?;
-    refused_42_to_41(&path, "run_the_43_to_42_step_first_or_store_is_not_at_42")?;
-    assert_eq!(version(&path)?, 43);
-    assert!(has_lane(&path)?);
-    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
-    assert_eq!(index_count(&path, "deliveries_live_head")?, 0);
-    assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
-    Connection::open(&path)?.pragma_update(None, "user_version", 42)?;
+    // The guard refuses a copy of the store that is not at version 42 in
+    // the operator's sqlite3 shell, its error
+    // says to run the steps above it first, and nothing changes: not the
+    // version, the schema or the data.
+    let above = dir.path().join("above-42.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [above.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    Connection::open(&above)?.pragma_update(None, "user_version", 43)?;
+    refused_42_to_41(
+        &above,
+        "this step needs user_version 42: run the steps above it first",
+    )?;
+    assert_eq!(version(&above)?, 43);
+    assert!(has_lane(&above)?);
+    assert_eq!(index_count(&above, "deliveries_live_head_lane")?, 1);
+    assert_eq!(index_count(&above, "deliveries_live_head")?, 0);
+    assert_eq!(digest_row(&above)?, ("digest".to_owned(), 9_000_000));
 
     // The guard also refuses while a frozen digest
     // batch is live, since a schema-41 binary would retry its payload without
@@ -12258,6 +12265,72 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     assert!(has_lane(&path)?);
     assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
     set_prefs(vec![]).await?;
+
+    // The guard also refuses while a pending row that no batch holds is
+    // older than a live frozen batch of its channel. Here, on a copy, an
+    // older pending digest row is in front of a retrying immediate batch,
+    // with a newer immediate message behind it. Nothing changes.
+    let behind = dir.path().join("frozen-behind-digest.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [behind.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    {
+        let connection = Connection::open(&behind)?;
+        connection.execute(
+            "UPDATE deliveries SET lane='digest',next_at=9000000 WHERE message_id=?",
+            [sent[0].to_string()],
+        )?;
+        connection.execute(
+            "UPDATE deliveries SET lane='immediate',state='retrying',batch_key='batch_frozen_immediate',batch_data='{\"payload\":{\"messages\":[]}}',attempt=1 WHERE message_id=?",
+            [sent[1].to_string()],
+        )?;
+    }
+    {
+        let store = SqliteStore::open(&behind)?;
+        store
+            .send_message(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    now: Timestamp(37),
+                    idempotency: None,
+                    surface: None,
+                },
+                board_store::SendMessage {
+                    recipients: vec![agent],
+                    subject: None,
+                    body: board_core::MessageBody::parse("behind the frozen batch")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        store.close().await?;
+    }
+    let queue = |path: &std::path::Path| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
+        Connection::open(path)?
+            .prepare("SELECT lane,state,batch_key FROM deliveries ORDER BY seq")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+    };
+    let before = queue(&behind)?;
+    assert_eq!(
+        before,
+        [
+            ("digest".to_owned(), "pending".to_owned(), None),
+            (
+                "immediate".to_owned(),
+                "retrying".to_owned(),
+                Some("batch_frozen_immediate".to_owned())
+            ),
+            ("immediate".to_owned(), "pending".to_owned(), None),
+        ]
+    );
+    refused_42_to_41(&behind, "wait_for_the_frozen_batches_behind_older_pending_rows")?;
+    assert_eq!(version(&behind)?, 42);
+    assert!(has_lane(&behind)?);
+    assert_eq!(queue(&behind)?, before);
+
     // The two updates are events: the cursor the upgrade keeps is this one.
     let head = {
         let store = SqliteStore::open(&path)?;
@@ -12556,13 +12629,16 @@ fn refused_42_to_41(
     path: &std::path::Path,
     constraint: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let error = run_in_sqlite3_shell(path, &runbook_42_to_41()?)
-        .err()
-        .ok_or("the guard let the 42 → 41 step run")?;
-    assert!(
-        error.to_string().contains(constraint),
-        "refused, but not by {constraint}: {error}"
-    );
+    let step = runbook_42_to_41()?;
+    for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
+        let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
+            .err()
+            .ok_or_else(|| format!("the guard refuses the 42 → 41 step: {session:?}"))?;
+        assert!(
+            error.to_string().contains(constraint),
+            "refused, but not by {constraint}: {error}"
+        );
+    }
     Ok(())
 }
 

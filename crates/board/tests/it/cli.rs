@@ -5281,7 +5281,7 @@ fn inbox_hook_daemon_down_is_silent_and_never_autostarts() -> Result<()> {
     Ok(())
 }
 
-/// E1 and E2 (delivery lanes): `board agent update --digest`,
+/// Delivery lanes: `board agent update --digest`,
 /// `--immediate` and `--digest-topics` (the `--json` golden and the exit
 /// codes), then a real daemon with a real exec relay: a direct message
 /// arrives at once, and the digest notices arrive together at the digest
@@ -5293,7 +5293,7 @@ fn delivery_lanes_cli_golden_and_real_digest_batch() -> Result<()> {
     let board = Board::new()?;
     board.board()?;
 
-    // E2: the flags, their `--json` output and exit codes.
+    // The flags, their `--json` output and exit codes.
     board.json(&["agent", "register", "prefs"])?;
     let updated = board.json_as(
         "prefs",
@@ -5343,7 +5343,7 @@ fn delivery_lanes_cli_golden_and_real_digest_batch() -> Result<()> {
         json!({"digest_topics": ["comment", "reaction"]})
     );
 
-    // E1: a real exec relay that appends each payload as one line.
+    // A real exec relay that appends each payload as one line.
     let script = board.home.path().join("relay");
     let payload = board.home.path().join("relay.payload");
     fs::write(

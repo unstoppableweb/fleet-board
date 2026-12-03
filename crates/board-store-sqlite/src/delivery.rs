@@ -541,12 +541,12 @@ fn set_health(
         // it came to be retrying during the degrade (it was in backoff when the
         // other lane degraded the channel, its lease expired, or it failed
         // after the degrade). A batch still in flight was claimed before the
-        // degrade, which charged its interval up to the degrade: its interval
-        // opens again now, so a renew after the recovery charges none of the
-        // degraded wait.
+        // degrade, which kept the degrade time in its `next_at`: its interval
+        // start moves later by the degraded wait, so its own outcome charges
+        // the time before the degrade and after the recovery only.
         m.conn
             .execute(
-                "UPDATE deliveries SET interval_at=CASE state WHEN 'retrying' THEN NULL ELSE ?1 END WHERE channel_id=?2 AND state IN ('retrying','in_flight')",
+                "UPDATE deliveries SET interval_at=CASE state WHEN 'retrying' THEN NULL ELSE interval_at+?1-next_at END WHERE channel_id=?2 AND state IN ('retrying','in_flight')",
                 params![m.ctx.now.0, id],
             )
             .map_err(db::error)?;
@@ -554,13 +554,14 @@ fn set_health(
         notify_recovered(m, &agent, &channel, rearmed)?;
     } else if old != DeliveryChannelState::Degraded && state == DeliveryChannelState::Degraded {
         // A batch of the channel in flight now (the other lane's) was claimed
-        // before the degrade. Charge its open interval up to the degrade and
-        // restart the interval here: a renew that runs later then charges
-        // none of the degraded wait, and an attempt that already started
-        // keeps its total.
+        // before the degrade. The degrade charges it nothing: only its own
+        // outcome does. Its `next_at` (not read while in flight) keeps the
+        // degrade time, so a retry recorded during the degrade charges its
+        // interval up to the degrade only, and the recovery moves its
+        // interval start later by the degraded wait.
         m.conn
             .execute(
-                "UPDATE deliveries SET failing_ms=failing_ms+MAX(0,?1-COALESCE(interval_at,?1)),interval_at=MAX(COALESCE(interval_at,?1),?1) WHERE channel_id=?2 AND state='in_flight'",
+                "UPDATE deliveries SET next_at=?1 WHERE channel_id=?2 AND state='in_flight'",
                 params![m.ctx.now.0, id],
             )
             .map_err(db::error)?;
@@ -1113,11 +1114,10 @@ pub(crate) fn renew(m: &mut Mutation<'_>, batch: &DeliveryBatch) -> Result<bool>
     }
     // A batch claimed before its channel degraded (in the other lane) does
     // not start: it goes back to retrying with its frozen key, members and
-    // failing budget, as a reclaimed lease does, and runs after the recovery
-    // The degrade charged its open interval up to the degrade; the renew
-    // closes it and charges nothing, so the degraded wait does not count
-    // toward the retry budget, also when the renew runs late. The next claim
-    // opens a new one.
+    // failing budget, as a reclaimed lease does, and runs after the recovery.
+    // The renew closes its interval and charges nothing, as a wait does: the
+    // degraded wait does not count toward the retry budget, also when the
+    // renew runs late. The next claim opens a new interval.
     let degraded: bool = m
         .conn
         .query_row(
@@ -1155,12 +1155,19 @@ pub(crate) fn finish(
     if !current(m.conn, batch)? {
         return Ok(());
     }
-    let (failing_ms, interval_at, waits): (u64, Option<i64>, u64) = m
+    let (failing_ms, interval_at, waits, degraded_at): (u64, Option<i64>, u64, i64) = m
         .conn
         .query_row(
-            "SELECT failing_ms,interval_at,waits FROM deliveries WHERE batch_key=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
+            "SELECT failing_ms,interval_at,waits,next_at FROM deliveries WHERE batch_key=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
             params![batch.key, batch.attempt],
-            |row| Ok((db::unsigned(row, 0)?, row.get(1)?, db::unsigned(row, 2)?)),
+            |row| {
+                Ok((
+                    db::unsigned(row, 0)?,
+                    row.get(1)?,
+                    db::unsigned(row, 2)?,
+                    row.get(3)?,
+                ))
+            },
         )
         .optional()
         .map_err(db::error)?
@@ -1181,15 +1188,17 @@ pub(crate) fn finish(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db::error)?;
-    // The degrade charged this batch's interval up to the degrade, so a
-    // result recorded during the degrade charges nothing more, whatever
+    // A result recorded during the degrade charges the interval up to the
+    // degrade at most (the degrade kept its time in `next_at`), whatever
     // order the daemon runs it in.
-    let interval_ms = if degraded {
-        0
+    let interval_end = if degraded {
+        m.ctx.now.0.min(degraded_at)
     } else {
-        let interval_start = interval_at.unwrap_or(started_at);
-        u64::try_from(m.ctx.now.0.saturating_sub(interval_start).max(0)).map_err(db::invalid)?
+        m.ctx.now.0
     };
+    let interval_start = interval_at.unwrap_or(started_at);
+    let interval_ms =
+        u64::try_from(interval_end.saturating_sub(interval_start).max(0)).map_err(db::invalid)?;
     let (outcome, failing_ms, waits) = match outcome {
         DeliveryOutcome::Retry { next_at } => {
             let failing_ms = failing_ms.saturating_add(interval_ms);

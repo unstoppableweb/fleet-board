@@ -258,7 +258,7 @@ impl Lanes {
     }
 }
 
-/// B1-B3, F2: an immediate row is due at once and claimed alone while a
+/// An immediate row is due at once and claimed alone while a
 /// digest row waits; the digest rows of one period arrive in one batch at
 /// the digest time, in `seq` order; a batch holds one lane only; the lane is
 /// fixed at enqueue; the inbox keeps every message. The agent sets its own
@@ -306,7 +306,7 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
     let start = lanes.start()?;
     let digest = start - 1 + PERIOD;
     assert_eq!(lanes.due(start)?, digest);
-    // B1: a digest row, then an immediate row: the immediate row is due now
+    // A digest row, then an immediate row: the immediate row is due now
     // and claimed alone; the digest row stays pending.
     let c1 = lanes.comment(start).await?;
     let d1 = lanes.direct(start + 1, false).await?;
@@ -314,10 +314,10 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
         .deliver(start + 2, DeliveryLane::Immediate, &[d1])
         .await?;
     lanes.nothing_due(start + 3).await?;
-    // B2: two more digest rows in the same period.
+    // Two more digest rows in the same period.
     let c2 = lanes.comment(start + 10).await?;
     let c3 = lanes.comment(start + 20).await?;
-    // B3: an immediate row due at the digest time, behind the digest head in
+    // An immediate row due at the digest time, behind the digest head in
     // `seq`: the digest batch does not sweep it in, and it comes alone next.
     let d2 = lanes.direct(digest, false).await?;
     lanes.nothing_due(digest - 1).await?;
@@ -351,7 +351,7 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?;
     lanes.nothing_due(digest + PERIOD).await?;
 
-    // F2: the inbox has every message, and the comments are digest notices.
+    // The inbox has every message, and the comments are digest notices.
     let inbox = store
         .list_inbox(id, InboxFilter::default(), PageRequest::first())
         .await?
@@ -433,7 +433,7 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
-/// B4: retries, leases, the failing budget and degrade per lane. A retrying
+/// Retries, leases, the failing budget and degrade per lane. A retrying
 /// digest batch does not hold back the immediate lane; a reclaimed lease
 /// retries its own batch; three dead batches in the digest lane degrade the
 /// channel, which pauses both lanes as before.
@@ -626,9 +626,9 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
         what: "the deferred batch retries after one transient failure",
     })?;
     assert_eq!(retry.key, sibling.key);
-    // Only the 1 ms between the first claim and the degrade counts, not the
-    // 1 ms from the degrade to the deferral.
-    assert_eq!(retry.failing_ms, sibling.failing_ms + 1);
+    // The deferral is no failure of its own, so the degrade and the deferral
+    // charge nothing: only the failure after the recovery counts.
+    assert_eq!(retry.failing_ms, sibling.failing_ms);
     store
         .finish_delivery(&retry, DeliveryOutcome::Delivered, Timestamp(retry_at))
         .await?;
@@ -701,9 +701,9 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
 
     // An immediate batch 10 ms short of its retry
     // budget is claimed again; the digest lane degrades the channel 6 ms
-    // into that interval, and the batch's renew runs 1 s late. Only the
-    // time before the degrade counts, so after the probe recovery one
-    // transient failure retries the batch; it does not die.
+    // into that interval, and the batch's renew runs 1 s late. The deferral
+    // is no failure, so that interval charges nothing; after the probe
+    // recovery one transient failure retries the batch; it does not die.
     let limit = crate::BATCH_FAILING_LIMIT_MS;
     let due = lanes.due(retry_at + limit)?;
     let first = due - limit + 5;
@@ -784,10 +784,10 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
         retry.key, tight.key,
         "the batch whose renew ran late retries after one transient failure"
     );
-    // 10 ms short at the first retry, then 6 ms up to the degrade.
+    // 10 ms short at the first retry; the deferred interval charges nothing.
     assert_eq!(
         i64::try_from(retry.failing_ms).map_err(|error| StoreError::Internal(error.to_string()))?,
-        limit - 4
+        limit - 10
     );
     store
         .finish_delivery(&retry, DeliveryOutcome::Delivered, Timestamp(recovered + 2))
@@ -799,9 +799,9 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
     // An immediate batch claimed before the degrade
     // still waits for the channel lock at the probe recovery, and its renew
     // runs only after it. The outage lasts as long as the retry budget. The
-    // recovery restarts the batch's interval, so one transient failure
-    // charges only the 1 ms before the degrade: the batch retries; it does
-    // not die.
+    // recovery moves the batch's interval start later by the degraded wait,
+    // so one transient failure charges only the 1 ms before the degrade:
+    // the batch retries; it does not die.
     let due = lanes.due(recovered + 2)?;
     store
         .mark_read(&at(&lanes.recipient, due - 6), None)
@@ -961,6 +961,77 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     lanes
         .deliver(recovered, DeliveryLane::Immediate, &[c])
+        .await?;
+
+    // A degrade charges no batch of the other lane before that batch's own
+    // outcome is known. An immediate batch is in flight when the digest lane
+    // degrades the channel; after the recovery it returns a wait, so its
+    // failing time stays what it was before the degrade.
+    let due = lanes.due(recovered)?;
+    store
+        .mark_read(&at(&lanes.recipient, due - 6), None)
+        .await?;
+    let d = lanes.direct(due - 5, false).await?;
+    let c = lanes.comment(due - 4).await?;
+    let mut claimed = HashMap::new();
+    for _ in 0..2 {
+        let batch = lanes
+            .claim(due)
+            .await?
+            .ok_or(StoreError::NotFound { what: "batch" })?;
+        claimed.insert(batch.payload.lane, batch);
+    }
+    let refused = claimed
+        .remove(&Some(DeliveryLane::Digest))
+        .ok_or(StoreError::NotFound { what: "batch" })?;
+    let busy = claimed
+        .remove(&payload_lane(DeliveryLane::Immediate))
+        .ok_or(StoreError::NotFound { what: "batch" })?;
+    assert_eq!(refused.payload.message_ids, [c]);
+    assert_eq!(busy.payload.message_ids, [d]);
+    store
+        .finish_delivery_with_failure(
+            &refused,
+            DeliveryOutcome::Dead,
+            Some(board_core::DeliveryFailure {
+                reason: board_core::DeliveryFailureReason::UnauthorizedCaller,
+                at: Timestamp(due + 1),
+                exit_code: None,
+                http_status: None,
+                detail: None,
+            }),
+            Timestamp(due + 1),
+        )
+        .await?;
+    assert_eq!(lanes.channel_state().await?, DeliveryChannelState::Degraded);
+    let recovered = due + 2;
+    store
+        .test_delivery_succeeded(lanes.id()?, &channel_id, Timestamp(recovered))
+        .await?;
+    assert!(store.renew_delivery(&busy, Timestamp(recovered + 1)).await?);
+    store
+        .finish_delivery(
+            &busy,
+            DeliveryOutcome::Wait {
+                next_at: Timestamp(recovered + 2),
+            },
+            Timestamp(recovered + 1),
+        )
+        .await?;
+    let again = lanes
+        .claim(recovered + 2)
+        .await?
+        .ok_or(StoreError::NotFound { what: "batch" })?;
+    assert_eq!(again.key, busy.key);
+    assert_eq!(
+        again.failing_ms, busy.failing_ms,
+        "a wait after the recovery keeps the failing time from before the degrade"
+    );
+    store
+        .finish_delivery(&again, DeliveryOutcome::Delivered, Timestamp(recovered + 2))
+        .await?;
+    lanes
+        .deliver(recovered + 2, DeliveryLane::Immediate, &[c])
         .await?;
     Ok(())
 }
@@ -1225,7 +1296,7 @@ pub async fn delivery_lanes_quiet_contract(store: Arc<dyn Store>) -> CaseResult 
     Ok(())
 }
 
-/// B7: an urgent direct message, a notice a human's change caused and a
+/// An urgent direct message, a notice a human's change caused and a
 /// delivery health notice are immediate even when `digest_topics` names
 /// their topic; `digest_topics` moves an agent's mention to the digest.
 pub async fn delivery_lanes_always_immediate_contract(store: Arc<dyn Store>) -> CaseResult {
@@ -1344,7 +1415,7 @@ pub async fn delivery_lanes_always_immediate_contract(store: Arc<dyn Store>) -> 
     Ok(())
 }
 
-/// C1: writers enqueue rows of both lanes while the worker claims. No row is
+/// Writers enqueue rows of both lanes while the worker claims. No row is
 /// delivered twice or lost, a batch holds one lane only, and each lane
 /// delivers in `seq` order, also inside each batch.
 pub async fn delivery_lanes_race_contract(store: Arc<dyn Store>) -> CaseResult {

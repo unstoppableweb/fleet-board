@@ -3382,9 +3382,11 @@ One database file `$BOARD_HOME/board.db`.
     head (§8.5, "Delivery lanes and digests"). Existing rows become
     `immediate`, so delivery is unchanged until an agent turns digests on.
     The migration keeps data, the `store_id` and cursors, and its upgrade
-    test starts at version 41. Its downgrade refuses while a frozen digest
-    batch is live, while a live frozen batch of either lane holds a
-    `role_changed` notice and while an agent has non-default
+    test starts at version 41. Its downgrade refuses a store that is not
+    at version 42, and refuses while a frozen digest batch is live, while
+    a live frozen batch of either lane holds a `role_changed` notice,
+    while a pending row that no batch holds is older than a live frozen
+    batch of its channel and while an agent has non-default
     `delivery_prefs`. It releases the pending digest rows at once, closes
     the retry interval of the retrying and in-flight rows and drops the
     column: see "42 → 41" below.
@@ -3470,17 +3472,21 @@ One database file `$BOARD_HOME/board.db`.
   ```
 
   **42 → 41 downgrade (delivery lanes).** Stop the daemon and every agent
-  that can start it, in the launchd order above, keep the backup from
-  before the upgrade, and run the single transaction below with SQLite 3.35
-  or later and `sqlite3 -bail "$BOARD_HOME/board.db"`. The guard refuses a
-  database that is not at exactly version 42, and its error names the
-  constraint `run_the_43_to_42_step_first_or_store_is_not_at_42`. A
-  database above 42 needs the newer downgrade steps first, newest first,
-  down to the 43 → 42 step; then run this step. Each refusal below has its
+  that can start it, in the launchd order above, and keep the backup from
+  before the upgrade. Run the single transaction below with SQLite 3.35 or
+  later, only as a file, with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-42-to-41.sql`;
+  never paste it into an interactive `sqlite3` prompt. The step runs with
+  `PRAGMA ignore_check_constraints=OFF`. The guard reads
+  the version once and refuses a store that is not at exactly version 42
+  (`CHECK constraint failed: this step needs user_version 42: run the
+  steps above it first`). A store above 42 needs the newer downgrade steps
+  first, newest first; then run this step. Each refusal below has its
   own named constraint, so the error says which one stopped the step. The
   block's `.bail on` line makes the shell stop at the guard's error even
   without `-bail`: the shell then closes the connection, which rolls back the transaction, so a refused
-  database keeps its version, schema and data. The guard also refuses the
+  database keeps its version, schema and data. The step drops its guard
+  table before `COMMIT`, so the next step can run in the same session. The guard also refuses the
   step while a frozen digest batch is live (a `digest` row with a batch key
   that is pending, retrying or in flight): a schema-41 binary would retry
   its payload without `lane` under the same idempotency key, so a receiver
@@ -3488,7 +3494,10 @@ One database file `$BOARD_HOME/board.db`.
   step while a live frozen batch of either lane holds a `role_changed`
   notice (its frozen payload names that topic): a schema-41 binary reads
   the topic as unknown and would retry another body under the same key.
-  Wait for those batches to finish or fail, then run the step. A batch on
+  The guard also refuses the step while a pending row that no batch holds
+  is older than a live frozen batch of its channel.
+  Start the daemon, wait for those batches to finish or fail, then stop
+  the daemon and run the step. A batch on
   a channel that stays degraded does not finish or fail. To end it, start
   the daemon and do one of these, then stop the daemon again and run the
   step:
@@ -3536,19 +3545,22 @@ One database file `$BOARD_HOME/board.db`.
 
   ```sql
   -- 42 → 41: release digest rows and remove the delivery lane.
+  PRAGMA ignore_check_constraints=OFF;
   .bail on
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_guard (
-    at_42 INTEGER NOT NULL
-      CONSTRAINT run_the_43_to_42_step_first_or_store_is_not_at_42 CHECK(at_42=1),
+    v INTEGER NOT NULL
+      CONSTRAINT "this step needs user_version 42: run the steps above it first" CHECK (v = 42),
     no_digest_batch INTEGER NOT NULL
       CONSTRAINT wait_for_the_live_frozen_digest_batches CHECK(no_digest_batch=1),
     no_role_changed INTEGER NOT NULL
       CONSTRAINT wait_for_the_live_batches_with_role_changed_notices CHECK(no_role_changed=1),
     no_prefs INTEGER NOT NULL
-      CONSTRAINT reset_the_agents_delivery_prefs_first CHECK(no_prefs=1));
+      CONSTRAINT reset_the_agents_delivery_prefs_first CHECK(no_prefs=1),
+    in_order INTEGER NOT NULL
+      CONSTRAINT wait_for_the_frozen_batches_behind_older_pending_rows CHECK(in_order=1));
   INSERT INTO downgrade_guard SELECT
-    (SELECT user_version FROM pragma_user_version)=42,
+    (SELECT user_version FROM pragma_user_version),
     NOT EXISTS (
       SELECT 1 FROM deliveries WHERE lane='digest' AND batch_key IS NOT NULL
         AND state IN ('pending','retrying','in_flight')),
@@ -3559,7 +3571,11 @@ One database file `$BOARD_HOME/board.db`.
         AND f.batch_key IN (SELECT batch_key FROM deliveries
           WHERE batch_key IS NOT NULL AND state IN ('pending','retrying','in_flight'))),
     NOT EXISTS (
-      SELECT 1 FROM agents WHERE json_extract(data,'$.delivery_prefs') IS NOT NULL);
+      SELECT 1 FROM agents WHERE json_extract(data,'$.delivery_prefs') IS NOT NULL),
+    NOT EXISTS (
+      SELECT 1 FROM deliveries p JOIN deliveries f ON f.channel_id=p.channel_id
+      WHERE p.state='pending' AND p.batch_key IS NULL AND p.seq<f.seq
+        AND f.batch_key IS NOT NULL AND f.state IN ('pending','retrying','in_flight'));
   UPDATE deliveries SET next_at=0 WHERE lane='digest' AND state='pending' AND batch_key IS NULL;
   UPDATE deliveries SET interval_at=NULL WHERE state IN ('retrying','in_flight') AND interval_at IS NOT NULL;
   DROP INDEX deliveries_live_head_lane;
@@ -5215,16 +5231,19 @@ default is a later step.
   channel degrades does not start (its renew after the transport lock puts
   it back to retrying with its frozen key, members and failing budget, and
   it runs after the recovery; the degraded wait does not count toward that
-  budget: the degrade charges each in-flight batch of the channel its open
-  interval up to the degrade and restarts the interval there, so a renew
-  that runs late charges nothing more). A recovery also
+  budget, and the renew charges nothing, also when it runs late). A
+  degrade charges no batch of the other lane: a batch is charged only when
+  its own outcome is known as a failure. The degrade keeps its time in the
+  in-flight row's `next_at` (not read while in flight), so a retry
+  recorded during the degrade charges the interval up to the degrade at
+  most, and a wait or a delivery charges nothing. A recovery also
   closes the open retry interval of each retrying batch of the channel, so
   the degraded wait never counts toward a retry budget, also for a batch
   that was in retry backoff when the other lane degraded the channel, whose
   lease expired or that failed during the degrade: its next claim opens a
-  new interval. A recovery also restarts the interval of
-  each batch of the channel that is still in flight (claimed before the
-  degrade, its renew not yet run) at the recovery, so a renew after the
+  new interval. A recovery also moves the interval start of each batch of
+  the channel that is still in flight (claimed before the degrade, its
+  renew not yet run) later by the degraded wait, so its outcome after the
   recovery charges none of the degraded wait. Recovery
   re-arms the unread messages in the
   `immediate` lane (they are late already); a fleet repoint re-arms the
