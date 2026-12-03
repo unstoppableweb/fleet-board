@@ -222,7 +222,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
 /** The picker in its popover beside `anchor`: the item panel renders it while the picker is open. */
 export function DuePopover(props: DuePickerProps & { anchor: () => HTMLElement | undefined; onClose: () => void }): JSX.Element {
   return (
-    <Popover open anchor={props.anchor} onClose={props.onClose} role="dialog" label={props.noun} testid="due-popover">
+    <Popover open anchor={props.anchor} returnFocus={props.anchor} onClose={props.onClose} role="dialog" label={props.noun} testid="due-popover">
       <DuePicker value={props.value} today={props.today} noun={props.noun} onPick={props.onPick} />
     </Popover>
   );

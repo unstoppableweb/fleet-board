@@ -1156,8 +1156,9 @@ test("due dates: focus preloads the picker, so Enter opens it with no loading li
 });
 
 // While the picker's chunk loads, Escape cancels the open and keeps the item panel; a press outside
-// the due row cancels it too. A cancelled open never shows the picker when the chunk arrives.
-test("due dates: Escape or a press outside cancels a picker that is still loading", async ({ page }) => {
+// the due row or a Tab out of it cancels it too. A cancelled open never shows the picker when the
+// chunk arrives, and never moves the focus.
+test("due dates: Escape, a press outside or a Tab out cancels a picker that is still loading", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "due-pending");
   const created = await createTask(state, board, "Dated later");
@@ -1185,6 +1186,18 @@ test("due dates: Escape or a press outside cancels a picker that is still loadin
   await panel.click({ position: { x: 5, y: 5 } });
   await expect(loading).toHaveCount(0);
 
+  // A Tab out of the due row: the open is cancelled and the focus stays where Tab put it.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(loading).toHaveCount(0);
+  const tabbed = await page.evaluate(() => {
+    const at = document.activeElement;
+    at?.setAttribute("data-tabbed", "");
+    return at !== null && at !== document.body && at.closest('dd:has([data-testid="item-due"])') === null;
+  });
+  expect(tabbed, "Tab put the focus outside the due row").toBe(true);
+
   // The chunk arrives: no picker opens and nothing takes the focus.
   const arrived = page.waitForResponse((response) => /\/DuePicker-[\w-]+\.js$/.test(new URL(response.url()).pathname));
   release();
@@ -1192,6 +1205,41 @@ test("due dates: Escape or a press outside cancels a picker that is still loadin
   await page.evaluate(() => new Promise((settled) => requestAnimationFrame(() => setTimeout(settled, 200))));
   await expect(page.getByTestId("due-popover")).toHaveCount(0);
   await expect(panel).toBeVisible();
+  await expect(page.locator("[data-tabbed]")).toBeFocused();
+});
+
+// A failed picker load shows Retry in the due row. Escape on Retry cancels the open and the focus goes
+// back to the due-date button; a picker that Retry opened gives the focus back to that button too.
+test("due dates: after a failed picker load, the focus goes back to the due-date button", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "due-retry");
+  const created = await createTask(state, board, "Dated retry");
+  let fail = true;
+  await page.route(/\/DuePicker-[\w-]+\.js$/, (route) => (fail ? route.abort() : route.continue()));
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const due = panel.getByTestId("item-due");
+  const retry = panel.locator('dd:has([data-testid="item-due"]) [data-testid="lazy-retry"]');
+
+  // Escape on Retry: the open is cancelled, the item panel stays and the due-date button has the focus.
+  await panel.click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("Shift+D");
+  await expect(retry).toBeVisible();
+  await retry.focus();
+  await page.keyboard.press("Escape");
+  await expect(retry).toHaveCount(0);
+  await expect(panel).toBeVisible();
+  await expect(due).toBeFocused();
+
+  // Retry loads the picker: when it closes, the due-date button has the focus.
+  await page.keyboard.press("Shift+D");
+  await expect(retry).toBeVisible();
+  fail = false;
+  await retry.click();
+  await expect(page.getByTestId("due-popover")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(due).toBeFocused();
 });
 
 test("estimates: the settings scale, the panel row, the card text and history; a value off the scale shows its points; off hides them", async ({ page }) => {
