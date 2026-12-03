@@ -12063,3 +12063,38 @@ fn a_task_wait_backoff_never_reaches_its_deadline() {
         assert!(backoff <= TASK_WAIT_BACKOFF, "{left_ms} ms left");
     }
 }
+
+/// A count that completes after the time left of the request's unread
+/// budget takes the timeout path, also when the timer let it through.
+#[test]
+fn a_late_unread_count_is_a_timeout() {
+    use board_http::test_support::unread_count_in_time;
+    let left = Duration::from_millis(250);
+    assert_eq!(
+        unread_count_in_time(7, Duration::from_millis(251), left),
+        None,
+        "a count after its time left was accepted"
+    );
+    assert_eq!(
+        unread_count_in_time(7, Duration::from_millis(249), left),
+        Some(7),
+        "a count in time was not accepted"
+    );
+}
+
+/// The once-a-second summary limit compares full-precision times: two
+/// checks 999.2 ms apart are not a second apart, whatever the millisecond
+/// digits say.
+#[test]
+fn the_unread_summary_limit_compares_full_precision() {
+    use board_http::test_support::unread_log_due;
+    assert!(unread_log_due(u64::MAX, 5), "the first line");
+    assert!(
+        !unread_log_due(1_000_900_000, 2_000_100_000),
+        "a line 999.2 ms after the last one"
+    );
+    assert!(
+        unread_log_due(1_000_900_000, 2_000_900_000),
+        "a line a full second after the last one"
+    );
+}
