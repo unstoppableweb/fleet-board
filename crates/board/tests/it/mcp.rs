@@ -463,7 +463,10 @@ fn mcp_stdio_smoke() -> Result<()> {
             "{label}: details.reason matches: false"
         );
         assert!(
-            error["details"]["field"].as_str() == field,
+            match field {
+                Some(name) => error["details"].get("field") == Some(&json!(name)),
+                None => error["details"].get("field").is_none(),
+            },
             "{label}: details.field matches: false"
         );
         let text = refused.to_string();

@@ -802,7 +802,15 @@ fn protocol_error(
     }
     let header = headers.get("board-protocol");
     let query = if header.is_none() && matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
-        if query_has_invalid_encoding(uri) {
+        // Only the protocol parameter is read before authentication.
+        let undecodable_protocol = uri.query().is_some_and(|query| {
+            query.split('&').any(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                percent_decode_utf8(key).as_deref() == Some("protocol")
+                    && percent_decode_utf8(value).is_none()
+            })
+        });
+        if undecodable_protocol {
             return Some((StatusCode::BAD_REQUEST, ApiError::malformed_request(None)));
         }
         Query::<Vec<(String, String)>>::try_from_uri(uri)

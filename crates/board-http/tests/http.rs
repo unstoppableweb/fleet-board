@@ -1596,6 +1596,18 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             && serde_json::from_str::<Value>(body).is_err(),
         "HTTP/1 content length: JSON envelope absent: false"
     );
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "GET /api/v1/events?after={bad_escape} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        h.address,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 401 "),
+        "events query without a token: status 401: false"
+    );
     let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
     let poll = |params: Value| mcp_events(1, "events/poll", &params);
     let malformed_call = |arguments: &str| {
@@ -1809,7 +1821,11 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
         if details["reason"] != "malformed_request" {
             wrong.push(format!("{label}: reason"));
         }
-        if details.get("field").and_then(Value::as_str) != field {
+        let field_matches = match field {
+            Some(name) => details.get("field") == Some(&Value::from(name)),
+            None => details.get("field").is_none(),
+        };
+        if !field_matches {
             wrong.push(format!("{label}: field"));
         }
     }
