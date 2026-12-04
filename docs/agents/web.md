@@ -573,7 +573,8 @@ Every UI response carries
   cursor about once per second and check for a free slot every five seconds.
   A failed stream releases its slot and reads from the same cursor. The UI
   aborts a short read or a wait for SSE headers after five seconds. An open
-  stream has no deadline. Polling feeds refresh presence every 15 seconds.
+  stream that sends no bytes for 30 seconds (two heartbeats) has failed.
+  Polling feeds refresh presence every 15 seconds.
 - **A `#token=` link never switches identity on its own**.
   Every token parameter leaves the address at once (`stripToken`, before
   anything else reads it; `linkToken.ts` finds them in the fragment and

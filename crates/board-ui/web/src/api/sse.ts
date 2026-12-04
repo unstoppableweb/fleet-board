@@ -115,6 +115,8 @@ export interface StreamOptions<E = EventEnvelope> {
 const SSE_SLOTS = [0, 1, 2, 3].map((n) => `board.sse.${n}`);
 const POLL_LIMIT = 100;
 const WAIT_MS = 5_000;
+const IDLE_MS = 30_000;
+const MAX_SLOT_WAIT = 60_000;
 const PRESENCE_POLL_MS = 15_000;
 type StreamEnd = "reset" | "unauthorized" | "retry";
 
@@ -125,6 +127,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
   private abort: AbortController | null = null;
   private closed = false;
   private attempt = 0;
+  private sseFails = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private unlock: (() => void) | null = null;
   private slotAt = 0;
@@ -211,7 +214,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     } catch (error) {
       const code = errorCode(error);
       const reason = errorReason(error);
-      const reset = code === "snapshot_required" || reason === "query_budget";
+      const reset = code === "snapshot_required";
       const guardStopped = retryGuard && code === "unavailable" && reason === undefined
         && isApiError(error) && error.status === 503 && error.retryable;
       this.finish(reset ? "reset" : code === "unauthorized" ? "unauthorized" : "retry", guardStopped ? () => void this.poll(false) : this.step);
@@ -250,6 +253,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
       } else if (response.ok && response.body) {
         handlers.state("live");
         this.attempt = 0;
+        this.sseFails = 0;
         handlers.connected?.();
         finished = await this.read(response.body);
       }
@@ -259,7 +263,8 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     if (finished === "retry" && this.opts.poll && !this.closed) {
       abort.abort();
       this.release();
-      this.slotAt = Date.now() + WAIT_MS;
+      this.sseFails += 1;
+      this.slotAt = Date.now() + Math.min(MAX_SLOT_WAIT, WAIT_MS * 2 ** (this.sseFails - 1));
       this.finish(finished, () => void this.poll());
       return;
     }
@@ -291,10 +296,13 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
   private async read(body: ReadableStream<Uint8Array>): Promise<"reset" | "retry"> {
     const reader = body.getReader();
     const parser = new SseParser();
+    let idle = setTimeout(() => this.abort?.abort(), IDLE_MS);
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done || this.closed) return "retry";
+        clearTimeout(idle);
+        idle = setTimeout(() => this.abort?.abort(), IDLE_MS);
         for (const message of parser.feed(value)) {
           if (message.event === "reset") return "reset";
           // Presence is telemetry, not a durable event: its own path, and
@@ -319,6 +327,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
         }
       }
     } finally {
+      clearTimeout(idle);
       reader.releaseLock();
     }
   }

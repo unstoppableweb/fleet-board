@@ -2740,14 +2740,18 @@ board views and one for the private inbox. The web UI uses four
 origin-scoped Web Locks as SSE slots. A feed without a slot uses short
 reads (`events_after` or `inbox_after`) from the same cursor.
 A failed stream releases its slot and uses short reads from its last cursor.
+Repeated stream failures double the wait before the next stream try, from five
+seconds up to one minute.
 A retryable redaction stop keeps that cursor and repeats the short read once
-before the next slot check. The feed aborts a short read after five seconds.
+before the next slot check. A short read that the daemon stops at its time
+budget repeats from the same cursor with backoff. The feed aborts a short read
+after five seconds.
 It also aborts an SSE request that has not received headers in five seconds.
-An open stream has no deadline. Success, timeout or another retryable
-failure returns to the slot check on its normal schedule. If Web Locks are
-unavailable, every feed uses short reads. This keeps normal RPCs moving
-without sharing credentials or private events between tabs. The CLI still
-uses SSE as before.
+An open stream that sends no bytes for 30 seconds (two heartbeats) has failed.
+Success, timeout or another retryable failure returns to the slot check on its
+normal schedule. If Web Locks are unavailable, every feed uses short reads.
+This keeps normal RPCs moving without sharing credentials or private events
+between tabs. The CLI still uses SSE as before.
 
 ### Activity history
 
