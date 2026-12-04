@@ -1285,10 +1285,14 @@ the daemon and the client can be built in parallel.
   from before the run-dir lock, so a SIGINT or SIGTERM during startup also
   logs its cause (`phase="startup"`); it removes `run/alive` only if this
   process wrote it, so signalling a start refused by the lock leaves the
-  running daemon's record alone. Logging never fails the daemon: a
+  running daemon's record alone. Logging never fails a running daemon: a
   closed or broken stderr (the autostarted daemon's log pipe or file) is
-  ignored, so it can't block or end a clean stop. The log is plain text
-  unless stderr is a terminal.
+  ignored, so it can't block or end a clean stop. The daemon does not
+  start when the log writer thread cannot start. Log lines go through a
+  bounded queue (1024 lines) to one writer thread: when the queue is full,
+  new lines are dropped, and one `log.lines_dropped count=N` line reports
+  them when stderr takes writes again. An exit waits at most 1 s for the
+  queued lines. The log is plain text unless stderr is a terminal.
 
 Why HTTP on a Unix socket rather than fleet-rs's framed MessagePack: the
 browser needs HTTP anyway, so one router, one dispatch path and one error
