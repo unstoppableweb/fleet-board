@@ -1992,6 +1992,18 @@ async fn the_first_attempt_runs_on_a_current_lease() -> TestResult {
 async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult {
     use board_core::{ActorRef, AgentKind, NewAgent, TokenDigest};
     use board_store::WriteCtx;
+
+    async fn owned_check(
+        watch: &mut EpochWatch,
+    ) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+        let noted = watch.settled().await.unwrap();
+        SendCheck {
+            disable: Some((&watch.hold, noted)),
+            ..SendCheck::ALWAYS
+        }
+        .owned()
+    }
+
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("registry.db");
     let store: Arc<dyn Store> = Arc::new(
@@ -2045,9 +2057,33 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
         "the entry leaves with its last holder"
     );
 
+    let mut watch = daemon.disables.watch(agent.id);
+    let check = owned_check(&mut watch).await;
+    drop(watch);
+    assert_eq!(daemon.disables.len(), 1, "the owned check keeps its entry");
+    let guard = daemon.disables.begin(agent.id);
+    assert!(!check(), "a disable after the worker's hold is seen");
+    drop(guard);
+    drop(check);
+    assert_eq!(
+        daemon.disables.len(),
+        0,
+        "the entry leaves with its last check"
+    );
+
+    let mut watch = daemon.disables.watch(agent.id);
+    let check = owned_check(&mut watch).await;
+    drop(watch);
+    drop(check);
+    assert_eq!(
+        daemon.disables.len(),
+        0,
+        "the entry leaves without a disable"
+    );
+
     for round in 1..=8192 {
-        let first = daemon.disables.hold(agent.id);
-        let second = daemon.disables.hold(agent.id);
+        let mut watch = daemon.disables.watch(agent.id);
+        let check = owned_check(&mut watch).await;
         let start = std::sync::Barrier::new(2);
         let ready = std::sync::atomic::AtomicUsize::new(0);
         let start_drop = || {
@@ -2060,11 +2096,11 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 start_drop();
-                drop(first);
+                drop(watch);
             });
             scope.spawn(move || {
                 start_drop();
-                drop(second);
+                drop(check);
             });
         });
         assert_eq!(

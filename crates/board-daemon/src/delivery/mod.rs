@@ -187,7 +187,7 @@ pub(crate) struct SendCheck<'a> {
     /// The receiver's disable epoch and the value the worker noted before
     /// its store check: a disable that began after that note makes the
     /// attempt stale. `None` for a channel probe.
-    disable: Option<(Arc<AtomicU64>, u64)>,
+    disable: Option<(&'a Hold, u64)>,
     /// When the receiver's credential expires: from then on, nothing is sent.
     expires_at: Option<Timestamp>,
     pause: Option<&'a SendPause>,
@@ -216,27 +216,33 @@ impl SendCheck<'_> {
     /// receiver began since the worker noted its epoch, and the receiver's
     /// credential has not expired. No await.
     pub(crate) fn is_current(&self) -> bool {
+        self.is_current_with_disable(self.disable)
+    }
+
+    fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
         self.store
             .as_ref()
             .is_none_or(|store| store.redaction_generation().started == self.generation)
-            && self
-                .disable
-                .as_ref()
-                .is_none_or(|(epoch, noted)| epoch.load(Ordering::SeqCst) == *noted)
+            && disable
+                .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
             && self.expires_at.is_none_or(|at| Timestamp::now() < at)
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
     /// transport polls the body.
-    pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+    /// The check keeps its agent's registry entry while it is alive.
+    pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+        let disable = self
+            .disable
+            .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
         let check = SendCheck {
             store: self.store.clone(),
             generation: self.generation,
-            disable: self.disable.clone(),
+            disable: None,
             expires_at: self.expires_at,
             pause: None,
         };
-        move || check.is_current()
+        move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
     }
 
     /// The pause's hold for the webhook body, when it holds there: the body
@@ -389,11 +395,6 @@ impl EpochWatch {
             .await
             .ok()
             .map(|state| state.epoch)
-    }
-
-    /// The epoch that the send check reads.
-    fn epoch(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.hold.epochs().epoch)
     }
 }
 
@@ -640,7 +641,7 @@ async fn deliver_batch(
         let check = SendCheck {
             store: Some(Arc::clone(&store)),
             generation,
-            disable: Some((epochs.epoch(), epoch)),
+            disable: Some((&epochs.hold, epoch)),
             expires_at,
             pause: pause.as_deref(),
         };
