@@ -91,7 +91,6 @@
   box-shadow: var(--effect-ring-focus);
 }
 
-/* Refs, owners and dates keep their width; the title gives way first. */
 .grouped-ref {
   flex: none;
   min-width: 5ch;
@@ -102,6 +101,11 @@
 
 .grouped-title {
   flex: 1 1 auto;
+}
+
+.grouped-title,
+.grouped-labels,
+.grouped-owner {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -109,15 +113,16 @@
 }
 
 .grouped-labels {
-  display: flex;
-  flex: none;
-  gap: var(--space-tight);
+  max-width: 25%;
+}
+
+.grouped-labels > .label + .label {
+  margin-inline-start: var(--space-tight);
 }
 
 .grouped-owner {
-  flex: none;
+  max-width: 20%;
   color: var(--fg-secondary);
-  white-space: nowrap;
 }
 
 .grouped-date {

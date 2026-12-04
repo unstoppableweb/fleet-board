@@ -29,7 +29,6 @@ describe("routes", () => {
     expect(parseRoute(`${itemHash("web", "project", 3)}/activity`)?.tab).toBe("activity");
     expect(parseRoute(itemHash("web", "project", 3))?.tab).toBeUndefined();
     expect(routeKey(parseRoute("#/b/web/projects/i/3/tasks"))).toBe(routeKey(parseRoute("#/b/web/projects")));
-    expect(withAttachment("#/b/web/projects/i/3/tasks", "att_1")).toBe("#/b/web/projects/i/3/tasks");
     expect(parseRoute("#/b/web/i/3/tasks")).toBeNull();
     expect(parseRoute("#/b/web/projects/i/3/overview")).toBeNull();
     expect(parseRoute("#/b/web/projects/i/3/a/att_1/tasks")).toBeNull();
@@ -63,5 +62,16 @@ describe("attachment previews in the address", () => {
     expect(withAttachment("#/b/web", "att_1")).toBe("#/b/web");
     expect(attachmentInHash("#/b/web/i/12/a/att_7")).toBe("att_7");
     expect(attachmentInHash("#/b/web/i/12")).toBeNull();
+  });
+
+  it.each(["activity", "tasks"])("keeps the project's %s tab with an attachment preview", (tab) => {
+    const hash = `#/b/web/projects/i/3/${tab}`;
+    const preview = `${hash}/a/att_1?q=x`;
+    expect(withAttachment(`${hash}?q=x`, "att_1")).toBe(preview);
+    expect(parseRoute(preview)).toEqual({ kind: "project", slug: "web", item: 3, tab, attachment: "att_1" });
+    expect(attachmentInHash(preview)).toBe("att_1");
+    expect(withAttachment(preview, "att_2")).toBe(`${hash}/a/att_2?q=x`);
+    expect(withAttachment(preview, null)).toBe(`${hash}?q=x`);
+    expect(parseRoute(`#/b/web/i/3/${tab}/a/att_1`)).toBeNull();
   });
 });
