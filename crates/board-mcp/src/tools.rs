@@ -662,10 +662,10 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// structured-waits fix-forward (#110) made it refuse a missing wait id and
 /// escape the Markdown it generates. `release_board_alias` (#101) waits for
 /// a change that places it in `board_admin`; its parameters have no JSON
-/// Schema yet. `facet_counts` waits for a later
-/// change that names its toolset; `query_items` and `parse_filter` are the
+/// Schema yet. `facet_counts` and `stats` wait for a later
+/// change that names their toolset; `query_items` and `parse_filter` are the
 /// tools `board_item_query` and `board_filter_parse`.
-pub const NOT_YET_EXPOSED: [&str; 2] = ["release_board_alias", "facet_counts"];
+pub const NOT_YET_EXPOSED: [&str; 3] = ["release_board_alias", "facet_counts", "stats"];
 
 /// The tool names a server lists for `toolsets` against `manifest`.
 pub fn tool_names(toolsets: Toolsets, manifest: &Manifest) -> Vec<&'static str> {
