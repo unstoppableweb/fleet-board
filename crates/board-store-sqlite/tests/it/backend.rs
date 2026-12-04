@@ -3772,7 +3772,7 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         Ok((count, timeout))
     })
     .await?;
-    assert_eq!(readers, vec![(200_000, 5_000); 4]);
+    assert_eq!(readers, vec![(200_000, 5_000); 5]);
 
     // With the production budget, the same pages run to their end.
     test_support::set_query_budget(
@@ -5014,7 +5014,7 @@ async fn query_budget_ends_a_late_lock_wait_at_the_deadline() -> TestResult {
             .map_err(|e| StoreError::Internal(e.to_string()))
     })
     .await?;
-    assert_eq!(readers, vec![5_000; 4]);
+    assert_eq!(readers, vec![5_000; 5]);
     Ok(())
 }
 
@@ -11985,6 +11985,8 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         .ok_or("The step refuses a store at 42 that has an extra schema object.")?;
     assert_eq!(user_version(&extra)?, 42);
     assert_eq!(index_count(&extra)?, 1);
+    // The 42 → 41 step runs first.
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     // Back to version 40 from exactly 41. The step leaves no temporary
     // table, so the next step can run on the same connection.
     assert_eq!(user_version(&path)?, 41, "run the steps above 41 first");
@@ -12165,6 +12167,29 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
         ["message_received"],
         "the refused step changed nothing"
     );
+    // The step refuses a store above 42.
+    connection.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(version_refusal), "{refused}");
+    drop(connection);
+    assert_eq!(user_version(&path)?, 43, "the refused step changed nothing");
+    // The step refuses a store at 42 that has an extra schema object.
+    let extra = dir.path().join("extra-42.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [extra.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    let extra_connection = Connection::open(&extra)?;
+    extra_connection.pragma_update(None, "user_version", 42)?;
+    extra_connection.execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
+    refusal(&extra_connection)?;
+    drop(extra_connection);
+    assert_eq!(
+        user_version(&extra)?,
+        42,
+        "the refused step changed nothing"
+    );
+    let connection = Connection::open(&path)?;
     // The guard refuses a database below version 42.
     connection.execute_batch("PRAGMA user_version=40;")?;
     let refused = refusal(&connection)?;
@@ -12199,6 +12224,15 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     // ARCHITECTURE.
     connection.execute_batch(&runbook_42_to_41()?)?;
     assert_eq!(kinds(&connection)?, ["message_received"]);
+    let guard_tables: u32 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE 'downgrade_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        guard_tables, 0,
+        "the step drops its guard tables before COMMIT"
+    );
     drop(connection);
     assert_eq!(user_version(&path)?, 41);
 
@@ -12230,6 +12264,8 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
         "Before the restore, check its version with `sqlite3 <file> 'PRAGMA user_version;'`",
         "version 1 or 2 is the legacy archive, which no binary migrates",
         "fix forward or restore a `board backup` copy",
+        "`sqlite3 -init /dev/null -batch -bail \"$BOARD_HOME/board.db\" < downgrade-42-to-41.sql`",
+        "never paste it into an interactive `sqlite3` prompt",
     ] {
         assert!(prose.contains(text), "the runbook says {text:?}: {prose}");
     }

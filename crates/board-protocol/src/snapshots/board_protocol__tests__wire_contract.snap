@@ -3683,6 +3683,26 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "method": "shutdown",
       "params": {}
     },
+    "stats": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "stats",
+      "params": {
+        "boards": [
+          "web"
+        ],
+        "from": "2026-11-01",
+        "owners": [
+          "@protocol-agent"
+        ],
+        "projects": [
+          "web#42"
+        ],
+        "to": "2026-11-02",
+        "tz_offset_min": 60
+      }
+    },
     "test_delivery": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -7074,6 +7094,37 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "ok": true,
       "result": {}
     },
+    "stats": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "days": [
+          {
+            "comments": 9,
+            "completed": 1,
+            "created": 3,
+            "day": "2026-11-01",
+            "done": 12,
+            "scope": 40,
+            "status_changes": 5
+          },
+          {
+            "comments": 4,
+            "completed": 2,
+            "created": 0,
+            "day": "2026-11-02",
+            "done": 14,
+            "scope": 40,
+            "status_changes": 2
+          }
+        ],
+        "truncated": {
+          "reason": "event_cap",
+          "walked_until": 1793620800000
+        },
+        "waits_open_now": 2
+      }
+    },
     "test_delivery": {
       "ok": true,
       "result": {
@@ -7526,7 +7577,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "text.token_guard",
         "query.waiting_order",
         "wait.identity",
-        "task.wait_missed"
+        "task.wait_missed",
+        "stats"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,
@@ -7596,6 +7648,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "parse_filter",
         "query_items",
         "facet_counts",
+        "stats",
         "get_board_view",
         "update_item",
         "move_item",

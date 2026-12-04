@@ -355,9 +355,10 @@ export function changeRow(change: ItemChange, viewKind: ItemKind = "task"): Part
     case "project_id":
     case "parent_id": {
       const what = change.field === "project_id" ? "project" : "parent";
+      const kind = change.field === "parent_id" ? "task" : viewKind;
       // A snapshot on another board (a move clears the source board's project and parent) keeps that board.
       const item = (s: ItemSnapshot): Part =>
-        s.board ? { t: "item", number: s.number, title: s.title, kind: viewKind, board: s.board.id, slug: s.board.slug } : { t: "item", number: s.number, title: s.title, kind: viewKind };
+        s.board ? { t: "item", number: s.number, title: s.title, kind, board: s.board.id, slug: s.board.slug } : { t: "item", number: s.number, title: s.title, kind };
       if (change.from && change.to) return [text(`moved from ${what}`), item(change.from), text("to"), item(change.to)];
       if (change.to) return [text(change.field === "project_id" ? "added to project" : "set parent"), item(change.to)];
       if (change.from) return [text(change.field === "project_id" ? "removed from project" : "removed parent"), item(change.from)];

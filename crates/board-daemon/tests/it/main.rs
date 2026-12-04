@@ -5,3 +5,4 @@ mod attachments;
 mod history;
 mod redaction;
 mod retry;
+mod startup_handoff;

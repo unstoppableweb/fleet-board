@@ -5,6 +5,7 @@ pub mod board;
 pub mod hub;
 pub mod run;
 pub mod signal;
+pub mod startup_handoff;
 
 pub use attachments::{
     AttachmentLimits, AttachmentService, AttachmentUploaded, CollectionStats, UploadRequest,

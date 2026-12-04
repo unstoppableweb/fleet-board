@@ -893,11 +893,11 @@ pub(crate) fn cards(
 }
 
 /// The driver of a page: the small set ([`small_set`]), else, for the
-/// waiting order, the waits of the agents that its filter names
-/// ([`Driver::waiting`]). So a waiting-order page above the small-set cap
-/// still reads only those agents' entries of `items_waiting_on` and never
-/// walks every item: with several agents, an OR group or another condition
-/// (a priority) SQLite could otherwise choose a scan.
+/// waiting order, a seek in `items_waiting_since` for each agent that its
+/// filter names ([`above_cap_driver`]). So a waiting-order page above the
+/// small-set cap reads at most `limit + 1` waits of each of those agents
+/// and never walks every item: with several agents, an OR group or another
+/// condition (a priority) SQLite could otherwise choose a scan.
 fn page_driver(
     conn: &Connection,
     query: &FilterQuery,
@@ -910,15 +910,19 @@ fn page_driver(
     Ok(above_cap_driver(query))
 }
 
-/// The driver of a page that has no small set: the waits of the named
-/// agents for the waiting order ([`Driver::waiting`]), for every waiting
+/// The driver of a page that has no small set: for the waiting order, a
+/// seek in `items_waiting_since` (migration `0041`), for every waiting
 /// filter that `FilterQuery::validate` accepts; else none (the walk or the
-/// keyed range). It needs no bound-value check (see the end of the body).
+/// keyed range).
 ///
-/// A top-level `waiting:` condition with one agent seeks instead
-/// ([`Driver::Seek`] on `items_waiting_since`): the page reads that agent's
-/// waits in key order from its token and sorts nothing. The condition
-/// compiles to `waiting_on IN (?)`, the equality that the index needs.
+/// - A top-level `waiting:` condition with one agent: [`Driver::Seek`]. The
+///   page reads that agent's waits in key order from its token and sorts
+///   nothing. The condition compiles to `waiting_on IN (?)`, the equality
+///   that the index needs.
+/// - Else the agents of the waiting term ([`waiting_term`]), several agents
+///   or an OR group: [`Driver::Merge`]. The page reads at most `limit + 1`
+///   waits of each agent in key order from its token and merges them. It
+///   needs no bound-value check (see [`Driver::merge`]).
 fn above_cap_driver(query: &FilterQuery) -> Option<Driver> {
     if !query.order.needs_waiting_on() {
         return None;
@@ -939,10 +943,7 @@ fn above_cap_driver(query: &FilterQuery) -> Option<Driver> {
             index: "items_waiting_since",
         });
     }
-    // The statement leaves out the term that this driver holds
-    // ([`implied_term`]), so it binds no more values than the walk: the
-    // driver needs no bound-value check.
-    Driver::waiting(query)
+    Driver::merge(query)
 }
 
 pub(crate) fn check_bound(sql: &Sql) -> Result<()> {
@@ -1083,16 +1084,32 @@ impl Range<'_> {
         after: Option<Vec<Value>>,
         want: usize,
     ) -> Result<Vec<KeyedRow>> {
-        let sql = self.statement(predicate, order, after, want)?;
         let step = match self.driver {
             Some(Driver::Column { .. } | Driver::Labels(_)) => Step::SmallSet,
-            Some(Driver::Seek { .. }) | None => step,
+            Some(Driver::Seek { .. } | Driver::Merge { .. }) | None => step,
         };
+        if let Some(Driver::Merge { agents }) = self.driver {
+            // Each read is merged into the page at once, so the page keeps
+            // at most `want` rows plus one read's `want`, never all reads.
+            let mut rows = Vec::new();
+            for agent in agents {
+                let sql = self.statement(predicate, order, after.clone(), want, Some(agent))?;
+                rows = merge(rows, self.rows(step, &sql)?, order, want);
+            }
+            return Ok(rows);
+        }
+        let sql = self.statement(predicate, order, after, want, None)?;
+        self.rows(step, &sql)
+    }
+
+    /// The rows of one statement of [`Range::read`], after a deadline check
+    /// at `step`.
+    fn rows(&self, step: Step, sql: &Sql) -> Result<Vec<KeyedRow>> {
         self.deadline.check(step, self.conn)?;
         let mut statement = self.conn.prepare_cached(&sql.text).map_err(db::error)?;
         let width = self.select.len();
         let rows = statement
-            .query_map(rusqlite::params_from_iter(sql.values), |row| {
+            .query_map(rusqlite::params_from_iter(sql.values.iter()), |row| {
                 let card: String = row.get(0)?;
                 let category: String = row.get(1)?;
                 let mut key = Vec::with_capacity(width);
@@ -1107,13 +1124,15 @@ impl Range<'_> {
 
     /// The statement of [`Range::read`]: the rows that match the filter and
     /// `predicate`, in the order of `order`, after `after`, at most `want`.
-    /// With a driver, it reads only the driver's rows.
+    /// With a driver, it reads only the driver's rows. With `agent` (one
+    /// read of [`Driver::Merge`]), only the waits on that agent.
     fn statement(
         &self,
         predicate: &str,
         order: &[KeyColumn],
         after: Option<Vec<Value>>,
         want: usize,
+        agent: Option<&str>,
     ) -> Result<Sql> {
         let mut sql = Sql::default();
         sql.push("SELECT items.card,(SELECT category FROM statuses WHERE id=items.status_id)");
@@ -1135,6 +1154,10 @@ impl Range<'_> {
             |term| skipped.is_none_or(|skip| !std::ptr::eq(skip, term)),
             &mut sql,
         )?;
+        if let Some(agent) = agent {
+            sql.push(" AND items.waiting_on=?");
+            sql.bind(agent.to_owned());
+        }
         sql.push(predicate);
         if let Some(after) = after {
             sql.push(" AND ");
@@ -1180,7 +1203,11 @@ pub(crate) fn keyed_page_plan(
         driver: driver.as_ref(),
         skip: implied_term(query, driver.as_ref()),
     };
-    let sql = range.statement("", &keys, after, 51)?;
+    let agent = match driver.as_ref() {
+        Some(Driver::Merge { agents }) => agents.first().map(String::as_str),
+        _ => None,
+    };
+    let sql = range.statement("", &keys, after, 51, agent)?;
     let mut statement = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {}", sql.text))
         .map_err(db::error)?;
@@ -1190,6 +1217,71 @@ pub(crate) fn keyed_page_plan(
         })
         .map_err(db::error)?;
     rows.map(|row| row.map_err(db::error)).collect()
+}
+
+/// The first `want` rows of two runs of a [`Driver::Merge`] page, both in
+/// the order of `order`: the page so far and one agent's read. The reads
+/// are disjoint (an item waits on one agent), so merging each read into the
+/// page in turn gives the page. Each step keeps at most `want` rows and does
+/// no sort. The keys of the waiting order are an integer and the id (text),
+/// which SQLite compares as Rust does.
+fn merge(
+    page: Vec<KeyedRow>,
+    read: Vec<KeyedRow>,
+    order: &[KeyColumn],
+    want: usize,
+) -> Vec<KeyedRow> {
+    let mut merged = Vec::with_capacity(want.min(page.len() + read.len()));
+    let mut page = page.into_iter().peekable();
+    let mut read = read.into_iter().peekable();
+    while merged.len() < want {
+        let from_page = match (page.peek(), read.peek()) {
+            (Some((_, _, a)), Some((_, _, b))) => key_order(a, b, order).is_le(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        merged.extend(if from_page { page.next() } else { read.next() });
+    }
+    merged
+}
+
+/// The order of two token keys under `order` (each column's direction).
+fn key_order(a: &[Value], b: &[Value], order: &[KeyColumn]) -> std::cmp::Ordering {
+    order
+        .iter()
+        .zip(a.iter().zip(b))
+        .map(|(key, (a, b))| {
+            let ordering = compare_values(a, b);
+            if key.desc {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        })
+        .find(|ordering| ordering.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// SQLite's order of two values of a sort key: NULL, then numbers, then
+/// text (binary), then blobs. The merge reads integer and text keys only;
+/// it does not compare an integer with a real.
+fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    fn class(value: &Value) -> u8 {
+        match value {
+            Value::Null => 0,
+            Value::Integer(_) | Value::Real(_) => 1,
+            Value::Text(_) => 2,
+            Value::Blob(_) => 3,
+        }
+    }
+    match (a, b) {
+        (Value::Integer(a), Value::Integer(b)) => a.cmp(b),
+        (Value::Real(a), Value::Real(b)) => a.total_cmp(b),
+        (Value::Text(a), Value::Text(b)) => a.as_bytes().cmp(b.as_bytes()),
+        (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
+        _ => class(a).cmp(&class(b)),
+    }
 }
 
 /// The `completed` and `estimate` orders (a nullable `main` column, its
@@ -1700,18 +1792,20 @@ fn waiting_term(query: &FilterQuery) -> Option<(usize, Vec<String>)> {
 }
 
 /// The top-level term that a driver already holds: an `items_waiting_on`
-/// driver whose agents are exactly those of the waiting term
-/// ([`waiting_term`]). The statement leaves that term out, so the driver's
-/// values replace its binds instead of adding to them: a waiting-order page
-/// binds no more values than the walk.
+/// driver, or a [`Driver::Merge`], whose agents are exactly those of the
+/// waiting term ([`waiting_term`]). The statement leaves that term out, so
+/// the driver's values replace its binds instead of adding to them: a
+/// waiting-order page binds no more values than the walk (a read of a merge
+/// binds its one agent).
 fn implied_term(query: &FilterQuery, driver: Option<&Driver>) -> Option<usize> {
-    let Some(Driver::Column {
-        index: "items_waiting_on",
-        values,
-        ..
-    }) = driver
-    else {
-        return None;
+    let values = match driver {
+        Some(Driver::Column {
+            index: "items_waiting_on",
+            values,
+            ..
+        }) => values,
+        Some(Driver::Merge { agents }) => agents,
+        _ => return None,
     };
     let (index, agents) = waiting_term(query)?;
     let mut driven = values.clone();
@@ -1739,6 +1833,13 @@ enum Driver {
     /// that agent's waits in the order's key, seeks to its token and sorts
     /// nothing. It is never a small-set candidate.
     Seek { index: &'static str },
+    /// `items_waiting_since` for each of these agents (sorted, no duplicate):
+    /// the waiting order of several agents, or of an OR group of `waiting:`
+    /// conditions. The page reads at most `limit + 1` waits of each agent in
+    /// the order's key from its token, one read per agent, and merges them
+    /// ([`merge`]). It never sorts all their waits. It is never a small-set
+    /// candidate.
+    Merge { agents: Vec<String> },
 }
 
 impl Driver {
@@ -1748,20 +1849,18 @@ impl Driver {
     fn extra_bound(&self) -> usize {
         match self {
             Self::Column { values, .. } | Self::Labels(values) => values.len(),
-            Self::Seek { .. } => 0,
+            Self::Seek { .. } | Self::Merge { .. } => 0,
         }
     }
 
-    /// The waits of the agents that a waiting-order filter names
-    /// ([`waiting_term`]). Every card that the filter matches waits on one
-    /// of these agents, so the driver's rows hold the page. `None` when no
-    /// term qualifies (validation refuses that).
-    fn waiting(query: &FilterQuery) -> Option<Self> {
-        waiting_term(query).map(|(_, values)| Self::Column {
-            index: "items_waiting_on",
-            column: "waiting_on",
-            values,
-        })
+    /// The merge of the waits of the agents that a waiting-order filter
+    /// names ([`waiting_term`]). Every card that the filter matches waits on
+    /// one of these agents, so the reads hold the page. `None` when no term
+    /// qualifies (validation refuses that). Each read leaves out the waiting
+    /// term ([`implied_term`]) and binds one agent, so it binds no more
+    /// values than the walk: the driver needs no bound-value check.
+    fn merge(query: &FilterQuery) -> Option<Self> {
+        waiting_term(query).map(|(_, agents)| Self::Merge { agents })
     }
 
     /// The candidates of a filter, in the filter's order. Only a condition
@@ -1858,7 +1957,7 @@ impl Driver {
                 values,
             } => (*index, "items", *column, values),
             Self::Labels(values) => ("item_labels_label", "item_labels", "label_id", values),
-            Self::Seek { .. } => {
+            Self::Seek { .. } | Self::Merge { .. } => {
                 return Err(StoreError::Internal(
                     "a seek is not a small-set candidate".into(),
                 ));
@@ -1908,6 +2007,7 @@ impl Driver {
                 ));
             }
             Self::Seek { index } => sql.push(&format!(" FROM items INDEXED BY {index}")),
+            Self::Merge { .. } => sql.push(" FROM items INDEXED BY items_waiting_since"),
         }
     }
 }

@@ -5737,6 +5737,10 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn stats(&self, query: board_store::StatsQuery) -> Result<board_core::Stats> {
+        self.read_stats(move |c, b, deadline| crate::stats::stats(c, b, &query, deadline))
+            .await
+    }
     async fn filter_catalog(
         &self,
         query: board_store::CatalogQuery,
