@@ -12062,11 +12062,18 @@ fn runbook_step(first_line: &str) -> Result<String, Box<dyn std::error::Error>> 
         "{}/../../docs/ARCHITECTURE.md",
         env!("CARGO_MANIFEST_DIR")
     ))?;
-    let start = doc
-        .find(first_line)
+    let lines: Vec<&str> = doc.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == first_line)
         .ok_or_else(|| format!("the runbook has no step {first_line:?}"))?;
+    let open = lines[..at]
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("```"))
+        .filter(|open| lines[*open].trim() == "```sql")
+        .ok_or_else(|| format!("the step {first_line:?} is not in a sql code block"))?;
     let mut sql = String::new();
-    for line in doc[start..].lines() {
+    for line in &lines[open + 1..] {
         if line.trim() == "```" {
             break;
         }
@@ -12379,6 +12386,28 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         Connection::open(&edited)?
             .query_row("SELECT revision FROM comments", [], |row| row.get(0))?;
     assert_eq!(revision, 1, "the refused step kept the 0038 columns");
+
+    // The step refuses such a store also with check constraints off.
+    let (_unchecked_dir, unchecked) = comment_store("unchecked.db", Data::Edit).await?;
+    {
+        let connection = Connection::open(&unchecked)?;
+        connection.pragma_update(None, "ignore_check_constraints", true)?;
+        assert!(
+            connection.execute_batch(&sql).is_err(),
+            "the step refuses a store at 38 with an edited comment and check constraints off"
+        );
+    }
+    assert_eq!(version(&unchecked)?, 38);
+
+    // The step refuses a store at 38 that has an extra schema object.
+    let (_extra_dir, extra) = comment_store("extra.db", Data::None).await?;
+    Connection::open(&extra)?
+        .execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
+    assert!(
+        Connection::open(&extra)?.execute_batch(&sql).is_err(),
+        "the step refuses a store at 38 that has an extra schema object"
+    );
+    assert_eq!(version(&extra)?, 38);
 
     // Without comment-history data: it steps down, and the store upgrades again.
     // Reactions are the only comment-history data: refused too, with a reaction row
