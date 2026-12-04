@@ -8,7 +8,10 @@ use board_core::{
     },
 };
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx};
-use board_store_sqlite::{SCHEMA_VERSION, SqliteStore, test_support::CompactionCounts};
+use board_store_sqlite::{
+    SCHEMA_VERSION, SqliteStore,
+    test_support::{self, CompactionCounts},
+};
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 
@@ -410,25 +413,22 @@ fn newest_first_queries_use_the_item_indexes() -> TestResult {
     let path = dir.path().join("plan.db");
     let store = SqliteStore::open(&path)?;
     let connection = Connection::open(&path)?;
-    let history = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>?2 AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)";
-    let queries = [
-        (
-            "SELECT data FROM comments WHERE item_id=?1 ORDER BY created_at DESC,id DESC LIMIT 11".to_owned(),
+    // The statements come from the builders that the production reads call:
+    // every first page and continuation, and the history with a time `since`.
+    let mut queries = Vec::new();
+    for continuation in [false, true] {
+        queries.push((
+            test_support::comments_newest_first_sql(continuation),
             "comments_item",
-        ),
-        (
-            "SELECT data FROM comments WHERE item_id=?1 AND (created_at,id)<(?2,?3) ORDER BY created_at DESC,id DESC LIMIT 11".to_owned(),
-            "comments_item",
-        ),
-        (
-            format!("{history} ORDER BY seq DESC LIMIT 11"),
-            "events_item",
-        ),
-        (
-            format!("{history} AND seq<?3 AND at>=?4 ORDER BY seq DESC LIMIT 11"),
-            "events_item",
-        ),
-    ];
+        ));
+        for since_at in [false, true] {
+            queries.push((
+                test_support::history_sql(true, continuation, since_at),
+                "events_item",
+            ));
+        }
+    }
+    assert_eq!(queries.len(), 6);
     for (sql, index) in queries {
         let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let plan: Vec<String> = stmt

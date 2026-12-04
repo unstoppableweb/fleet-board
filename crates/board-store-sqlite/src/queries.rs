@@ -780,6 +780,17 @@ pub(crate) fn comments(
     })
 }
 
+/// The statement of [`comments_newest_first`]. A continuation also bounds
+/// `(created_at, id)`.
+pub(crate) fn comments_newest_first_sql(continuation: bool) -> String {
+    let mut sql = String::from("SELECT data FROM comments WHERE item_id=?");
+    if continuation {
+        sql.push_str(" AND (created_at,id)<(?,?)");
+    }
+    sql.push_str(" ORDER BY created_at DESC,id DESC LIMIT ?");
+    sql
+}
+
 /// [`comments`], newest first: `(created_at, id)` descending on the same
 /// index, and the token pages to older comments.
 pub(crate) fn comments_newest_first(
@@ -790,17 +801,15 @@ pub(crate) fn comments_newest_first(
 ) -> Result<Page<Comment>> {
     let _: ItemDetail = db::one(conn, "items", item, "item")?;
     let before: Option<Newest<(i64, String)>> = token(request)?;
-    let mut sql = String::from("SELECT data FROM comments WHERE item_id=?");
+    let sql = comments_newest_first_sql(before.is_some());
     let mut values: Vec<Value> = vec![item.to_string().into()];
     if let Some(Newest {
         newest_first: (at, id),
     }) = before
     {
-        sql.push_str(" AND (created_at,id)<(?,?)");
         values.push(at.into());
         values.push(id.into());
     }
-    sql.push_str(" ORDER BY created_at DESC,id DESC LIMIT ?");
     values.push(i64::from(request.limit + 1).into());
     let mut rows = db::rows(conn, &sql, values)?;
     attachments::hydrate_comments(conn, &mut rows)?;
@@ -1005,6 +1014,27 @@ pub(crate) fn history_newest_first(
     history_page(conn, timeline, item, since, request, true)
 }
 
+/// The statement of [`history_page`]. Newest first orders by `seq`
+/// descending; a continuation (newest first only) also bounds `seq`; a time
+/// `since` also bounds `at`.
+pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
+    let mut sql = String::from(
+        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
+    );
+    if newest_first && continuation {
+        sql.push_str(" AND seq<?");
+    }
+    if since_at {
+        sql.push_str(" AND at>=?");
+    }
+    sql.push_str(if newest_first {
+        " ORDER BY seq DESC LIMIT ?"
+    } else {
+        " ORDER BY seq LIMIT ?"
+    });
+    sql
+}
+
 fn history_page(
     conn: &Connection,
     timeline: StoreId,
@@ -1033,26 +1063,21 @@ fn history_page(
     } else {
         token_seq.unwrap_or(0).max(since_seq)
     };
-    let mut sql = String::from(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
+    let sql = history_sql(
+        newest_first,
+        newest_first && token_seq.is_some(),
+        since_at.is_some(),
     );
     let mut values: Vec<Value> = vec![
         item.to_string().into(),
         i64::try_from(after).map_err(db::invalid)?.into(),
     ];
     if newest_first && let Some(before) = token_seq {
-        sql.push_str(" AND seq<?");
         values.push(i64::try_from(before).map_err(db::invalid)?.into());
     }
     if let Some(at) = since_at {
-        sql.push_str(" AND at>=?");
         values.push(at.into());
     }
-    sql.push_str(if newest_first {
-        " ORDER BY seq DESC LIMIT ?"
-    } else {
-        " ORDER BY seq LIMIT ?"
-    });
     values.push(i64::from(request.limit + 1).into());
     let mut statement = conn.prepare(&sql).map_err(db::error)?;
     let rows = statement

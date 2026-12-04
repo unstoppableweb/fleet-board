@@ -82,7 +82,8 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
     let mut seen = Vec::new();
     let mut sizes = Vec::new();
     let mut token = None;
-    loop {
+    let mut ended = false;
+    for _ in 0..=forward.len() {
         let page = store
             .list_comments_newest_first(item, small(token)?)
             .await?;
@@ -90,8 +91,14 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
         seen.extend(page.items.iter().map(|c| c.id));
         token = page.next;
         if token.is_none() {
+            ended = true;
             break;
         }
+    }
+    if !ended {
+        return Err(internal(
+            "comment pages: the token did not end within one page per comment",
+        ));
     }
     let want: Vec<CommentId> = reversed.iter().map(|c| c.id).collect();
     if seen != want || sizes != [3, 3, 1] {
@@ -142,15 +149,22 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     let mut seen = Vec::new();
     let mut token = None;
-    loop {
+    let mut ended = false;
+    for _ in 0..=history.items.len() {
         let page = store
             .item_history_newest_first(item, None, small(token)?)
             .await?;
         seen.extend(page.items.iter().map(|e| e.seq));
         token = page.next;
         if token.is_none() {
+            ended = true;
             break;
         }
+    }
+    if !ended {
+        return Err(internal(
+            "history pages: the token did not end within one page per event",
+        ));
     }
     if seen != history_reversed {
         return Err(internal(format!(

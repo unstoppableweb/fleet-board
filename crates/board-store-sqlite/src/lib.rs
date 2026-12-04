@@ -1232,6 +1232,16 @@ fn truncate_wal(conn: &Connection) -> bool {
 pub mod test_support {
     pub use crate::budget::{Probe, Step};
     pub use crate::queries::activity_sql_without_extra_filters as activity_sql;
+
+    /// The statement of a newest-first comment read, for the plan test.
+    pub fn comments_newest_first_sql(continuation: bool) -> String {
+        crate::queries::comments_newest_first_sql(continuation)
+    }
+
+    /// The statement of an item history read, for the plan test.
+    pub fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
+        crate::queries::history_sql(newest_first, continuation, since_at)
+    }
     pub use rusqlite::Connection;
 
     use board_store::StoreError;
