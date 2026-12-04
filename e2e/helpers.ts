@@ -137,6 +137,14 @@ export function column(page: Page, name: string) {
   return page.locator(`section.column[data-status-name="${name}"]`);
 }
 
+export async function blockLiveUpdates(page: Page): Promise<void> {
+  await page.route(/\/api\/v1\/(?:inbox\/)?events(?:\?|$)/, (route) => route.abort());
+  await page.route("**/api/v1/rpc", (route) => {
+    const method = route.request().postDataJSON()?.method;
+    return method === "events_after" || method === "inbox_after" ? route.abort() : route.continue();
+  });
+}
+
 export async function dragCard(page: Page, reference: string, targetName: string): Promise<void> {
   const card = page.locator(`article.card[data-ref="${reference}"]`);
   const targetScroll = column(page, targetName).locator("[data-scroll]");

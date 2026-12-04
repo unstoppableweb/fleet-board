@@ -565,9 +565,16 @@ Every UI response carries
 - No cookies. The token is a human agent's (ARCHITECTURE §9): it comes
   from the `#token=` fragment of `board web --as <human>`, lives in
   `localStorage` (`board.token`) and is sent as `Authorization: Bearer`
-  with `Board-Protocol: 2` on every request, including the `fetch`-based
+  with `Board-Protocol: 4` on every request, including the `fetch`-based
   event stream (no `EventSource`). The header shows the agent `hello`
   resolved it to (display name, else name, and kind).
+- Across tabs, the UI keeps at most four SSE requests open per origin. The
+  same limit covers board and inbox feeds. Extra feeds read events from their
+  cursor about once per second and check for a free slot every five seconds.
+  A failed stream releases its slot and reads from the same cursor. The UI
+  aborts a short read or a wait for SSE headers after five seconds. An open
+  stream that sends no bytes for 30 seconds (two heartbeats) has failed.
+  Polling feeds refresh presence every 15 seconds.
 - **A `#token=` link never switches identity on its own**.
   Every token parameter leaves the address at once (`stripToken`, before
   anything else reads it; `linkToken.ts` finds them in the fragment and
