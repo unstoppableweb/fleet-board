@@ -10,7 +10,7 @@ use std::{
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
 };
@@ -27,30 +27,31 @@ enum Entry {
 static QUEUE: OnceLock<SyncSender<Entry>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Starts the writer thread. When the thread cannot start, the log writes
-/// stderr directly, as before.
-pub(crate) fn start() {
+/// Starts the writer thread. The daemon does not start without it.
+pub(crate) fn start() -> std::io::Result<()> {
     let (sender, receiver) = mpsc::sync_channel(CAPACITY);
-    let spawned = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("boardd-log".into())
         .spawn(move || {
-            for entry in receiver {
-                match entry {
-                    Entry::Line(line) => {
+            loop {
+                // A timeout reports drops that no later line would wake.
+                match receiver.recv_timeout(Duration::from_secs(1)) {
+                    Ok(Entry::Line(line)) => {
                         write_stderr(&line);
                         report_dropped();
                     }
-                    Entry::Flush(done) => {
+                    Ok(Entry::Flush(done)) => {
                         report_dropped();
                         let _ = std::io::stderr().flush();
                         let _ = done.send(());
                     }
+                    Err(RecvTimeoutError::Timeout) => report_dropped(),
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
-        });
-    if spawned.is_ok() {
-        let _ = QUEUE.set(sender);
-    }
+        })?;
+    let _ = QUEUE.set(sender);
+    Ok(())
 }
 
 /// Waits at most `wait` for the lines queued so far to be written. A blocked
@@ -77,14 +78,17 @@ pub(crate) fn flush(wait: Duration) {
 }
 
 /// Ignores write errors: a closed or broken stderr never stops the daemon.
-fn write_stderr(bytes: &[u8]) {
-    let _ = std::io::stderr().write_all(bytes);
+fn write_stderr(bytes: &[u8]) -> bool {
+    std::io::stderr().write_all(bytes).is_ok()
 }
 
+/// Writes the count of dropped lines; keeps the count when the write fails.
 fn report_dropped() {
     let count = DROPPED.swap(0, Ordering::Relaxed);
-    if count > 0 {
-        write_stderr(format!("WARN boardd: log.lines_dropped count={count}\n").as_bytes());
+    if count > 0
+        && !write_stderr(format!("WARN boardd: log.lines_dropped count={count}\n").as_bytes())
+    {
+        DROPPED.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -94,14 +98,11 @@ pub(crate) struct QuietStderr;
 
 impl std::io::Write for QuietStderr {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match QUEUE.get() {
-            Some(queue) => match queue.try_send(Entry::Line(buf.to_vec())) {
-                Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-                Err(TrySendError::Full(_)) => {
-                    DROPPED.fetch_add(1, Ordering::Relaxed);
-                }
-            },
-            None => write_stderr(buf),
+        let queued = QUEUE
+            .get()
+            .is_some_and(|queue| queue.try_send(Entry::Line(buf.to_vec())).is_ok());
+        if !queued {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
         }
         Ok(buf.len())
     }

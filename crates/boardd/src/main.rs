@@ -277,7 +277,7 @@ async fn run(cli: Cli) -> Result<()> {
         )
         .try_init()
         .map_err(|error| anyhow::anyhow!("initialize tracing: {error}"))?;
-    log_queue::start();
+    log_queue::start().context("start the log writer")?;
     warn_fleet_session_env();
     let attachment_limits = AttachmentLimits::with_total_bytes(
         cli.attachment_max_bytes,
@@ -623,8 +623,8 @@ fn spawn_startup_signals(alive: PathBuf) -> Result<tokio::task::JoinHandle<()>> 
                 }
             };
             tracing::info!(cause, phase = "startup", "daemon.shutdown_requested");
-            liveness::remove_if_owned(&alive, std::process::id());
             log_queue::flush(LOG_FLUSH_WAIT);
+            liveness::remove_if_owned(&alive, std::process::id());
             std::process::exit(code);
         }
     }))
