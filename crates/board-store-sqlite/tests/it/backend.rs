@@ -402,6 +402,56 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
     Ok(())
 }
 
+/// The newest-first comment and history pages are index range scans in
+/// descending order, with no sort and no table scan (no extra index).
+#[test]
+fn newest_first_queries_use_the_item_indexes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("plan.db");
+    let store = SqliteStore::open(&path)?;
+    let connection = Connection::open(&path)?;
+    let history = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>?2 AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)";
+    let queries = [
+        (
+            "SELECT data FROM comments WHERE item_id=?1 ORDER BY created_at DESC,id DESC LIMIT 11".to_owned(),
+            "comments_item",
+        ),
+        (
+            "SELECT data FROM comments WHERE item_id=?1 AND (created_at,id)<(?2,?3) ORDER BY created_at DESC,id DESC LIMIT 11".to_owned(),
+            "comments_item",
+        ),
+        (
+            format!("{history} ORDER BY seq DESC LIMIT 11"),
+            "events_item",
+        ),
+        (
+            format!("{history} AND seq<?3 AND at>=?4 ORDER BY seq DESC LIMIT 11"),
+            "events_item",
+        ),
+    ];
+    for (sql, index) in queries {
+        let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let plan: Vec<String> = stmt
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(
+                    rusqlite::types::Null,
+                    stmt.parameter_count(),
+                )),
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<Result<_, _>>()?;
+        let plan = plan.join(" | ");
+        assert!(
+            plan.contains(&format!("USING INDEX {index}")),
+            "{sql}\n  -> {plan}"
+        );
+        assert!(!plan.contains("SCAN"), "{sql}\n  -> {plan}");
+        assert!(!plan.contains("USE TEMP B-TREE"), "{sql}\n  -> {plan}");
+    }
+    drop(store);
+    Ok(())
+}
+
 /// Every per-column query the writer and readers run is an index range
 /// scan, never a full-table scan (ARCHITECTURE §10).
 #[test]
