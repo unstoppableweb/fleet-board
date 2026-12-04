@@ -560,7 +560,9 @@ pub(crate) async fn read_page<B: Backend>(
                     );
                 }
             }
-            Ok(page.page(batch.cursor, full(batch.events.len())))
+            // `more`: the daemon skipped unknown rows or hit its scan cap
+            // (feature `inbox.more`); an older daemon sends a full page.
+            Ok(page.page(batch.cursor, batch.more || full(batch.events.len())))
         }
     }
 }

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import { test, expect } from "@playwright/test";
-import { column, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, readState, rpc, uniqueSlug, upload } from "../helpers";
+import { test, expect, type Page } from "@playwright/test";
+import { column, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
 import { E2E_HUMAN, registerAgent } from "../rpc";
 
 const statuses = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -1126,6 +1126,107 @@ test("captures the overlays and pickers at 360, 390, 768 and 1280 px, light and 
         await panel.locator('[data-testid="item-move-board"]').click();
         await expect(page.locator('[data-testid="move-board"]')).toBeVisible();
         await page.screenshot({ path: join(output, `overlay-move-board-${width}${suffix}.png`), animations: "disabled" });
+      } finally {
+        await context.close();
+      }
+    }
+  }
+});
+
+test("captures what a card click opens (the page, 1440 and 390 px) and what Space opens (the side panel, 1440 px), light", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(120_000);
+  const state = readState();
+  const board = uniqueSlug("open");
+  await rpc(state, "create_board", { slug: board, name: "Open" });
+  const opened = await createTask(state, board, "Update the onboarding flow", {
+    status: "In Progress", priority: "high", labels: ["design"], create_missing: true,
+  });
+  await rpc(state, "update_item", { item: `${board}#${opened.item.number}`, description: "Shorten the first run to three screens and add a skip link." });
+  for (const [title, status] of [["Draft the store listing", "Backlog"], ["Fix the login timeout", "Queued"], ["Review the payment sheet", "In Review"], ["Run the smoke tests", "Done"]]) {
+    await createTask(state, board, title, { status });
+  }
+  const ref = `${board}#${opened.item.number}`;
+  const card = (page: Page) => page.locator(`article.card[data-ref="${ref}"]`);
+  const panel = (page: Page) => page.locator('[data-testid="item-panel"]');
+
+  for (const width of [1440, 390]) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: "light" });
+    const page = await context.newPage();
+    try {
+      await openBoard(page, state, board);
+      // A click opens the full page.
+      await card(page).click();
+      await expect(panel(page)).toHaveAttribute("data-layout", "page");
+      await expect(panel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+      await page.screenshot({ path: join(output, `open-click-${width}.png`), animations: "disabled" });
+      if (width !== 1440) continue;
+      // Space on a focused card opens the side panel, with its expand icon.
+      await panel(page).focus();
+      await page.keyboard.press("Escape");
+      await expect(panel(page)).toHaveCount(0);
+      await card(page).focus();
+      await page.keyboard.press(" ");
+      await expect(panel(page)).toHaveAttribute("data-layout", "peek");
+      await expect(panel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+      await expect(page.locator('[data-testid="item-expand"]')).toBeVisible();
+      await page.screenshot({ path: join(output, "open-peek-1440.png"), animations: "disabled" });
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test("captures the project page's Overview, Activity and Tasks at 1440 and 390 px, light and dark", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(240_000);
+  const state = readState();
+  // This run has its own daemon, so plain agent names are free.
+  const owners = [await registerAgent(state.socket, "ada", "agent"), await registerAgent(state.socket, "kai", "agent"), await registerAgent(state.socket, "lin", "agent")];
+  const board = uniqueSlug("launch");
+  await rpc(state, "create_board", { slug: board, name: "Launch" });
+  const { project } = await seedProject(state, board, owners);
+  const DAY = 86_400_000;
+  const start = Date.now() - 21 * DAY;
+
+  for (const theme of ["light", "dark"] as const) {
+    const suffix = theme === "dark" ? "-dark" : "";
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme });
+      const page = await context.newPage();
+      // FOR THE CAPTURES ONLY: the daemon cannot backdate, so every task above was made just now and the
+      // burndown would be a step. The browser's replies are shifted instead: the project starts three weeks
+      // ago, the tasks are created over its first 12 days and the done ones completed 4 to 9 days later.
+      // The committed test (tests/project-page.spec.ts) shifts nothing.
+      await page.route("**/api/v1/rpc", async (route) => {
+        const body = route.request().postDataJSON() as { method?: string; params?: { project?: string } } | null;
+        if (body?.method !== "get_item" && !(body?.method === "list_items" && body.params?.project)) return route.continue();
+        const response = await route.fetch();
+        const json = (await response.json()) as { result?: { item?: { kind: string; created_at: number }; items?: Array<{ created_at: number; completed_at?: number }> } };
+        if (json.result?.item?.kind === "project") json.result.item.created_at = start;
+        json.result?.items?.forEach((card, i) => {
+          card.created_at = start + (i % 12) * DAY;
+          if (card.completed_at !== undefined) card.completed_at = card.created_at + (4 + (i % 6)) * DAY;
+        });
+        await route.fulfill({ response, json });
+      });
+      try {
+        await openBoard(page, state, board, undefined, "project");
+        await page.goto(`${state.httpUrl}/#/b/${board}/projects/i/${project.item.number}`);
+        const projectPage = page.locator('[data-testid="project-page"]');
+        await expect(projectPage).toHaveAttribute("data-tab", "overview", { timeout: 15_000 });
+        await expect(page.locator('[data-testid="burndown"]')).toBeVisible();
+        await page.screenshot({ path: join(output, `project-overview-${width}${suffix}.png`), animations: "disabled" });
+        await page.getByRole("tab", { name: "Activity" }).click();
+        await expect(page.locator('[data-testid="project-activity"]')).toHaveAttribute("data-loaded", "true");
+        await page.screenshot({ path: join(output, `project-activity-${width}${suffix}.png`), animations: "disabled" });
+        await page.getByRole("tab", { name: "Tasks" }).click();
+        await expect(page.locator('[data-testid="project-tasks"] [data-testid="grouped-row"]').first()).toBeVisible();
+        await page.screenshot({ path: join(output, `project-tasks-${width}${suffix}.png`), animations: "disabled" });
       } finally {
         await context.close();
       }

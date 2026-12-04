@@ -1,6 +1,6 @@
 // The board activity panel (loaded lazily with its feed, `lazy.tsx`): the
 // board's recent activity, newest first, with a kind filter and paging.
-import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { isApiError } from "../api/client";
 import type { ActivityKind, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { describeEvent, withoutSubscriberPairs, type Described } from "../history";
@@ -24,6 +24,77 @@ const EXCERPT = 280;
 function excerpt(body: string): string {
   const flat = redactText(markdownText(body).replace(/\s+/g, " ").trim());
   return flat.length > EXCERPT ? `${flat.slice(0, EXCERPT - 1)}…` : flat;
+}
+
+/** One entry of the board activity list: the item, the change and a comment or question excerpt. */
+function ActivityEntry(p: {
+  event: EventEnvelope;
+  feed: ActivityFeed;
+  /** Read to track the feed's changes. */
+  track: () => void;
+  describe: (event: EventEnvelope) => Described;
+  ctx: PartContext;
+  boardId: string;
+  slug: () => string;
+  now: () => number;
+}): JSX.Element {
+  const described = createMemo(() => p.describe(p.event));
+  const id = eventItemId(p.event);
+  const info = () => {
+    p.track();
+    return id === undefined ? undefined : p.feed.item(id);
+  };
+  createEffect(() => {
+    if (id !== undefined && info() === undefined) p.feed.resolve(id);
+  });
+  return (
+    <li class="history-entry activity-entry" data-testid="activity-entry" data-kind={p.event.kind} data-seq={p.event.seq} data-item={id} data-scope={id === undefined ? "board" : "item"}>
+      <div class="activity-item">
+        <Show when={id !== undefined} fallback={<span data-testid="activity-board">the board</span>}>
+          <Show when={info()} fallback={<span class="muted">an item</span>}>
+            {(found) => (
+              <Show when={!found().gone} fallback={<span class="muted">a deleted item</span>}>
+                {/* A task moved to another board links there (phase 17). */}
+                <a href={itemLink(found(), p.boardId, p.slug()).href} data-testid="activity-item">
+                  {redactText(itemLink(found(), p.boardId, p.slug()).label)}
+                </a>
+              </Show>
+            )}
+          </Show>
+        </Show>
+        <span class="spacer" />
+        <time dateTime={new Date(p.event.at).toISOString()}>{ago(p.event.at, p.now())}</time>
+      </div>
+      <div class="history-line">
+        <Show when={!described().actorless}>
+          <span class="history-actor">
+            {redactText(p.event.actor_name || "administrator")}
+            {p.event.via === "local_admin" ? " (as local admin)" : ""}
+          </span>{" "}
+        </Show>
+        <span class="history-text">
+          <Row parts={described().rows[0] ?? []} ctx={p.ctx} />
+        </span>
+      </div>
+      <MoreRows described={described()} ctx={p.ctx} />
+      <Show when={described().comment}>
+        {(comment) => (
+          <p class="activity-comment" data-testid="activity-comment">
+            {excerpt(comment().body)}
+          </p>
+        )}
+      </Show>
+      {/* A wait's question, excerpted like a comment's body: a text node. */}
+      <Show when={described().question}>
+        {(question) => (
+          <p class="activity-comment" data-testid="activity-question">
+            {excerpt(question())}
+          </p>
+        )}
+      </Show>
+      <Show when={described().message}>{(message) => <Markdown text={message()} class="history-message" testid="history-message" />}</Show>
+    </li>
+  );
 }
 
 /**
@@ -121,67 +192,7 @@ export function BoardActivityPanel(props: {
           }
         >
           <ol class="history activity-list" data-testid="activity-list">
-            <For each={items()}>
-              {(event) => {
-                const described = describe(event);
-                const id = eventItemId(event);
-                const info = () => {
-                  track();
-                  return id === undefined ? undefined : feed.item(id);
-                };
-                createEffect(() => {
-                  if (id !== undefined && info() === undefined) feed.resolve(id);
-                });
-                return (
-                  <li class="history-entry activity-entry" data-testid="activity-entry" data-kind={event.kind} data-seq={event.seq} data-item={id} data-scope={id === undefined ? "board" : "item"}>
-                    <div class="activity-item">
-                      <Show when={id !== undefined} fallback={<span data-testid="activity-board">the board</span>}>
-                        <Show when={info()} fallback={<span class="muted">an item</span>}>
-                          {(found) => (
-                            <Show when={!found().gone} fallback={<span class="muted">a deleted item</span>}>
-                              {/* A task moved to another board links there (phase 17). */}
-                              <a href={itemLink(found(), props.boardId, props.slug()).href} data-testid="activity-item">
-                                {redactText(itemLink(found(), props.boardId, props.slug()).label)}
-                              </a>
-                            </Show>
-                          )}
-                        </Show>
-                      </Show>
-                      <span class="spacer" />
-                      <time dateTime={new Date(event.at).toISOString()}>{ago(event.at, now())}</time>
-                    </div>
-                    <div class="history-line">
-                      <Show when={!described.actorless}>
-                        <span class="history-actor">
-                          {redactText(event.actor_name || "administrator")}
-                          {event.via === "local_admin" ? " (as local admin)" : ""}
-                        </span>{" "}
-                      </Show>
-                      <span class="history-text">
-                        <Row parts={described.rows[0] ?? []} ctx={ctx} />
-                      </span>
-                    </div>
-                    <MoreRows described={described} ctx={ctx} />
-                    <Show when={described.comment}>
-                      {(comment) => (
-                        <p class="activity-comment" data-testid="activity-comment">
-                          {excerpt(comment().body)}
-                        </p>
-                      )}
-                    </Show>
-                    {/* A wait's question, excerpted like a comment's body: a text node. */}
-                    <Show when={described.question}>
-                      {(question) => (
-                        <p class="activity-comment" data-testid="activity-question">
-                          {excerpt(question())}
-                        </p>
-                      )}
-                    </Show>
-                    <Show when={described.message}>{(message) => <Markdown text={message()} class="history-message" testid="history-message" />}</Show>
-                  </li>
-                );
-              }}
-            </For>
+            <For each={items()}>{(event) => <ActivityEntry event={event} feed={feed} track={track} describe={describe} ctx={ctx} boardId={props.boardId} slug={props.slug} now={now} />}</For>
           </ol>
         </Show>
         <Show

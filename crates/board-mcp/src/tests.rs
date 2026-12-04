@@ -527,7 +527,9 @@ mod served {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, Lines};
     use tokio::io::{ReadHalf, WriteHalf};
 
-    use crate::backend::{InboxWaitFilter, InboxWaitMatch, TaskWaitEnd, TaskWaitTarget};
+    use crate::backend::{
+        InboxWaitFilter, InboxWaitMatch, MissedFlag, TaskWaitEnd, TaskWaitTarget,
+    };
     use crate::{Backend, MAX_IN_FLIGHT_CALLS, McpServer, SharedLimits, StdioEnd, Toolsets};
 
     /// Sets its flag when dropped: shows that a wait future was dropped.
@@ -543,6 +545,8 @@ mod served {
         manifest: Manifest,
         /// `task_wait` returns `Deleted` at once; otherwise it never ends.
         wait_ends: bool,
+        /// `task_wait` notes that it skipped events (a reset) before it waits.
+        marks_missed: bool,
         /// `call` never ends.
         calls_hang: bool,
         /// `ended` reports a shutdown at once.
@@ -593,8 +597,15 @@ mod served {
             }
         }
 
-        async fn task_wait(&self, _: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+        async fn task_wait(
+            &self,
+            _: TaskWaitTarget,
+            missed: MissedFlag,
+        ) -> Result<TaskWaitEnd, ApiError> {
             let _flag = DropFlag(Arc::clone(&self.dropped));
+            if self.marks_missed {
+                missed.set();
+            }
             if self.wait_ends {
                 Ok(TaskWaitEnd::Deleted)
             } else {
@@ -647,6 +658,7 @@ mod served {
         let backend = Fake {
             manifest,
             wait_ends,
+            marks_missed: false,
             calls_hang,
             ends: false,
             dropped: Arc::clone(&dropped),
@@ -707,6 +719,7 @@ mod served {
         let backend = Fake {
             manifest: events_manifest(),
             wait_ends: false,
+            marks_missed: false,
             calls_hang: true,
             ends,
             dropped: Arc::new(AtomicBool::new(false)),
@@ -879,6 +892,48 @@ mod served {
         }
     }
 
+    /// A task wait that skipped events (a reset or `snapshot_required`) and
+    /// then timed out says so: its result carries `may_have_missed: true`. A
+    /// plain timeout has no such field (#217 review run 2, R2-D01).
+    #[tokio::test]
+    async fn a_task_wait_timeout_after_skipped_events_says_so() {
+        for marks_missed in [false, true] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let backend = Fake {
+                manifest: Manifest::current(),
+                wait_ends: false,
+                marks_missed,
+                calls_hang: false,
+                ends: false,
+                dropped: Arc::clone(&dropped),
+            };
+            let mut client = connect(
+                McpServer::new(backend, Toolsets::default()),
+                1 << 16,
+                dropped,
+            )
+            .await;
+            client.send(task_wait(1, 1)).await;
+            let reply = client.next(Duration::from_secs(8)).await;
+            let content = &reply["result"]["structuredContent"];
+            assert_eq!(
+                content["reason"], "timeout",
+                "marks_missed={marks_missed}: not a timeout"
+            );
+            if marks_missed {
+                assert_eq!(
+                    content["may_have_missed"], true,
+                    "a timeout after skipped events does not say so"
+                );
+            } else {
+                assert!(
+                    content.get("may_have_missed").is_none(),
+                    "a plain timeout carries may_have_missed"
+                );
+            }
+        }
+    }
+
     /// `notifications/cancelled` ends a task wait: the backend's wait future
     /// is dropped and its permit is freed for the next wait.
     #[tokio::test]
@@ -951,6 +1006,7 @@ mod served {
         let backend = Fake {
             manifest: Manifest::current(),
             wait_ends: true,
+            marks_missed: false,
             calls_hang: false,
             ends: false,
             dropped: Arc::new(AtomicBool::new(false)),
@@ -1005,7 +1061,9 @@ mod served {
         use tokio::sync::{Notify, watch};
 
         use super::{Client, connect};
-        use crate::backend::{InboxWaitFilter, InboxWaitMatch, TaskWaitEnd, TaskWaitTarget};
+        use crate::backend::{
+            InboxWaitFilter, InboxWaitMatch, MissedFlag, TaskWaitEnd, TaskWaitTarget,
+        };
         use crate::events::cursor_test_support::{CursorStream, encode};
         use crate::{
             Backend, DaemonLimits, LogWatch, MAX_AGENT_STREAMS, McpServer, SharedLimits,
@@ -1271,7 +1329,11 @@ mod served {
                 std::future::pending().await
             }
 
-            async fn task_wait(&self, _: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+            async fn task_wait(
+                &self,
+                _: TaskWaitTarget,
+                _: MissedFlag,
+            ) -> Result<TaskWaitEnd, ApiError> {
                 std::future::pending().await
             }
 

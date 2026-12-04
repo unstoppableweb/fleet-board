@@ -1,5 +1,13 @@
 //! Shared HTTP/JSON and SSE transport for Unix sockets and loopback TCP.
 
+// The test hooks can hold credential checks and cancel effects: a build
+// without debug assertions (a release build) refuses them, also when a
+// feature list enables them by mistake.
+#[cfg(all(feature = "test-support", not(debug_assertions)))]
+compile_error!(
+    "board-http's `test-support` feature is for tests only: it needs debug assertions, not a release build"
+);
+
 mod assets;
 mod deadline;
 // Some `mcp` items are `pub` only so `test_support` can re-export them; a
@@ -223,24 +231,37 @@ impl UnreadBudget {
         }
         let start = tokio::time::Instant::now();
         let read = tokio::time::timeout(left, board.store().unread_count(agent)).await;
+        let elapsed = start.elapsed();
         {
-            let mut left = self
+            let mut budget = self
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *left = left.saturating_sub(start.elapsed());
+            *budget = budget.saturating_sub(elapsed);
         }
-        match read {
-            Ok(Ok(count)) => Some(count),
-            Ok(Err(_)) => {
-                note_unread_miss(UnreadMiss::StoreError);
-                None
-            }
-            Err(_) => {
-                note_unread_miss(UnreadMiss::Timeout);
+        match unread_outcome(&read, elapsed, left) {
+            Ok(count) => Some(count),
+            Err(miss) => {
+                note_unread_miss(miss);
                 None
             }
         }
+    }
+}
+
+/// The outcome of one unread-count read. A count that came after the time
+/// left takes the timeout path, as a read that the timer cut: the timer can
+/// let a read that ends late through when both are ready together.
+fn unread_outcome(
+    read: &Result<Result<u64, board_store::StoreError>, tokio::time::error::Elapsed>,
+    elapsed: Duration,
+    left: Duration,
+) -> Result<u64, UnreadMiss> {
+    match read {
+        Ok(Ok(_)) | Err(_) if elapsed > left => Err(UnreadMiss::Timeout),
+        Ok(Ok(count)) => Ok(*count),
+        Ok(Err(_)) => Err(UnreadMiss::StoreError),
+        Err(_) => Err(UnreadMiss::Timeout),
     }
 }
 
@@ -254,9 +275,9 @@ enum UnreadMiss {
 /// Unread-count misses since the last summary line.
 static UNREAD_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static UNREAD_STORE_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// When the last summary line went out (milliseconds since
-/// [`UNREAD_LOG_EPOCH`]); `u64::MAX` before the first one.
-static UNREAD_LAST_LOG_MS: std::sync::atomic::AtomicU64 =
+/// When the last summary line went out (nanoseconds since
+/// [`UNREAD_LOG_EPOCH`], full precision); `u64::MAX` before the first one.
+static UNREAD_LAST_LOG_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 static UNREAD_LOG_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// Whether a summary line is being written now. At most one write is in
@@ -275,15 +296,22 @@ impl Drop for UnreadLogInFlight {
     }
 }
 
-/// Milliseconds since the first unread summary check ([`UNREAD_LOG_EPOCH`]).
-fn unread_log_now_ms() -> u64 {
+/// Nanoseconds since the first unread summary check ([`UNREAD_LOG_EPOCH`]),
+/// at full precision (u64 nanoseconds last for centuries).
+fn unread_log_now_ns() -> u64 {
     u64::try_from(
         UNREAD_LOG_EPOCH
             .get_or_init(std::time::Instant::now)
             .elapsed()
-            .as_millis(),
+            .as_nanos(),
     )
     .unwrap_or(u64::MAX - 1)
+}
+
+/// Whether a summary line may go out at `now`: the first one, or a full
+/// second after the last one, compared at full precision.
+fn unread_log_due(last_ns: u64, now_ns: u64) -> bool {
+    last_ns == u64::MAX || now_ns.saturating_sub(last_ns) >= 1_000_000_000
 }
 
 /// Counts a miss and, at most once a second, hands one summary line to the
@@ -317,9 +345,7 @@ fn note_unread_miss(miss: UnreadMiss) {
         return;
     }
     let in_flight = UnreadLogInFlight;
-    let now = unread_log_now_ms();
-    let last = UNREAD_LAST_LOG_MS.load(Relaxed);
-    if last != u64::MAX && now.saturating_sub(last) < 1_000 {
+    if !unread_log_due(UNREAD_LAST_LOG_NS.load(Relaxed), unread_log_now_ns()) {
         // Dropping the claim releases it.
         return;
     }
@@ -336,7 +362,7 @@ fn note_unread_miss(miss: UnreadMiss) {
         // The time of the line is when its write ends, recorded before the
         // claim is released, so a late write cannot let the next line out
         // less than a second after it (#221 review run 4, R4-D02).
-        UNREAD_LAST_LOG_MS.store(unread_log_now_ms(), Relaxed);
+        UNREAD_LAST_LOG_NS.store(unread_log_now_ns(), Relaxed);
     }));
 }
 
@@ -567,7 +593,12 @@ async fn guard(
                 if let Some(check) = response.extensions().get::<LastCheck>().copied()
                     && let Err(error) = last_check(&state, request_identity.as_ref(), check).await
                 {
-                    response = api_error(error);
+                    // `/mcp` sends its challenge only with a 401.
+                    response = if mcp {
+                        mcp::refused(error)
+                    } else {
+                        api_error(error)
+                    };
                 }
                 response
             }
@@ -841,6 +872,16 @@ enum LastCheck {
         generation: u64,
         attachment: AttachmentId,
     },
+    /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
+    /// `replay`; `None` for a reply that holds no stored data). It never
+    /// waits: a pending or unknown credential change is the retryable
+    /// pending-change answer at once, also when one of the request's own
+    /// checks met one (`pending`) and the change has ended since.
+    Mcp {
+        generation: Option<u64>,
+        replay: bool,
+        pending: bool,
+    },
     /// A first-run mutation's reply (an RPC mutation or an upload):
     /// `expected` is the generation at the request's own commit. The write
     /// checked its credential in its own transaction (ARCHITECTURE §9), so
@@ -896,9 +937,29 @@ async fn last_check(
             if let Some(authentication) = identity {
                 state.board.still_valid(authentication).await?;
             }
+            Some(generation)
+        }
+        LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
+        LastCheck::Mcp {
+            generation,
+            pending,
+            ..
+        } => {
+            let auth =
+                identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
+            // No wait at the credential lock: a pending or unknown change is
+            // the retryable pending-change answer at once. A confirmed
+            // revocation or an expiry comes first (401).
+            if let Some(refusal) = mcp::credential_refusal(auth) {
+                return Err(refusal);
+            }
+            // The reply's own check met a pending change that has ended
+            // since: the answer stays the retryable 503.
+            if pending {
+                return Err(board_daemon::board::credential_change_pending());
+            }
             generation
         }
-        LastCheck::Reply(generation) | LastCheck::Replay(generation) => generation,
         LastCheck::Committed { expected, method } => {
             if store.redaction_generation().started == expected {
                 return Ok(());
@@ -915,17 +976,21 @@ async fn last_check(
     if let Some(refusal) = identity.and_then(Authenticated::refusal) {
         return Err(refusal);
     }
-    if store.redaction_generation().started == generation {
+    // A reply that holds no stored data needs no redaction compare.
+    if generation.is_none_or(|generation| store.redaction_generation().started == generation) {
         return Ok(());
     }
     Err(match check {
-        LastCheck::Replay(_) => board_daemon::board::stored_result_gone(),
-        LastCheck::Reply(_) | LastCheck::Download { .. } | LastCheck::Committed { .. } => {
-            ApiError::unavailable(
-                "a delete committed while the reply was prepared; send the request again",
-                true,
-            )
+        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. } => {
+            board_daemon::board::stored_result_gone()
         }
+        LastCheck::Reply(_)
+        | LastCheck::Download { .. }
+        | LastCheck::Mcp { .. }
+        | LastCheck::Committed { .. } => ApiError::unavailable(
+            "a delete committed while the reply was prepared; send the request again",
+            true,
+        ),
     })
 }
 
@@ -1805,6 +1870,35 @@ pub mod test_support {
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
 
+    /// The task wait's backoff after a stopped read, with `deadline` as the
+    /// wait's deadline.
+    #[must_use]
+    pub fn task_wait_backoff(deadline: tokio::time::Instant) -> std::time::Duration {
+        super::mcp::task_wait_backoff(deadline)
+    }
+
+    /// The task wait's longest backoff after a stopped read.
+    pub const TASK_WAIT_BACKOFF: std::time::Duration = super::mcp::TASK_WAIT_BACKOFF;
+
+    /// The outcome of an unread-count read that returned `count` after
+    /// `elapsed`, with `left` of the request's budget: the count, or `None`
+    /// when it takes the timeout path.
+    #[must_use]
+    pub fn unread_count_in_time(
+        count: u64,
+        elapsed: std::time::Duration,
+        left: std::time::Duration,
+    ) -> Option<u64> {
+        super::unread_outcome(&Ok(Ok(count)), elapsed, left).ok()
+    }
+
+    /// Whether the unread summary log may write a line at `now_ns`, the
+    /// last one at `last_ns` (`u64::MAX`: none yet).
+    #[must_use]
+    pub fn unread_log_due(last_ns: u64, now_ns: u64) -> bool {
+        super::unread_log_due(last_ns, now_ns)
+    }
+
     /// [`crate::serve`] with its own `/mcp` body deadline, so a test checks
     /// the deadline, the caps and the shutdown without racing real time.
     pub async fn serve_with_mcp_body_timeout(
@@ -2019,6 +2113,20 @@ pub mod test_support {
         dispatched: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next `/mcp` frame at its credential decision.
         decision: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` wait result before its credential check.
+        wait_check: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` cancellation before its effect.
+        cancel: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` cancellation between its credential
+        /// check and its effect.
+        cancel_effect: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` cancellation whose first try of the
+        /// decision lock found it held, before its bounded retry.
+        cancel_retry: std::sync::Mutex<Option<ReplyHold>>,
+        /// When each reported chunk was queued, with the chunk.
+        queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
+        /// A pause of the next `/mcp` credential check before its store read.
+        store_check: std::sync::Mutex<Option<ReplyHold>>,
         /// Hears each `/mcp` stream frame that starts to wait at the
         /// credential lock: `true` for a frame that ends the stream.
         at_lock: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
@@ -2052,6 +2160,12 @@ pub mod test_support {
                     row: std::sync::Mutex::new(None),
                     dispatched: std::sync::Mutex::new(None),
                     decision: std::sync::Mutex::new(None),
+                    wait_check: std::sync::Mutex::new(None),
+                    cancel: std::sync::Mutex::new(None),
+                    cancel_effect: std::sync::Mutex::new(None),
+                    cancel_retry: std::sync::Mutex::new(None),
+                    queued_log: std::sync::Mutex::new(Vec::new()),
+                    store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
                     withheld: std::sync::atomic::AtomicU64::new(0),
                     unread_fault: std::sync::atomic::AtomicBool::new(false),
@@ -2066,7 +2180,23 @@ pub mod test_support {
         }
 
         pub(crate) fn queued(&self, chunk: axum::body::Bytes) {
+            self.queued_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((std::time::Instant::now(), chunk.clone()));
             let _ = self.queued.send(chunk);
+        }
+
+        /// When the producer queued the first reported chunk whose text
+        /// holds `needle` (the instant that the producer queued it).
+        #[must_use]
+        pub fn queued_at(&self, needle: &str) -> Option<std::time::Instant> {
+            self.queued_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|(_, chunk)| String::from_utf8_lossy(chunk).contains(needle))
+                .map(|(at, _)| *at)
         }
 
         pub(crate) async fn wait_open(&self) {
@@ -2165,6 +2295,89 @@ pub mod test_support {
 
         pub(crate) async fn row_held(&self) {
             Self::held(&self.row).await;
+        }
+
+        /// Holds the next `/mcp` wait that has its result, once, before the
+        /// credential check of that result. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_wait_check(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.wait_check)
+        }
+
+        pub(crate) async fn at_wait_check(&self) {
+            Self::held(&self.wait_check).await;
+        }
+
+        /// Holds the next accepted `/mcp` cancellation, once, before its
+        /// last credential check and its effect. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_cancel(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.cancel)
+        }
+
+        pub(crate) async fn at_cancel(&self) {
+            Self::held(&self.cancel).await;
+        }
+
+        /// Holds the next `/mcp` cancellation, once, after its credential
+        /// check passed and before its effect. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_cancel_effect(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.cancel_effect)
+        }
+
+        pub(crate) async fn at_cancel_effect(&self) {
+            Self::held(&self.cancel_effect).await;
+        }
+
+        /// Holds the next `/mcp` cancellation whose first try of the
+        /// decision lock finds it held (by another decision of the agent),
+        /// once, before its bounded retry starts. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_cancel_retry(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.cancel_retry)
+        }
+
+        pub(crate) async fn at_cancel_retry(&self) {
+            Self::held(&self.cancel_retry).await;
+        }
+
+        /// Holds the next `/mcp` credential check of a read, a replay or a
+        /// wait's result, once, right before its store-backed check
+        /// (`Board::still_valid`). As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_store_check(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.store_check)
+        }
+
+        pub(crate) async fn at_store_check(&self) {
+            Self::held(&self.store_check).await;
         }
 
         /// Holds the next RPC or upload right after its dispatch or upload
@@ -2276,6 +2489,26 @@ mod test_support {
         }
 
         pub(crate) fn at_decision(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_wait_check(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_cancel(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_cancel_effect(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_cancel_retry(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_store_check(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

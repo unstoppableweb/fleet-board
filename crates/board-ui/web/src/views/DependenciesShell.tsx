@@ -10,12 +10,9 @@ import { createSignal, Show, type ComponentProps, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { lazySection, showFull } from "./lazySection";
 import type { DependenciesSection as Full } from "./Dependencies";
-// The menu kit stays in the panel's static imports, as when this section was in
-// the panel's chunk: the pickers of Relations and Dependencies draw on it, so it
-// loads with the panel, not one request later. Without it the bundler splits
-// Popover (which the hover card, `ActorCard`, also uses) out of the Menu chunk,
-// and every preload list in the entry names one more file (+35 B on the first load).
-import "../ui/Menu";
+// The menu kit (`ui/Menu`, `ui/Popover`) is a lazy chunk, not in the panel's static
+// imports: the Relations, Dependencies and due pickers load it with their own chunk,
+// and their buttons start that load on pointer-enter or focus, so a picker opens at once.
 
 type Props = Omit<ComponentProps<typeof Full>, "startAdding">;
 

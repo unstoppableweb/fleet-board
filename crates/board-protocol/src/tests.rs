@@ -981,6 +981,16 @@ fn requests() -> Vec<Request> {
             property: board_core::filter::GroupBy::Status,
             today: None,
         })),
+        request(RequestBody::Stats(StatsParams {
+            boards: vec![board_ref()],
+            all_boards: false,
+            projects: vec![item_ref()],
+            owners: vec![AgentLookup::Name(AgentName::parse("protocol-agent").unwrap())],
+            kind: None,
+            from: board_core::DueDate::parse("2026-11-01").unwrap(),
+            to: board_core::DueDate::parse("2026-11-02").unwrap(),
+            tz_offset_min: Some(60),
+        })),
         request(RequestBody::GetBoardView(GetBoardViewParams {
             board: board_ref(),
             kind: ItemKind::Project,
@@ -2341,6 +2351,38 @@ fn results() -> Vec<(String, Value)> {
             .unwrap(),
         ),
         (
+            "stats",
+            serde_json::to_value(StatsResult {
+                days: vec![
+                    board_core::StatsDay {
+                        day: board_core::DueDate::parse("2026-11-01").unwrap(),
+                        created: 3,
+                        completed: 1,
+                        scope: 40,
+                        done: 12,
+                        comments: 9,
+                        status_changes: 5,
+                    },
+                    board_core::StatsDay {
+                        day: board_core::DueDate::parse("2026-11-02").unwrap(),
+                        created: 0,
+                        completed: 2,
+                        scope: 40,
+                        done: 14,
+                        comments: 4,
+                        status_changes: 2,
+                    },
+                ],
+                waits_open_now: 2,
+                truncated: Some(board_core::StatsTruncated {
+                    reason: board_core::StatsTruncation::EventCap,
+                    walked_until: Timestamp(1_793_620_800_000),
+                }),
+                cursor: cursor(),
+            })
+            .unwrap(),
+        ),
+        (
             "get_unified_column",
             serde_json::to_value(UnifiedColumnResult {
                 items: vec![card.clone()],
@@ -2931,6 +2973,7 @@ fn results() -> Vec<(String, Value)> {
                     rewritten
                 }],
                 cursor: private_cursor,
+                more: true,
             })
             .unwrap(),
         ),
@@ -3626,6 +3669,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ERROR_READ_FIRST,
         feature::QUERY_WAITING_ORDER,
         feature::WAIT_IDENTITY,
+        feature::TASK_WAIT_MISSED,
     ] {
         assert!(manifest.has_feature(value));
     }
@@ -3639,6 +3683,19 @@ fn manifest_lists_exact_methods_events_and_features() {
     for old_name in ["create_project", "create_task", "move_task", "task_history"] {
         assert!(!manifest.has_method(old_name));
     }
+}
+
+/// `more` on an `inbox_after` batch is
+/// additive. A batch from an older daemon (no `more`) decodes as `false` and
+/// encodes again with no `more`; `more: true` survives a round trip.
+#[test]
+fn inbox_batch_more_is_optional() {
+    let old = json!({"events": [], "cursor": cursor()});
+    let batch: InboxEventBatch = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), old);
+    let more = json!({"events": [], "cursor": cursor(), "more": true});
+    let batch: InboxEventBatch = serde_json::from_value(more.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), more);
 }
 
 #[test]
