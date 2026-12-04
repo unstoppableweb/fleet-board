@@ -2044,6 +2044,36 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
         0,
         "the entry leaves with its last holder"
     );
+
+    for round in 1..=8192 {
+        let first = daemon.disables.hold(agent.id);
+        let second = daemon.disables.hold(agent.id);
+        let start = std::sync::Barrier::new(2);
+        let ready = std::sync::atomic::AtomicUsize::new(0);
+        let start_drop = || {
+            start.wait();
+            ready.fetch_add(1, Ordering::Relaxed);
+            while ready.load(Ordering::Relaxed) != 2 {
+                std::hint::spin_loop();
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                start_drop();
+                drop(first);
+            });
+            scope.spawn(move || {
+                start_drop();
+                drop(second);
+            });
+        });
+        assert_eq!(
+            daemon.disables.len(),
+            0,
+            "the registry entry is removed (round {round})"
+        );
+    }
+    assert_eq!(daemon.disables.len(), 0, "the registry is empty");
     Ok(())
 }
 

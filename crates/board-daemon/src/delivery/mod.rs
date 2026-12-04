@@ -310,14 +310,14 @@ impl Disables {
         Hold {
             registry: self.clone(),
             agent,
-            epochs,
+            epochs: Some(epochs),
         }
     }
 
     /// The agent's epochs, for the worker.
     pub(crate) fn watch(&self, agent: AgentId) -> EpochWatch {
         let hold = self.hold(agent);
-        let state = hold.epochs.state.subscribe();
+        let state = hold.epochs().state.subscribe();
         EpochWatch { hold, state }
     }
 
@@ -325,7 +325,7 @@ impl Disables {
     /// when the store call returns, committed or not.
     pub(crate) fn begin(&self, agent: AgentId) -> DisableGuard {
         let hold = self.hold(agent);
-        hold.epochs.raise(1);
+        hold.epochs().raise(1);
         DisableGuard(hold)
     }
 
@@ -350,14 +350,25 @@ impl Disables {
 struct Hold {
     registry: Disables,
     agent: AgentId,
-    epochs: Arc<Epochs>,
+    epochs: Option<Arc<Epochs>>,
+}
+
+impl Hold {
+    fn epochs(&self) -> &Epochs {
+        self.epochs
+            .as_deref()
+            .unwrap_or_else(|| unreachable!("a live hold owns its epochs"))
+    }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
         let mut entries = self.registry.entries();
-        // The registry and this hold are the last two owners.
-        if Arc::strong_count(&self.epochs) == 2 {
+        drop(self.epochs.take());
+        if entries
+            .get(&self.agent)
+            .is_some_and(|epochs| Arc::strong_count(epochs) == 1)
+        {
             entries.remove(&self.agent);
         }
     }
@@ -382,7 +393,7 @@ impl EpochWatch {
 
     /// The epoch that the send check reads.
     fn epoch(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.hold.epochs.epoch)
+        Arc::clone(&self.hold.epochs().epoch)
     }
 }
 
@@ -393,7 +404,7 @@ pub(crate) struct DisableGuard(Hold);
 impl Drop for DisableGuard {
     fn drop(&mut self) {
         self.0
-            .epochs
+            .epochs()
             .state
             .send_modify(|state| state.pending = state.pending.saturating_sub(1));
     }
