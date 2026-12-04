@@ -15,7 +15,7 @@ use board_core::{
 };
 use board_daemon::{AttachmentLimits, Board, DaemonMeta};
 use board_http::Listeners;
-use board_protocol::{EventEnvelope, Welcome, sse::SseParser};
+use board_protocol::{ApiError, EventEnvelope, Welcome, sse::SseParser};
 use board_store::{EventFilter, WriteCtx};
 use board_store_sqlite::SqliteStore;
 use futures::stream;
@@ -1344,7 +1344,7 @@ enum Refusal {
     Tool(Option<&'static str>),
     /// An MCP JSON-RPC `-32602` error, with `data.field`.
     JsonRpc(Option<&'static str>),
-    /// rmcp's own protocol error: only that it holds no input.
+    /// An MCP JSON-RPC `-32601` error for an undecodable tool call.
     Protocol,
     /// A tokenless call on TCP: 401 before any decode.
     Unauthorized,
@@ -1383,13 +1383,17 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             .method("PUT")
             .uri("/api/v1/attachments")
             .header("Host", "localhost")
-            .header("X-Board-Attachment-Name", "note.txt")
             .header("Content-Length", "1");
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
-        if !headers.iter().any(|(name, _)| *name == "Content-Type") {
-            builder = builder.header("Content-Type", "text/plain");
+        for (name, value) in [
+            ("X-Board-Attachment-Name", "note.txt"),
+            ("Content-Type", "text/plain"),
+        ] {
+            if !headers.iter().any(|(given, _)| *given == name) {
+                builder = builder.header(name, value);
+            }
         }
         Ok((false, builder.body(Full::new(Bytes::from_static(b"x")))?))
     };
@@ -1398,6 +1402,8 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
     let bad_item = format!("{marker}#!");
     let bad_key = format!("{marker} !");
     let bad_owner = format!("{marker}!!");
+    let bad_escape = format!("{marker}%zz");
+    let bad_utf8 = format!("{marker}%FF");
     let mut http_rows = vec![
         (
             "rpc syntax",
@@ -1455,6 +1461,22 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             upload(&[("X-Board-Item", &item), ("Content-Type", &marker)])?,
             Refusal::Api(400, Some("Content-Type")),
         ),
+        (
+            "upload name escape",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_escape),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload name utf8",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_utf8),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
     ];
     for (param, value) in [
         ("board", format!("{marker}!")),
@@ -1473,14 +1495,13 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             Refusal::Api(400, Some(if param == "board" { "board" } else { "item" })),
         ));
     }
-    http_rows.push((
-        "download id",
-        (
-            false,
-            get(&format!("/api/v1/attachments/{marker}/content"))?,
-        ),
-        Refusal::Api(400, Some("id")),
-    ));
+    for (label, id) in [("download id", &marker), ("download id utf8", &bad_utf8)] {
+        http_rows.push((
+            label,
+            (false, get(&format!("/api/v1/attachments/{id}/content"))?),
+            Refusal::Api(400, Some("id")),
+        ));
+    }
     let mut replies = Vec::new();
     for (label, (tcp, request), refusal) in http_rows {
         let response = if tcp {
@@ -1490,12 +1511,15 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
         };
         let status = response.status().as_u16();
         let bytes = response.into_body().collect().await?.to_bytes();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        replies.push((label, status, text, body, refusal));
+        replies.push((label, status, bytes, body, refusal));
     }
     let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
     let poll = |params: Value| mcp_events(1, "events/poll", &params);
+    let malformed_call = |arguments: &str| {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"board_item_create","arguments":arguments}})
+    };
     for (label, message, refusal) in [
         (
             "mcp value",
@@ -1534,40 +1558,45 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
         ),
         (
             "mcp call params",
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":marker}),
+            malformed_call(&marker),
             Refusal::Protocol,
         ),
-        (
-            "mcp call token",
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":token}),
-            Refusal::Protocol,
-        ),
+        ("mcp call token", malformed_call(&token), Refusal::Protocol),
     ] {
         let reply = h.mcp(true, Some(&h.token), &message).await?;
         replies.push((
             label,
             reply.status.as_u16(),
-            reply.body.to_string(),
+            reply.bytes,
             reply.body,
             refusal,
         ));
     }
+    let fixed_message = ApiError::malformed_request(None).message;
+    let token_body = &GUARD_BODY.as_bytes()[..20];
     // Every row runs; a failure names each wrong row and check, never a body.
     let mut wrong = Vec::new();
-    for (label, status, text, body, refusal) in replies {
-        if text.contains(&marker) {
+    for (label, status, bytes, body, refusal) in replies {
+        if bytes
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
+        {
             wrong.push(format!("{label}: holds the marker"));
         }
-        if text.to_ascii_lowercase().contains(&GUARD_BODY[..20]) {
+        if bytes
+            .windows(token_body.len())
+            .any(|part| part.eq_ignore_ascii_case(token_body))
+        {
             wrong.push(format!("{label}: holds the token body"));
         }
-        let (code, details, field) = match refusal {
+        let (code, error, details, field) = match refusal {
             Refusal::Api(want, field) => {
                 if status != want {
                     wrong.push(format!("{label}: status {status}"));
                 }
                 (
                     body["error"]["code"] == "invalid_request",
+                    &body["error"],
                     &body["error"]["details"],
                     field,
                 )
@@ -1578,27 +1607,47 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
                 }
                 continue;
             }
-            Refusal::Protocol => continue,
+            Refusal::Protocol => {
+                if status != 200 {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["jsonrpc"] != "2.0"
+                    || body["id"] != 1
+                    || body.get("result").is_some()
+                    || body["error"]["code"] != -32601
+                    || !body["error"]["message"].is_string()
+                {
+                    wrong.push(format!("{label}: JSON-RPC error"));
+                }
+                continue;
+            }
             Refusal::Unauthorized => {
                 if status != 401 || body["error"]["code"] != "unauthorized" {
                     wrong.push(format!("{label}: status {status}"));
                 }
                 continue;
             }
-            Refusal::Tool(field) => (
-                body["result"]["isError"] == true
-                    && body["result"]["structuredContent"]["error"]["code"] == "invalid_request",
-                &body["result"]["structuredContent"]["error"]["details"],
-                field,
-            ),
+            Refusal::Tool(field) => {
+                let error = &body["result"]["structuredContent"]["error"];
+                (
+                    body["result"]["isError"] == true && error["code"] == "invalid_request",
+                    error,
+                    &error["details"],
+                    field,
+                )
+            }
             Refusal::JsonRpc(field) => (
                 body["error"]["code"] == -32602,
+                &body["error"],
                 &body["error"]["data"],
                 field,
             ),
         };
         if !code {
             wrong.push(format!("{label}: code"));
+        }
+        if error["message"] != fixed_message.as_str() {
+            wrong.push(format!("{label}: message"));
         }
         if details["reason"] != "malformed_request" {
             wrong.push(format!("{label}: reason"));
@@ -4355,11 +4404,12 @@ mod ui_assets {
     }
 }
 
-/// One `/mcp` exchange as the reply's status, headers and JSON-RPC message
-/// (from a JSON body or the first SSE `data:` line).
+/// One `/mcp` exchange as the reply's status, headers, raw body bytes and
+/// JSON-RPC message (from a JSON body or the first SSE `data:` line).
 struct McpReply {
     status: StatusCode,
     headers: http::HeaderMap,
+    bytes: Bytes,
     body: Value,
 }
 
@@ -4462,11 +4512,11 @@ impl Harness {
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();
-        let text = String::from_utf8_lossy(&bytes);
         let body = serde_json::from_slice(&bytes)
             .ok()
             .or_else(|| {
-                text.lines()
+                String::from_utf8_lossy(&bytes)
+                    .lines()
                     .filter_map(|line| line.strip_prefix("data:"))
                     .find_map(|data| serde_json::from_str(data.trim()).ok())
             })
@@ -4474,6 +4524,7 @@ impl Harness {
         Ok(McpReply {
             status,
             headers,
+            bytes,
             body,
         })
     }

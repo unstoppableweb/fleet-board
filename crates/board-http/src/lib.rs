@@ -23,7 +23,10 @@ use std::{
 use axum::{
     Extension, Json, Router,
     body::{Body, Bytes},
-    extract::{Path as AxumPath, Query, State, rejection::BytesRejection},
+    extract::{
+        Path as AxumPath, Query, State,
+        rejection::{BytesRejection, PathRejection},
+    },
     http::{self, HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -1163,11 +1166,12 @@ async fn upload_attachment(
 async fn download_attachment(
     State(state): State<Arc<HttpState>>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<String>,
+    id: Result<AxumPath<String>, PathRejection>,
 ) -> Response {
-    // The handler parses the id itself, so the error reply stays the fixed
-    // reply.
-    let Ok(id) = id.parse::<AttachmentId>() else {
+    let id = id
+        .ok()
+        .and_then(|AxumPath(id)| id.parse::<AttachmentId>().ok());
+    let Some(id) = id else {
         return api_error(ApiError::malformed_request(Some("id")));
     };
     let Some(attachments) = state.board.attachments() else {
@@ -1337,9 +1341,9 @@ fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
             let high = input.get(index + 1).and_then(|byte| hex_nibble(*byte));
             let low = input.get(index + 2).and_then(|byte| hex_nibble(*byte));
             let (Some(high), Some(low)) = (high, low) else {
-                return Err(ApiError::invalid_request(
-                    "attachment name contains an invalid percent escape",
-                ));
+                return Err(ApiError::malformed_request(Some(
+                    HEADER_X_BOARD_ATTACHMENT_NAME,
+                )));
             };
             output.push(high << 4 | low);
             index += 3;
@@ -1349,7 +1353,7 @@ fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
         }
     }
     String::from_utf8(output)
-        .map_err(|_| ApiError::invalid_request("attachment name is not valid UTF-8"))
+        .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_ATTACHMENT_NAME)))
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
