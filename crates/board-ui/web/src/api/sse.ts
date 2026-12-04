@@ -260,7 +260,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
       abort.abort();
       this.release();
       this.slotAt = Date.now() + WAIT_MS;
-      this.finish(finished, this.step);
+      this.finish(finished, () => void this.poll());
       return;
     }
     this.finish(finished, () => void this.connect());

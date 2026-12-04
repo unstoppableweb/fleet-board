@@ -221,6 +221,40 @@ describe("EventStream", () => {
     }
   });
 
+  it("reads once before it reopens a stream after repeated stream failures", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) =>
+      use({ name, mode: "exclusive" }),
+    );
+    vi.stubGlobal("navigator", { locks: { request } });
+    const poll = vi.fn(async (after: string) => ({ events: [], cursor: after }));
+    const readsBeforeStream: number[] = [];
+    const fetch = vi.fn(async () => {
+      readsBeforeStream.push(poll.mock.calls.length);
+      return new Response(null, { status: 503 });
+    });
+    const stream = new EventStream({
+      token: "test",
+      after: "dbs_a.3.t",
+      fetch,
+      poll,
+      minDelay: 8_000,
+      maxDelay: 8_000,
+      handlers: { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(81_000);
+      expect(readsBeforeStream.length).toBeGreaterThanOrEqual(8);
+      for (const [index, reads] of readsBeforeStream.slice(1).entries()) {
+        expect(reads).toBeGreaterThan(readsBeforeStream[index] ?? 0);
+      }
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("follows another path (the private inbox stream), resuming from the given cursor", async () => {
     const requests: { url: string; headers: Record<string, string> }[] = [];
     const events: unknown[] = [];

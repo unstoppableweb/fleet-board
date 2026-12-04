@@ -78,23 +78,24 @@ test("tabs share event streams and receive board and inbox updates", async ({ pa
     await expect(tab.getByTestId("inbox-panel").getByText("Shared streams", { exact: true })).toBeVisible();
   }));
 
-  const isStream = (url: URL) => url.pathname === "/api/v1/events" || url.pathname === "/api/v1/inbox/events";
+  const isBoardStream = (url: URL) => url.pathname === "/api/v1/events";
+  await context.route(isBoardStream, (route) => route.abort());
   const reopened = context.waitForEvent("response", {
-    predicate: (response) => response.ok() && isStream(new URL(response.url())),
+    predicate: (response) => response.ok() && new URL(response.url()).pathname === "/api/v1/inbox/events",
     timeout: 10_000,
   });
   await page.close();
   const response = await reopened;
   const replacement = response.frame().page();
   expect(tabs.slice(2)).toContain(replacement);
+  await context.unroute(isBoardStream);
   // No short read and no snapshot reload on this tab: only the observed stream can show the update.
   await replacement.route("**/api/v1/rpc", (route) => route.abort());
-  if (new URL(response.url()).pathname === "/api/v1/inbox/events") {
-    await rpc(state, "send_message", { recipients: [reader.agent.name], subject: "After slot reuse", body: "Another inbox event." }, sender);
-    await expect(replacement.getByTestId("inbox-panel").getByText("After slot reuse", { exact: true })).toBeVisible();
-    // The board feed of this tab is not the observed stream: let it read again.
-    await replacement.unroute("**/api/v1/rpc");
-  }
+  await rpc(state, "send_message", { recipients: [reader.agent.name], subject: "After slot reuse", body: "Another inbox event." }, sender);
+  await Promise.all(tabs.filter((tab) => tab !== page).map((tab) =>
+    expect(tab.getByTestId("inbox-panel").getByText("After slot reuse", { exact: true })).toBeVisible(),
+  ));
+  await replacement.unroute("**/api/v1/rpc");
   await rpc(state, "update_item", { item: reference, title: "After slot reuse" });
   await Promise.all(tabs.map(async (tab, index) => {
     if (tab === page) return;
