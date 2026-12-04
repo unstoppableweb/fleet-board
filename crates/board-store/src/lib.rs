@@ -1653,6 +1653,15 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Ok(Vec::new())
     }
 
+    /// The pending erasure records, each with whether an attachment still
+    /// uses its key, read in one snapshot. When they cannot be made
+    /// durable, it returns an error and the caller unlinks nothing.
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        Err(StoreError::Unavailable(
+            "file erasure is not supported by this store".into(),
+        ))
+    }
+
     /// The pending erasure keys that a delete of `comment` recorded:
     /// the delete (or a keyed retry of it) answers a failure only
     /// while one of these stays pending, never for another comment's file.

@@ -6967,6 +6967,34 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> {
+        let wal = Arc::clone(&self.wal);
+        self.read(move |conn, _| {
+            // One statement: the records and their use in one snapshot.
+            let mut statement = conn
+                .prepare(
+                    "SELECT e.key, EXISTS(SELECT 1 FROM attachments a WHERE a.blob_key=e.key) \
+                     FROM blob_erasures e ORDER BY e.at,e.key",
+                )
+                .map_err(db::error)?;
+            let records = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })
+                .map_err(db::error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db::error)?;
+            // The sync after the read covers every removal that it saw.
+            if !records.is_empty() {
+                wal.sync().map_err(|error| {
+                    tracing::error!(error_kind = ?error.kind(), "sqlite.wal_sync.failed");
+                    StoreError::Unavailable("the erasure records are not on disk yet".into())
+                })?;
+            }
+            Ok(records)
+        })
+        .await
+    }
     async fn finish_blob_erasures(&self, done: Vec<board_store::BlobErasure>) -> Result<()> {
         let ctx = WriteCtx {
             actor: board_core::ActorRef::LocalAdmin,

@@ -335,6 +335,10 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         store.pending_blob_erasures().await?,
         vec!["usage-first".to_owned()]
     );
+    assert_eq!(
+        store.checked_blob_erasures().await?,
+        vec![("usage-first".to_owned(), false)]
+    );
     for source in [
         ErasureSource::Attachment(first.value.id),
         ErasureSource::Item(item.id),

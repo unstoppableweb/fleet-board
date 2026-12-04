@@ -2049,12 +2049,9 @@ of every deleted item (below, "What an item or board delete clears").
   hash, and the removal events and the delete's own result carry only that
   metadata (id, size, uploader and time stay); each blob file that no
   attachment uses any more gets a durable `blob_erasures` record in the
-  same transaction. Every unlink follows a durable sync that covers its
-  record: the erase reads the pending records through
-  `Store::pending_blob_erasures`, which syncs the WAL file that SQLite
-  writes (the database file name that SQLite resolved, plus `-wal`)
-  before it returns them, and a failed sync unlinks nothing (the records
-  stay for the next sweep). Every write commits with
+  same transaction. Every unlink follows check, sync, unlink: a file is
+  unlinked only after a sync that covers the check that allowed it.
+  Every write commits with
   `synchronous=NORMAL`. The store does no file I/O: the daemon's attachment
   service, which owns the blob files and the collector, erases those files
   before the delete answers (under the exclusive blob lock, with the

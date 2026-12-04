@@ -606,13 +606,13 @@ impl AttachmentService {
     /// start of each collector pass. Logs carry the error kind, never a key.
     pub async fn erase_pending_blobs(&self) -> Result<EraseReport, ApiError> {
         let _guard = self.lock.exclusive().await;
-        let keys = self
+        let records = self
             .store
-            .pending_blob_erasures()
+            .checked_blob_erasures()
             .await
             .map_err(map_store_error)?;
         let mut report = EraseReport::default();
-        if keys.is_empty() {
+        if records.is_empty() {
             return Ok(report);
         }
         // The store identity decides before any erase, as in the collector:
@@ -626,7 +626,7 @@ impl AttachmentService {
                     store_id = %self.store.store_id(),
                     "attachment.erase.store_id_mismatch"
                 );
-                report.failed = u64::try_from(keys.len()).unwrap_or(u64::MAX);
+                report.failed = u64::try_from(records.len()).unwrap_or(u64::MAX);
                 return Ok(report);
             }
             BlobRootOwner::Unadopted => {
@@ -634,19 +634,14 @@ impl AttachmentService {
                     store_id = %self.store.store_id(),
                     "attachment.erase.blobs_without_attachment_rows"
                 );
-                report.failed = u64::try_from(keys.len()).unwrap_or(u64::MAX);
+                report.failed = u64::try_from(records.len()).unwrap_or(u64::MAX);
                 return Ok(report);
             }
         }
-        let used = self
-            .store
-            .attachment_keys_referenced(&keys)
-            .await
-            .map_err(map_store_error)?;
         let store_id = self.store.store_id().to_string();
-        let mut done = Vec::with_capacity(keys.len());
-        for key in keys {
-            if used.contains(key.as_str()) {
+        let mut done = Vec::with_capacity(records.len());
+        for (key, in_use) in records {
+            if in_use {
                 done.push(BlobErasure::InUse(key));
                 continue;
             }
@@ -683,7 +678,11 @@ impl AttachmentService {
                 tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
+            Err(error) => {
+                // No unlink in a pass whose records are not on disk.
+                tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                return Ok(CollectionStats::default());
+            }
         }
         if self
             .collector_running
@@ -736,13 +735,19 @@ impl AttachmentService {
                 .attachment_keys_referenced(&strings)
                 .await
                 .map_err(map_store_error)?;
+            // A key with an erasure record is the sweep's, never the collector's.
+            let recorded = self
+                .store
+                .pending_blob_erasures()
+                .await
+                .map_err(map_store_error)?;
             let mut eligible = Vec::new();
             let grace = self.collection_grace();
             for key in &keys {
                 stats.scanned = stats.scanned.saturating_add(1);
                 let key_string = key.to_string();
                 seen.insert(key_string.clone());
-                if referenced.contains(key.as_str()) {
+                if referenced.contains(key.as_str()) || recorded.contains(&key_string) {
                     self.forget_pending(&key_string)?;
                     continue;
                 }
