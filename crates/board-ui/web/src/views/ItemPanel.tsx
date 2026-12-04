@@ -1215,7 +1215,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       key: DUE_KEY,
       scope: "panel",
       label: "Set due date",
-      when: () => !!props.due && !busy() && !frozen(),
+      when: () => !!props.due && !busy() && !frozen() && dueButton?.closest("[hidden]") === null,
       // From the row, so the picker gives the focus back to it (the popover returns it to its opener).
       run: () => {
         dueButton?.focus();
