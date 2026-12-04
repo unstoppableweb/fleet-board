@@ -894,9 +894,8 @@ impl AttachmentService {
         Ok(BlobRootOwner::Ours)
     }
 
-    /// The root's recorded `store_id`. A marker that cannot be read as an
-    /// id (too large, not UTF-8, not a file) leaves the owner unknown: the
-    /// retryable `unavailable`, never an upload error.
+    /// The root's recorded `store_id`. A marker that cannot be read as an id
+    /// leaves the owner unknown.
     async fn read_root_store_id(&self) -> Result<Option<String>, ApiError> {
         self.blobs.read_store_id().await.map_err(|error| {
             tracing::error!(error = %blob_error_kind(&error), "attachment.store_id.read_failed");

@@ -2473,9 +2473,8 @@ async fn a_root_of_zero_byte_attachments_is_adopted_and_erased() -> TestResult {
     Ok(())
 }
 
-/// Data deletion: a `store_id` file that cannot
-/// be read as an id (here, over its size limit) leaves the owner unknown.
-/// A delete then fails before its commit with the retryable
+/// Data deletion: a `store_id` file that cannot be read as an id leaves the
+/// owner unknown. A delete then fails before its commit with the retryable
 /// `unavailable`, never the upload-size error, and erases nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversized_store_id_fails_a_delete_as_retryable() -> TestResult {

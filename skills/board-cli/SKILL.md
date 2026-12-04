@@ -269,10 +269,9 @@ clients received, deliveries already sent, message text already shown) or
 older backups. Rotate a pasted secret
 (for an agent token, `board agent rotate-token`) even after the delete. A
 delete that answers retryable `unavailable` (exit 1) either did not delete the
-comment yet (the daemon could not read its blob store's identity) or deleted
-it but could not erase a file that only it used yet; the error does not tell
-which, so run the same command again (with the same `--idempotency-key`, if
-you gave one) until it succeeds. If an earlier text
+comment yet or deleted it but could not erase a file that only it used yet;
+the error does not tell which, so run the same command again (with the same
+`--idempotency-key`, if you gave one) until it succeeds. If an earlier text
 held a secret and the current text is correct, use
 `board comment purge-revisions <comment>`. React with
 `board comment react <item> <name> [--comment C]` and remove the reaction with

@@ -3950,10 +3950,8 @@ under the lock.
   id), and it won't adopt a blob store that records no id yet while blobs
   exist and the database has no attachment row (a zero-byte attachment
   counts); an upload into such a root is refused too, so its row
-  can't make the wrong database the root's owner. A `store_id` file that
-  cannot be read as an id (too large, not UTF-8, not a file) leaves the
-  owner unknown: a delete answers the retryable `unavailable` before its
-  commit and erases nothing. The pending-erasure sweep (every delete path, the start and
+  can't make the wrong database the root's owner. A marker that cannot be
+  read as an id leaves the owner unknown. The pending-erasure sweep (every delete path, the start and
   each collector pass) uses the same rule before it erases a file: when the
   database does not own the root, it erases nothing, every pending record
   stays (so the delete answers `unavailable`), and it logs the two ids,
