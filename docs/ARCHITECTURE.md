@@ -2299,9 +2299,9 @@ generation right before they send:
   the reply's data: its timeout or cancel answer is not compared with
   `started`. A reply whose own credential check met a pending change stays
   the retryable `unavailable` (HTTP 503) also when the change has ended
-  before the last check. A `notifications/cancelled` answers `202` only
-  when it took effect (or when no call of its agent runs with the id that
-  it names). It takes the agent's credential decision lock (the lock that
+  before the last check unless a higher answer applies.
+  A `notifications/cancelled` answers `202` when the daemon accepts it.
+  It takes the agent's credential decision lock (the lock that
   a change holds from before its commit until its signal) and, while it
   holds it, makes the same checks and its effect with no await, so a
   cancel never crosses a rotation. A pending or unknown credential change
@@ -4550,8 +4550,8 @@ its 250 ms budget is left out of that reply).
   re-checked with `still_valid` before it is answered, as RPC reads are,
   and every JSON reply that ran no first-run write gets the request
   guard's last check, which never waits for a credential change (§5, the
-  `/mcp` JSON reply). A `notifications/cancelled` answers `202` only when
-  it took effect: during a credential change it answers the retryable
+  `/mcp` JSON reply). A `notifications/cancelled` answers `202` when
+  the daemon accepts it; during a credential change it answers the retryable
   `unavailable` (HTTP 503) at once, and it waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
