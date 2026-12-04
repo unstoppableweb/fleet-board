@@ -4546,13 +4546,15 @@ async fn a_waiting_probe_does_not_start_after_shutdown() -> TestResult {
     *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
     let (waiting_probe, waiting_answer) = HeldCase::probe(&case.other);
     probes.send(waiting_probe).await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while probes.capacity() < PROBE_QUEUE {
-        if tokio::time::Instant::now() >= deadline {
-            return Err("the worker takes the queued probe".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Requests are read in order: the busy reply to a probe of a running
+    // channel shows that the probe before it waits in the worker's queue.
+    let (barrier, barrier_answer) = HeldCase::probe(&slow_agents[1]);
+    probes.send(barrier).await?;
+    let error = tokio::time::timeout(Duration::from_secs(10), barrier_answer)
+        .await??
+        .err()
+        .ok_or("a probe of a running channel does not run")?;
+    assert_eq!(error.message, busy().message, "{error:?}");
     // A freed slot: the next pass pauses in its maintenance await first.
     tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
     tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
