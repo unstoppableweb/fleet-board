@@ -16,11 +16,16 @@
 //   forgets references and lookups, including those still in flight.
 import { hasLevelChange, hasMentionChange, isSubscriberEcho } from "../history";
 import { itemHash } from "../route";
+import { redactText } from "../safeLinks";
 import { cursorSeq, cursorStoreId, type ActivityKind, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
 
 export const ACTIVITY_PAGE = 50;
 /** Live events held while the first page loads (more and the page is simply read again). */
 export const MAX_HELD = 1000;
+
+export function actorLabel(event: EventEnvelope): string {
+  return redactText(event.actor_name || "administrator") + (event.via === "local_admin" ? " (as local admin)" : "");
+}
 
 /** The filters the panel offers, with the event kinds each admits live (the daemon's groups). */
 export const ACTIVITY_FILTERS: ReadonlyArray<{ kind: ActivityKind; label: string; events: readonly string[]; feature?: string }> = [
