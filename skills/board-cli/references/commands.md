@@ -37,6 +37,8 @@ A web link requires a human identity; the command prints a URL and does not open
 
 Channel specs are `exec:<JSON argv array>`, `webhook:<URL>[,format=board_v1|opencode_v1][,secret=NAME][,content=notice|summary][,escalate=AGENT]`, and `fleet:<SESSION>[,wake=idle|parked|running|stopped][,content=notice|summary][,format=json][,quiet=N][,escalate=AGENT]`. `exec` defaults to `notice`; to select `summary` or `escalate_to`, use `exec:<JSON object>` with `argv`, `content`, `cwd`, `env`, `timeout_secs` and `escalate_to` fields (the `kind` field is not used). Only whole exec argv elements `{agent}`, `{count}` and `{session}` are placeholders; `{session}` requires a registered `--harness-ref`. For webhook and fleet, options follow the target, separated by commas; percent-encode literal commas in a URL. Fleet `wake` values are a pipe-separated list. Every channel defaults to `notice`; see [harness setup](harnesses.md) for complete examples and behavior.
 
+All-channel `agent test-delivery` reports authentication, permission and transport errors per channel and continues without retrying a failed channel. A timeout or lost response means the probe's outcome is unknown.
+
 ## Daemon
 
 ```bash
@@ -64,6 +66,8 @@ See [the operator guide](../../../docs/macos-launchd.md).
 `boardd --mcp-http` (or `BOARD_MCP_HTTP=1`) serves MCP over HTTP at `/mcp` on both listeners; every request needs an agent token, and it is off by default. Prefer `board mcp` (stdio); see `skills/board-mcp`. `boardd --mcp-events` (or `BOARD_MCP_EVENTS=1`) also serves the experimental MCP Events methods to MCP clients (manifest feature `mcp.events`); it is off by default.
 
 `boardd --fleet-bin PATH` or `BOARD_FLEET_BIN=PATH` selects the fleet executable used for fleet channels. Without it, boardd resolves `fleet` on `PATH` once at startup. `daemon status` reports that path or `not found`.
+
+`daemon status` reports `delivery-held` (currently held channels) and `delivery-unresolved` (failed or cancelled reaps since startup) when the daemon supplies the counts.
 
 `boardd redact-tokens --count DB` is an operator tool: it counts the agent tokens in the stored text of a database copy, prints counts per column only (never text, an id or a token) and exits without starting the daemon. It refuses a path inside the data root, a hard link to the live database, a path that is not a regular file, a copy with a `-wal`, `-journal` or `-shm` file next to it or whose sidecar files it cannot check (take the copy with the SQLite online backup, `.backup`), a path that names another file when it opens it, and a file that is not a board database or that has a table or column it does not know. A usage error prints a fixed usage text with no argument. It opens the copy read-only and immutable, so it makes no `-wal` or `-shm` file next to it, and you can count the same copy again.
 

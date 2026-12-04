@@ -1866,6 +1866,20 @@ fn event_envelopes() -> Vec<EventEnvelope> {
         .collect()
 }
 
+#[test]
+fn an_older_daemon_status_omits_delivery_counts() {
+    let mut value = results()
+        .into_iter()
+        .find(|(method, _)| method == "daemon_status")
+        .unwrap()
+        .1;
+    let status = value.as_object_mut().unwrap();
+    status.remove("delivery_held");
+    status.remove("delivery_unresolved");
+    let decoded: DaemonStatus = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+}
+
 fn results() -> Vec<(String, Value)> {
     let board = board();
     let board_info = BoardInfo {
@@ -1906,6 +1920,8 @@ fn results() -> Vec<(String, Value)> {
                 cursor: cursor(),
                 http_url: Some("http://127.0.0.1:4740".to_owned()),
                 subscribers: 2,
+                delivery_held: Some(1),
+                delivery_unresolved: Some(1),
                 fleet_bin: Some("/usr/local/bin/fleet".to_owned()),
             })
             .unwrap(),

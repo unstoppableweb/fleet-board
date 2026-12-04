@@ -4519,6 +4519,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "result": {
         "build": "test-build",
         "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "delivery_held": 1,
+        "delivery_unresolved": 1,
         "fleet_bin": "/usr/local/bin/fleet",
         "http_url": "http://127.0.0.1:4740",
         "pid": 1234,
@@ -7570,6 +7572,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment.if_version",
         "delivery.urgency",
         "delivery.maybe_started",
+        "delivery.status",
         "inbox.more",
         "item.due",
         "query.due",

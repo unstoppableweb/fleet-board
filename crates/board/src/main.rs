@@ -437,6 +437,67 @@ fn error_exit_code(
     }
 }
 
+fn delivery_probe_error(error: &ClientError) -> ApiError {
+    let (code, message, unknown) = match error {
+        ClientError::Api(error) => return error.clone(),
+        ClientError::Unauthorized => (
+            ErrorCode::Unauthorized,
+            "the probe requires a valid credential",
+            None,
+        ),
+        ClientError::Forbidden => (
+            ErrorCode::Forbidden,
+            "the credential cannot probe this channel",
+            None,
+        ),
+        ClientError::NotRunning => (ErrorCode::Unavailable, "boardd is not running", None),
+        ClientError::Timeout { method, .. } => (
+            ErrorCode::Timeout,
+            "the probe timed out; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::ResponseLost { method, .. } => (
+            ErrorCode::Internal,
+            "the probe response was lost; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::NotSent(_) => (ErrorCode::Internal, "the probe request was not sent", None),
+        ClientError::Spawn(_)
+        | ClientError::Io(_)
+        | ClientError::Protocol(_)
+        | ClientError::Unsupported(_) => (ErrorCode::Internal, "the channel probe failed", None),
+    };
+    ApiError::with_details(
+        code,
+        output::safe_text(message),
+        unknown.map(|method| json!({"outcome":"unknown","method":method})),
+        unknown.is_some(),
+    )
+}
+
+#[test]
+fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
+    for (failure, code, exit) in [
+        (ClientError::NotRunning, ErrorCode::Unavailable, 1),
+        (
+            ClientError::Timeout {
+                method: "test_delivery",
+                timeout: Duration::from_secs(1),
+                log: PathBuf::new(),
+            },
+            ErrorCode::Timeout,
+            9,
+        ),
+    ] {
+        let error = delivery_probe_error(&failure);
+        assert_eq!(error.code, code);
+        assert_eq!(
+            error_exit_code(&failure.into(), &error, "agent", false) as u8,
+            exit
+        );
+    }
+}
+
 fn normalize_owner_conflict(error: &mut ApiError) {
     if error.code != ErrorCode::Conflict {
         return;
@@ -2958,8 +3019,17 @@ async fn daemon(app: &App, command: Daemon) -> Result<u8> {
     if app.json {
         println!("{result}");
     } else {
+        let delivery = match (
+            result["delivery_held"].as_u64(),
+            result["delivery_unresolved"].as_u64(),
+        ) {
+            (Some(held), Some(unresolved)) => {
+                format!(" delivery-held={held} delivery-unresolved={unresolved}")
+            }
+            _ => String::new(),
+        };
         println!(
-            "running pid={} {} fleet-bin={}",
+            "running pid={} {} fleet-bin={}{delivery}",
             result["pid"],
             result["http_url"].as_str().unwrap_or(""),
             result["fleet_bin"].as_str().unwrap_or("not found")
@@ -3594,9 +3664,10 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     Ok(result) => result,
                     // Without `--channel`, a channel's error is reported and
                     // the probe goes on; the exit code is the first error's.
-                    Err(ClientError::Api(error)) if all => {
+                    Err(failure) if all => {
+                        let error = delivery_probe_error(&failure);
                         if exit == 0 {
-                            let source = anyhow::Error::new(ClientError::Api(error.clone()));
+                            let source = anyhow::Error::new(failure);
                             exit = error_exit_code(&source, &error, "agent", false) as u8;
                         }
                         if !app.json {

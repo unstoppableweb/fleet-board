@@ -2378,6 +2378,10 @@ generation right before they send:
   prompt a second time. This is a known window; a follow-up change closes
   it.
 
+- **Fleet repoint settlement.** The worker confirms the reap of the current
+  session lookup before it starts the pending lookup, and confirms the reap
+  of the pending lookup before it settles the repoint or sends a payload.
+
 So, except for the known open paths below, nothing that boardd hands to a
 socket, a pipe or a relay after a delete commits holds the removed text,
 and nothing goes to a credential after its revocation commits. A
@@ -4859,6 +4863,8 @@ pending | retrying → cancelled
   made (fail closed, logged once as `delivery.reservation_cap`) until a
   job ends or a reap is confirmed. The slots allow at most 14 `Running`
   reservations, so the cap is reached only with held channels.
+  Each pass joins all ready reaps, recovery probes, manual probes and
+  deliveries, in that order, before claiming; claims precede manual probes.
 - **Exclusion snapshot.** `claim_delivery` and `next_delivery_due` take a
   set of channel ids that the worker cannot admit now. The store skips
   those channels for fresh, retrying and reclaimed rows alike: it does not
@@ -4876,9 +4882,11 @@ pending | retrying → cancelled
 - **Probes.** `test_delivery` runs in its own two worker slots, never in the
   delivery slots, and waits at most 140 s; a probe that could not finish
   before its requester stops waiting does not run (its whole attempt,
-  timeout + 2 s, must fit), and a queued probe re-checks its requester's
-  credential when it starts. A probe of a busy channel answers busy as soon
-  as it takes a probe slot, and never waits for its channel.
+  timeout + 2 s, and `REAP_BOUND` after it must fit). A queued probe checks
+  its requester's credential when it starts, then checks the remaining time
+  and whether the caller still waits just before the transport. A probe of
+  a busy channel answers busy as soon as it takes a probe slot, and never
+  waits for its channel.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
@@ -4943,14 +4951,20 @@ pending | retrying → cancelled
   id only), also if the channel is deleted. So no batch and no probe of
   that channel starts while a child of an earlier attempt is not reaped;
   the channel is admitted again only after the reap.
-  The children in a channel's reap scope are the delivery child (exec and
-  fleet) and the probe transports; the process-group pin has its own
-  clean-up (below).
+  Each fleet repoint lookup runs in its own reap scope under the lookup
+  timeout, drain grace and a margin. An overdue reap leaves the channel
+  `Held` and the repoint pending, with no settlement or send. Delivery and
+  probe transports run in their own attempt scopes; the process-group pin
+  has its own clean-up (below).
   The barrier is process-local: at startup, boardd decides the outcome of
   each batch in flight by the reclaim rule. A
   graceful stop stops claiming and joins only the active jobs, which are
   bounded because none waits for a channel; it does not join the reaps of
   `Held` channels, which end with the process.
+- **Delivery status.** The `delivery.status` feature announces the optional
+  `daemon_status` fields `delivery_held` (channels now held) and
+  `delivery_unresolved` (failed or cancelled reaps since daemon startup).
+  These process-local counts start at zero and do not produce store events.
 - **Degraded channels.** Three consecutive dead batches (or one batch
   refused as `unauthorized_caller`, see Failure reasons) mark the channel
   `degraded` (shown with its next probe by `board agent show`) and pause

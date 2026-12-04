@@ -145,6 +145,8 @@ pub mod feature {
     /// was stopped and reaped before the retry) and the private inbox event
     /// `delivery_maybe_started` with the attempt.
     pub const DELIVERY_MAYBE_STARTED: &str = "delivery.maybe_started";
+    /// Daemon status reports held delivery channels and unresolved reaps.
+    pub const DELIVERY_STATUS: &str = "delivery.status";
     /// `inbox_after` counts only known events toward its limit, returns the
     /// cursor of the last row it read (also on an empty batch) and sets
     /// `more` when more rows may follow.
@@ -411,6 +413,7 @@ impl Manifest {
                 feature::COMMENT_IF_VERSION,
                 feature::DELIVERY_URGENCY,
                 feature::DELIVERY_MAYBE_STARTED,
+                feature::DELIVERY_STATUS,
                 feature::INBOX_MORE,
                 feature::ITEM_DUE,
                 feature::QUERY_DUE,

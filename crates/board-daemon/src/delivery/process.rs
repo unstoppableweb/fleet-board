@@ -51,9 +51,7 @@ struct ScopeState {
 }
 
 tokio::task_local! {
-    /// The running attempt's reap scope. Unset outside the worker's attempt
-    /// (a `fleet session show` while a repoint settles, or a test): a
-    /// dropped child's reap then runs on its own.
+    /// A transport attempt or fleet repoint lookup owns its own reap scope.
     pub(super) static REAP_SCOPE: std::sync::Arc<ReapScope>;
 }
 
@@ -124,17 +122,14 @@ pub(super) struct Overdue {
 }
 
 impl Overdue {
-    /// Waits for the remaining reaps, with no bound: each child got SIGKILL
-    /// before its reap started. `true` only if every reap ended, which
-    /// [`reap`] does only on a reap or on `ECHILD` for its own pid; a reap
-    /// task that panicked or was cancelled, here or in the barrier, gives
-    /// `false` (fail closed).
-    pub(super) async fn wait(self) -> bool {
-        let mut confirmed = !self.failed;
+    /// Counts unconfirmed reaps, including the barrier's first failure.
+    /// Zero confirms that every reap succeeded.
+    pub(super) async fn wait(self) -> u64 {
+        let mut unresolved = u64::from(self.failed);
         for reap in self.reaps {
-            confirmed &= reap.await.is_ok();
+            unresolved += u64::from(reap.await.is_err());
         }
-        confirmed
+        unresolved
     }
 
     /// An overdue set of the given reaps (tests).
@@ -186,6 +181,21 @@ pub(super) struct Seams {
     /// Gets the scheduler's steps in order: `claims` at the claim step of
     /// each pass, and `probe` for each manual probe that it takes.
     pub(super) steps: Option<std::sync::mpsc::Sender<&'static str>>,
+    pub(super) lookup_timeout: Option<Duration>,
+    pub(super) lookup_reap:
+        Option<std::sync::Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
+    pub(super) credential_read: Option<Gap>,
+    pub(super) probe_elapsed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(super) scheduler: Option<std::sync::Arc<super::tests::SchedulerSeed>>,
+}
+
+#[cfg(test)]
+pub(super) async fn attach_lookup_reap() {
+    if let Some(reap) = seams().lookup_reap
+        && let Some(reap) = reap.lock().await.take()
+    {
+        let _ = REAP_SCOPE.try_with(|scope| scope.state().reaps.push(reap));
+    }
 }
 
 /// The worker's pause between its due query and its wait (tests): the

@@ -1,6 +1,6 @@
 # JSON results and errors
 
-`--json` prints the RPC result directly, without an extra success envelope. Watch prints one event per line. Token registration/rotation preserve the credential-safe CLI output: token omitted unless explicitly requested, with the saved credential path added. Errors always go to stderr as `{"error":{...}}`; stdout is empty on failure. Set `BOARD_NOTICE=0` when parsing stderr as a single JSON error object. Human output is for reading, not parsing.
+`--json` prints the RPC result directly, without an extra success envelope. Watch prints one event per line. Token registration/rotation preserve the credential-safe CLI output: token omitted unless explicitly requested, with the saved credential path added. Errors go to stderr as `{"error":{...}}` with empty stdout, except that `attach add` and all-channel `agent test-delivery` can print aggregate results on stdout and exit nonzero. Set `BOARD_NOTICE=0` when parsing stderr as a single JSON error object. Human output is for reading, not parsing.
 
 ## Launchd start refusal
 
@@ -412,6 +412,12 @@ data: {"agent":{"id":"agt_00000000000000000000000001","name":"builder"},"presenc
 ```
 
 A frame is global (every agent's transitions reach every opted-in stream), is never replayed on resume, never advances a cursor and is never an event. After a reset or a reconnect, call `get_presence` for the ids you hold. A lagged receiver gets `event: presence_resync` with `data: {}`; the stream stays open and the client should call `get_presence`. `board watch` ignores frames. Presence is display-only and never decides whether to steal an item; use owner activity for that decision.
+
+## Delivery status
+
+With `delivery.status`, `board daemon status --json` includes `delivery_held` (channels now held) and `delivery_unresolved` (failed or cancelled reaps since startup). Both start at zero; daemons without the feature omit the fields.
+
+All-channel `agent test-delivery --json` includes authentication, permission and transport failures in `errors`; the other channels' results still appear in `results`. A timeout or lost response carries `details.outcome: "unknown"`.
 
 ## Delivery summary
 

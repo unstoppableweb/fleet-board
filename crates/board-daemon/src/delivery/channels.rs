@@ -749,6 +749,14 @@ impl FleetChannel {
         }
     }
 
+    pub(super) fn lookup_timeout() -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = process::seams().lookup_timeout {
+            return timeout;
+        }
+        Duration::from_secs(30)
+    }
+
     pub(crate) async fn show_session_scope(
         &self,
         registration: &DeliveryChannelRegistration,
@@ -782,11 +790,13 @@ impl FleetChannel {
             command.env("FLEET_HOME", home);
         }
         command.args(["--json", "session", "show", session]);
+        #[cfg(test)]
+        process::attach_lookup_reap().await;
         let output = process::run(
             "fleet",
             command,
             process::Input::plain(&[]),
-            Duration::from_secs(30),
+            Self::lookup_timeout(),
         )
         .await
         .ok()?;
