@@ -56,7 +56,6 @@ import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
-import { Popover } from "../ui/Popover";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
@@ -1004,9 +1003,11 @@ const AnsweredQuestions = lazyPanel(() => import("./QuestionSummary").then((m) =
 const AskedQuestions = lazyPanel(() => import("./QuestionSummary").then((m) => m.AskedQuestions), "the questions");
 const SubTasksSection = lazyPanel(() => import("./SubTasks").then((m) => m.default), "the sub-tasks");
 
-/** The inline title editor, loaded the first time Rename is used. */
-const LazyDuePicker = lazyPanel(() => import("./DuePicker").then((m) => m.default), "the date picker");
+// With its popover: the menu kit's chunk loads with it, not with the task. Pointing at or
+// focusing the due button preloads it, so the picker opens at once.
+const LazyDuePopover = lazyPanel(() => import("./DuePicker").then((m) => m.DuePopover), "the date picker");
 const DUE_KEY = "Shift+d";
+/** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");
 
 function Title(p: { card: ItemCard; controller: ItemController; track: () => void; write: Write; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
@@ -1197,6 +1198,49 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
       },
     }),
   );
+  // Escape, an outside press or focus leaving the due row cancels a pending open.
+  // Focus returns to the due-date button unless it moved to another control.
+  createEffect(() => {
+    if (!dueOpen()) return;
+    const pending = (): boolean => document.querySelector('[data-testid="due-popover"]') === null;
+    const inRow = (target: EventTarget | null): boolean => target instanceof Node && dueButton?.closest("dd")?.contains(target) === true;
+    const restoreFocus = (): void => {
+      const at = document.activeElement;
+      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape" || !pending()) return;
+      e.preventDefault();
+      setDueOpen(false);
+      restoreFocus();
+    };
+    const onPress = (e: PointerEvent): void => {
+      if (!pending() || inRow(e.target)) return;
+      setDueOpen(false);
+      setTimeout(restoreFocus, 0);
+    };
+    let blurTimer = 0;
+    const onFocusOut = (e: FocusEvent): void => {
+      if (!pending()) return;
+      if (e.relatedTarget instanceof Node && !inRow(e.relatedTarget)) setDueOpen(false);
+      if (e.relatedTarget !== null || !inRow(e.target)) return;
+      clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!pending() || inRow(document.activeElement)) return;
+        setDueOpen(false);
+        restoreFocus();
+      }, 0);
+    };
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPress, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    onCleanup(() => {
+      clearTimeout(blurTimer);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPress, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    });
+  });
   /** The priority select shows the item's priority again (the new one, or the old one after a failure). */
   const syncPriority = (): void => {
     if (priorityPicker) priorityPicker.value = card().priority;
@@ -1450,6 +1494,8 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
               ref={dueButton}
               type="button"
               class="picker-select due-button"
+              onPointerEnter={LazyDuePopover.preload}
+              onFocus={LazyDuePopover.preload}
               data-testid="item-due"
               data-mark={dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done")}
               aria-haspopup="dialog"
@@ -1463,9 +1509,9 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
                 {keyLabel(DUE_KEY)}
               </span>
             </button>
-            <Popover open={dueOpen()} anchor={() => dueButton} onClose={() => setDueOpen(false)} role="dialog" label={dueNoun()} testid="due-popover">
-              <LazyDuePicker value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
-            </Popover>
+            <Show when={dueOpen()}>
+              <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
+            </Show>
           </dd>
         </Show>
         <dt>Labels</dt>
