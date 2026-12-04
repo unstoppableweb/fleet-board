@@ -2520,6 +2520,7 @@ mod tests {
                 to: None,
                 comment: None,
                 answers: None,
+                reactivated: false,
             }]),
         };
         let mut active = [owner.id, waited.id, subscriber.id];

@@ -461,6 +461,40 @@ fn column_queries_use_the_column_index() -> TestResult {
     Ok(())
 }
 
+/// The lookup of the latest cleared wait of an item (`get_wait`,
+/// `reactivate_wait`) reads a bounded range of the item's events through the
+/// `events(item_id, seq)` index: no table scan, no sort, never the whole
+/// history of the item or of the board.
+#[test]
+fn wait_lookup_uses_the_item_event_index() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wait-plan.db");
+    let store = SqliteStore::open(&path)?;
+    let connection = Connection::open(&path)?;
+    for sql in [
+        board_store_sqlite::test_support::WAIT_BOUND_SQL,
+        board_store_sqlite::test_support::ENDED_WAIT_SQL,
+    ] {
+        let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let plan: Vec<String> = stmt
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(
+                    rusqlite::types::Null,
+                    stmt.parameter_count(),
+                )),
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<Result<_, _>>()?;
+        let plan = plan.join(" | ");
+        assert!(plan.contains("SEARCH events"), "{sql}\n  -> {plan}");
+        assert!(plan.contains("item_id=?"), "{sql}\n  -> {plan}");
+        assert!(!plan.contains("SCAN events"), "{sql}\n  -> {plan}");
+        assert!(!plan.contains("USE TEMP B-TREE"), "{sql}\n  -> {plan}");
+    }
+    drop(store);
+    Ok(())
+}
+
 #[test]
 fn item_searches_use_their_lookup_indexes() -> TestResult {
     let dir = tempfile::tempdir()?;

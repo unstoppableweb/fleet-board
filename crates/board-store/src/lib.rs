@@ -1093,7 +1093,27 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    /// Brings the latest cleared wait of an item back as its active wait
+    /// (feature `wait.reactivate`): the same `wait_id`, questions and asker,
+    /// and `waiting_since` is now. One `item_updated` event records it.
+    /// An item that already has that wait active is a no-op that returns the
+    /// card and writes nothing. With `expected`, only that wait is
+    /// re-activated. Any other case (another wait, an answered wait, no
+    /// wait, a duplicate item) is `Conflict(WaitCleared)` and writes nothing.
+    async fn reactivate_wait(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        expected: Option<board_core::WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+    /// Reads the latest wait of an item and its state, from one snapshot. A
+    /// cleared wait is read from the newest events of the item
+    /// ([`board_core::limits::WAIT_LOOKUP_EVENTS`]).
+    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError>;
     /// Stores one structured answer comment and clears its wait atomically.
+    /// A cleared wait that [`Store::get_wait`] reads as cleared can still be
+    /// answered: the comment and the answers are recorded the same way.
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,

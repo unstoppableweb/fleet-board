@@ -1999,6 +1999,31 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     assert!(cleared["item"].get("waiting_by").is_none());
+    let plain_wait_id = waiting["item"]["wait_id"]
+        .as_str()
+        .context("plain wait id")?
+        .to_owned();
+    let reactivated = board.json(&[
+        "-b",
+        "web",
+        "task",
+        "ask",
+        tid,
+        "--reactivate",
+        "--wait",
+        &plain_wait_id,
+    ])?;
+    assert_eq!(reactivated["item"]["waiting_on"]["name"], "wait-owner");
+    assert_eq!(reactivated["item"]["waiting_by"]["name"], "test");
+    assert_eq!(
+        reactivated["item"]["waiting_question"],
+        "Need an API decision"
+    );
+    assert_eq!(reactivated["item"]["wait_id"], plain_wait_id.as_str());
+    let unchanged = board.json(&["-b", "web", "task", "ask", tid, "--reactivate"])?;
+    assert_eq!(unchanged["item"]["version"], reactivated["item"]["version"]);
+    let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
+    assert!(cleared["item"].get("waiting_on").is_none());
     board.json(&["-b", "web", "task", "subscribe", tid])?;
     let shown = board.json(&["-b", "web", "task", "show", tid])?;
     let subscribers = shown["item"]["subscribers"]

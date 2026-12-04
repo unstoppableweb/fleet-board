@@ -113,6 +113,7 @@ per client configuration, so `tools/list` never varies per connection.
 | `board_item_heartbeat` | `heartbeat_item` | |
 | `board_item_subscribe`, `board_item_unsubscribe`, `board_item_subscription_level` | `add_subscribers`, `remove_subscribers`, `set_subscription_level` | |
 | `board_item_set_waiting`, `board_item_clear_waiting` | `set_waiting`, `clear_waiting` | |
+| `board_item_reactivate_wait`, `board_item_get_wait` | `reactivate_wait`, `get_wait` | cleared waits stay answerable and can come back (feature `wait.reactivate`) |
 | `board_item_answer_wait` | `answer_wait` | structured waits (#85); added after the fix-forward (#110) made it refuse a missing `wait` and escape generated Markdown |
 | `board_item_history` | `item_history` | `since` |
 | `board_comment_add`, `board_comment_list` | `add_comment`, `list_comments` | `reply_to` on add requires `comment.threads` |

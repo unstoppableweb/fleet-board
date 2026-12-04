@@ -316,6 +316,10 @@ pub enum ItemChange {
         /// Structured answers recorded when the wait was answered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<Box<[crate::wait::ResolvedWaitAnswer]>>,
+        /// The wait is the same wait as before, brought back by
+        /// `reactivate_wait` (feature `wait.reactivate`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reactivated: bool,
     },
     /// Free-form fields were set (with their previous value, absent for a
     /// new key) or unset (with the value they had).
@@ -1390,6 +1394,7 @@ mod tests {
                 }),
                 comment: None,
                 answers: None,
+                reactivated: false,
             },
         ];
 

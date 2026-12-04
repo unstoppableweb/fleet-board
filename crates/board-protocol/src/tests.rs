@@ -1112,6 +1112,17 @@ fn requests() -> Vec<Request> {
             if_version: Some(13),
             if_owner: Some(None),
         })),
+        request(RequestBody::ReactivateWait(ReactivateWaitParams {
+            item: item_ref(),
+            kind: Some(ItemKind::Task),
+            wait: Some(wait_id()),
+            if_version: Some(14),
+            if_owner: Some(None),
+        })),
+        request(RequestBody::GetWait(GetWaitParams {
+            item: item_ref(),
+            kind: Some(ItemKind::Task),
+        })),
         request(RequestBody::AnswerWait(AnswerWaitParams {
             item: item_ref(),
             kind: Some(ItemKind::Task),
@@ -1599,6 +1610,24 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     to: None,
                     comment: Some(comment_id()),
                     answers: Some(resolved_wait_answers().into_boxed_slice()),
+reactivated: false,
+                },
+                ItemChange::WaitingOn {
+                    from: None,
+                    to: Some(WaitingSnapshot {
+                        agent: AgentRef {
+                            id: subscriber_agent_id(),
+                            name: "waiting-agent".parse().unwrap(),
+                            presence: None,
+                        },
+                        question: "Which response API should we use?".to_owned(),
+                        wait_id: Some(wait_id()),
+                        questions: Some(wait_questions().into_boxed_slice()),
+                        asker: Some(Box::new(agent_ref())),
+                    }),
+                    comment: None,
+                    answers: None,
+                    reactivated: true,
                 },
                 ItemChange::Dependents {
                     added: vec![cross_board_snapshot.clone()],
@@ -2563,6 +2592,41 @@ fn results() -> Vec<(String, Value)> {
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
                 cleared_relation: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "reactivate_wait",
+            serde_json::to_value(ItemWritten {
+                item: card.clone(),
+                created: false,
+                cursor: cursor(),
+                replayed: false,
+                inbox_cursor: None,
+                mentions: board_core::MentionOutcome::default(),
+                cleared_relation: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "get_wait",
+            serde_json::to_value(GetWaitResult {
+                wait: Some(board_core::WaitView {
+                    state: board_core::WaitState::Cleared,
+                    wait_id: wait_id(),
+                    agent: AgentRef {
+                        id: subscriber_agent_id(),
+                        name: "waiting-agent".parse().unwrap(),
+                        presence: None,
+                    },
+                    asker: Some(agent_ref()),
+                    question: "Which response API should we use?".to_owned(),
+                    questions: Some(wait_questions()),
+                    since: None,
+                    ended_at: Some(Timestamp(1_700_000_000_000)),
+                    comment: Some(comment_id()),
+                }),
+                cursor: cursor(),
             })
             .unwrap(),
         ),
@@ -3800,6 +3864,7 @@ fn request_mutation_classification_is_consistent() {
         "set_owner",
         "set_waiting",
         "clear_waiting",
+        "reactivate_wait",
         "answer_wait",
         "add_subscribers",
         "set_subscription_level",

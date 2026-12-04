@@ -76,7 +76,8 @@ pub use inbox::{
     comment_threads_contract, inbox_direct_contract,
     inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
     inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
-    structured_wait_answer_race_contract, structured_wait_contract, waiting_on_contract,
+    structured_wait_answer_race_contract, structured_wait_contract,
+    wait_reactivate_concurrency_contract, wait_reactivate_contract, waiting_on_contract,
 };
 mod history;
 pub use history::{
@@ -2380,6 +2381,8 @@ where
     waiting_on_contract(factory().await).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
+    Box::pin(wait_reactivate_contract(factory().await)).await?;
+    wait_reactivate_concurrency_contract(factory().await).await?;
     disable_agent_releases_owned_items_contract(factory().await).await?;
     heartbeat_idempotency_contract(factory().await).await?;
     heartbeat_steal_race_contract(factory().await).await?;
@@ -2952,6 +2955,20 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::structured_wait_answer_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_reactivate_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_reactivate_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_reactivate_concurrency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_reactivate_concurrency_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

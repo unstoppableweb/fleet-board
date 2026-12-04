@@ -48,17 +48,18 @@ use board_protocol::rpc::{
     MarkDuplicateMethod, MarkDuplicateParams, MentionsOfMethod, MentionsOfParams, Method,
     MoveItemBoardMethod, MoveItemBoardParams, MoveItemMethod, MoveItemParams, MoveToParam,
     NewStatusParam, PositionParam, PurgeDescriptionRevisionsMethod,
-    PurgeDescriptionRevisionsParams, RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod,
-    RelateItemsParams, ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod,
-    ReleaseItemParams, RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod,
-    RemoveSubscribersParams, ReopenThreadMethod, ReopenThreadParams, ReorderStatusesMethod,
-    ReorderStatusesParams, RepointFleetChannelMethod, RepointFleetChannelParams,
-    ResolveThreadMethod, ResolveThreadParams, RotateAgentTokenMethod, RotateAgentTokenParams,
-    SetMemberRoleMethod, SetMemberRoleParams, SetOwnerMethod, SetOwnerParams, SetWaitingMethod,
-    SetWaitingParams, ShutdownMethod, ShutdownParams, UnrelateItemsMethod, UnwatchBoardMethod,
-    UnwatchBoardParams, UpdateAgentMethod, UpdateAgentParams, UpdateBoardMethod, UpdateBoardParams,
-    UpdateItemMethod, UpdateItemParams, UpdateLabelMethod, UpdateLabelParams, UpdateStatusMethod,
-    UpdateStatusParams, WatchBoardMethod, WatchBoardParams, WhoamiMethod, WhoamiParams,
+    PurgeDescriptionRevisionsParams, ReactivateWaitMethod, ReactivateWaitParams,
+    RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod, RelateItemsParams,
+    ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod, ReleaseItemParams,
+    RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod, RemoveSubscribersParams,
+    ReopenThreadMethod, ReopenThreadParams, ReorderStatusesMethod, ReorderStatusesParams,
+    RepointFleetChannelMethod, RepointFleetChannelParams, ResolveThreadMethod, ResolveThreadParams,
+    RotateAgentTokenMethod, RotateAgentTokenParams, SetMemberRoleMethod, SetMemberRoleParams,
+    SetOwnerMethod, SetOwnerParams, SetWaitingMethod, SetWaitingParams, ShutdownMethod,
+    ShutdownParams, UnrelateItemsMethod, UnwatchBoardMethod, UnwatchBoardParams, UpdateAgentMethod,
+    UpdateAgentParams, UpdateBoardMethod, UpdateBoardParams, UpdateItemMethod, UpdateItemParams,
+    UpdateLabelMethod, UpdateLabelParams, UpdateStatusMethod, UpdateStatusParams, WatchBoardMethod,
+    WatchBoardParams, WhoamiMethod, WhoamiParams,
 };
 use board_protocol::{ApiError, ErrorCode};
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -2618,13 +2619,41 @@ async fn item_command(
         Item::Ask {
             item,
             clear,
+            reactivate,
             wait,
             agent,
             question,
             questions,
         } => {
             let item = kind_item(app, &item, kind)?;
-            if clear {
+            if wait.is_some() && !clear && !reactivate {
+                return Err(
+                    ApiError::invalid_request("--wait needs --clear or --reactivate").into(),
+                );
+            }
+            if reactivate {
+                // An older daemon has no `reactivate_wait`.
+                if !client
+                    .welcome()
+                    .manifest
+                    .has_feature(board_protocol::feature::WAIT_REACTIVATE)
+                {
+                    return Err(ClientError::Unsupported(
+                        "daemon does not support wait.reactivate".into(),
+                    )
+                    .into());
+                }
+                let reactivated = client
+                    .call::<ReactivateWaitMethod>(ReactivateWaitParams {
+                        item,
+                        kind: Some(kind),
+                        wait,
+                        if_version: None,
+                        if_owner: None,
+                    })
+                    .await?;
+                (serde_json::to_value(reactivated)?, "waiting")
+            } else if clear {
                 let params = ClearWaitingParams {
                     item,
                     kind: Some(kind),
