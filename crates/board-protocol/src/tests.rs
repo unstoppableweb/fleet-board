@@ -165,6 +165,7 @@ fn agent() -> Agent {
         created_at: Timestamp(1_799_999_900_000),
         last_seen_at: Some(Timestamp(1_800_000_000_000)),
         delivery: None,
+        delivery_prefs: board_core::DeliveryPrefs::default(),
     }
 }
 
@@ -650,7 +651,21 @@ fn delivery_payload() -> board_core::DeliveryPayload {
     payload.messages[0].status_from = Some("Queued".to_owned());
     payload.messages[0].status_to = Some("Active".to_owned());
     payload.messages[1].sender_name = Some("builder".to_owned());
+    // Only a digest batch names its lane.
+    payload.lane = Some(board_core::DeliveryLane::Digest);
     payload
+}
+
+/// Delivery lanes: an agent with delivery lanes and digests on.
+fn agent_with_delivery_prefs() -> Agent {
+    Agent {
+        delivery_prefs: board_core::DeliveryPrefs {
+            digest_secs: 1_800,
+            immediate_topics: vec![board_core::Topic::Status],
+            digest_topics: vec![board_core::Topic::Comment, board_core::Topic::Reaction],
+        },
+        ..agent()
+    }
 }
 
 fn structured_wait_message() -> board_core::Message {
@@ -723,6 +738,11 @@ fn requests() -> Vec<Request> {
             harness: Some(Some(Harness::Cursor)),
             harness_ref: Some(Some("session-456".to_owned())),
             delivery_channels: None,
+            delivery_prefs: Some(board_core::DeliveryPrefsPatch {
+                digest_secs: Some(1_800),
+                immediate_topics: Some(vec![board_core::Topic::Status]),
+                digest_topics: Some(vec![board_core::Topic::Comment]),
+            }),
         })),
         request(RequestBody::RepointFleetChannel(
             RepointFleetChannelParams {
@@ -3585,6 +3605,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             "daemon_info": daemon_info,
             "structured_wait_message": round_trip(&structured_message),
             "delivery_payload": round_trip(&delivery_payload()),
+            "agent_delivery_prefs": round_trip(&agent_with_delivery_prefs()),
             "structured_wait_message_summary": round_trip(&structured_message_summary),
         })
     );

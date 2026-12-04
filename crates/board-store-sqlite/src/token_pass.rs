@@ -133,6 +133,7 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("deliveries", "channel_id", ID),
     ("deliveries", "message_id", ID),
     ("deliveries", "state", ENUM),
+    ("deliveries", "lane", ENUM),
     ("deliveries", "batch_key", HASH),
     ("deliveries", "batch_data", Json(21)),
     ("delivery_channels", "id", ID),

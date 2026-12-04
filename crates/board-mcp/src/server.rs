@@ -287,6 +287,9 @@ impl<B: Backend> McpServer<B> {
                 if let Some(display_name) = args.display_name {
                     params.insert("display_name".to_owned(), json!(display_name));
                 }
+                if let Some(prefs) = args.delivery_prefs {
+                    params.insert("delivery_prefs".to_owned(), json!(prefs));
+                }
                 let body = request_body("update_agent", Value::Object(params))?;
                 self.backend.call(body, key).await.map(Outcome::Value)
             }
