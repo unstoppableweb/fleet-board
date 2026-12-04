@@ -59,13 +59,13 @@ export default function ListView(props: {
   });
 
   const groups = mapArray(props.statuses, (status): RowGroup<string> => {
-    const rows = createMemo(() => {
+    const rows = createMemo((): readonly string[] => {
       ctx.view.column(status.id);
       if (ctx.filtering() || ctx.sortedByActivity()) {
         for (const id of ctx.store.columnIds(status.id)) ctx.view.card(id);
       }
-      return ctx.ids(status.id);
-    }, undefined, { equals: false });
+      return ctx.ids(status.id).slice();
+    });
     return {
       id: status.id,
       name: status.name,
@@ -115,7 +115,7 @@ export default function ListView(props: {
       const rows = group?.rows;
       if (group !== undefined && rows?.includes(id)) {
         if (back !== undefined) setSelected(id);
-        previous = { id, group: group.id, rows: rows.slice() };
+        previous = { id, group: group.id, rows };
         target = () => rowElement(id);
       } else {
         const before = previous?.id === id ? previous : undefined;
@@ -237,7 +237,7 @@ export default function ListView(props: {
           return (
             <Show when={stale() || paging()}>
               <Show when={!stale() || failed()} fallback={<span class="muted" role="status">{loading() ? "Refreshing…" : "Retrying refresh…"}</span>}>
-                <Button size="sm" variant="ghost" class="list-more" disabled={loading() || reloading()} onClick={retry}>
+                <Button size="sm" variant="ghost" class="list-more" busy={loading() || reloading()} onClick={retry}>
                   {reloading() ? "Refreshing…" : loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
                 </Button>
               </Show>
