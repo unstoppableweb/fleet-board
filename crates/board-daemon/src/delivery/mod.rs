@@ -109,6 +109,10 @@ fn attempt_timeout(registration: &DeliveryChannelRegistration) -> Duration {
 /// One attempt of a payload that holds no comment text (a channel probe).
 /// `Err`: a child of the attempt is not reaped within the bound, so the
 /// probe records nothing ([`Halt::Unreaped`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a probe uses the same transport inputs and check as a batch"
+)]
 async fn attempt(
     webhook: &WebhookChannel,
     fleet: &FleetChannel,
@@ -117,6 +121,7 @@ async fn attempt(
     agent: &AgentRef,
     payload: &DeliveryPayload,
     key: &str,
+    check: &SendCheck<'_>,
 ) -> Result<Attempt, process::Overdue> {
     attempt_checked(
         webhook,
@@ -126,7 +131,7 @@ async fn attempt(
         agent,
         payload,
         key,
-        &SendCheck::ALWAYS,
+        check,
     )
     .await
     .or_else(|halt| match halt {
@@ -140,9 +145,7 @@ async fn attempt(
 /// Why an attempt has no outcome to record.
 #[derive(Debug)]
 enum Halt {
-    /// `check` found, right before the channel handed the payload off, that
-    /// a comment delete or purge began after the worker checked it.
-    /// A stale attempt sends nothing.
+    /// The handoff check refused some or all of the payload.
     Stale,
     /// A child that the attempt dropped was not reaped within
     /// [`process::REAP_BOUND`]. The worker records nothing (a batch stays in
@@ -330,7 +333,7 @@ impl SendCheck<'_> {
 /// that commits after that read is seen there, with no await. A restart
 /// loses the epochs; the store's own check (a disable cancels the agent's
 /// deliveries in its transaction) covers a disable committed before it.
-/// An agent's entry stays while a worker or a disable holds it.
+/// An agent's entry stays in the registry while a hold on it is alive.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Disables(Arc<std::sync::Mutex<HashMap<AgentId, Arc<Epochs>>>>);
 
@@ -381,10 +384,18 @@ impl Disables {
     }
 
     /// The agent's epochs, for the worker.
-    pub(crate) fn watch(&self, agent: AgentId) -> EpochWatch {
+    fn watch(&self, agent: AgentId, shutdown: watch::Receiver<bool>) -> EpochWatch {
         let hold = self.hold(agent);
         let state = hold.epochs().state.subscribe();
-        EpochWatch { hold, state }
+        EpochWatch {
+            hold,
+            state,
+            shutdown,
+        }
+    }
+
+    pub(crate) fn live_agents(&self) -> Vec<AgentId> {
+        self.entries().keys().copied().collect()
     }
 
     /// Starts one disable of `agent`, before its store call. Drop the guard
@@ -395,8 +406,7 @@ impl Disables {
         DisableGuard(hold)
     }
 
-    /// Raises the epoch of `agent` when a worker or a disable holds it; an
-    /// agent with no entry has no attempt in progress.
+    /// Raises the epoch of `agent` if its registry entry is held.
     pub(crate) fn raise(&self, agent: AgentId) {
         if let Some(epochs) = self.entries().get(&agent) {
             epochs.raise(0);
@@ -442,19 +452,22 @@ impl Drop for Hold {
 
 /// A worker's view of one agent's epochs.
 #[derive(Debug)]
-pub(crate) struct EpochWatch {
+struct EpochWatch {
     hold: Hold,
     state: watch::Receiver<DisableState>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl EpochWatch {
-    /// The agent's epoch once no disable of it is pending.
+    /// The agent's epoch once no disable is pending, or `None` on shutdown.
     async fn settled(&mut self) -> Option<u64> {
-        self.state
-            .wait_for(|state| state.pending == 0)
-            .await
-            .ok()
-            .map(|state| state.epoch)
+        tokio::select! {
+            biased;
+            _ = self.shutdown.wait_for(|stopping| *stopping) => None,
+            state = self.state.wait_for(|state| state.pending == 0) => {
+                state.ok().map(|state| state.epoch)
+            }
+        }
     }
 }
 
@@ -633,8 +646,7 @@ async fn deliver_batch(
     // have rewritten this frozen payload: never hand off the copy
     // claimed before it. Reload the stored payload once the redaction
     // settles, and keep the session that the repoint settlement chose.
-    // The channel checks again right before it hands the payload off: a
-    // stale attempt sent nothing, and the worker reloads and tries again.
+    // A stopped attempt is retried in full while the batch is current.
     let mut retry = false;
     let result = loop {
         while store.redaction_generation().started != generation {
@@ -972,6 +984,7 @@ async fn deliver_probe(
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
     probe: Probe,
+    mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
     let fleet_bin = if matches!(
         &probe.channel.registration,
@@ -991,35 +1004,52 @@ async fn deliver_probe(
             failure: None,
         })
     };
-    if too_late(&probe) {
+    let epoch = if too_late(&probe) {
+        None
+    } else {
+        epochs.settled().await
+    };
+    let Some(epoch) = epoch else {
         if let Ok(cursor) = store.head().await {
             let _ = probe.reply.send(retrying(cursor));
         }
         return None;
-    }
+    };
     let mut payload =
         DeliveryPayload::test(probe.agent.clone(), probe.channel.registration.content());
     payload.session.clone_from(&probe.session);
     let key = format!("test-{}", rand::random::<u64>());
-    let current = requester_still_valid(store.as_ref(), &probe.requester).await
-        && store
+    let receiver = if requester_still_valid(store.as_ref(), &probe.requester).await {
+        store
             .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
             .await
-            .is_ok_and(|agent| {
+            .ok()
+            .filter(|agent| {
                 agent.state == board_core::AgentState::Active
+                    && agent.expires_at.is_none_or(|at| Timestamp::now() < at)
                     && agent.delivery_channels.iter().any(|channel| {
                         channel.id == probe.channel.id
                             && channel.registration == probe.channel.registration
                     })
-            });
-    if current && too_late(&probe) {
+            })
+    } else {
+        None
+    };
+    if receiver.is_some() && too_late(&probe) {
         if let Ok(cursor) = store.head().await {
             let _ = probe.reply.send(retrying(cursor));
         }
         return None;
     }
     let mut overdue = None;
-    let transport = if current {
+    let transport = if let Some(receiver) = receiver {
+        let check = SendCheck {
+            store: None,
+            generation: 0,
+            disable: Some((&epochs.hold, epoch)),
+            expires_at: receiver.expires_at,
+            pause: None,
+        };
         match attempt(
             &webhook,
             &fleet,
@@ -1028,6 +1058,7 @@ async fn deliver_probe(
             &probe.agent,
             &payload,
             &key,
+            &check,
         )
         .await
         {
@@ -1092,19 +1123,22 @@ async fn deliver_channel_probe(
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
     probe: ChannelProbe,
+    mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
-    let mut channel = store
+    let epoch = epochs.settled().await?;
+    let receiver = store
         .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
         .await
         .ok()
-        .filter(|agent| agent.state == board_core::AgentState::Active)
-        .and_then(|agent| {
-            agent.delivery_channels.into_iter().find(|channel| {
-                channel.id == probe.channel.id
-                    && channel.state == board_core::DeliveryChannelState::Degraded
-                    && channel.registration == probe.channel.registration
-            })
+        .filter(|agent| {
+            agent.state == board_core::AgentState::Active
+                && agent.expires_at.is_none_or(|at| Timestamp::now() < at)
         })?;
+    let mut channel = receiver.delivery_channels.into_iter().find(|channel| {
+        channel.id == probe.channel.id
+            && channel.state == board_core::DeliveryChannelState::Degraded
+            && channel.registration == probe.channel.registration
+    })?;
     if channel.pending_session.is_some() {
         match settle_pending_repoint(store.as_ref(), fleet.as_ref(), probe.agent.id, &mut channel)
             .await
@@ -1114,23 +1148,19 @@ async fn deliver_channel_probe(
             RepointSettlement::Unreaped(overdue) => return Some(overdue),
         }
     }
-    let still_current = store
-        .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
-        .await
-        .is_ok_and(|agent| {
-            agent.state == board_core::AgentState::Active
-                && agent.delivery_channels.iter().any(|current| {
-                    current.id == channel.id
-                        && current.state == board_core::DeliveryChannelState::Degraded
-                        && current.registration == channel.registration
-                })
-        });
-    if !still_current {
+    if channel.state != board_core::DeliveryChannelState::Degraded {
         return None;
     }
     let mut payload = DeliveryPayload::test(probe.agent.clone(), channel.registration.content());
     payload.session = probe.session;
     let key = format!("probe-{}", rand::random::<u64>());
+    let check = SendCheck {
+        store: None,
+        generation: 0,
+        disable: Some((&epochs.hold, epoch)),
+        expires_at: receiver.expires_at,
+        pause: None,
+    };
     let result = match attempt(
         &webhook,
         &fleet,
@@ -1139,6 +1169,7 @@ async fn deliver_channel_probe(
         &probe.agent,
         &payload,
         &key,
+        &check,
     )
     .await
     {
@@ -1213,6 +1244,8 @@ fn start_channel_probes(
     reservations: &mut Reservations,
     queue: &mut VecDeque<ChannelProbe>,
     tasks: &mut Jobs,
+    disables: &Disables,
+    shutdown: &watch::Receiver<bool>,
 ) {
     while tasks.len() < RECOVERY_SLOTS {
         let Some(probe) = queue.pop_front() else {
@@ -1222,6 +1255,7 @@ fn start_channel_probes(
             continue;
         }
         let channel = probe.channel.id.clone();
+        let epochs = disables.watch(probe.agent.id, shutdown.clone());
         reservations.start(
             tasks,
             channel,
@@ -1230,6 +1264,7 @@ fn start_channel_probes(
                 transports.webhook.clone(),
                 Arc::clone(&transports.fleet),
                 probe,
+                epochs,
             ),
         );
     }
@@ -1244,6 +1279,8 @@ fn start_probe(
     reservations: &mut Reservations,
     probe: Probe,
     tasks: &mut Jobs,
+    disables: &Disables,
+    shutdown: &watch::Receiver<bool>,
 ) {
     #[cfg(test)]
     step("probe");
@@ -1252,6 +1289,7 @@ fn start_probe(
         return;
     }
     let channel = probe.channel.id.clone();
+    let epochs = disables.watch(probe.agent.id, shutdown.clone());
     reservations.start(
         tasks,
         channel,
@@ -1260,6 +1298,7 @@ fn start_probe(
             transports.webhook.clone(),
             Arc::clone(&transports.fleet),
             probe,
+            epochs,
         ),
     );
 }
@@ -1269,6 +1308,10 @@ fn start_probe(
 /// took (`carried`), then queued ones. Each probe taken counts once toward
 /// that bound, also a busy answer, which takes no slot. After shutdown no
 /// probe is taken.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "probe admission uses both queues, the receiver registry and shutdown"
+)]
 fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
@@ -1277,6 +1320,7 @@ fn drain_probes(
     probes: &mut mpsc::Receiver<Probe>,
     tasks: &mut Jobs,
     shutdown: &watch::Receiver<bool>,
+    disables: &Disables,
 ) {
     for _ in 0..PROBE_SLOTS {
         if tasks.len() >= PROBE_SLOTS || *shutdown.borrow() {
@@ -1285,7 +1329,15 @@ fn drain_probes(
         let Some(probe) = carried.take().or_else(|| probes.try_recv().ok()) else {
             break;
         };
-        start_probe(store, transports, reservations, probe, tasks);
+        start_probe(
+            store,
+            transports,
+            reservations,
+            probe,
+            tasks,
+            disables,
+            shutdown,
+        );
     }
 }
 
@@ -1554,7 +1606,7 @@ pub(crate) async fn run(
                         continue;
                     }
                     let channel = batch.channel.id.clone();
-                    let epochs = disables.watch(batch.agent.id);
+                    let epochs = disables.watch(batch.agent.id, shutdown.clone());
                     reservations.start(
                         &mut tasks,
                         channel,
@@ -1586,6 +1638,8 @@ pub(crate) async fn run(
             &mut reservations,
             &mut recovery_queue,
             &mut recovery_tasks,
+            &disables,
+            &shutdown,
         );
         drain_probes(
             &store,
@@ -1595,6 +1649,7 @@ pub(crate) async fn run(
             &mut probes,
             &mut probe_tasks,
             &shutdown,
+            &disables,
         );
         #[cfg(test)]
         if let Some(seed) = &scheduler {

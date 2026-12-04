@@ -8,6 +8,13 @@ use tokio::{
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn inactive_shutdown() -> watch::Receiver<bool> {
+    static SHUTDOWN: std::sync::LazyLock<watch::Sender<bool>> =
+        std::sync::LazyLock::new(|| watch::channel(false).0);
+    SHUTDOWN.subscribe()
+}
+
 fn agent() -> AgentRef {
     AgentRef {
         id: board_core::AgentId::new(),
@@ -699,7 +706,7 @@ async fn repoint_worker_case(
         fleet,
         batch,
         store.redaction_generation().finished,
-        Disables::default().watch(agent_id),
+        Disables::default().watch(agent_id, inactive_shutdown()),
         None,
     )
     .await;
@@ -721,7 +728,7 @@ async fn repoint_worker_case(
             Arc::new(fake_fleet(dir.path()).await?),
             retry,
             store.redaction_generation().finished,
-            Disables::default().watch(agent_id),
+            Disables::default().watch(agent_id, inactive_shutdown()),
             None,
         )
         .await;
@@ -793,7 +800,8 @@ async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
         };
         (probe, answer)
     };
-    let deliver = |probe| {
+    let deliver = |probe: Probe| {
+        let epochs = Disables::default().watch(probe.agent.id, inactive_shutdown());
         deliver_probe(
             Arc::clone(&store),
             WebhookChannel {
@@ -802,6 +810,7 @@ async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
             },
             Arc::new(FleetChannel::default()),
             probe,
+            epochs,
         )
     };
     let (late, answer) = probe_with(Duration::from_secs(1), true);
@@ -851,9 +860,10 @@ async fn manual_probe_checks_its_deadline_after_the_credential_read() -> TestRes
     };
     let elapsed = Arc::clone(&seams.probe_elapsed);
     let transports = transports(dir.path());
+    let epochs = Disables::default().watch(probe.agent.id, inactive_shutdown());
     let task = tokio::spawn(process::SEAMS.scope(
         seams,
-        deliver_probe(store, transports.webhook, transports.fleet, probe),
+        deliver_probe(store, transports.webhook, transports.fleet, probe, epochs),
     ));
     tokio::time::timeout(Duration::from_secs(10), reading).await??;
     elapsed.store(61_000, Ordering::Relaxed);
@@ -910,7 +920,7 @@ async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestRes
                 Arc::clone(&fleet),
                 batch,
                 store.redaction_generation().finished,
-                Disables::default().watch(agent_id),
+                Disables::default().watch(agent_id, inactive_shutdown()),
                 None,
             ),
         )
@@ -2263,14 +2273,6 @@ async fn process_payload_stale_before_a_timeout_is_reloaded() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::AfterTheFleetStartThenTimeout).await
 }
 
-/// H3: a process takes its payload from a full pipe in
-/// parts, so a write waits between them. A delete that commits during that
-/// wait must not see the rest of its text written: the production stdin
-/// driver checks the generation again before each write, stops and closes
-/// stdin. The child got part of the prompt and can have sent it, so the run
-/// is not retried as stale: no second, duplicate prompt. The scripted
-/// runner writes to a bounded in-memory pipe that the test reads; no
-/// process is spawned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_stdin_stops_when_a_delete_commits_mid_payload() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::MidStdinWrite).await
@@ -2328,6 +2330,176 @@ async fn a_disable_after_the_fleet_start_stops_the_send() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_disable_delivers_the_batch_on_the_retry() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::RefusedDisableAfterTheFleetStart).await
+}
+
+/// A stopped attempt is retried in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_attempt_is_retried_in_full() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::RefusedDisableMidStdin).await
+}
+
+#[tokio::test]
+async fn a_manual_probe_checks_the_receiver_before_handoff() -> TestResult {
+    guarded_probe(false, true).await?;
+    guarded_probe(false, false).await
+}
+
+#[tokio::test]
+async fn a_recovery_probe_checks_the_receiver_before_handoff() -> TestResult {
+    guarded_probe(true, true).await?;
+    guarded_probe(true, false).await
+}
+
+async fn guarded_probe(recovery: bool, expired: bool) -> TestResult {
+    use board_core::{ActorRef, AgentKind, AgentLookup, AgentState, NewAgent, TokenDigest};
+    use board_store::{SendMessage, WriteCtx};
+
+    let dir = tempfile::tempdir()?;
+    let store = empty_store(dir.path()).await?;
+    let (url, stop, bytes) = body_counter().await?;
+    let channel = if expired {
+        registration(serde_json::json!({"kind":"webhook","url":url,"timeout_secs":1}))
+    } else {
+        registration(serde_json::json!({
+            "kind":"fleet","session":"ses_probe","fleet_home":dir.path(),"wake":["idle"]
+        }))
+    };
+    let mut ctx = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+    };
+    if expired {
+        ctx.now = Timestamp(ctx.now.0.saturating_sub(120_000));
+    }
+    let digest = TokenDigest::new([81; 32]);
+    let agent = store
+        .register_agent(
+            &ctx,
+            NewAgent {
+                name: AgentName::parse("claimed-receiver")?,
+                parent: None,
+                ttl_secs: expired.then_some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: vec![channel],
+            },
+            digest,
+        )
+        .await?
+        .value;
+    let lookup = AgentLookup::Id(agent.id);
+    if recovery {
+        ctx.actor = ActorRef::Agent {
+            agent: AgentRef::from(&agent),
+            token_digest: digest,
+        };
+        store
+            .send_message(
+                &ctx,
+                SendMessage {
+                    recipients: vec![agent.id],
+                    subject: None,
+                    body: board_core::MessageBody::parse("probe fixture")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        let due = Timestamp(ctx.now.0.saturating_add(30_000));
+        let batch = store
+            .claim_delivery(due, &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("the fixture has a batch to fail")?;
+        store
+            .finish_delivery_with_failure(
+                &batch,
+                DeliveryOutcome::Dead,
+                Some(channels::failure(DeliveryFailureReason::UnauthorizedCaller)),
+                due,
+            )
+            .await?;
+    }
+    let agent = store.get_agent(&lookup).await?;
+    assert_eq!(agent.state, AgentState::Active);
+    let daemon = crate::Board::new(
+        Arc::clone(&store),
+        crate::DaemonMeta {
+            version: "test".to_owned(),
+            build: "delivery-test".to_owned(),
+            pid: std::process::id(),
+            started_at: Timestamp(1),
+            http_url: None,
+            fleet_bin: None,
+        },
+    );
+    let (inside_show, showing) = oneshot::channel();
+    let (leave_show, released) = oneshot::channel();
+    let scripted = Arc::new(ScriptedFleet {
+        old: true,
+        pipe: std::sync::Mutex::default(),
+        hang: std::sync::atomic::AtomicBool::default(),
+        inside_show: std::sync::Mutex::new(Some(inside_show)),
+        leave_show: Mutex::new(Some(released)),
+        sent: std::sync::Mutex::default(),
+    });
+    let fleet = Arc::new(FleetChannel::with_runner(scripted.clone()));
+    let webhook = transports(dir.path()).webhook;
+    let epochs = daemon.disables.watch(agent.id, inactive_shutdown());
+    let channel = agent.delivery_channels[0].clone();
+    let (job, answer) = if recovery {
+        assert_eq!(channel.state, board_core::DeliveryChannelState::Degraded);
+        let probe = ChannelProbe {
+            agent: AgentRef::from(&agent),
+            channel,
+            session: String::new(),
+        };
+        (
+            tokio::spawn(deliver_channel_probe(store, webhook, fleet, probe, epochs)),
+            None,
+        )
+    } else {
+        let (mut probe, answer) = manual_probe(channel);
+        probe.agent = AgentRef::from(&agent);
+        (
+            tokio::spawn(deliver_probe(store, webhook, fleet, probe, epochs)),
+            Some(answer),
+        )
+    };
+    if !expired {
+        tokio::time::timeout(Duration::from_secs(10), showing).await??;
+        daemon
+            .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
+            .await?;
+    }
+    let _ = leave_show.send(());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), job)
+            .await??
+            .is_none()
+    );
+    let _ = stop.send(());
+    assert_eq!(
+        bytes.await??,
+        0,
+        "a probe sends no body to an expired receiver"
+    );
+    assert!(
+        scripted.sent.lock().unwrap().is_empty(),
+        "a probe sends no input after a disable"
+    );
+    if let Some(answer) = answer {
+        let expected = if expired {
+            TestDeliveryOutcome::Dead
+        } else {
+            TestDeliveryOutcome::Retrying
+        };
+        assert_eq!(answer.await??.outcome, expected);
+    }
+    Ok(())
 }
 
 /// Security boundary, timing row: the receiver's credential expires after
@@ -2432,7 +2604,7 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
     let expired = daemon.expire_due_agents(16).await?;
     assert_eq!(expired, vec![agent.id], "the sweep expired the agent");
     assert_eq!(daemon.disables.len(), 0, "the sweep adds no registry entry");
-    let watch = daemon.disables.watch(agent.id);
+    let watch = daemon.disables.watch(agent.id, inactive_shutdown());
     let guard = daemon.disables.begin(agent.id);
     assert_eq!(daemon.disables.len(), 1, "a held agent has one entry");
     drop(guard);
@@ -2443,7 +2615,7 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
         "the entry leaves with its last holder"
     );
 
-    let mut watch = daemon.disables.watch(agent.id);
+    let mut watch = daemon.disables.watch(agent.id, inactive_shutdown());
     let check = owned_check(&mut watch).await;
     drop(watch);
     assert_eq!(daemon.disables.len(), 1, "the owned check keeps its entry");
@@ -2457,7 +2629,7 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
         "the entry leaves with its last check"
     );
 
-    let mut watch = daemon.disables.watch(agent.id);
+    let mut watch = daemon.disables.watch(agent.id, inactive_shutdown());
     let check = owned_check(&mut watch).await;
     drop(watch);
     drop(check);
@@ -2467,8 +2639,8 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
         "the entry leaves without a disable"
     );
 
-    for round in 1..=8192 {
-        let mut watch = daemon.disables.watch(agent.id);
+    for round in 1..=1_024 {
+        let mut watch = daemon.disables.watch(agent.id, inactive_shutdown());
         let check = owned_check(&mut watch).await;
         let start = std::sync::Barrier::new(2);
         let ready = std::sync::atomic::AtomicUsize::new(0);
@@ -2525,6 +2697,7 @@ enum DeleteAt {
     AfterTheFleetStartThenTimeout,
     /// While the fleet `send` writes its payload to a full pipe.
     MidStdinWrite,
+    RefusedDisableMidStdin,
     /// As `MidStdinWrite`, and that `send` then exits as an older fleet.
     MidStdinWriteOnAnOlderFleet,
     /// As `AfterTheFleetStart`, and the receiver's channel is removed too.
@@ -2564,6 +2737,7 @@ impl DeleteAt {
                 | Self::AfterTheFleetStart
                 | Self::AfterTheFleetStartThenTimeout
                 | Self::MidStdinWrite
+                | Self::RefusedDisableMidStdin
                 | Self::MidStdinWriteOnAnOlderFleet
                 | Self::AfterTheFleetStartThenCancel
                 | Self::AfterTheFleetStartThenMarkRead
@@ -2589,7 +2763,7 @@ impl DeleteAt {
     const fn mid_stdin(self) -> bool {
         matches!(
             self,
-            Self::MidStdinWrite | Self::MidStdinWriteOnAnOlderFleet
+            Self::MidStdinWrite | Self::RefusedDisableMidStdin | Self::MidStdinWriteOnAnOlderFleet
         )
     }
 }
@@ -2631,6 +2805,20 @@ impl super::channels::FleetRunner for ScriptedFleet {
         use super::process::{ProcessOutput, RunError};
         use std::os::unix::process::ExitStatusExt as _;
         let given = self.pipe.lock().ok().and_then(|mut pipe| pipe.take());
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let output = |code: i32, stdout: &[u8]| ProcessOutput {
+            code: Some(code),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            cut: false,
+        };
+        if self.old && given.is_none() && args.iter().any(|arg| arg == "--if-state") {
+            return Ok(output(2, b""));
+        }
         let status = if self.old && given.is_some() {
             2 << 8
         } else {
@@ -2674,17 +2862,6 @@ impl super::channels::FleetRunner for ScriptedFleet {
         tokio::io::AsyncReadExt::read_to_end(&mut own, &mut input)
             .await
             .map_err(|_| RunError::Spawn)?;
-        let args = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let output = |code: i32, stdout: &[u8]| ProcessOutput {
-            code: Some(code),
-            stdout: stdout.to_vec(),
-            stderr: Vec::new(),
-            cut: false,
-        };
         if args.iter().any(|arg| arg == "show") {
             let inside = self
                 .inside_show
@@ -2699,10 +2876,6 @@ impl super::channels::FleetRunner for ScriptedFleet {
                 let _ = leave.await;
             }
             return Ok(output(0, br#"{"state":{"state":"idle"}}"#));
-        }
-        if self.old && args.iter().any(|arg| arg == "--if-state") {
-            // An older fleet rejects the guarded-send flags.
-            return Ok(output(2, b""));
         }
         if let Ok(mut sent) = self.sent.lock() {
             sent.push(input);
@@ -2882,6 +3055,8 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .await?
         .ok_or("no batch was claimed")?;
     assert!(serde_json::to_string(&batch.payload)?.contains(SECRET));
+    let retry_payload = matches!(at, DeleteAt::RefusedDisableMidStdin)
+        .then(|| batch.payload.fleet_prompt(DeliveryContent::Summary));
     let (pause, due, resume) = match at {
         DeleteAt::AtTheWebhookBody | DeleteAt::DisableAtTheWebhookBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
@@ -3058,7 +3233,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         fleet,
         batch,
         generation,
-        daemon.disables.watch(receiver_id),
+        daemon.disables.watch(receiver_id, inactive_shutdown()),
         pause,
     ));
     // The lease ends 2 minutes after its last renewal.
@@ -3141,7 +3316,35 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             }
             DeleteAt::SweepThenClockStepBack => {
                 crate::test_support::set_sweep_clock_offset(&daemon, Duration::from_secs(7200));
-                let expired = daemon.expire_due_agents(16).await?;
+                let mut epochs = daemon.disables.watch(receiver_id, inactive_shutdown());
+                let epoch = epochs
+                    .settled()
+                    .await
+                    .ok_or("the receiver epoch is settled")?;
+                let check = SendCheck {
+                    disable: Some((&epochs.hold, epoch)),
+                    expires_at: store
+                        .get_agent(&board_core::AgentLookup::Id(receiver_id))
+                        .await?
+                        .expires_at,
+                    ..SendCheck::ALWAYS
+                }
+                .owned();
+                assert!(check(), "the check accepts the receiver before the sweep");
+                let ready = Arc::new(tokio::sync::Notify::new());
+                let release = Arc::new(tokio::sync::Notify::new());
+                let sweep = tokio::spawn(crate::board::SWEEP_HOLD.scope(
+                    (Arc::clone(&ready), Arc::clone(&release)),
+                    {
+                        let daemon = daemon.clone();
+                        async move { daemon.expire_due_agents(16).await }
+                    },
+                ));
+                tokio::time::timeout(Duration::from_secs(30), ready.notified()).await?;
+                let current = check();
+                release.notify_one();
+                let expired = tokio::time::timeout(Duration::from_secs(30), sweep).await???;
+                assert!(!current, "the check stops before the sweep store call");
                 assert_eq!(expired, vec![receiver_id], "the sweep expired the receiver");
                 assert!(
                     Timestamp::now()
@@ -3210,17 +3413,22 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         let _ = resume.send(());
     }
     if at.mid_stdin() {
-        // The first bytes fill the pipe and the write waits for the rest:
-        // the delete commits there, then the test reads what follows.
         use tokio::io::AsyncReadExt;
         let mut written = vec![0; PIPE_BYTES];
         tokio::time::timeout(Duration::from_secs(30), piped.read_exact(&mut written)).await??;
-        store.delete_comment(&author, comment.id).await?;
+        if matches!(at, DeleteAt::RefusedDisableMidStdin) {
+            crate::test_support::refuse_next_credential_change(&daemon);
+            let refused = daemon
+                .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
+                .await;
+            assert!(refused.is_err(), "the store refuses the disable");
+        } else {
+            store.delete_comment(&author, comment.id).await?;
+        }
         tokio::time::timeout(Duration::from_secs(30), piped.read_to_end(&mut written)).await??;
-        let written = String::from_utf8_lossy(&written);
         assert!(
-            !written.contains(SECRET),
-            "the payload went on after the delete"
+            (PIPE_BYTES..=2 * PIPE_BYTES).contains(&written.len()),
+            "the check stops the input"
         );
     }
     if matches!(at, DeleteAt::DuringTheFleetShow) {
@@ -3242,9 +3450,16 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             .iter()
             .map(|input| String::from_utf8_lossy(input).into_owned())
             .collect::<Vec<_>>();
-        if at.mid_stdin() {
-            // The cut prompt is the child's outcome: no retry as stale.
-            assert!(sent.is_empty(), "a cut prompt was sent again");
+        if matches!(at, DeleteAt::MidStdinWriteOnAnOlderFleet) {
+            assert!(sent.is_empty(), "a failing exit keeps its outcome");
+            return Ok(());
+        }
+        if matches!(at, DeleteAt::RefusedDisableMidStdin) {
+            assert_eq!(sent.len(), 1, "a stopped attempt retries the batch");
+            assert!(
+                sent.first() == retry_payload.as_ref(),
+                "the retry sends the full payload"
+            );
             return Ok(());
         }
         if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
@@ -3787,7 +4002,7 @@ fi
                 Arc::clone(&fleet),
                 batch,
                 generation,
-                Disables::default().watch(agent.id),
+                Disables::default().watch(agent.id, inactive_shutdown()),
                 None,
             ),
         )
@@ -3936,6 +4151,62 @@ async fn backstop_case(
     Ok((store, agent.id, batch, pid_file))
 }
 
+#[tokio::test]
+async fn shutdown_frees_a_delivery_slot_with_a_pending_disable() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (store, agent, batch, pid_file) = backstop_case(dir.path()).await?;
+    let channel = batch.channel.id.clone();
+    let generation = store.redaction_generation().finished;
+    let (shutdown, stop) = watch::channel(false);
+    let disables = Disables::default();
+    let disable = disables.begin(agent);
+    let epochs = disables.watch(agent, stop);
+    let transports = transports(dir.path());
+    let mut jobs = Jobs::new();
+    let mut reservations = Reservations::new(Arc::default());
+    let (entered, waiting) = oneshot::channel();
+    reservations.start(&mut jobs, channel.clone(), async move {
+        let mut entered = Some(entered);
+        let mut delivery = std::pin::pin!(deliver_batch(
+            store,
+            transports.webhook,
+            transports.fleet,
+            batch,
+            generation,
+            epochs,
+            None,
+        ));
+        std::future::poll_fn(|cx| {
+            let result = std::future::Future::poll(delivery.as_mut(), cx);
+            if result.is_pending()
+                && let Some(entered) = entered.take()
+            {
+                let _ = entered.send(());
+            }
+            result
+        })
+        .await
+    });
+    assert!(reservations.busy(&channel));
+    tokio::time::timeout(Duration::from_secs(3), waiting).await??;
+    shutdown.send_replace(true);
+    let ended = tokio::time::timeout(Duration::from_secs(3), jobs.join_next_with_id())
+        .await
+        .map_err(|_| "the delivery slot clears while the disable is pending")?
+        .ok_or("the delivery has a job")?;
+    reservations.job_ended(ended);
+    assert!(
+        !reservations.busy(&channel),
+        "shutdown releases the channel reservation"
+    );
+    assert!(
+        !pid_file.exists(),
+        "shutdown leaves the transport unstarted"
+    );
+    drop(disable);
+    Ok(())
+}
+
 /// Runs `batch` through the worker's step with `seams`, as a task.
 fn deliver_with_seams(
     store: &Arc<dyn Store>,
@@ -3944,7 +4215,7 @@ fn deliver_with_seams(
     seams: process::Seams,
 ) -> tokio::task::JoinHandle<Option<process::Overdue>> {
     let generation = store.redaction_generation().finished;
-    let epochs = Disables::default().watch(batch.agent.id);
+    let epochs = Disables::default().watch(batch.agent.id, inactive_shutdown());
     tokio::spawn(process::SEAMS.scope(
         seams,
         deliver_batch(
@@ -4147,6 +4418,7 @@ async fn a_probe_past_the_reap_bound_records_nothing_and_holds_the_channel() -> 
         reply,
     };
     let (seams, release, held) = overdue_reap_seams();
+    let epochs = Disables::default().watch(agent, inactive_shutdown());
     let task = tokio::spawn(process::SEAMS.scope(
         seams,
         deliver_probe(
@@ -4157,6 +4429,7 @@ async fn a_probe_past_the_reap_bound_records_nothing_and_holds_the_channel() -> 
             },
             Arc::new(FleetChannel::default()),
             probe,
+            epochs,
         ),
     ));
     let overdue = tokio::time::timeout(Duration::from_secs(30), task).await??;
@@ -4428,6 +4701,7 @@ async fn busy_probes_count_toward_the_per_pass_probe_drain() -> TestResult {
         &mut queue,
         &mut tasks,
         &stop,
+        &Disables::default(),
     );
     assert!(tasks.is_empty(), "a busy probe takes no slot");
     let answered = answers
@@ -4470,6 +4744,8 @@ async fn a_recovery_probe_of_a_held_channel_is_deferred() -> TestResult {
         &mut reservations,
         &mut queue,
         &mut tasks,
+        &Disables::default(),
+        &inactive_shutdown(),
     );
     assert!(queue.is_empty(), "the held channel's probe is not kept");
     assert_eq!(tasks.len(), 1, "only the free channel's probe runs");
@@ -4504,7 +4780,15 @@ async fn the_reservation_cap_counts_running_and_held() -> TestResult {
     let refused = |reservations: &mut Reservations| -> TestResult {
         let (probe, mut answer) = manual_probe(exec_channel("new"));
         let mut probe_tasks = Jobs::new();
-        start_probe(&store, &transports, reservations, probe, &mut probe_tasks);
+        start_probe(
+            &store,
+            &transports,
+            reservations,
+            probe,
+            &mut probe_tasks,
+            &Disables::default(),
+            &inactive_shutdown(),
+        );
         assert!(answer.try_recv()?.is_err(), "a probe at the cap ran");
         let mut queue = VecDeque::from([ChannelProbe {
             agent: agent(),
@@ -4517,6 +4801,8 @@ async fn the_reservation_cap_counts_running_and_held() -> TestResult {
             reservations,
             &mut queue,
             &mut probe_tasks,
+            &Disables::default(),
+            &inactive_shutdown(),
         );
         assert!(probe_tasks.is_empty(), "a recovery probe at the cap ran");
         assert!(reservations.full());

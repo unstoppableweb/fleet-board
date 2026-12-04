@@ -208,6 +208,7 @@ impl ExecChannel {
             )
             .await
             {
+                Ok(output) if output.cut && output.code == Some(0) => return Err(Stale),
                 Ok(output) if output.code == Some(0) => Attempt::Delivered,
                 Ok(output) => Attempt::retry(exit_failure(&output)),
                 Err(process::RunError::Stale) => return Err(Stale),
@@ -731,8 +732,7 @@ impl FleetChannel {
         }
     }
 
-    /// Runs one `fleet` command of a delivery; [`Stale`] when `input` was
-    /// stale after the start, so the command got no payload.
+    /// Runs one `fleet` command.
     async fn run_fleet(
         &self,
         command: Command,
@@ -745,6 +745,7 @@ impl FleetChannel {
         };
         match output {
             Err(process::RunError::Stale) => Err(Stale),
+            Ok(output) if output.cut && output.code == Some(0) => Err(Stale),
             output => Ok(output),
         }
     }
@@ -1024,8 +1025,7 @@ impl FleetChannel {
             {
                 Ok(output) => match output.code {
                     Some(0) => return Ok(Attempt::Delivered),
-                    // A cut payload gets the child's own outcome (§5 "Buffered
-                    // copies"): no other send of it, so never a stale retry.
+                    // A stopped input with a flag refusal keeps the child's failure outcome.
                     Some(FLEET_USAGE_ERROR | FLEET_NO_SEND_OPTIONS) if output.cut => {
                         return Ok(fleet_failure(channel_id, session, &output));
                     }

@@ -8,6 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(test, feature = "test-support"))]
+tokio::task_local! {
+    pub(crate) static SWEEP_HOLD: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 use board_core::{
     ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
     AgentState, BoardRef, BoardWatchLevel, CommentKind, Cursor, DeliveryChannelRegistration,
@@ -818,8 +823,7 @@ impl Board {
             // Flags set before the commit, so a check after it never passes.
             let mut pending = PendingRevocation::begin(&board, agent)?;
             let disabling = matches!(&change, CredentialChange::Disable);
-            // Raised before the commit, so no delivery hands a payload off
-            // after it; pending until the store call returns.
+            // Raise the receiver epoch before the store call.
             let delivery_stop = disabling.then(|| board.disables.begin(agent));
             #[cfg(feature = "test-support")]
             if let Some((held, release)) = board.hooks().take_change_hold() {
@@ -907,17 +911,36 @@ impl Board {
             idempotency: None,
             surface: None,
         };
-        let expired = self
-            .store
-            .expire_agents(&ctx, limit)
-            .await
-            .map_err(map_store_error)?
-            .value;
-        // The sweep disabled these agents and cancelled their deliveries:
-        // their epochs rise at once, as for a disable, so the send check of
-        // an attempt in progress fails.
+        let mut raised = HashSet::new();
+        let mut guards = Vec::new();
+        for agent_id in self.disables.live_agents() {
+            if self
+                .store
+                .get_agent(&AgentLookup::Id(agent_id))
+                .await
+                .is_ok_and(|agent| {
+                    agent.state == AgentState::Active
+                        && agent.expires_at.is_some_and(|at| at <= now)
+                })
+            {
+                guards.push(self.disables.begin(agent_id));
+                raised.insert(agent_id);
+            }
+        }
+        #[cfg(all(test, feature = "test-support"))]
+        if let Ok(release) = SWEEP_HOLD.try_with(|(ready, release)| {
+            ready.notify_one();
+            Arc::clone(release)
+        }) {
+            release.notified().await;
+        }
+        let expired = self.store.expire_agents(&ctx, limit).await;
+        drop(guards);
+        let expired = expired.map_err(map_store_error)?.value;
         for agent_id in &expired {
-            self.disables.raise(*agent_id);
+            if !raised.contains(agent_id) {
+                self.disables.raise(*agent_id);
+            }
         }
         for agent_id in &expired {
             let agent = self

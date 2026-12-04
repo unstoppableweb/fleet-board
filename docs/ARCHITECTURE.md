@@ -2374,41 +2374,22 @@ generation right before they send:
   mark-read, and not reclaimed) runs after that channel lookup, with no
   other await before the attempt starts. Otherwise it sends nothing more (a
   cancelled batch is not sent, and a reclaimed one is sent only by its new
-  claim). When part of the payload
-  went to stdin, the child can act on that part (a `fleet send` can send a
-  cut prompt), so the attempt is not retried as stale: it gets the child's
-  own outcome. A child that exits 0 is delivered; any other outcome (a
-  failing exit, a timeout) is an ordinary failure, and a normal failure
-  retry can send the whole payload again, so the session can get the
-  prompt a second time. This is a known window; a follow-up change closes
-  it.
-  The same checks stop a payload after the receiver's disable or expiry.
+  claim). The last check before each handoff uses the redaction generation
+  for a batch, the receiver's epoch, and the expiry clock. A batch whose
+  handoff the check stopped is retried in full while it is current. A
+  nonzero exit or timeout keeps its failure outcome.
   The daemon keeps a disable epoch per agent in memory: a disable raises it,
   and marks it pending, before its store commit, and the mark ends when the
-  store call returns. Before it reads the agent's state in the store (at the
-  claim check, and before each retry's lease renewal), the worker waits
-  until no disable of the receiver is pending and notes the epoch. It also
-  reads the agent's `expires_at` there. Each check above (before the
-  transport starts, and when the transport takes the payload) also compares
-  the epoch and refuses at or after `expires_at`, with no await. So a
-  disable that commits after the worker's store read makes the attempt
-  stale; the retry then finds the batch cancelled (a disable cancels the
-  agent's deliveries in its transaction) and sends nothing. A disable that
-  the store refuses makes one attempt stale, and the retry delivers the
-  batch. An expired receiver gets nothing from its `expires_at` on: the
-  expiry sweep disables the agent and cancels its deliveries in that
-  disable transaction, but the sweep can commit after `expires_at`, and an
-  attempt that passed its store checks before the sweep commit does not
-  read the store again. The clock check stops such a hand-off without the
-  sweep. The sweep also raises the epoch of each agent that it expired
-  whose epoch is still held, right after its store call returns, with no other await between them;
-  from then on, the send check of an attempt in progress fails also when
-  the clock steps back before `expires_at`. A restart loses the epochs, and a disable committed before it is
-  in the stored agent state, which the worker reads first.
-  The epoch is checked with no await and no lock right before each
-  write: `process::write_checked` checks right before each `poll_write`,
-  and the webhook body checks in the same `poll_frame` that hands the
-  frame to hyper. A disable never waits on outbound network I/O.
+  store call returns. The worker waits until no disable of the receiver is
+  pending and notes the epoch before it reads the agent's state and
+  `expires_at`. A batch reuses that expiry and notes the epoch again
+  before a retry renews its lease. Shutdown ends a pending epoch wait.
+  At handoff the check compares the epoch and stops at or after
+  `expires_at`, without waiting for the sweep. The sweep raises the epoch
+  of a due agent that has a live entry before its store call. After a
+  restart, the worker reads the stored agent state. The check runs with
+  no await: in `process::write_checked` before `poll_write`, and in the
+  webhook body's `poll_frame` before handing the frame to hyper.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap
@@ -5166,8 +5147,9 @@ pending | retrying → cancelled
   (`next_probe_at`, leased in the store so a channel is probed once per
   interval) and at once on the agent's next authenticated request (the
   request path only signals the worker, at most once a minute per agent; it
-  does no I/O). A probe is a test delivery that writes nothing to the
-  inbox. A successful probe (or `test_delivery`) **recovers** the channel
+  does no I/O). A probe writes nothing to the inbox. Recovery and manual
+  probes check the receiver's state and use the same epoch and expiry
+  checks at handoff as a batch. A successful probe **recovers** the channel
   in one transaction: health `ok`, and one delivery is re-armed covering
   every unread message of the agent that has no pending, retrying or
   in-flight row on that channel (messages of dead batches included, and

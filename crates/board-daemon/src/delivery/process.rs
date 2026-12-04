@@ -351,12 +351,7 @@ pub(super) async fn drive<S>(
     (exited, feed)
 }
 
-/// A run's outcome once its child is gone: `Stale` when the check failed
-/// before the first byte, also after a timeout, so the worker reloads the
-/// payload at once. Otherwise the child's own outcome, also after a cut
-/// input: the child can have acted on the part it got, so it is never
-/// retried as stale. A normal failure retry can still send the whole payload
-/// again; a follow-up change closes that.
+/// Feeds the input and returns the child's outcome.
 pub(super) fn settle(
     feed: Feed,
     outcome: Result<ProcessOutput, RunError>,
@@ -374,8 +369,7 @@ pub(super) struct ProcessOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// Part of the input went to stdin, then the check failed ([`Feed::Cut`]):
-    /// the outcome is the child's own, and the caller sends nothing more.
+    /// The check stopped the input.
     pub cut: bool,
 }
 
