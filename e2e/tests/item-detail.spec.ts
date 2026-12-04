@@ -1155,10 +1155,10 @@ test("due dates: focus preloads the picker, so Enter opens it with no loading li
   await expect(page.getByTestId("due-input")).toBeFocused();
 });
 
-// While the picker's chunk loads, Escape cancels the open and keeps the item panel; a press outside
-// the due row or a Tab out of it cancels it too. A cancelled open never shows the picker when the
-// chunk arrives, and never moves the focus.
-test("due dates: Escape, a press outside or a Tab out cancels a picker that is still loading", async ({ page }) => {
+// Escape, an outside press or focus leaving the due row cancels a pending open.
+// Focus returns to the due-date button unless it moved to another control.
+// A cancelled open never shows the picker when the chunk arrives.
+test("due dates: Escape, a press outside, a blur or a Tab out cancels a picker that is still loading", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "due-pending");
   const created = await createTask(state, board, "Dated later");
@@ -1170,6 +1170,7 @@ test("due dates: Escape, a press outside or a Tab out cancels a picker that is s
   });
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
+  const due = panel.getByTestId("item-due");
   const loading = panel.locator('dd:has([data-testid="item-due"]) [data-testid="lazy-loading"]');
 
   // Escape: the open is cancelled and the item panel stays.
@@ -1180,11 +1181,19 @@ test("due dates: Escape, a press outside or a Tab out cancels a picker that is s
   await expect(loading).toHaveCount(0);
   await expect(panel).toBeVisible();
 
-  // A press outside the due row: the open is cancelled too.
+  // A press on blank space cancels the open and returns focus to the due-date button.
   await page.keyboard.press("Shift+D");
   await expect(loading).toBeVisible();
   await panel.click({ position: { x: 5, y: 5 } });
   await expect(loading).toHaveCount(0);
+  await expect(due).toBeFocused();
+
+  // A blur with no new focus target cancels the open and returns focus to the due-date button.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect(loading).toHaveCount(0);
+  await expect(due).toBeFocused();
 
   // A Tab out of the due row: the open is cancelled and the focus stays where Tab put it.
   await page.keyboard.press("Shift+D");

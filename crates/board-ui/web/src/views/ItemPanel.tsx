@@ -1198,32 +1198,44 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
       },
     }),
   );
-  // Until the picker's popover mounts (its chunk loading, or a failed load with Retry), Escape, a
-  // press outside the due row or focus leaving it cancels the open: the item panel stays, and the
-  // picker never opens later. Escape gives the focus back to the due-date button; a press or a Tab
-  // outside leaves it where it went.
+  // Escape, an outside press or focus leaving the due row cancels a pending open.
+  // Focus returns to the due-date button unless it moved to another control.
   createEffect(() => {
     if (!dueOpen()) return;
     const pending = (): boolean => document.querySelector('[data-testid="due-popover"]') === null;
     const inRow = (target: EventTarget | null): boolean => target instanceof Node && dueButton?.closest("dd")?.contains(target) === true;
+    const restoreFocus = (): void => {
+      const at = document.activeElement;
+      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
+    };
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== "Escape" || !pending()) return;
       e.preventDefault();
       setDueOpen(false);
-      // Retry had the focus and left with the open: back to the row, unless the user has moved on.
-      const at = document.activeElement;
-      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
+      restoreFocus();
     };
     const onPress = (e: PointerEvent): void => {
-      if (pending() && !inRow(e.target)) setDueOpen(false);
+      if (!pending() || inRow(e.target)) return;
+      setDueOpen(false);
+      setTimeout(restoreFocus, 0);
     };
+    let blurTimer = 0;
     const onFocusOut = (e: FocusEvent): void => {
-      if (pending() && e.relatedTarget instanceof Node && !inRow(e.relatedTarget)) setDueOpen(false);
+      if (!pending()) return;
+      if (e.relatedTarget instanceof Node && !inRow(e.relatedTarget)) setDueOpen(false);
+      if (e.relatedTarget !== null || !inRow(e.target)) return;
+      clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!pending() || inRow(document.activeElement)) return;
+        setDueOpen(false);
+        restoreFocus();
+      }, 0);
     };
     document.addEventListener("keydown", onKey, true);
     document.addEventListener("pointerdown", onPress, true);
     document.addEventListener("focusout", onFocusOut, true);
     onCleanup(() => {
+      clearTimeout(blurTimer);
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("pointerdown", onPress, true);
       document.removeEventListener("focusout", onFocusOut, true);
