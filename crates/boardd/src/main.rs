@@ -30,6 +30,9 @@ mod startup;
 /// How long an exit waits for queued log lines to reach stderr.
 const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
+/// Set when the startup watcher takes a signal: that signal ends the process.
+static STARTUP_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The fleet-board daemon. Always runs in the foreground.
 #[derive(Debug, Parser)]
 #[command(name = "boardd", version, about)]
@@ -408,8 +411,13 @@ async fn run_owned(
         tracing::warn!(error = %error, "daemon.heartbeat_failed");
     }
     // The normal handler's streams exist (above), so a signal from here on is
-    // queued for it; the startup watcher can go.
-    startup_signals.abort();
+    // queued for it; the startup watcher can go, unless it already took a
+    // signal: then it ends the process, and discovery is never published.
+    if STARTUP_EXIT.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = startup_signals.await;
+    } else {
+        startup_signals.abort();
+    }
     // Serialize discovery off the runtime, retaining the run-dir owner here.
     let publish_owner = Arc::clone(owner);
     let info_for_publish = info.clone();
@@ -622,8 +630,10 @@ fn spawn_startup_signals(alive: PathBuf) -> Result<tokio::task::JoinHandle<()>> 
                     continue;
                 }
             };
+            STARTUP_EXIT.store(true, std::sync::atomic::Ordering::Release);
             tracing::info!(cause, phase = "startup", "daemon.shutdown_requested");
-            log_queue::flush(LOG_FLUSH_WAIT);
+            // Awaited, so the cancel above can still reach this task.
+            let _ = tokio::task::spawn_blocking(|| log_queue::flush(LOG_FLUSH_WAIT)).await;
             liveness::remove_if_owned(&alive, std::process::id());
             std::process::exit(code);
         }

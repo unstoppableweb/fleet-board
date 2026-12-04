@@ -69,7 +69,8 @@ pub(crate) fn flush(wait: Duration) {
             Ok(()) => break,
             Err(TrySendError::Full(back)) if Instant::now() < deadline => {
                 entry = back;
-                std::thread::sleep(Duration::from_millis(10));
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(left));
             }
             Err(_) => return,
         }
