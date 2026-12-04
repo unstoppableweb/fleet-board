@@ -236,7 +236,12 @@ export default function ListView(props: {
           };
           return (
             <Show when={stale() || paging()}>
-              <Show when={!stale() || failed()} fallback={<span class="muted" role="status">{loading() ? "Refreshing…" : "Retrying refresh…"}</span>}>
+              <Show when={!stale() || failed()} fallback={<span class="muted" role="status">Refreshing…</span>}>
+                <Show when={failed() && !stale()}>
+                  <span class="column-error" role="alert">
+                    Could not load more {ctx.kind === "project" ? "projects" : "tasks"}.
+                  </span>
+                </Show>
                 <Button size="sm" variant="ghost" class="list-more" busy={loading() || reloading()} onClick={retry}>
                   {reloading() ? "Refreshing…" : loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
                 </Button>
