@@ -419,6 +419,18 @@ fn mcp_stdio_smoke() -> Result<()> {
             Some("filter"),
         ),
         (
+            "missing title",
+            json!({ "board": "web", "kind": "task" }),
+            "board_item_create",
+            Some("title"),
+        ),
+        (
+            "missing link target",
+            json!({ "board": "web", "kind": "task", "title": "t", "links": [{"kind": "url"}] }),
+            "board_item_create",
+            Some("links[0].target"),
+        ),
+        (
             "null required argument",
             json!({ "all_boards": true, "filter": null, marker.as_str(): 1 }),
             "board_item_query",

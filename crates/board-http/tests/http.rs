@@ -29,7 +29,6 @@ use tokio::{
     net::{TcpStream, UnixStream},
     task::JoinHandle,
 };
-use tower::ServiceExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1485,6 +1484,11 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             Refusal::Api(400, Some("Content-Type")),
         ),
         (
+            "upload type without subtype",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &token)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
             "upload name escape",
             upload(&[
                 ("X-Board-Item", &item),
@@ -1506,6 +1510,16 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
                 false,
                 get(&format!("/api/v1/inbox/events?after={bad_escape}"))?,
             ),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query escape",
+            (false, get(&format!("/api/v1/events?after={bad_escape}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query utf8",
+            (false, get(&format!("/api/v1/events?after={bad_utf8}"))?),
             Refusal::Api(400, None),
         ),
     ];
@@ -1541,30 +1555,39 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             h.uds(request).await?
         };
         let status = response.status().as_u16();
-        let bytes = response.into_body().collect().await?.to_bytes();
+        let bytes = if response.headers().get(http::header::CONTENT_TYPE)
+            == Some(&http::HeaderValue::from_static("text/event-stream"))
+        {
+            Bytes::new()
+        } else {
+            response.into_body().collect().await?.to_bytes()
+        };
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         replies.push((label, status, bytes, body, refusal));
     }
-    let (_, mut bad_length) = upload(&[("X-Board-Item", &item)])?;
-    bad_length
-        .headers_mut()
-        .insert(http::header::CONTENT_LENGTH, marker.parse()?);
-    bad_length
-        .headers_mut()
-        .insert(http::header::AUTHORIZATION, h.bearer.parse()?);
-    let response = board_http::router(Arc::clone(&h.board), board_http::Transport::Unix)
-        .oneshot(bad_length.map(axum::body::Body::new))
-        .await?;
-    let status = response.status().as_u16();
-    let bytes = response.into_body().collect().await?.to_bytes();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    replies.push((
-        "upload content length",
-        status,
-        bytes,
-        body,
-        Refusal::Api(400, Some("content-length")),
-    ));
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "PUT /api/v1/attachments HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\n\
+         X-Board-Item: {item}\r\nX-Board-Attachment-Name: note.txt\r\n\
+         Content-Type: text/plain\r\nContent-Length: {marker}\r\nConnection: close\r\n\r\n",
+        h.address, h.bearer,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (headers, body) = reply
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP/1 content length: complete headers: false")?;
+    assert!(
+        headers.starts_with("HTTP/1.1 400 "),
+        "HTTP/1 content length: status 400: false"
+    );
+    assert!(
+        !headers.to_ascii_lowercase().contains("application/json")
+            && serde_json::from_str::<Value>(body).is_err(),
+        "HTTP/1 content length: JSON envelope absent: false"
+    );
     let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
     let poll = |params: Value| mcp_events(1, "events/poll", &params);
     let malformed_call = |arguments: &str| {
@@ -1595,6 +1618,16 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
                 &json!({"all_boards":true,marker.as_str():1}),
             ),
             Refusal::Tool(Some("filter")),
+        ),
+        (
+            "mcp missing title",
+            tool(json!({"board":"web","kind":"task"})),
+            Refusal::Tool(Some("title")),
+        ),
+        (
+            "mcp missing link target",
+            tool(json!({"board":"web","kind":"task","title":"t","links":[{"kind":"url"}]})),
+            Refusal::Tool(Some("links[0].target")),
         ),
         (
             "mcp map key",
@@ -1638,6 +1671,10 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             format!("/mcp?toolsets=core&toolsets={marker}"),
         ),
         (
+            "mcp encoded duplicate toolsets",
+            format!("/mcp?toolsets=core&%74oolsets={marker}"),
+        ),
+        (
             "mcp invalid toolsets",
             format!("/mcp?toolsets=core,{marker}"),
         ),
@@ -1664,6 +1701,11 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
     // Every row runs; a failure names each wrong row and check, never a body.
     let mut wrong = Vec::new();
     for (label, status, bytes, body, refusal) in replies {
+        if label == "mcp encoded duplicate toolsets"
+            && bytes.windows(b"core".len()).any(|part| part == b"core")
+        {
+            wrong.push(format!("{label}: holds the first value"));
+        }
         if bytes
             .windows(marker.len())
             .any(|part| part == marker.as_bytes())

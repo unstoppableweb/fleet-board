@@ -43,7 +43,10 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
-use super::{LastCheck, api_error, needs_credential_recheck, wait_revoked, wait_shutdown};
+use super::{
+    LastCheck, api_error, needs_credential_recheck, percent_decode_utf8, wait_revoked,
+    wait_shutdown,
+};
 
 /// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -934,7 +937,7 @@ fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
     let mut found = None;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if key == "toolsets" {
+        if percent_decode_utf8(key).as_deref() == Some("toolsets") {
             if found.is_some() {
                 return Err(ApiError::malformed_request(Some("toolsets")));
             }

@@ -385,6 +385,48 @@ fn unknown_field(value: &Value, schema: &Value, path: &str) -> Option<String> {
     }
 }
 
+/// The path of the first member that `schema` requires and `value` lacks, in
+/// schema order, at any depth: object properties and array items. A branch
+/// (`anyOf`/`oneOf`) and a value that is not an object are left to decoding.
+/// The path comes from the schema, so it holds no caller text.
+pub(crate) fn absent_required(value: &Value, schema: &Value, path: &str) -> Option<String> {
+    if schema.get("anyOf").is_some() || schema.get("oneOf").is_some() {
+        return None;
+    }
+    match value {
+        Value::Object(object) => {
+            let child_path = |name: &str| {
+                if path.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{path}.{name}")
+                }
+            };
+            if let Some(name) = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|name| !object.contains_key(*name))
+            {
+                return Some(child_path(name));
+            }
+            let properties = schema.get("properties")?;
+            object.iter().find_map(|(name, inner)| {
+                absent_required(inner, properties.get(name)?, &child_path(name))
+            })
+        }
+        Value::Array(items) => {
+            let item_schema = schema.get("items")?;
+            items.iter().enumerate().find_map(|(index, item)| {
+                absent_required(item, item_schema, &format!("{path}[{index}]"))
+            })
+        }
+        _ => None,
+    }
+}
+
 impl ToolSpec {
     /// Refuses an argument whose feature the daemon does not announce.
     pub(crate) fn check_features(
@@ -423,12 +465,16 @@ impl ToolSpec {
         {
             return Err(ApiError::malformed_request(Some(missing)));
         }
-        if let Some(schema) = SCHEMAS.get(self.name)
-            && let Some(holder) = unknown_field(&Value::Object(arguments.clone()), schema, "")
-        {
-            return Err(ApiError::malformed_request(
-                Some(holder.as_str()).filter(|holder| !holder.is_empty()),
-            ));
+        if let Some(schema) = SCHEMAS.get(self.name) {
+            let value = Value::Object(arguments.clone());
+            if let Some(field) = absent_required(&value, schema, "") {
+                return Err(ApiError::malformed_request(Some(&field)));
+            }
+            if let Some(holder) = unknown_field(&value, schema, "") {
+                return Err(ApiError::malformed_request(
+                    Some(holder.as_str()).filter(|holder| !holder.is_empty()),
+                ));
+            }
         }
         let mut params = arguments.clone();
         params.remove("idempotency_key");

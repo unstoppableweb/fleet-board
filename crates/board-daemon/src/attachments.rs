@@ -254,6 +254,7 @@ impl AttachmentService {
         let uploader = actor
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
+        let declared_type = parse_declared_type(request.content_type.as_deref())?;
         let name = AttachmentName::sanitize(&request.name);
         // The write-time token guard, before any store call
         // or byte written: the name as sent and as it would be stored, the
@@ -281,7 +282,6 @@ impl AttachmentService {
         if let Some(field) = refused {
             return Err(crate::board::token_refused("attachment.add", field));
         }
-        let declared_type = parse_declared_type(request.content_type.as_deref())?;
         let item = self
             .store
             .resolve_item(&request.item)

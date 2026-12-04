@@ -1511,6 +1511,18 @@ fn request_has_on_behalf_of(body: &[u8]) -> Result<bool, ApiError> {
         .is_some_and(|meta| meta.contains_key("on_behalf_of")))
 }
 
+fn event_query(uri: &http::Uri) -> Result<Vec<(String, String)>, ApiError> {
+    if uri
+        .query()
+        .is_some_and(|query| query.contains('%') && percent_decode_utf8(query).is_none())
+    {
+        return Err(ApiError::malformed_request(None));
+    }
+    Query::<Vec<(String, String)>>::try_from_uri(uri)
+        .map(|params| params.0)
+        .map_err(|_| ApiError::malformed_request(None))
+}
+
 async fn events(
     State(state): State<Arc<HttpState>>,
     Extension(identity): Extension<Identity>,
@@ -1522,9 +1534,9 @@ async fn events(
     };
     let revoked = authentication.revoked;
     let stream_revoked = revoked.clone();
-    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
-        Ok(params) => params.0,
-        Err(_) => return api_error(ApiError::malformed_request(None)),
+    let params = match event_query(&uri) {
+        Ok(params) => params,
+        Err(error) => return api_error(error),
     };
     let presence_opt_in = params
         .iter()
@@ -1675,15 +1687,9 @@ async fn inbox_events(
     let Some(auth) = identity.0 else {
         return api_error(ApiError::unauthorized("an agent token is required"));
     };
-    if uri
-        .query()
-        .is_some_and(|query| query.contains('%') && percent_decode_utf8(query).is_none())
-    {
-        return api_error(ApiError::malformed_request(None));
-    }
-    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
-        Ok(p) => p.0,
-        Err(_) => return api_error(ApiError::malformed_request(None)),
+    let params = match event_query(&uri) {
+        Ok(params) => params,
+        Err(error) => return api_error(error),
     };
     let presence_opt_in = params
         .iter()

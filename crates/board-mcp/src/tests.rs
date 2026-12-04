@@ -851,13 +851,29 @@ mod served {
         let mut client = start_full(manifest, false, false, None).await;
         let fake = "bat_ab12cd34ef56gh78";
         let cases = [
-            json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
-            json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
-            json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
+                Some("maxEvents"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
+                Some("kinds"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+                Some("topics"),
+            ),
+            ("events/poll", json!({}), Some("name")),
+            ("events/stream", json!({}), Some("name")),
         ];
-        for (id, params) in (1_u64..).zip(cases) {
+        let fixed_message =
+            "the request does not match the method's schema; compare it with the schema";
+        for (id, (method, params, field)) in (1_u64..).zip(cases) {
             client
-                .send(json!({ "jsonrpc": "2.0", "id": id, "method": "events/poll", "params": params }))
+                .send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
                 .await;
             let reply = client.next(Duration::from_secs(5)).await;
             assert_eq!(reply["id"], id);
@@ -867,11 +883,30 @@ mod served {
                 !reply.to_string().contains(fake),
                 "case {id}: an events error echoed a token"
             );
-            assert_eq!(
-                reply["error"]["data"]["reason"], "malformed_request",
-                "case {id}: not the fixed decode error"
+            assert!(
+                reply["error"]["message"] == fixed_message,
+                "case {id}: message matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["reason"] == "malformed_request",
+                "case {id}: reason matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["field"].as_str() == field,
+                "case {id}: field matches: false"
             );
         }
+        assert!(
+            matches!(
+                crate::events::Request::parse(Some(json!(false))),
+                Err(error) if error.code.0 == -32602
+                    && error.message == fixed_message
+                    && error.data.as_ref().is_some_and(|data| {
+                        data["reason"] == "malformed_request" && data.get("field").is_none()
+                    })
+            ),
+            "non-object Events params: fixed reply without field: false"
+        );
     }
 
     /// A stalled unread refresh never holds a wait past its deadline: a
