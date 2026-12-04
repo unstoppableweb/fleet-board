@@ -599,6 +599,153 @@ async fn a_forged_scrub_marker_never_reaches_the_log() -> TestResult {
     Ok(())
 }
 
+/// An agent's request on the Unix socket: `request` gets the host and the
+/// bearer token, and the answer is the RPC envelope.
+async fn as_agent(
+    socket: &Path,
+    token: &str,
+    request: hyper::http::request::Builder,
+    body: Vec<u8>,
+) -> TestResult<Value> {
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(UnixStream::connect(socket).await?))
+            .await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = request
+        .header("Host", "localhost")
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Full::new(Bytes::from(body)))?;
+    let response = sender.send_request(request).await?;
+    Ok(serde_json::from_slice(
+        &response.into_body().collect().await?.to_bytes(),
+    )?)
+}
+
+/// The pending blob erasures that `home`'s stopped daemon left in its store.
+async fn pending_erasures(home: &Path) -> TestResult<Vec<String>> {
+    use board_store::Store as _;
+    let database = home.join("board.db");
+    let store =
+        tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&database))
+            .await??;
+    let pending = store.pending_blob_erasures().await?;
+    store.close().await?;
+    Ok(pending)
+}
+
+/// Data deletion: a file whose erase
+/// failed at an attachment delete keeps its pending record across a normal
+/// stop, and the next normal start of boardd erases the file and the
+/// record. A read-only blob directory makes the erase fail; the test gives
+/// the permission back after the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_start_erases_a_file_whose_erase_failed() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    const FILE: &[u8] = b"ghp_119RestartEraseSecret0123456789";
+    let temp = tempfile::Builder::new()
+        .prefix("fb-erase-")
+        .tempdir_in("/tmp")?;
+    let home = temp.path();
+    let mut child = start(home)?;
+    let info = ready(home, &mut child).await?;
+    let registered = rpc(
+        &info.socket,
+        json!({"method":"register_agent","params":{"name":"eraser"}}),
+    )
+    .await?;
+    let token = registered["result"]["token"]
+        .as_str()
+        .ok_or("registration token missing")?
+        .to_owned();
+    let call_rpc = |value: Value| {
+        let (socket, token) = (info.socket.clone(), token.clone());
+        async move {
+            as_agent(
+                &socket,
+                &token,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Content-Type", "application/json"),
+                serde_json::to_vec(&value)?,
+            )
+            .await
+        }
+    };
+    call_rpc(json!({"method":"create_board","params":{"slug":"erase"}})).await?;
+    let created = call_rpc(
+        json!({"method":"create_item","params":{"board":"erase","kind":"task","title":"Erase"}}),
+    )
+    .await?;
+    let item = created["result"]["item"]["id"]
+        .as_str()
+        .ok_or("item id missing")?
+        .to_owned();
+    let uploaded = as_agent(
+        &info.socket,
+        &token,
+        Request::builder()
+            .method("PUT")
+            .uri(board_protocol::PATH_ATTACHMENTS)
+            .header(board_protocol::HEADER_X_BOARD_ITEM, item.as_str())
+            .header(board_protocol::HEADER_X_BOARD_ATTACHMENT_NAME, "erase.bin")
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", FILE.len().to_string()),
+        FILE.to_vec(),
+    )
+    .await?;
+    let attachment = uploaded["result"]["attachment"]["id"]
+        .as_str()
+        .ok_or_else(|| format!("upload failed: {uploaded}"))?
+        .to_owned();
+    let digest = uploaded["result"]["attachment"]["sha256"]
+        .as_str()
+        .ok_or("sha256 missing")?
+        .to_owned();
+    let shard = home.join("attachments/sha256").join(&digest[..2]);
+    let file = shard.join(&digest);
+    assert!(file.is_file(), "the upload published the file");
+
+    // The erase fails: the delete commits and answers `unavailable`.
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o500))?;
+    let deleted =
+        call_rpc(json!({"method":"delete_attachment","params":{"attachment":attachment}})).await?;
+    assert_eq!(deleted["error"]["code"], "unavailable", "{deleted}");
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .map_err(|_| "shutdown deadline")??;
+    assert_eq!(status.code(), Some(0));
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o700))?;
+    assert!(file.is_file(), "the failed erase kept the file");
+    assert_eq!(
+        pending_erasures(home).await?.len(),
+        1,
+        "the pending record stays"
+    );
+
+    // The next normal start erases the file and its record.
+    let mut child = start(home)?;
+    let info = ready(home, &mut child).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while file.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the next start did not erase the file"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .map_err(|_| "restart shutdown deadline")??;
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(pending_erasures(home).await?, Vec::<String>::new());
+    Ok(())
+}
+
 /// Security boundary: a failed `redact-tokens --count` prints a fixed text
 /// with no path, and nothing on stdout.
 #[tokio::test]

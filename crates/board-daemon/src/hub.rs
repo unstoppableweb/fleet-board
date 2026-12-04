@@ -1507,6 +1507,12 @@ mod tests {
             ))
         }
 
+        async fn has_attachments(&self) -> StoreResult<bool> {
+            Err(StoreError::Unavailable(
+                "attachments are unused in EventHub tests".into(),
+            ))
+        }
+
         async fn backup(
             &self,
             _dest: &std::path::Path,

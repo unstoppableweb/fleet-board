@@ -1337,11 +1337,12 @@ pub(crate) fn lookup_idempotency(
     now: Timestamp,
 ) -> Result<Option<board_store::StoredResult>> {
     let row = conn.query_row(
-        "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
+        "SELECT method,fingerprint,result,cursor,inbox_cursor,created_at FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
         rusqlite::params![agent.to_string(), key.as_str(), now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, i64>(5)?)),
     ).optional().map_err(db::error)?;
-    let Some((stored_method, stored_fingerprint, value, cursor, inbox_cursor)) = row else {
+    let Some((stored_method, stored_fingerprint, value, cursor, inbox_cursor, created_at)) = row
+    else {
         return Ok(None);
     };
     if stored_method != method || stored_fingerprint != fingerprint.to_string() {
@@ -1355,6 +1356,7 @@ pub(crate) fn lookup_idempotency(
         inbox_cursor: inbox_cursor
             .map(|c| c.parse().map_err(db::invalid))
             .transpose()?,
+        created_at: Timestamp(created_at),
     }))
 }
 

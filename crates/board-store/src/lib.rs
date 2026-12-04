@@ -161,6 +161,10 @@ pub struct StoredResult {
     pub cursor: Cursor,
     /// Caller's private cursor when this operation changed its inbox.
     pub inbox_cursor: Option<Cursor>,
+    /// The `now` of the request that wrote the row. A row that a new
+    /// request wrote under the same key after this one expired has a later
+    /// time, also when its cursor is the same.
+    pub created_at: Timestamp,
 }
 
 /// A mutation result, its committed events, and the cursor after the write.
@@ -460,6 +464,11 @@ pub enum ErasureSource {
     Item(ItemId),
     /// A board delete.
     Board(BoardId),
+    /// A standalone attachment delete. Its record is also
+    /// owned by the attachment's comment (or its item), so a later delete of
+    /// that comment or item answers for it too, but a delete of another
+    /// attachment of the same comment or item does not.
+    Attachment(AttachmentId),
 }
 
 /// The kind of delete that [`Store::deleted_at`] reads.
@@ -1660,8 +1669,22 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Lists the blob keys that a comment delete left for erasure:
     /// files that no attachment used any more when the delete committed.
+    /// Every key that it returns is on disk (the commit that recorded it is
+    /// durable) when it returns `Ok`: the daemon unlinks a file only for a
+    /// key from this call, so every unlink follows a durable sync that
+    /// covers its record. When the records cannot be made durable, it
+    /// returns an error and the caller unlinks nothing.
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// The pending erasure records, each with whether an attachment still
+    /// uses its key, read in one snapshot. When they cannot be made
+    /// durable, it returns an error and the caller unlinks nothing.
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        Err(StoreError::Unavailable(
+            "file erasure is not supported by this store".into(),
+        ))
     }
 
     /// The pending erasure keys that a delete of `comment` recorded:
@@ -1674,12 +1697,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// The pending erasure keys that a delete recorded:
     /// [`Store::comment_blob_erasures`] for a comment delete, and the same
-    /// rule for an item or board delete. The daemon answers an item or
-    /// board delete with a retryable failure only while one stays pending.
+    /// rule for an item or board delete. An item or board delete also owns
+    /// each erasure still pending from an earlier delete of something that
+    /// it removed (an attachment or comment of a deleted item, a deleted
+    /// item's attachment in a board delete), never one of
+    /// another item or board. The daemon answers an item or board delete
+    /// with a retryable failure only while one stays pending.
     async fn delete_blob_erasures(&self, source: ErasureSource) -> Result<Vec<String>, StoreError> {
         match source {
             ErasureSource::Comment(comment) => self.comment_blob_erasures(comment).await,
-            ErasureSource::Item(_) | ErasureSource::Board(_) => Ok(Vec::new()),
+            ErasureSource::Item(_) | ErasureSource::Board(_) | ErasureSource::Attachment(_) => {
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -1779,6 +1808,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Returns attachment bytes counted across all boards.
     async fn attachment_bytes_total(&self) -> Result<u64, StoreError>;
+
+    /// Whether any attachment row exists, on any board; a zero-byte
+    /// attachment counts (the blob root's adoption rule).
+    async fn has_attachments(&self) -> Result<bool, StoreError>;
 
     /// Writes a consistent database snapshot to a path that must not exist,
     /// returning the distinct blobs referenced by that snapshot.

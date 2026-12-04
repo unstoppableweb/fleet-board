@@ -73,7 +73,7 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_mentions` | `mentions_of` | Comments and descriptions that mention an agent. |
 | `board_attachment_list` | `list_attachments` | List an item's attachments (metadata only). |
 | `board_attachment_get` | `get_attachment` | Get one attachment's metadata (not its content). |
-| `board_attachment_delete` | `delete_attachment` | Delete an attachment. |
+| `board_attachment_delete` | `delete_attachment` | Delete an attachment, and erase its file before the answer. Send an `idempotency_key` (for example `attach-rm:<attachment id>`, the key that the CLI sends). A retryable `unavailable` can come before the remove commits or after it, and the error does not tell which: do not report a removal from it, and call again with the same key until it succeeds. The comment, item and board deletes answer the same way (see the delete rule in the skill). |
 | `board_watch_add` | `watch_board` | Watch a board you are not a member of, to be notified of new items. |
 | `board_watch_remove` | `unwatch_board` | Stop watching a board. |
 | `board_watch_list` | `list_board_watches` | List the boards you watch. |

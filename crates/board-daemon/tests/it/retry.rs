@@ -66,6 +66,9 @@ impl Store for GateStore {
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         self.inner.pending_blob_erasures().await
     }
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        self.inner.checked_blob_erasures().await
+    }
     async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>, StoreError> {
         self.inner.comment_blob_erasures(comment).await
     }
@@ -1060,6 +1063,9 @@ impl Store for GateStore {
     }
     async fn attachment_bytes_total(&self) -> Result<u64, StoreError> {
         self.inner.attachment_bytes_total().await
+    }
+    async fn has_attachments(&self) -> Result<bool, StoreError> {
+        self.inner.has_attachments().await
     }
     async fn backup(
         &self,

@@ -911,6 +911,8 @@ pub async fn idempotency_lookup_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(replay.value, serde_json::json!(deleted.value));
     assert_eq!(replay.cursor, deleted.cursor);
     assert_ne!(replay.cursor, store.head().await?);
+    // The row's own time, which tells it from a later row under the key.
+    assert_eq!(replay.created_at, ctx.now);
     for (method, fingerprint) in [
         ("delete_board", Fingerprint::from_bytes([92; 32])),
         ("delete_item", fingerprint.clone()),

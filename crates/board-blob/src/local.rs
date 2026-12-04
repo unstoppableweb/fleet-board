@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::{
     BlobError, BlobKey, BlobObject, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore, Staged,
-    model::{copy_destination, copy_to_dir_streaming},
+    model::{copy_destination, copy_to_dir_streaming, not_this_store},
 };
 
 /// Filesystem-backed attachment storage rooted at the attachments directory.
@@ -202,6 +202,20 @@ impl BlobStore for LocalBlobStore {
         tokio::task::spawn_blocking(move || write_store_id_blocking(&root, &id))
             .await
             .map_err(|error| BlobError::Internal(error.to_string()))?
+    }
+
+    async fn delete_if_store_id(&self, key: &BlobKey, store_id: &str) -> Result<(), BlobError> {
+        let root = self.root.clone();
+        let (key, store_id) = (key.clone(), store_id.to_owned());
+        // One blocking call: no await between the id check and the unlink.
+        tokio::task::spawn_blocking(move || {
+            if read_store_id_blocking(&root)?.as_deref() != Some(store_id.as_str()) {
+                return Err(not_this_store());
+            }
+            delete_blocking(&root, &key)
+        })
+        .await
+        .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
     async fn copy_to_dir(&self, key: &BlobKey, dest_root: &Path) -> Result<u64, BlobError> {
@@ -562,23 +576,26 @@ fn list_blocking(
     // Shards are visited in key order, skipping those before `after`, and the
     // walk stops once a whole shard has filled the page, so a page reads
     // only the shards it returns from rather than the whole tree.
+    // Unexpected entries are logged once per page with a count, never by
+    // path: an object path holds the blob key.
+    let mut unexpected = 0_u64;
     let mut shards = BTreeSet::new();
     for shard_entry in fs::read_dir(&objects).map_err(map_io)? {
         let shard_entry = shard_entry.map_err(map_io)?;
         let shard_path = shard_entry.path();
         let shard_name = shard_entry.file_name();
         let Some(shard) = shard_name.to_str() else {
-            warn_unexpected_entry(&shard_path);
+            unexpected = unexpected.saturating_add(1);
             continue;
         };
         if shard.len() != 2 || !is_lower_hex(shard) {
-            warn_unexpected_entry(&shard_path);
+            unexpected = unexpected.saturating_add(1);
             continue;
         }
         let shard_metadata = match fs::symlink_metadata(&shard_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                warn_unexpected_entry(&shard_path);
+                unexpected = unexpected.saturating_add(1);
                 continue;
             }
             Err(error) => return Err(map_io(error)),
@@ -586,7 +603,7 @@ fn list_blocking(
         if !shard_metadata.file_type().is_dir()
             || shard_metadata.uid() != nix::unistd::geteuid().as_raw()
         {
-            warn_unexpected_entry(&shard_path);
+            unexpected = unexpected.saturating_add(1);
             continue;
         }
         shards.insert(shard.to_owned());
@@ -608,13 +625,13 @@ fn list_blocking(
         let shard_meta = match fs::symlink_metadata(&shard_path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                warn_unexpected_entry(&shard_path);
+                unexpected = unexpected.saturating_add(1);
                 continue;
             }
             Err(error) => return Err(map_io(error)),
         };
         if !shard_meta.file_type().is_dir() || shard_meta.uid() != nix::unistd::geteuid().as_raw() {
-            warn_unexpected_entry(&shard_path);
+            unexpected = unexpected.saturating_add(1);
             continue;
         }
         for object_entry in fs::read_dir(&shard_path).map_err(map_io)? {
@@ -623,32 +640,35 @@ fn list_blocking(
             let object_meta = match fs::symlink_metadata(&object_path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    warn_unexpected_entry(&object_path);
+                    unexpected = unexpected.saturating_add(1);
                     continue;
                 }
                 Err(error) => return Err(map_io(error)),
             };
             if !object_meta.file_type().is_file() {
-                warn_unexpected_entry(&object_path);
+                unexpected = unexpected.saturating_add(1);
                 continue;
             }
             let object_name = object_entry.file_name();
             let Some(digest) = object_name.to_str() else {
-                warn_unexpected_entry(&object_path);
+                unexpected = unexpected.saturating_add(1);
                 continue;
             };
             if digest.len() != 64 || !is_lower_hex(digest) || !digest.starts_with(&shard) {
-                warn_unexpected_entry(&object_path);
+                unexpected = unexpected.saturating_add(1);
                 continue;
             }
             let Ok(key) = BlobKey::from_sha256_hex(digest) else {
-                warn_unexpected_entry(&object_path);
+                unexpected = unexpected.saturating_add(1);
                 continue;
             };
             if after.is_none_or(|after| key > *after) {
                 keys.insert(key);
             }
         }
+    }
+    if unexpected > 0 {
+        tracing::warn!(count = unexpected, "blob.list.unexpected_entry");
     }
     Ok(keys.into_iter().take(limit).collect())
 }
@@ -718,10 +738,6 @@ fn verify_copy_sha256(path: &Path, key: &BlobKey, expected_size: u64) -> Result<
         ));
     }
     Ok(())
-}
-
-fn warn_unexpected_entry(path: &Path) {
-    tracing::warn!(entry = %path.display(), "blob.list.unexpected_entry");
 }
 
 fn hard_link_unsupported(error: &io::Error) -> bool {

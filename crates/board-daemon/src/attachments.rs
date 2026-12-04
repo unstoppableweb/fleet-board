@@ -22,9 +22,7 @@ use board_core::{
     ConflictReason, ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, Timestamp,
 };
 use board_protocol::{ApiError, ErrorCode, rpc::BackupResult};
-use board_store::{
-    BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx, Written,
-};
+use board_store::{BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx};
 use serde_json::json;
 use tokio::{
     io::AsyncRead,
@@ -169,8 +167,9 @@ pub struct AttachmentService {
     admitted_hook: Option<HookSlot>,
 }
 
-/// An [`UploadHook`] in the service, shown by name only.
-struct HookSlot(UploadHook);
+/// An [`UploadHook`] in the service or the board, shown by name only.
+#[derive(Clone)]
+pub(crate) struct HookSlot(pub(crate) UploadHook);
 
 impl std::fmt::Debug for HookSlot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -182,6 +181,17 @@ impl std::fmt::Debug for HookSlot {
 /// `Board::with_upload_admitted_hook`).
 pub type UploadHook =
     Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static>;
+
+/// What a blob root's recorded `store_id` says about its owner
+/// (`AttachmentService::blob_root_owner`).
+enum BlobRootOwner {
+    /// This database owns it (now or after adoption).
+    Ours,
+    /// Another database's id, as recorded.
+    Other(String),
+    /// No id, and blobs exist that this database does not reference.
+    Unadopted,
+}
 
 /// What one pass over the pending blob erasures did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -245,7 +255,7 @@ impl AttachmentService {
 
     /// Streams a request into the blob store after read-only admission checks.
     pub async fn upload(
-        &self,
+        self: &Arc<Self>,
         request: UploadRequest,
         actor: &board_core::ActorRef,
         surface: Option<board_core::Surface>,
@@ -478,8 +488,10 @@ impl AttachmentService {
         };
         // Store writers may finish a queued transaction after the caller drops
         // its future. Keep the publication lock with that work until it has
-        // actually committed or failed.
+        // actually committed or failed, and erase a file whose commit failed
+        // in the same task, so a dropped request cannot skip the erase.
         let key = blob.key.to_string();
+        let service = Arc::clone(self);
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
         // with the result.
@@ -495,11 +507,23 @@ impl AttachmentService {
                     "attachment.erase.record_failed"
                 );
             }
+            // The erase below takes the exclusive lock: release it first.
             drop(blob_guard);
             drop(quota_permit);
             drop(upload_permit);
             drop(agent_permit);
             drop(space_reservation);
+            if result.is_err() {
+                // The published file has no attachment row: erase it now,
+                // unless another attachment uses the same bytes.
+                match service.erase_pending_blobs().await {
+                    Ok(report) if report.failed == 0 => {}
+                    Ok(_) => tracing::warn!("attachment.erase.incomplete"),
+                    Err(error) => {
+                        tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                    }
+                }
+            }
             (result, note)
         })
         .await
@@ -508,21 +532,7 @@ impl AttachmentService {
         if let Some(generation) = note.expected() {
             board_store::commit_note::record(generation, false);
         }
-        let written = match written {
-            Ok(written) => written,
-            Err(error) => {
-                // The published file has no attachment row: erase it
-                // now, unless another attachment uses the same bytes.
-                match self.erase_pending_blobs().await {
-                    Ok(report) if report.failed == 0 => {}
-                    Ok(_) => tracing::warn!("attachment.erase.incomplete"),
-                    Err(error) => {
-                        tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
-                    }
-                }
-                return Err(map_store_error(error));
-            }
-        };
+        let written = written.map_err(map_store_error)?;
         Ok(AttachmentUploaded {
             attachment: written.value,
             cursor: written.cursor,
@@ -565,29 +575,6 @@ impl AttachmentService {
         Ok((attachment, object))
     }
 
-    /// Deletes an attachment and counts the bytes it releases toward an
-    /// early collection pass.
-    #[expect(
-        clippy::option_option,
-        reason = "matches the Store's tri-state if_owner precondition"
-    )]
-    pub(crate) async fn delete(
-        &self,
-        ctx: &WriteCtx,
-        attachment: AttachmentId,
-        if_owner: Option<Option<AgentId>>,
-    ) -> Result<Written<Attachment>, ApiError> {
-        let written = self
-            .store
-            .delete_attachment(ctx, attachment, if_owner)
-            .await
-            .map_err(map_store_error)?;
-        if !written.replayed {
-            self.note_released(written.value.size);
-        }
-        Ok(written)
-    }
-
     /// Counts bytes that a delete released (an attachment delete, or a
     /// comment delete that removed attachments) toward an early collection
     /// pass.
@@ -609,28 +596,52 @@ impl AttachmentService {
     /// more), deletes each file that is still unused, and then removes its
     /// record; an in-use record goes only while the key is still used (see
     /// `Store::finish_blob_erasures`). A file that it cannot delete keeps
-    /// its record and counts as failed. The daemon calls it before a comment
+    /// its record and counts as failed. Before any erase it checks the blob
+    /// root's `store_id` (`blob_root_owner`); when this database does not own
+    /// the root, it erases nothing and every record stays (each counts as
+    /// failed). Each unlink checks the id again in the same blocking step
+    /// (`BlobStore::delete_if_store_id`): a root that a restore put in place
+    /// after the first check keeps its files. The daemon calls it before a comment
     /// delete answers, after a failed upload commit, at start, and at the
     /// start of each collector pass. Logs carry the error kind, never a key.
     pub async fn erase_pending_blobs(&self) -> Result<EraseReport, ApiError> {
         let _guard = self.lock.exclusive().await;
-        let keys = self
+        let records = self
             .store
-            .pending_blob_erasures()
+            .checked_blob_erasures()
             .await
             .map_err(map_store_error)?;
         let mut report = EraseReport::default();
-        if keys.is_empty() {
+        if records.is_empty() {
             return Ok(report);
         }
-        let used = self
-            .store
-            .attachment_keys_referenced(&keys)
-            .await
-            .map_err(map_store_error)?;
-        let mut done = Vec::with_capacity(keys.len());
-        for key in keys {
-            if used.contains(key.as_str()) {
+        // The store identity decides before any erase, as in the collector:
+        // a blob root that another database owns, or that this database
+        // may not adopt, keeps every file and every pending record.
+        match self.blob_root_owner().await? {
+            BlobRootOwner::Ours => {}
+            BlobRootOwner::Other(recorded) => {
+                tracing::error!(
+                    blob_store_id = %recorded,
+                    store_id = %self.store.store_id(),
+                    "attachment.erase.store_id_mismatch"
+                );
+                report.failed = u64::try_from(records.len()).unwrap_or(u64::MAX);
+                return Ok(report);
+            }
+            BlobRootOwner::Unadopted => {
+                tracing::error!(
+                    store_id = %self.store.store_id(),
+                    "attachment.erase.blobs_without_attachment_rows"
+                );
+                report.failed = u64::try_from(records.len()).unwrap_or(u64::MAX);
+                return Ok(report);
+            }
+        }
+        let store_id = self.store.store_id().to_string();
+        let mut done = Vec::with_capacity(records.len());
+        for (key, in_use) in records {
+            if in_use {
                 done.push(BlobErasure::InUse(key));
                 continue;
             }
@@ -639,7 +650,7 @@ impl AttachmentService {
                 done.push(BlobErasure::Erased(key));
                 continue;
             };
-            match self.blobs.delete(&blob).await {
+            match self.blobs.delete_if_store_id(&blob, &store_id).await {
                 Ok(()) => {
                     report.erased = report.erased.saturating_add(1);
                     done.push(BlobErasure::Erased(key));
@@ -667,7 +678,11 @@ impl AttachmentService {
                 tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
+            Err(error) => {
+                // No unlink in a pass whose records are not on disk.
+                tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                return Ok(CollectionStats::default());
+            }
         }
         if self
             .collector_running
@@ -678,58 +693,32 @@ impl AttachmentService {
         }
         let _pass = CollectorPass(&self.collector_running);
         self.deleted_since_pass.swap(0, Ordering::AcqRel);
-        let store_id = self.store.store_id().to_string();
-        match self
-            .blobs
-            .read_store_id()
-            .await
-            .map_err(|error| map_blob_error(&error))?
-        {
-            Some(recorded) if recorded != store_id => {
+        match self.blob_root_owner().await? {
+            BlobRootOwner::Ours => {}
+            BlobRootOwner::Other(recorded) => {
                 tracing::error!(
                     blob_store_id = %recorded,
-                    store_id = %store_id,
+                    store_id = %self.store.store_id(),
                     "attachment.collector.store_id_mismatch"
                 );
                 return Ok(CollectionStats::default());
             }
-            Some(_) => {}
-            None => {
-                // First pass over a blob store that records no owner: adopt
-                // it, unless blobs exist while this database references no
-                // attachment bytes. That is a fresh or wrong `board.db` (for
-                // example one an auto-started daemon created mid-restore),
-                // and the restored blobs must survive it. Once recorded, the
-                // id alone decides, so deleting every attachment of a live
-                // store still reclaims their blobs.
-                let total_used = self
-                    .store
-                    .attachment_bytes_total()
-                    .await
-                    .map_err(map_store_error)?;
-                let any_blob = !self
-                    .blobs
-                    .list(None, 1)
-                    .await
-                    .map_err(|error| map_blob_error(&error))?
-                    .is_empty();
-                if total_used == 0 && any_blob {
-                    tracing::error!(
-                        store_id = %store_id,
-                        "attachment.collector.blobs_without_attachment_rows"
-                    );
-                    return Ok(CollectionStats::default());
-                }
-                self.blobs
-                    .write_store_id(&store_id)
-                    .await
-                    .map_err(|error| map_blob_error(&error))?;
+            BlobRootOwner::Unadopted => {
+                tracing::error!(
+                    store_id = %self.store.store_id(),
+                    "attachment.collector.blobs_without_attachment_rows"
+                );
+                return Ok(CollectionStats::default());
             }
         }
 
         let mut stats = CollectionStats::default();
         let mut seen = HashSet::new();
         let mut after = None;
+        // Failures are logged once per pass, with a count and the last error
+        // kind, never a key: a key is the SHA-256 of the
+        // bytes, which can confirm a guess of them.
+        let (mut stat_failed, mut delete_failed) = ((0_u64, ""), (0_u64, ""));
         loop {
             let _page_guard = self.lock.exclusive().await;
             let keys = self
@@ -746,13 +735,19 @@ impl AttachmentService {
                 .attachment_keys_referenced(&strings)
                 .await
                 .map_err(map_store_error)?;
+            // A key with an erasure record is the sweep's, never the collector's.
+            let recorded = self
+                .store
+                .pending_blob_erasures()
+                .await
+                .map_err(map_store_error)?;
             let mut eligible = Vec::new();
             let grace = self.collection_grace();
             for key in &keys {
                 stats.scanned = stats.scanned.saturating_add(1);
                 let key_string = key.to_string();
                 seen.insert(key_string.clone());
-                if referenced.contains(key.as_str()) {
+                if referenced.contains(key.as_str()) || recorded.contains(&key_string) {
                     self.forget_pending(&key_string)?;
                     continue;
                 }
@@ -776,11 +771,7 @@ impl AttachmentService {
                         continue;
                     }
                     Err(error) => {
-                        tracing::error!(
-                            blob = %key,
-                            error = %blob_error_kind(&error),
-                            "attachment.collector.stat_failed"
-                        );
+                        stat_failed = (stat_failed.0.saturating_add(1), blob_error_kind(&error));
                         continue;
                     }
                 };
@@ -817,10 +808,9 @@ impl AttachmentService {
                                     self.forget_pending(&key.to_string())?;
                                 }
                                 Err(error) => {
-                                    tracing::error!(
-                                        blob = %key,
-                                        error = %blob_error_kind(&error),
-                                        "attachment.collector.delete_failed"
+                                    delete_failed = (
+                                        delete_failed.0.saturating_add(1),
+                                        blob_error_kind(&error),
                                     );
                                 }
                             }
@@ -837,12 +827,80 @@ impl AttachmentService {
             .lock()
             .map_err(|_| ApiError::internal("attachment collector state poisoned"))?
             .retain(|key, _| seen.contains(key));
+        if stat_failed.0 > 0 {
+            tracing::error!(
+                failed = stat_failed.0,
+                error = stat_failed.1,
+                "attachment.collector.stat_failed"
+            );
+        }
+        if delete_failed.0 > 0 {
+            tracing::error!(
+                failed = delete_failed.0,
+                error = delete_failed.1,
+                "attachment.collector.delete_failed"
+            );
+        }
         tracing::info!(
             scanned = stats.scanned,
             deleted = stats.deleted,
             "attachment.collector.finished"
         );
         Ok(stats)
+    }
+
+    /// Adopts a blob root with no `store_id` yet by the rule of
+    /// [`Self::blob_root_owner`], before a delete commits: while
+    /// this database still references the blobs that the delete can free,
+    /// so the erase sweep after the commit finds the root its own. A root
+    /// with another database's id stays as it is.
+    pub(crate) async fn adopt_blob_root(&self) -> Result<(), ApiError> {
+        self.blob_root_owner().await.map(drop)
+    }
+
+    /// Who owns the blob root, by the `store_id` it records: the rule of
+    /// the collector and of the erase sweep. A root with no id is adopted
+    /// (its id written) unless blobs exist while this database has no
+    /// attachment row (a zero-byte attachment counts). That is a
+    /// fresh or wrong `board.db` (for example
+    /// one an auto-started daemon created mid-restore), and the restored
+    /// blobs must survive it. Once recorded, the id alone decides, so
+    /// deleting every attachment of a live store still reclaims their blobs.
+    async fn blob_root_owner(&self) -> Result<BlobRootOwner, ApiError> {
+        let store_id = self.store.store_id().to_string();
+        match self.read_root_store_id().await? {
+            Some(recorded) if recorded != store_id => return Ok(BlobRootOwner::Other(recorded)),
+            Some(_) => return Ok(BlobRootOwner::Ours),
+            None => {}
+        }
+        let any_row = self
+            .store
+            .has_attachments()
+            .await
+            .map_err(map_store_error)?;
+        let any_blob = !self
+            .blobs
+            .list(None, 1)
+            .await
+            .map_err(|error| map_blob_error(&error))?
+            .is_empty();
+        if !any_row && any_blob {
+            return Ok(BlobRootOwner::Unadopted);
+        }
+        self.blobs
+            .write_store_id(&store_id)
+            .await
+            .map_err(|error| map_blob_error(&error))?;
+        Ok(BlobRootOwner::Ours)
+    }
+
+    /// The root's recorded `store_id`. A marker that cannot be read as an id
+    /// leaves the owner unknown.
+    async fn read_root_store_id(&self) -> Result<Option<String>, ApiError> {
+        self.blobs.read_store_id().await.map_err(|error| {
+            tracing::error!(error = %blob_error_kind(&error), "attachment.store_id.read_failed");
+            ApiError::unavailable("attachment storage is unavailable", true)
+        })
     }
 
     fn collection_grace(&self) -> Duration {
@@ -937,7 +995,8 @@ impl AttachmentService {
             let copied = match self.blobs.copy_to_dir(&key, &attachment_root).await {
                 Ok(copied) => copied,
                 Err(BlobError::NotFound) => {
-                    tracing::error!(blob = %key, "attachment.backup.blob_missing");
+                    // No key in the log.
+                    tracing::error!(error = "not_found", "attachment.backup.blob_missing");
                     return Err(ApiError::unavailable(
                         "backup attachment content is unavailable",
                         false,
@@ -1111,18 +1170,13 @@ impl AttachmentService {
     /// adopted here, so a store whose first attachments are deleted before
     /// the first collection pass still collects them. A root that records
     /// another database's id refuses uploads, and so does one with blobs but
-    /// no id while this database references no attachment bytes.
+    /// no id while this database has no attachment row.
     async fn ensure_store_id_recorded(&self) -> Result<(), ApiError> {
         if self.store_id_recorded.load(Ordering::Acquire) {
             return Ok(());
         }
         let store_id = self.store.store_id().to_string();
-        match self
-            .blobs
-            .read_store_id()
-            .await
-            .map_err(|error| map_blob_error(&error))?
-        {
+        match self.read_root_store_id().await? {
             Some(recorded) if recorded != store_id => {
                 tracing::error!(
                     blob_store_id = %recorded,
@@ -1137,8 +1191,8 @@ impl AttachmentService {
             Some(_) => {}
             None => {
                 // The collector's adoption rule: a root with blobs but no id
-                // is adopted only by a database that already references
-                // attachment bytes. Refusing the upload otherwise matters:
+                // is adopted only by a database that already has an
+                // attachment row. Refusing the upload otherwise matters:
                 // its row would make an empty or wrong `board.db` look like
                 // the root's owner, and restored blobs it doesn't reference
                 // would then be collected.
@@ -1149,12 +1203,12 @@ impl AttachmentService {
                     .map_err(|error| map_blob_error(&error))?
                     .is_empty();
                 if !fresh {
-                    let total_used = self
+                    let any_row = self
                         .store
-                        .attachment_bytes_total()
+                        .has_attachments()
                         .await
                         .map_err(map_store_error)?;
-                    if total_used == 0 {
+                    if !any_row {
                         tracing::error!(
                             store_id = %store_id,
                             "attachment.upload.unadopted_blob_store"

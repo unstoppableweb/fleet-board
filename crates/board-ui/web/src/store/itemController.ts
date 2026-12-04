@@ -835,11 +835,16 @@ export class ItemController {
     return outcome;
   }
 
-  /** Removes an attachment (the daemon allows the uploader, the item's owner and a board admin). */
+  /**
+   * Removes an attachment (the daemon allows the uploader, the item's owner
+   * and a board admin). The fixed key is the CLI's (`attach-rm:<id>`): a
+   * repeat replays the remove, and the daemon reads its stored, redacted
+   * result again after the file erase.
+   */
   async deleteAttachment(attachment: string): Promise<void> {
     this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.call("delete_attachment", { attachment });
+    const result = await this.callKeyed("delete_attachment", { attachment }, `attach-rm:${attachment}`);
     if (this.current(timeline)) this.store.applyRemovedAttachment(result.attachment.id);
   }
 
