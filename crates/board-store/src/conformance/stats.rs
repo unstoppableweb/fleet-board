@@ -1,12 +1,14 @@
 //! `stats` cases: the day series of a fixed timeline under each filter and
-//! an offset, events a little out of `at` order, the event cap and the
-//! range checks.
+//! an offset, events a little out of `at` order, a move inside one status,
+//! the event cap (the counts and the cutoff of the walked prefix), the
+//! references of the filter and the range checks.
 
 use std::sync::Arc;
 
 use board_core::{
-    AgentId, BoardId, CommentBody, CommentKind, DueDate, ItemCard, ItemId, ItemKind, Stats,
-    StatsTruncation, StatusCategory, WaitingQuestion,
+    AgentId, AgentLookup, AgentName, BoardId, BoardRef, BoardSlug, CommentBody, CommentKind,
+    DueDate, EventKind, ItemCard, ItemId, ItemKind, ItemRef, Stats, StatsTruncation,
+    StatusCategory, Timestamp, WaitingQuestion,
     input::{MoveTo, Position, Precondition},
 };
 
@@ -108,8 +110,8 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
                          item: ItemId,
                          to: board_core::StatusId,
                          position: Position|
-           -> CaseResult {
-        store
+           -> CaseResult<Vec<EventKind>> {
+        let written = store
             .move_item(
                 &at(now).await?,
                 item,
@@ -121,10 +123,11 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
                 Precondition::default(),
             )
             .await?;
-        Ok(())
+        Ok(written.events.iter().map(|e| e.body.kind()).collect())
     };
-    let comment = async |now: i64, item: ItemId| -> CaseResult {
-        store
+    // The number of events that one comment writes.
+    let comment = async |now: i64, item: ItemId| -> CaseResult<usize> {
+        let written = store
             .add_comment(
                 &at(now).await?,
                 item,
@@ -134,7 +137,7 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
                 Precondition::default(),
             )
             .await?;
-        Ok(())
+        Ok(written.events.len())
     };
 
     // The timeline, in write (`seq`) order.
@@ -165,6 +168,21 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
         input.project = Some(project_id);
     })
     .await?;
+    // A move inside one status is an `item_moved` event that is not a status
+    // change. "Owned" goes above "Late evening" in the same column, so its
+    // rank changes and the move writes its event.
+    let same_status = move_to(
+        start + 2 * HOUR,
+        owned.id,
+        status(&alpha, 0)?,
+        Position::Top,
+    )
+    .await?;
+    if same_status != [EventKind::ItemMoved] {
+        return Err(internal(format!(
+            "a move inside one status wrote {same_status:?}, want one item_moved event"
+        )));
+    }
     move_to(
         start + DAY + HOUR,
         owned.id,
@@ -182,14 +200,6 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
     )
     .await?;
     comment(start + 2 * DAY + 2 * HOUR, waiting.id).await?;
-    // A move inside the same status is not a status change.
-    move_to(
-        start + 2 * DAY + 3 * HOUR,
-        waiting.id,
-        status(&beta, 0)?,
-        Position::Top,
-    )
-    .await?;
     store
         .set_waiting(
             &at(start + 2 * DAY + 4 * HOUR).await?,
@@ -204,7 +214,7 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?;
 
     let query = |boards: Option<Vec<BoardId>>| StatsQuery {
-        boards,
+        boards: boards.map(|ids| ids.into_iter().map(BoardRef::Id).collect()),
         projects: Vec::new(),
         owners: Vec::new(),
         kind: ItemKind::Task,
@@ -244,7 +254,7 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
         "owner",
         &store
             .stats(StatsQuery {
-                owners: vec![owner],
+                owners: vec![AgentLookup::Id(owner)],
                 ..query(None)
             })
             .await?,
@@ -255,7 +265,7 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
         "project",
         &store
             .stats(StatsQuery {
-                projects: vec![project.id],
+                projects: vec![ItemRef::Id(project.id)],
                 ..query(None)
             })
             .await?,
@@ -287,21 +297,100 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
         1,
     )?;
 
-    // The cap: a range with more events stops early, the same way each time.
-    let capped = StatsQuery {
-        max_events: 2,
+    // The cap, in a range of its own, in March: four comments on one task, in
+    // write order and `at` order, so the walk starts at the first of them.
+    // The walk stops after the events of the first two comments, and the
+    // result says where. It is the same each time.
+    let march = DueDate::parse("2026-03-01")?;
+    let march_start = march.days() * DAY;
+    let capped_task = create(march_start - HOUR, &alpha, "Capped", &|_| {}).await?;
+    let per_comment = comment(march_start + HOUR, capped_task.id).await?;
+    for now in [
+        march_start + 2 * HOUR,
+        march_start + DAY + HOUR,
+        march_start + 2 * DAY + HOUR,
+    ] {
+        comment(now, capped_task.id).await?;
+    }
+    let in_march = |max_events: u64| StatsQuery {
+        from: march,
+        max_events,
         ..query(None)
     };
-    let first = store.stats(capped.clone()).await?;
-    let again = store.stats(capped).await?;
-    if first.truncated.map(|t| t.reason) != Some(StatsTruncation::EventCap)
-        || first.days != again.days
-        || first.truncated != again.truncated
-    {
+    let comments_by_day =
+        |stats: &Stats| -> Vec<u64> { stats.days.iter().map(|d| d.comments).collect() };
+    let whole = store.stats(in_march(100_000)).await?;
+    if comments_by_day(&whole) != [2, 1, 1] || whole.truncated.is_some() {
         return Err(internal(format!(
-            "capped: {:?} then {:?}",
-            first.truncated, again.truncated
+            "march: {:?} {:?}, want [2, 1, 1] and no cutoff",
+            comments_by_day(&whole),
+            whole.truncated
         )));
+    }
+    for (comments, want_days, want_until) in [
+        (2_usize, [2_u64, 0, 0], march_start + 2 * HOUR),
+        (3, [2, 1, 0], march_start + DAY + HOUR),
+    ] {
+        let cap = u64::try_from(per_comment * comments).map_err(internal)?;
+        let first = store.stats(in_march(cap)).await?;
+        let again = store.stats(in_march(cap)).await?;
+        let cutoff = first.truncated.map(|t| (t.reason, t.walked_until));
+        if comments_by_day(&first) != want_days
+            || cutoff != Some((StatsTruncation::EventCap, Timestamp(want_until)))
+            || first.days != again.days
+            || first.truncated != again.truncated
+        {
+            return Err(internal(format!(
+                "capped at {cap} events: {:?} {cutoff:?} (then {:?}), want {want_days:?} until {want_until}",
+                comments_by_day(&first),
+                comments_by_day(&again)
+            )));
+        }
+    }
+
+    // The references of the filter: by slug as by id, and an unknown or
+    // wrong one is refused inside the read.
+    expect(
+        "alpha by slug",
+        &store
+            .stats(StatsQuery {
+                boards: Some(vec![BoardRef::Slug(BoardSlug::parse("st-alpha")?)]),
+                ..query(None)
+            })
+            .await?,
+        &[[1, 0, 3, 1, 1, 0], [0, 0, 3, 1, 1, 1], [0, 1, 3, 2, 0, 1]],
+        0,
+    )?;
+    for (what, bad, want_missing) in [
+        (
+            "unknown board",
+            StatsQuery {
+                boards: Some(vec![BoardRef::Slug(BoardSlug::parse("st-nowhere")?)]),
+                ..query(None)
+            },
+            true,
+        ),
+        (
+            "unknown owner",
+            StatsQuery {
+                owners: vec![AgentLookup::Name(AgentName::parse("st-nobody")?)],
+                ..query(None)
+            },
+            true,
+        ),
+        (
+            "a task as a project",
+            StatsQuery {
+                projects: vec![ItemRef::Id(owned.id)],
+                ..query(None)
+            },
+            false,
+        ),
+    ] {
+        match (store.stats(bad).await, want_missing) {
+            (Err(StoreError::NotFound { .. }), true) | (Err(StoreError::Invalid(_)), false) => {}
+            (other, _) => return Err(internal(format!("{what}: {other:?}"))),
+        }
     }
 
     for (what, bad) in [

@@ -4302,9 +4302,9 @@ impl Board {
         )
     }
 
-    /// `stats`: resolves the boards, projects and owners, then one store
-    /// read. A name that changes between the lookups and the read only
-    /// changes which items match.
+    /// `stats`: checks the request, then one store read. The store resolves
+    /// the boards, projects and owners inside that read, under its permit
+    /// and its deadline.
     async fn stats(&self, params: rpc::StatsParams) -> Result<Value, ApiError> {
         if params.all_boards != params.boards.is_empty() {
             return Err(ApiError::invalid_request(
@@ -4335,41 +4335,13 @@ impl Board {
                 limits::STATS_MAX_DAYS
             )));
         }
-        let boards = if params.all_boards {
-            None
-        } else {
-            let mut ids = Vec::with_capacity(params.boards.len());
-            for board in &params.boards {
-                ids.push(
-                    self.store
-                        .resolve_board(board)
-                        .await
-                        .map_err(map_store_error)?,
-                );
-            }
-            Some(ids)
-        };
-        let mut projects = Vec::with_capacity(params.projects.len());
-        for project in &params.projects {
-            projects.push(self.item_of_kind(project, Some(ItemKind::Project)).await?);
-        }
-        let mut owners = Vec::with_capacity(params.owners.len());
-        for owner in &params.owners {
-            owners.push(
-                self.store
-                    .get_agent(owner)
-                    .await
-                    .map_err(map_store_error)?
-                    .id,
-            );
-        }
         value(
             &self
                 .store
                 .stats(board_store::StatsQuery {
-                    boards,
-                    projects,
-                    owners,
+                    boards: (!params.all_boards).then_some(params.boards),
+                    projects: params.projects,
+                    owners: params.owners,
                     kind: params.kind.unwrap_or(ItemKind::Task),
                     from: params.from,
                     days,

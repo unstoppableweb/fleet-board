@@ -15,9 +15,14 @@
 //!   gives `truncated`: the same data gives the same result each time.
 //! - The walk drives from `events` (`CROSS JOIN` keeps that order) and finds
 //!   each item by its primary key, so its cost is the length of the range.
+//! - The references of the filter (boards, projects, owners) resolve inside
+//!   the read, so the permit and the deadline cover them.
+//! - The two ends of the `seq` range are two seeks on the primary key. One
+//!   statement with both `min` and `max` would scan the whole table.
 
 use board_core::{
-    DueDate, Stats, StatsDay, StatsTruncated, StatsTruncation, StoreId, Timestamp, limits,
+    AgentLookup, DueDate, ItemId, Stats, StatsDay, StatsTruncated, StatsTruncation, StoreId,
+    Timestamp, limits,
 };
 use board_store::{StatsQuery, StoreError};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
@@ -25,7 +30,7 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value};
 use crate::{
     Result,
     budget::{Deadline, Step},
-    db,
+    db, queries,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -44,23 +49,74 @@ struct ItemFilter {
     values: Vec<Value>,
 }
 
+/// The ids that the references of a query name.
+struct Resolved {
+    boards: Option<Vec<String>>,
+    projects: Vec<String>,
+    owners: Vec<String>,
+}
+
+/// Resolves the references of `query` on the read's own connection. The
+/// deadline is checked before each reference.
+fn resolve(conn: &Connection, query: &StatsQuery, deadline: &Deadline) -> Result<Resolved> {
+    let boards = match &query.boards {
+        None => None,
+        Some(references) => {
+            let mut ids = Vec::with_capacity(references.len());
+            for reference in references {
+                deadline.check(Step::Stats, conn)?;
+                ids.push(queries::resolve_board(conn, reference)?.to_string());
+            }
+            Some(ids)
+        }
+    };
+    let mut projects = Vec::with_capacity(query.projects.len());
+    for reference in &query.projects {
+        deadline.check(Step::Stats, conn)?;
+        let id = queries::item(conn, reference)?;
+        if !matches!(id, ItemId::Project(_)) {
+            return Err(StoreError::Invalid("expected a project item".into()));
+        }
+        projects.push(id.to_string());
+    }
+    let mut owners = Vec::with_capacity(query.owners.len());
+    for reference in &query.owners {
+        deadline.check(Step::Stats, conn)?;
+        owners.push(agent_id(conn, reference)?);
+    }
+    Ok(Resolved {
+        boards,
+        projects,
+        owners,
+    })
+}
+
+/// The id of an agent that exists, by id or by name.
+fn agent_id(conn: &Connection, reference: &AgentLookup) -> Result<String> {
+    let (sql, key) = match reference {
+        AgentLookup::Id(id) => ("SELECT id FROM agents WHERE id=?", id.to_string()),
+        AgentLookup::Name(name) => ("SELECT id FROM agents WHERE name=?", name.to_string()),
+    };
+    conn.query_row(sql, [key], |row| row.get::<_, String>(0))
+        .optional()
+        .map_err(db::error)?
+        .ok_or(StoreError::NotFound { what: "agent" })
+}
+
 impl ItemFilter {
-    fn new(query: &StatsQuery) -> Self {
+    fn new(query: &StatsQuery, resolved: Resolved) -> Self {
         let mut filter = Self {
             sql: "i.kind=?".to_owned(),
             values: vec![Value::Text(query.kind.as_str().to_owned())],
         };
-        if let Some(boards) = &query.boards {
-            filter.any("i.board_id", boards.iter().map(ToString::to_string));
+        if let Some(boards) = resolved.boards {
+            filter.any("i.board_id", boards.into_iter());
         }
         if !query.projects.is_empty() {
-            filter.any(
-                "i.project_id",
-                query.projects.iter().map(ToString::to_string),
-            );
+            filter.any("i.project_id", resolved.projects.into_iter());
         }
         if !query.owners.is_empty() {
-            filter.any("i.owner", query.owners.iter().map(ToString::to_string));
+            filter.any("i.owner", resolved.owners.into_iter());
         }
         filter
     }
@@ -123,7 +179,8 @@ pub(crate) fn stats(
             })
         })
         .collect::<std::result::Result<Vec<_>, board_core::CoreError>>()?;
-    let filter = ItemFilter::new(query);
+    let resolved = resolve(conn, query, deadline)?;
+    let filter = ItemFilter::new(query, resolved);
 
     for column in ["created_at", "completed_at"] {
         deadline.check(Step::Stats, conn)?;
@@ -204,18 +261,17 @@ fn walk(
     let start = start_of(query);
     let end = start + query.days * DAY_MS;
     deadline.check(Step::Stats, conn)?;
-    let Some((lowest, highest)) = conn
-        .query_row("SELECT min(seq), max(seq) FROM events", [], |row| {
-            Ok(row
-                .get::<_, Option<i64>>(0)?
-                .zip(row.get::<_, Option<i64>>(1)?))
-        })
-        .map_err(db::error)?
-    else {
+    let Some((lowest, highest)) = event_bounds(conn)? else {
         return Ok(None);
     };
-    let from = first_at_or_after(conn, start - limits::STATS_SLACK_MS, lowest, highest)?;
-    let until = first_at_or_after(conn, end + limits::STATS_SLACK_MS, from, highest)?;
+    let from = first_at_or_after(
+        conn,
+        start - limits::STATS_SLACK_MS,
+        lowest,
+        highest,
+        deadline,
+    )?;
+    let until = first_at_or_after(conn, end + limits::STATS_SLACK_MS, from, highest, deadline)?;
     let cap = i64::try_from(query.max_events).unwrap_or(i64::MAX);
     let (until, truncated) = if until - from > cap {
         (from + cap, true)
@@ -279,15 +335,40 @@ fn walk(
     }))
 }
 
+/// The lowest and the highest `seq`, each by one seek on the primary key;
+/// `None` when there is no event.
+fn event_bounds(conn: &Connection) -> Result<Option<(i64, i64)>> {
+    let seek = |sql: &str| {
+        conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+            .optional()
+            .map_err(db::error)
+    };
+    let Some(lowest) = seek("SELECT seq FROM events ORDER BY seq ASC LIMIT 1")? else {
+        return Ok(None);
+    };
+    let Some(highest) = seek("SELECT seq FROM events ORDER BY seq DESC LIMIT 1")? else {
+        return Ok(None);
+    };
+    Ok(Some((lowest, highest)))
+}
+
 /// The first `seq` in `[low, high]` whose event is at or after `at`, by a
 /// binary search that takes the events as sorted by `at`; `high + 1` when
-/// there is none. About 20 point reads for a million events.
-fn first_at_or_after(conn: &Connection, at: i64, mut low: i64, mut high: i64) -> Result<i64> {
+/// there is none. About 20 point reads for a million events, with a deadline
+/// check before each.
+fn first_at_or_after(
+    conn: &Connection,
+    at: i64,
+    mut low: i64,
+    mut high: i64,
+    deadline: &Deadline,
+) -> Result<i64> {
     let mut statement = conn
         .prepare_cached("SELECT seq, at FROM events WHERE seq>=? ORDER BY seq LIMIT 1")
         .map_err(db::error)?;
     let mut found = high + 1;
     while low <= high {
+        deadline.check(Step::Stats, conn)?;
         let middle = low + (high - low) / 2;
         let Some((seq, event_at)) = statement
             .query_row([middle], |row| {

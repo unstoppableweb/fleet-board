@@ -40,8 +40,11 @@ pub enum StatsTruncation {
 pub struct StatsTruncated {
     /// Why.
     pub reason: StatsTruncation,
-    /// The time of the last event that the read walked. `comments` and
-    /// `status_changes` after it are not counted.
+    /// The `at` of the last event that the read walked, in the order that
+    /// the events were written. `comments` and `status_changes` for the
+    /// events written after it are not counted. An event's `at` can be a
+    /// little out of write order, so this is a close guide and not a strict
+    /// time boundary.
     pub walked_until: Timestamp,
 }
 

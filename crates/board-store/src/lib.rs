@@ -1274,6 +1274,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     ///   `max_events` events, it walks the first `max_events` of them and
     ///   says so in `truncated`.
     /// - Every count uses the item's current board, project, owner and kind.
+    /// - The store resolves `boards`, `projects` and `owners` inside the read,
+    ///   under its permit and its deadline. An unknown reference is
+    ///   `NotFound`, and a project reference that names a task is `Invalid`.
+    ///   The caller limits how many references it sends.
     ///
     /// `days` is 1 to [`board_core::limits::STATS_MAX_DAYS`] and
     /// `tz_offset_min` is -840 to 840; another value is `Invalid`.
@@ -2020,11 +2024,11 @@ impl GroupQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatsQuery {
     /// Only items on these boards; `None` is every board.
-    pub boards: Option<Vec<BoardId>>,
+    pub boards: Option<Vec<BoardRef>>,
     /// When not empty, only tasks in one of these projects.
-    pub projects: Vec<ItemId>,
+    pub projects: Vec<ItemRef>,
     /// When not empty, only items that one of these agents owns.
-    pub owners: Vec<AgentId>,
+    pub owners: Vec<AgentLookup>,
     /// Tasks or projects.
     pub kind: ItemKind,
     /// The first day, in the caller's offset.

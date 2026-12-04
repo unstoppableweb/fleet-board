@@ -2819,8 +2819,16 @@ async fn stats_reads_every_board_like_facet_counts() -> TestResult {
         .sum();
     assert_eq!(created, 4, "{result}");
     assert_eq!(result["waits_open_now"], json!(1), "{result}");
-    // A named board gives that board's items only.
+    // A named board gives that board's items only: its two tasks, and the
+    // wait of the other board is not in it.
     let result = board.dispatch(stats(named("one"))?, &reader).await?;
+    let created: u64 = result["days"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["created"].as_u64())
+        .sum();
+    assert_eq!(created, 2, "{result}");
     assert_eq!(result["waits_open_now"], json!(0), "{result}");
 
     // A board that does not exist is refused by both reads.
