@@ -629,7 +629,7 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
 fn hold_event_stream_close(home: &Path) -> Result<mpsc::Sender<()>> {
     let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
     let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
-    let upstream = socket.with_file_name("wait-up.sock");
+    let upstream = socket.with_file_name("up.sock");
     std::fs::rename(&socket, &upstream)?;
     let listener = UnixListener::bind(&socket)?;
     let (release, held_close) = mpsc::channel();
