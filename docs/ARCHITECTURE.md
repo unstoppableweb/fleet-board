@@ -4552,7 +4552,8 @@ its 250 ms budget is left out of that reply).
   guard's last check, which never waits for a credential change (§5, the
   `/mcp` JSON reply). A `notifications/cancelled` answers `202` when
   the daemon accepts it; during a credential change it answers the retryable
-  `unavailable` (HTTP 503) at once, and it waits at most 100 ms
+  `unavailable` (HTTP 503) at once unless a higher answer applies, and it
+  waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
   503 (§5).
