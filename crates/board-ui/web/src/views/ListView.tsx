@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, mapArray, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createComputed, createEffect, createMemo, createSignal, For, mapArray, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import type { Status } from "../api/types";
 import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
@@ -18,6 +18,7 @@ export default function ListView(props: {
   statuses: () => readonly Status[];
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
   open: (number: number) => void;
+  item: () => number | null;
   keyboard: () => boolean;
 }): JSX.Element {
   const { ctx, viewKey } = props;
@@ -28,7 +29,11 @@ export default function ListView(props: {
   let scroll!: HTMLDivElement;
   let layout: Element | null | undefined;
   let rowFocus: HTMLElement | undefined;
+  let opener: HTMLElement | undefined;
   let focusEpoch = 0;
+  createComputed(on(props.item, (item, before) => {
+    if (item !== null && before === null) opener = rowFocus;
+  }));
   const refresh = (): void => { setViewport({ top: scroll.scrollTop, height: scroll.clientHeight }); };
   onMount(() => {
     layout = scroll.closest(".app")?.querySelector(".view-toggle");
@@ -78,6 +83,7 @@ export default function ListView(props: {
   function* order(): Iterable<string> {
     for (const group of expanded()) yield* group.rows;
   }
+  const ordered = createMemo(() => Array.from(order()));
   props.onOrder(order);
   onCleanup(() => props.onOrder(undefined));
   const sizes = mapArray(expanded, (group) => createMemo(() => group.rows.length));
@@ -93,7 +99,10 @@ export default function ListView(props: {
   };
   let previous: { id: string; group: string; rows: readonly string[] } | undefined;
   const reconcileRowFocus = (leaving = false): void => {
-    const id = selected();
+    if (!leaving && props.item() !== null) return;
+    const back = !leaving && opener?.isConnected === false ? opener.dataset.task : undefined;
+    opener = undefined;
+    const id = back ?? selected();
     let target: () => HTMLElement | null | undefined;
     if (leaving) {
       target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
@@ -105,6 +114,7 @@ export default function ListView(props: {
       const group = shown.find((entry) => entry.id === status);
       const rows = group?.rows;
       if (group !== undefined && rows?.includes(id)) {
+        if (back !== undefined) setSelected(id);
         previous = { id, group: group.id, rows: rows.slice() };
         target = () => rowElement(id);
       } else {
@@ -120,7 +130,8 @@ export default function ListView(props: {
       }
     }
     const active = document.activeElement;
-    if (rowFocus === undefined || (active !== document.body && !(leaving && active === rowFocus))) return;
+    const rowWasFocused = rowFocus !== undefined && active === document.body;
+    if (!(rowWasFocused || (leaving ? scroll.contains(active) : back !== undefined))) return;
     const at = focusEpoch;
     queueMicrotask(() => {
       if (at !== focusEpoch || document.activeElement !== document.body || !document.hasFocus()) return;
@@ -131,7 +142,7 @@ export default function ListView(props: {
   createEffect(() => reconcileRowFocus());
   onCleanup(() => reconcileRowFocus(true));
   const move = (direction: number): void => {
-    const ids = Array.from(order());
+    const ids = ordered();
     const current = ids.indexOf(selected() ?? "");
     const next = ids[current < 0 ? (direction > 0 ? 0 : ids.length - 1) : Math.max(0, Math.min(ids.length - 1, current + direction))];
     if (next !== undefined) focusRow(next);

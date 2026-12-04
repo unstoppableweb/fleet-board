@@ -1125,7 +1125,7 @@ export function BoardView(props: {
       >
         <Show when={!deleted()}>
           <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
-            {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} keyboard={layoutAvailable} />}
+            {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} item={props.item} keyboard={layoutAvailable} />}
           </Show>
         </Show>
       </main>

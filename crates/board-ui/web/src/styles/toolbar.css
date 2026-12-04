@@ -201,7 +201,13 @@
 
   .view-toggle button {
     min-width: 44px;
-    min-height: 44px;
+    position: relative;
+  }
+
+  .view-toggle button::after {
+    content: "";
+    position: absolute;
+    inset: -30% 0;
   }
 }
 
