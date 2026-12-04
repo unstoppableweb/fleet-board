@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { inlineText, markdownText, MAX_INLINE_DEPTH, MAX_TABLE_CELLS, parseInline, parseMarkdown, redactText, safeHref, shownTarget, type Block, type Inline } from "./markdown";
 import { loadTokenTable, redactEdits, redactTracked } from "./safeLinks";
+import * as safeLinks from "./safeLinks";
 import { countWork } from "./workMeter";
 import tokenShape from "../../../board-core/tests/vectors/token-shape.json?raw";
 
@@ -2577,6 +2578,36 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     const page = (shown: string): string => redactTracked(shown, true).text;
     expect.soft(leaks(page(page(text))), "a token alone after a redaction: whole").toBe(false);
     expect.soft(page(withheldTail(capped(text), "text")), "a token alone after a redaction: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${escaped}${PREFIX.slice(1)}`);
+  }, LINEAR_TIMEOUT_MS);
+
+  it("uses the redacted read's bounds for the preview cut", () => {
+    const read = capped(`${"x".repeat(TEXT_PREVIEW_MAX - 100)} ${GAP.repeat(150)} ${PREFIX}${BODY} ${"y".repeat(2000)}`);
+    const shown = withheldTail(read, "text");
+    expect.soft(shown.length).toBeLessThanOrEqual(redactTracked(read, true).text.length - 768);
+    expect(leaks(shown)).toBe(false);
+  }, LINEAR_TIMEOUT_MS);
+
+  it("cuts the preview at a token boundary", () => {
+    const before = `${"x".repeat(TEXT_PREVIEW_MAX - 40)}\n\n${PREFIX}`;
+    const escaped = `%${PREFIX.charCodeAt(0).toString(16)}${PREFIX.slice(1)}`;
+    const read = capped(`${before}${seededBody(0x501)}${escaped}${BODY.slice(0, 30)}${GAP.repeat(20)}${BODY.slice(30)} ${"y".repeat(2000)}`);
+    const bodyStart = before.length + 1 + escaped.length;
+    for (const kind of ["text", "markdown"] as const) {
+      const shown = withheldTail(read, kind);
+      expect.soft(leaks(shown), kind).toBe(false);
+      expect.soft(shown.length, kind).toBeLessThanOrEqual(bodyStart);
+    }
+  }, LINEAR_TIMEOUT_MS);
+
+  it("caps the preview and reads an unchanged full read once", () => {
+    const read = capped("x".repeat(TEXT_PREVIEW_MAX + 2 * PREVIEW_OVERREAD));
+    const decoder = vi.spyOn(safeLinks, "decodedView");
+    try {
+      expect.soft(withheldTail(read, "text").length).toBe(TEXT_PREVIEW_MAX);
+      expect(decoder.mock.calls.filter(([source]) => source === read).length).toBe(3);
+    } finally {
+      decoder.mockRestore();
+    }
   }, LINEAR_TIMEOUT_MS);
 
   it("redacts a capped Markdown preview in the shared reading of a literal CR and an escaped LF", () => {
