@@ -623,7 +623,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn delivery_is_current(&self, batch: &DeliveryBatch) -> Result<bool, StoreError>;
     /// Starts the attempt's lease clock over (the worker may have waited for
     /// its channel since the claim) if the lease is still current; `false`
-    /// when it was reclaimed, finished or cancelled meanwhile.
+    /// when it was reclaimed, finished or cancelled meanwhile. On a channel
+    /// that degraded since the claim it starts no attempt: the batch goes
+    /// back to retrying with its key, members and failing budget, and runs
+    /// after the recovery; `false`.
     async fn renew_delivery(
         &self,
         batch: &DeliveryBatch,

@@ -1472,6 +1472,15 @@ pub(crate) enum Agent {
         /// Remove all delivery channels (requires confirmation or --yes).
         #[arg(long, conflicts_with = "deliver")]
         clear_delivery: bool,
+        /// Digest period for routine notices, such as 30m (60s through 24h), or off.
+        #[arg(long, value_name = "DURATION|off", value_parser = parse_digest)]
+        digest: Option<u32>,
+        /// Topics delivered at once, comma-separated; an empty value clears the list.
+        #[arg(long, value_name = "TOPIC,...", value_parser = parse_topics)]
+        immediate: Option<Topics>,
+        /// Topics that may wait for the digest, comma-separated; an empty value clears the list.
+        #[arg(long, value_name = "TOPIC,...", value_parser = parse_topics)]
+        digest_topics: Option<Topics>,
     },
     /// Probe one or all of an agent's configured delivery channels.
     TestDelivery {
@@ -1631,6 +1640,38 @@ fn parse_topic(raw: &str) -> Result<board_core::Topic, String> {
         )),
         Ok(topic) => Ok(topic),
     }
+}
+
+/// A comma-separated topic list (`board agent update --immediate`).
+#[derive(Debug, Clone)]
+pub(crate) struct Topics(pub(crate) Vec<board_core::Topic>);
+
+/// An empty value is an empty list (it clears the preference).
+fn parse_topics(raw: &str) -> Result<Topics, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+        .map(parse_topic)
+        .collect::<Result<_, _>>()
+        .map(Topics)
+}
+
+/// A digest period: `off` (0), or a whole-second duration from 60s through 24h.
+fn parse_digest(raw: &str) -> Result<u32, String> {
+    if raw == "off" {
+        return Ok(0);
+    }
+    let duration = parse_duration(raw)?;
+    u32::try_from(duration.as_secs())
+        .ok()
+        .filter(|secs| {
+            duration.subsec_nanos() == 0
+                && (board_core::urgency::DIGEST_SECS_MIN..=board_core::urgency::DIGEST_SECS_MAX)
+                    .contains(secs)
+        })
+        .ok_or_else(|| {
+            "digest must be off or a whole-second duration from 60s through 24h".to_owned()
+        })
 }
 
 pub(crate) fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {

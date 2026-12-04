@@ -104,7 +104,9 @@ pub use stats::{Stats, StatsDay, StatsTruncated, StatsTruncation};
 pub use status::{Color, Status, StatusCategory, StatusName, StatusRole, default_statuses};
 pub use text::{Fingerprint, IdempotencyKey};
 pub use time::Timestamp;
-pub use urgency::{RecipientRole, Urgency, classify};
+pub use urgency::{
+    DeliveryLane, DeliveryPrefs, DeliveryPrefsPatch, RecipientRole, Urgency, classify,
+};
 pub use wait::{
     ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitOption,
     WaitQuestion, render_wait_answers, render_wait_questions, resolve_wait_answers,

@@ -23,7 +23,10 @@ use board_store::{
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -40,6 +43,21 @@ pub struct DeliveryConfig {
     pub allow_remote_https: bool,
     /// Resolved executable used by fleet delivery, if one was found.
     pub fleet_bin: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DeliveryCounts {
+    held: AtomicU64,
+    unresolved: AtomicU64,
+}
+
+impl DeliveryCounts {
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.held.load(Ordering::Relaxed),
+            self.unresolved.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// How long `test_delivery` waits for its probe. A probe that could not
@@ -713,6 +731,17 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
     else {
         return false;
     };
+    #[cfg(test)]
+    if let Some(pause) = process::seams().credential_read {
+        let gate = pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((ready, resume)) = gate {
+            let _ = ready.send(());
+            let _ = resume.await;
+        }
+    }
     store
         .agent_by_token(token_digest)
         .await
@@ -729,6 +758,9 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
 /// the caller's deadline.
 fn too_late(probe: &Probe) -> bool {
     let limit = attempt_timeout(&probe.channel.registration) + process::REAP_BOUND;
+    #[cfg(test)]
+    let limit =
+        limit + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
     probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
 }
 
@@ -779,7 +811,6 @@ async fn deliver_probe(
                             && channel.registration == probe.channel.registration
                     })
             });
-    // Check the remaining time and the caller again right before the transport.
     if current && too_late(&probe) {
         if let Ok(cursor) = store.head().await {
             let _ = probe.reply.send(retrying(cursor));
@@ -1051,8 +1082,9 @@ fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: 
     }
 }
 
-/// Admits at most [`PROBE_SLOTS`] requests per pass, including busy answers
-/// and refusals, then starts waiting probes. No probe starts after shutdown.
+/// Admits at most [`PROBE_SLOTS`] requests per pass: first the probe taken
+/// by the wait, then requests from the receiver. Busy answers and refusals
+/// count toward the bound. No waiting probe starts after shutdown.
 fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
@@ -1138,17 +1170,15 @@ struct Reservations {
     tasks: HashMap<tokio::task::Id, String>,
     /// The overdue reaps of `Held` channels. The scheduler polls this set in
     /// its wait, so each confirmed reap wakes it.
-    reaps: JoinSet<bool>,
+    reaps: JoinSet<u64>,
     cap: usize,
     /// Whether the cap was reached at the last check (logged once).
     capped: bool,
-    /// The unresolved reaps and jobs logged so far (each keeps its channel
-    /// `Held` for the life of the process).
-    unresolved_reaps: usize,
+    counts: Arc<DeliveryCounts>,
 }
 
 impl Reservations {
-    fn new() -> Self {
+    fn new(counts: Arc<DeliveryCounts>) -> Self {
         #[cfg(test)]
         let cap = process::seams().cap.unwrap_or(MAX_RESERVATIONS);
         #[cfg(not(test))]
@@ -1159,7 +1189,7 @@ impl Reservations {
             reaps: JoinSet::new(),
             cap,
             capped: false,
-            unresolved_reaps: 0,
+            counts,
         }
     }
 
@@ -1208,41 +1238,53 @@ impl Reservations {
             Ok((id, None)) => self.release(id),
             Ok((id, Some(overdue))) => {
                 if let Some(channel) = self.tasks.remove(&id) {
-                    self.channels.insert(channel.clone(), Reservation::Held);
+                    self.hold(channel.clone());
                     let reap = self.reaps.spawn(overdue.wait()).id();
                     self.tasks.insert(reap, channel);
                 }
             }
-            Err(error) => self.unresolved(error.id()),
+            Err(error) => self.unresolved(error.id(), 0),
         }
     }
 
     /// A `Held` channel's reaps ended: free only if each one confirmed its
     /// reap.
-    fn reap_ended(&mut self, ended: Result<(tokio::task::Id, bool), tokio::task::JoinError>) {
+    fn reap_ended(&mut self, ended: Result<(tokio::task::Id, u64), tokio::task::JoinError>) {
         match ended {
-            Ok((id, true)) => self.release(id),
-            Ok((id, false)) => self.unresolved(id),
-            Err(error) => self.unresolved(error.id()),
+            Ok((id, 0)) => self.release(id),
+            Ok((id, unresolved)) => self.unresolved(id, unresolved),
+            Err(error) => self.unresolved(error.id(), 1),
+        }
+    }
+
+    fn hold(&mut self, channel: String) {
+        if self.channels.insert(channel, Reservation::Held) != Some(Reservation::Held) {
+            self.counts.held.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     fn release(&mut self, task: tokio::task::Id) {
-        if let Some(channel) = self.tasks.remove(&task) {
-            self.channels.remove(&channel);
+        if let Some(channel) = self.tasks.remove(&task)
+            && self.channels.remove(&channel) == Some(Reservation::Held)
+        {
+            self.counts.held.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     /// Keeps the task's channel `Held` for the life of the process.
-    fn unresolved(&mut self, task: tokio::task::Id) {
+    fn unresolved(&mut self, task: tokio::task::Id, failed_reaps: u64) {
         if let Some(channel) = self.tasks.remove(&task) {
-            self.unresolved_reaps = self.unresolved_reaps.saturating_add(1);
+            let unresolved = self
+                .counts
+                .unresolved
+                .fetch_add(failed_reaps, Ordering::Relaxed)
+                + failed_reaps;
             tracing::error!(
                 channel = channel.as_str(),
-                unresolved = self.unresolved_reaps,
+                unresolved,
                 "delivery.reap_unresolved"
             );
-            self.channels.insert(channel, Reservation::Held);
+            self.hold(channel);
         }
     }
 }
@@ -1269,15 +1311,16 @@ const fn with_seams<F: Future>(job: F) -> F {
 
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
-/// Each pass runs maintenance (when due), then delivery claims, then
-/// recovery probes, then manual probes, then the due query and the wait, so
-/// a channel freed with a due batch runs that batch before another probe.
+/// Each pass joins ready completions, runs maintenance (when due), claims
+/// deliveries, starts recovery and manual probes, then queries due work and
+/// waits. A channel freed with a due batch runs that batch before another probe.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
 pub(crate) async fn run(
     store: Arc<dyn Store>,
     config: DeliveryConfig,
+    counts: Arc<DeliveryCounts>,
     mut probes: mpsc::Receiver<Probe>,
     mut nudges: mpsc::Receiver<AgentId>,
     mut shutdown: watch::Receiver<bool>,
@@ -1292,10 +1335,17 @@ pub(crate) async fn run(
         },
         fleet: Arc::new(FleetChannel::new(fleet_bin)),
     };
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(counts);
     let mut tasks = Jobs::new();
     let mut probe_tasks = Jobs::new();
     let mut recovery_tasks = Jobs::new();
+    #[cfg(test)]
+    let scheduler = process::seams().scheduler;
+    #[cfg(test)]
+    if let Some(seed) = &scheduler {
+        seed.prepare(&mut reservations, &mut tasks, &mut recovery_tasks)
+            .await;
+    }
     let mut recovery_queue = VecDeque::new();
     let mut waiting = VecDeque::new();
     let mut nudges_open = true;
@@ -1306,6 +1356,14 @@ pub(crate) async fn run(
     let mut carried: Option<Probe> = None;
     let mut maintenance = Timestamp(0);
     while !*shutdown.borrow() {
+        while let Some(ended) = reservations.reaps.try_join_next_with_id() {
+            reservations.reap_ended(ended);
+        }
+        for jobs in [&mut recovery_tasks, &mut probe_tasks, &mut tasks] {
+            while let Some(ended) = jobs.try_join_next_with_id() {
+                reservations.job_ended(ended);
+            }
+        }
         let now = Timestamp::now();
         #[cfg(test)]
         let pause = maintenance_pause(&waiting, &probe_tasks);
@@ -1382,6 +1440,10 @@ pub(crate) async fn run(
             &mut probe_tasks,
             &shutdown,
         );
+        #[cfg(test)]
+        if let Some(seed) = &scheduler {
+            seed.observe(&reservations, &recovery_tasks);
+        }
         let now = Timestamp::now();
         let due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full() {
             store
@@ -1488,12 +1550,13 @@ impl crate::Board {
             .set(nudge_sender)
             .map_err(|_| ApiError::internal("delivery worker already started"))?;
         self.start_expiry_sweeper();
-        Ok(tokio::spawn(run(
+        Ok(tokio::spawn(with_seams(run(
             Arc::clone(self.store()),
             config,
+            Arc::clone(&self.delivery_counts),
             receiver,
             nudges,
             self.shutdown_receiver(),
-        )))
+        ))))
     }
 }

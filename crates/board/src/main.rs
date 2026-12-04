@@ -437,6 +437,67 @@ fn error_exit_code(
     }
 }
 
+fn delivery_probe_error(error: &ClientError) -> ApiError {
+    let (code, message, unknown) = match error {
+        ClientError::Api(error) => return error.clone(),
+        ClientError::Unauthorized => (
+            ErrorCode::Unauthorized,
+            "the probe requires a valid credential",
+            None,
+        ),
+        ClientError::Forbidden => (
+            ErrorCode::Forbidden,
+            "the credential cannot probe this channel",
+            None,
+        ),
+        ClientError::NotRunning => (ErrorCode::Unavailable, "boardd is not running", None),
+        ClientError::Timeout { method, .. } => (
+            ErrorCode::Timeout,
+            "the probe timed out; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::ResponseLost { method, .. } => (
+            ErrorCode::Internal,
+            "the probe response was lost; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::NotSent(_) => (ErrorCode::Internal, "the probe request was not sent", None),
+        ClientError::Spawn(_)
+        | ClientError::Io(_)
+        | ClientError::Protocol(_)
+        | ClientError::Unsupported(_) => (ErrorCode::Internal, "the channel probe failed", None),
+    };
+    ApiError::with_details(
+        code,
+        output::safe_text(message),
+        unknown.map(|method| json!({"outcome":"unknown","method":method})),
+        unknown.is_some(),
+    )
+}
+
+#[test]
+fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
+    for (failure, code, exit) in [
+        (ClientError::NotRunning, ErrorCode::Unavailable, 1),
+        (
+            ClientError::Timeout {
+                method: "test_delivery",
+                timeout: Duration::from_secs(1),
+                log: PathBuf::new(),
+            },
+            ErrorCode::Timeout,
+            9,
+        ),
+    ] {
+        let error = delivery_probe_error(&failure);
+        assert_eq!(error.code, code);
+        assert_eq!(
+            error_exit_code(&failure.into(), &error, "agent", false) as u8,
+            exit
+        );
+    }
+}
+
 fn normalize_owner_conflict(error: &mut ApiError) {
     if error.code != ErrorCode::Conflict {
         return;
@@ -1949,6 +2010,40 @@ fn delivery_urgency(manifest: &board_protocol::Manifest) -> Result<(), ClientErr
     }
 }
 
+/// An older daemon would ignore `delivery_prefs` (feature `delivery.lanes`).
+fn require_delivery_lanes(client: &Client) -> Result<()> {
+    Ok(delivery_lanes(&client.welcome().manifest)?)
+}
+
+/// The check of [`require_delivery_lanes`] on any manifest. An update with
+/// `delivery_prefs` also runs it on the welcome of the connection that sends
+/// it ([`update_agent`]), as an urgent send does.
+fn delivery_lanes(manifest: &board_protocol::Manifest) -> Result<(), ClientError> {
+    if manifest.has_feature(board_protocol::feature::DELIVERY_LANES) {
+        Ok(())
+    } else {
+        Err(ClientError::Unsupported(
+            "daemon does not support delivery.lanes".into(),
+        ))
+    }
+}
+
+/// Sends `update_agent`. With `delivery_prefs` it reads `delivery.lanes` in
+/// the welcome of the connection that carries the request: an older daemon
+/// that replaced the one this client connected to would ignore the field.
+async fn update_agent(
+    client: &Client,
+    params: UpdateAgentParams,
+) -> Result<<UpdateAgentMethod as Method>::Result, ClientError> {
+    if params.delivery_prefs.is_some() {
+        client
+            .call_checked::<UpdateAgentMethod>(params, delivery_lanes)
+            .await
+    } else {
+        client.call::<UpdateAgentMethod>(params).await
+    }
+}
+
 /// The check of the `--if-version` flag of `comment add` on any manifest. A
 /// guarded comment runs it on the welcome of the connection that sends it
 /// (`Client::call_checked`): an older daemon that replaced the one this
@@ -2958,8 +3053,17 @@ async fn daemon(app: &App, command: Daemon) -> Result<u8> {
     if app.json {
         println!("{result}");
     } else {
+        let delivery = match (
+            result["delivery_held"].as_u64(),
+            result["delivery_unresolved"].as_u64(),
+        ) {
+            (Some(held), Some(unresolved)) => {
+                format!(" delivery-held={held} delivery-unresolved={unresolved}")
+            }
+            _ => String::new(),
+        };
         println!(
-            "running pid={} {} fleet-bin={}",
+            "running pid={} {} fleet-bin={}{delivery}",
             result["pid"],
             result["http_url"].as_str().unwrap_or(""),
             result["fleet_bin"].as_str().unwrap_or("not found")
@@ -3402,7 +3506,18 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             channel,
             clear_delivery,
             yes,
+            digest,
+            immediate,
+            digest_topics,
         } => {
+            let delivery_prefs = (digest.is_some()
+                || immediate.is_some()
+                || digest_topics.is_some())
+            .then(|| board_core::DeliveryPrefsPatch {
+                digest_secs: digest,
+                immediate_topics: immediate.map(|topics| topics.0),
+                digest_topics: digest_topics.map(|topics| topics.0),
+            });
             let self_service = !admin
                 && (identity_supplied(app) || (agent.is_none() && identity_available(app).await?));
             if self_service {
@@ -3411,17 +3526,23 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 }
                 if deliver.is_empty() {
                     let (client, agent) = management_client(app, agent, false).await?;
-                    value::<UpdateAgentMethod>(
-                        &client,
-                        UpdateAgentParams {
-                            agent,
-                            display_name: display_name.map(Some),
-                            harness: None,
-                            harness_ref: harness_ref.map(Some),
-                            delivery_channels: None,
-                        },
-                    )
-                    .await?
+                    if delivery_prefs.is_some() {
+                        require_delivery_lanes(&client)?;
+                    }
+                    serde_json::to_value(
+                        update_agent(
+                            &client,
+                            UpdateAgentParams {
+                                agent,
+                                display_name: display_name.map(Some),
+                                harness: None,
+                                harness_ref: harness_ref.map(Some),
+                                delivery_channels: None,
+                                delivery_prefs: delivery_prefs.clone(),
+                            },
+                        )
+                        .await?,
+                    )?
                 } else {
                     if deliver.len() != 1 {
                         return Err(admin_required_error().into());
@@ -3473,17 +3594,24 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                             }
                         }
                     };
-                    let profile_update = display_name.is_some() || harness_ref.is_some();
+                    let profile_update =
+                        display_name.is_some() || harness_ref.is_some() || delivery_prefs.is_some();
+                    if delivery_prefs.is_some() {
+                        require_delivery_lanes(&client)?;
+                    }
                     if profile_update {
-                        client
-                            .call::<UpdateAgentMethod>(UpdateAgentParams {
+                        update_agent(
+                            &client,
+                            UpdateAgentParams {
                                 agent: target,
                                 display_name: display_name.map(Some),
                                 harness: None,
                                 harness_ref: harness_ref.map(Some),
                                 delivery_channels: None,
-                            })
-                            .await?;
+                                delivery_prefs: delivery_prefs.clone(),
+                            },
+                        )
+                        .await?;
                     }
                     let result = if profile_update {
                         if let Some(key) = repoint_idempotency_key(app)? {
@@ -3526,6 +3654,9 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 return Err(identity::MissingIdentity.into());
             } else {
                 let client = admin_client(app, admin).await?;
+                if delivery_prefs.is_some() {
+                    require_delivery_lanes(&client)?;
+                }
                 let agent = agent.or_else(|| app.agent.clone().map(AgentLookup::Name));
                 let deliver = delivery::confirm(
                     deliver.into_iter().map(|spec| spec.registration).collect(),
@@ -3534,17 +3665,20 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 )
                 .await?;
                 let channels = (clear_delivery || !deliver.is_empty()).then_some(deliver);
-                value::<UpdateAgentMethod>(
-                    &client,
-                    UpdateAgentParams {
-                        agent,
-                        display_name: display_name.map(Some),
-                        harness: harness.map(Some),
-                        harness_ref: harness_ref.map(Some),
-                        delivery_channels: channels,
-                    },
-                )
-                .await?
+                serde_json::to_value(
+                    update_agent(
+                        &client,
+                        UpdateAgentParams {
+                            agent,
+                            display_name: display_name.map(Some),
+                            harness: harness.map(Some),
+                            harness_ref: harness_ref.map(Some),
+                            delivery_channels: channels,
+                            delivery_prefs,
+                        },
+                    )
+                    .await?,
+                )?
             }
         }
         Agent::TestDelivery {
@@ -3594,9 +3728,10 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     Ok(result) => result,
                     // Without `--channel`, a channel's error is reported and
                     // the probe goes on; the exit code is the first error's.
-                    Err(ClientError::Api(error)) if all => {
+                    Err(failure) if all => {
+                        let error = delivery_probe_error(&failure);
                         if exit == 0 {
-                            let source = anyhow::Error::new(ClientError::Api(error.clone()));
+                            let source = anyhow::Error::new(failure);
                             exit = error_exit_code(&source, &error, "agent", false) as u8;
                         }
                         if !app.json {

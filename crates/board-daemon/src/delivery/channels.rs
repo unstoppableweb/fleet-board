@@ -749,7 +749,6 @@ impl FleetChannel {
         }
     }
 
-    /// A repoint lookup's own timeout: 30 s, or a test's.
     pub(super) fn lookup_timeout() -> Duration {
         #[cfg(test)]
         if let Some(timeout) = process::seams().lookup_timeout {
@@ -791,6 +790,8 @@ impl FleetChannel {
             command.env("FLEET_HOME", home);
         }
         command.args(["--json", "session", "show", session]);
+        #[cfg(test)]
+        process::attach_lookup_reap().await;
         let output = process::run(
             "fleet",
             command,

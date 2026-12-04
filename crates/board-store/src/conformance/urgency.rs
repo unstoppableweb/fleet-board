@@ -1,6 +1,6 @@
 //! Typed delivery urgency in shadow mode: the urgent-sender
-//! guard, the recipient role and urgency stored with each message, a role
-//! change that sends no notice yet, and the read-only delivery report.
+//! guard, the recipient role and urgency stored with each message, the
+//! `role_changed` notice and the read-only delivery report.
 use super::{
     Arc, CaseResult, CommentBody, CommentKind, MoveTo, NewItem, PageRequest, Position,
     Precondition, StatusCategory, Store, StoreError, Timestamp, WriteCtx, context, context_as,
@@ -9,8 +9,8 @@ use super::{
 use crate::{ForbiddenReason, InboxFilter, SendMessage};
 use board_core::{
     ActorRef, AgentId, AgentKind, AgentLookup, AgentName, AgentRef, BoardRole, DeliveryReportRow,
-    DeliverySettingsPatch, Message, MessageBody, NewAgent, RecipientRole, SettingsPatch,
-    TokenDigest, Topic, Urgency,
+    DeliverySettingsPatch, Message, MessageBody, MessageKind, NewAgent, RecipientRole,
+    SettingsPatch, TokenDigest, Topic, Urgency,
 };
 
 const SECRET: &str = "urgency-secret-marker";
@@ -74,7 +74,8 @@ fn row(rows: &[DeliveryReportRow], topic: Option<Topic>, urgency: Urgency) -> De
 /// Only the agents in `delivery.urgent_senders` may send an urgent message,
 /// also through the local administrator on their behalf, and that refusal
 /// comes before the recipient check; every message stores its recipient role
-/// and urgency; `set_member_role` sends no notice yet; a recipient with two roles keeps
+/// and urgency; `set_member_role` notifies the member (only on a real
+/// change); a recipient with two roles keeps
 /// one notice with the most urgent role; the delivery report is read-only,
 /// counts what recipients acted on and holds no text.
 pub async fn delivery_urgency_contract(store: Arc<dyn Store>) -> CaseResult {
@@ -214,9 +215,8 @@ pub async fn delivery_urgency_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(!plain.urgent);
     assert_eq!(plain.urgency, Some(Urgency::Immediate));
 
-    // Record-only (shadow mode): a role change sends no notice yet. The
-    // notice comes with the change that turns urgency routing on.
-    let before = inbox(store.as_ref(), id(&worker)?).await?.len();
+    // `role_changed` (delivery lanes) goes to the affected member
+    // only, and only on a real change: the second call keeps the role.
     store
         .set_member_role(
             &at(&creator, 17),
@@ -233,7 +233,25 @@ pub async fn delivery_urgency_contract(store: Arc<dyn Store>) -> CaseResult {
             BoardRole::Admin,
         )
         .await?;
-    assert_eq!(inbox(store.as_ref(), id(&worker)?).await?.len(), before);
+    let role_changed = inbox(store.as_ref(), id(&worker)?)
+        .await?
+        .into_iter()
+        .filter(|message| message.topic == Some(Topic::RoleChanged))
+        .collect::<Vec<_>>();
+    assert_eq!(role_changed.len(), 1);
+    assert_eq!(role_changed[0].kind, MessageKind::Notification);
+    assert_eq!(role_changed[0].role, Some(RecipientRole::Member));
+    assert_eq!(role_changed[0].urgency, Some(Urgency::Immediate));
+    assert_eq!(
+        role_changed[0].reference.as_ref().and_then(|r| r.board),
+        Some(board)
+    );
+    assert!(
+        inbox(store.as_ref(), id(&lead)?)
+            .await?
+            .iter()
+            .all(|message| message.topic != Some(Topic::RoleChanged))
+    );
 
     // Board notices store the recipient's role and the urgency.
     let item = make_item(&store, board, None, "Urgency item", 19)
@@ -382,6 +400,8 @@ pub async fn delivery_urgency_contract(store: Arc<dyn Store>) -> CaseResult {
         (mentioned.notices, mentioned.with_item, mentioned.acted),
         (2, 2, 1)
     );
+    let roles = row(rows, Some(Topic::RoleChanged), Urgency::Immediate);
+    assert_eq!((roles.notices, roles.with_item, roles.acted), (1, 0, 0));
     let progress = row(rows, Some(Topic::Comment), Urgency::Digest);
     assert!(progress.notices >= 1);
     assert_eq!(progress.acted, 1);

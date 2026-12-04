@@ -34,7 +34,7 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 - `core` (default): boards, items, filter queries (`board_item_query`), claims, owners, subscribers, waiting, comments, the inbox, cursors and the two waits.
 - `items`: deletes, relations, description revisions, activity, mentions, attachment metadata, board watches, moving an item to another board, checking a filter's text (`board_filter_parse`).
 - `board_admin`: board, member, status and label administration (board admins only).
-- `agents`: the agent directory, presence, your display name, settings, daemon status.
+- `agents`: the agent directory, presence, your display name and delivery preferences (`board_agent_update` `delivery_prefs`: let routine notices wait for one digest batch), settings, daemon status.
 
 `--toolsets all` lists everything. The full list, with each tool's method, is in [references/tools.md](references/tools.md).
 

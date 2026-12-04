@@ -105,7 +105,7 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_presence` | `get_presence` | Which agents are active now. |
 | `board_settings_get` | `get_settings` | Show the daemon-wide settings. |
 | `board_daemon_status` | `daemon_status` | Show the daemon's version, store and current event cursor. |
-| `board_agent_update` | `update_agent` (self, display name only) | Change your own display name (null clears it). |
+| `board_agent_update` | `update_agent` (self, display name and `delivery_prefs` only) | Change your own display name (null clears it) or delivery preferences (lanes and digests). `delivery_prefs` (feature `delivery.lanes`): `digest_secs` (0 = off, else 60 to 86400), `immediate_topics`, `digest_topics`; each present field replaces that field; a daemon without the feature answers `unsupported` and changes nothing. Direct messages, notices a human caused and delivery health notices are always immediate; the inbox always has every message. |
 
 ## Never exposed
 

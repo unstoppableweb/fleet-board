@@ -512,9 +512,6 @@ async fn warm_up_fake_fleet(fleet: &Path, dir: &Path) -> TestResult {
     Ok(())
 }
 
-/// A fleet channel on `ses_current` with a pending repoint to `ses_pending`
-/// and one claimed batch, in a store under `dir`. Returns the store, the
-/// agent, the channel id and the batch.
 async fn repoint_fixture(
     dir: &Path,
     now: Timestamp,
@@ -708,6 +705,345 @@ async fn worker_accepts_same_worktree_fleet_repoint_before_sending() -> TestResu
             "--json session send ses_pending - --if-state idle"
         ]
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (store, agent, _batch, pid_file) = backstop_case(dir.path()).await?;
+    script(
+        &dir.path().join("relay.sh"),
+        "#!/bin/sh\necho $$ > \"$1\"\n",
+    )
+    .await?;
+    let stored = store.get_agent(&board_core::AgentLookup::Id(agent)).await?;
+    let channel = stored.delivery_channels[0].clone();
+    let limit = attempt_timeout(&channel.registration) + process::REAP_BOUND;
+    assert_eq!(limit, Duration::from_secs(5 + 2 + 10));
+    let probe_with = |slack: Duration, late: bool| {
+        let (mut probe, answer) = manual_probe(channel.clone());
+        probe.agent = AgentRef::from(&stored);
+        let now = tokio::time::Instant::now();
+        probe.deadline = if late {
+            now + limit - slack
+        } else {
+            now + limit + slack
+        };
+        (probe, answer)
+    };
+    let deliver = |probe| {
+        deliver_probe(
+            Arc::clone(&store),
+            WebhookChannel {
+                home: dir.path().to_path_buf(),
+                allow_remote_https: false,
+            },
+            Arc::new(FleetChannel::default()),
+            probe,
+        )
+    };
+    let (late, answer) = probe_with(Duration::from_secs(1), true);
+    assert!(deliver(late).await.is_none());
+    let result = answer.await??;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
+    assert_eq!(result.failure, None);
+    assert!(!pid_file.exists(), "no probe runs past its admission");
+    let (in_time, answer) = probe_with(Duration::from_secs(5), false);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), deliver(in_time))
+            .await?
+            .is_none()
+    );
+    let result = answer.await??;
+    assert!(pid_file.exists(), "an admitted probe ran its transport");
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_probe_checks_its_deadline_after_the_credential_read() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir()?;
+    let (store, agent_id, _batch, pid_file) = backstop_case(dir.path()).await?;
+    script(
+        &dir.path().join("relay.sh"),
+        "#!/bin/sh\necho $$ > \"$1\"\n",
+    )
+    .await?;
+    let agent = store
+        .get_agent(&board_core::AgentLookup::Id(agent_id))
+        .await?;
+    let (mut probe, answer) = manual_probe(agent.delivery_channels[0].clone());
+    probe.agent = AgentRef::from(&agent);
+    probe.requester = board_core::ActorRef::Agent {
+        agent: probe.agent.clone(),
+        token_digest: board_core::TokenDigest::new([72; 32]),
+    };
+    probe.deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let (paused, reading) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let seams = process::Seams {
+        credential_read: Some(Arc::new(std::sync::Mutex::new(Some((paused, released))))),
+        ..Default::default()
+    };
+    let elapsed = Arc::clone(&seams.probe_elapsed);
+    let transports = transports(dir.path());
+    let task = tokio::spawn(process::SEAMS.scope(
+        seams,
+        deliver_probe(store, transports.webhook, transports.fleet, probe),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), reading).await??;
+    elapsed.store(61_000, Ordering::Relaxed);
+    resume
+        .send(())
+        .map_err(|()| "the credential read waits for its gate")?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await??
+            .is_none()
+    );
+    assert!(
+        !pid_file.exists(),
+        "the probe starts no transport past its deadline"
+    );
+    let result = answer.await??;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
+    assert_eq!(result.failure, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let scopes = dir.path().join("scopes");
+    tokio::fs::create_dir_all(&scopes).await?;
+    tokio::fs::write(dir.path().join("state"), "idle").await?;
+    for session in ["ses_current", "ses_pending"] {
+        tokio::fs::write(
+            scopes.join(session),
+            r#"{"session":{"worktree_id":"worktree-one","project_id":"project-one"}}"#,
+        )
+        .await?;
+    }
+    let fleet = Arc::new(fake_fleet(dir.path()).await?);
+    let (store, agent_id, channel_id, batch) =
+        repoint_fixture(dir.path(), Timestamp::now()).await?;
+    let (release, mut held) = watch::channel(false);
+    let reap = tokio::spawn(async move {
+        let _ = held.wait_for(|confirmed| *confirmed).await;
+    });
+    let seams = process::Seams {
+        lookup_timeout: Some(Duration::from_secs(3)),
+        lookup_reap: Some(Arc::new(Mutex::new(Some(reap)))),
+        bound: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    let overdue = process::SEAMS
+        .scope(
+            seams,
+            deliver_batch(
+                Arc::clone(&store),
+                transports(dir.path()).webhook,
+                Arc::clone(&fleet),
+                batch,
+                store.redaction_generation().finished,
+                None,
+            ),
+        )
+        .await
+        .ok_or("the batch hands over its overdue reap")?;
+    let argv = || tokio::fs::read_to_string(dir.path().join("argv"));
+    assert_eq!(
+        argv().await?.lines().collect::<Vec<_>>(),
+        ["--json session show ses_current"]
+    );
+    let channel = || async {
+        let channel = store
+            .get_agent(&board_core::AgentLookup::Id(agent_id))
+            .await?
+            .delivery_channels
+            .into_iter()
+            .find(|channel| channel.id == channel_id)
+            .ok_or("the repoint channel exists")?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(channel)
+    };
+    let mut pending: board_core::DeliveryChannel = channel().await?;
+    assert_eq!(pending.pending_session.as_deref(), Some("ses_pending"));
+    assert!(pending.repoint_refused.is_none());
+    release.send(true)?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), overdue.wait()).await?,
+        0
+    );
+    let settled = settle_pending_repoint(store.as_ref(), &fleet, agent_id, &mut pending).await;
+    assert!(matches!(settled, RepointSettlement::Ready(Some(session)) if session == "ses_pending"));
+    assert!(pending.pending_session.is_none());
+    assert_eq!(
+        argv().await?.lines().collect::<Vec<_>>(),
+        [
+            "--json session show ses_current",
+            "--json session show ses_current",
+            "--json session show ses_pending"
+        ]
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(super) struct SchedulerSeed {
+    failed_reap: bool,
+    sample: std::sync::Mutex<Option<oneshot::Sender<(bool, bool)>>>,
+}
+
+impl SchedulerSeed {
+    fn new(failed_reap: bool) -> (Arc<Self>, oneshot::Receiver<(bool, bool)>) {
+        let (sample, received) = oneshot::channel();
+        (
+            Arc::new(Self {
+                failed_reap,
+                sample: std::sync::Mutex::new(Some(sample)),
+            }),
+            received,
+        )
+    }
+
+    pub(super) async fn prepare(
+        &self,
+        reservations: &mut Reservations,
+        deliveries: &mut Jobs,
+        recoveries: &mut Jobs,
+    ) {
+        if self.failed_reap {
+            let reap = tokio::spawn(std::future::pending::<()>());
+            reap.abort();
+            reservations.start(deliveries, "held".to_owned(), async move {
+                Some(process::Overdue::of(vec![reap]))
+            });
+            reservations.job_ended(deliveries.join_next_with_id().await.unwrap());
+            let ended = reservations.reaps.join_next_with_id().await.unwrap();
+            reservations.reap_ended(ended);
+            return;
+        }
+        let reap = reservations.reaps.spawn(async { 0 });
+        reservations.hold("held".to_owned());
+        reservations.tasks.insert(reap.id(), "held".to_owned());
+        let mut ready = vec![reap];
+        let recovery = recoveries.spawn(async { None });
+        reservations
+            .channels
+            .insert("recovery".to_owned(), Reservation::Running);
+        reservations
+            .tasks
+            .insert(recovery.id(), "recovery".to_owned());
+        ready.push(recovery);
+        for index in 0..DELIVERY_SLOTS {
+            let delivery = deliveries.spawn(async { None });
+            let channel = format!("delivery-{index}");
+            reservations
+                .channels
+                .insert(channel.clone(), Reservation::Running);
+            reservations.tasks.insert(delivery.id(), channel);
+            ready.push(delivery);
+        }
+        while ready.iter().any(|job| !job.is_finished()) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    pub(super) fn observe(&self, reservations: &Reservations, recoveries: &Jobs) {
+        if let Some(sample) = self.sample.lock().unwrap().take() {
+            let _ = sample.send((
+                !reservations.channels.contains_key("held"),
+                recoveries.is_empty(),
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn ready_reaps_and_recoveries_are_served_in_the_same_scheduler_pass() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (seed, sample) = SchedulerSeed::new(false);
+    let (_probes, receiver) = mpsc::channel(1);
+    let (_nudges, nudges) = mpsc::channel(1);
+    let (shutdown, stop) = watch::channel(false);
+    let worker = tokio::spawn(process::SEAMS.scope(
+        process::Seams {
+            scheduler: Some(seed),
+            ..Default::default()
+        },
+        run(
+            empty_store(dir.path()).await?,
+            delivery_config(dir.path()),
+            Arc::default(),
+            receiver,
+            nudges,
+            stop,
+        ),
+    ));
+    let completed = tokio::time::timeout(Duration::from_secs(10), sample).await??;
+    shutdown.send(true)?;
+    worker.await?;
+    assert_eq!(completed, (true, true));
+    Ok(())
+}
+
+fn delivery_config(dir: &Path) -> DeliveryConfig {
+    DeliveryConfig {
+        home: dir.to_path_buf(),
+        allow_remote_https: false,
+        fleet_bin: None,
+    }
+}
+
+#[tokio::test]
+async fn daemon_status_counts_held_channels_and_unresolved_reaps() -> TestResult {
+    use board_protocol::rpc::{DaemonStatusParams, Request, RequestBody, RequestMeta};
+
+    let dir = tempfile::tempdir()?;
+    let board = crate::Board::new(
+        empty_store(dir.path()).await?,
+        crate::DaemonMeta {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            pid: std::process::id(),
+            started_at: Timestamp::now(),
+            http_url: None,
+            fleet_bin: None,
+        },
+    );
+    let status = || async {
+        board
+            .dispatch(
+                Request {
+                    body: RequestBody::DaemonStatus(DaemonStatusParams {}),
+                    meta: RequestMeta::default(),
+                },
+                &board_core::ActorRef::LocalAdmin,
+            )
+            .await
+    };
+    let initial = status().await?;
+    let (seed, sample) = SchedulerSeed::new(true);
+    let worker = process::SEAMS
+        .scope(
+            process::Seams {
+                scheduler: Some(seed),
+                ..Default::default()
+            },
+            async { board.start_delivery(delivery_config(dir.path())) },
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), sample).await??;
+    let held = status().await?;
+    board.request_shutdown();
+    worker.await?;
+    assert_eq!(initial["delivery_held"], 0);
+    assert_eq!(initial["delivery_unresolved"], 0);
+    assert_eq!(held["delivery_held"], 1);
+    assert_eq!(held["delivery_unresolved"], 1);
     Ok(())
 }
 
@@ -1269,6 +1605,7 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
             allow_remote_https: false,
             fleet_bin: None,
         },
+        Arc::default(),
         probes,
         nudges,
         stop,
@@ -1444,6 +1781,7 @@ esac
             allow_remote_https: false,
             fleet_bin: Some(fleet_bin.clone()),
         },
+        Arc::default(),
         probe_receiver,
         nudges,
         stop,
@@ -1538,6 +1876,7 @@ esac
             allow_remote_https: false,
             fleet_bin: Some(fleet_bin),
         },
+        Arc::default(),
         probes,
         nudges,
         stop,
@@ -1665,6 +2004,7 @@ async fn probes_never_hold_back_deliveries_and_a_stale_requester_runs_nothing() 
             allow_remote_https: false,
             fleet_bin: None,
         },
+        Arc::default(),
         probes,
         nudges,
         stop,
@@ -3140,10 +3480,10 @@ async fn held_until_the_reap(
         "the reaps ended while the child is unreaped"
     );
     release.send(true)?;
-    let confirmed = tokio::time::timeout(Duration::from_secs(10), wait)
+    let unresolved = tokio::time::timeout(Duration::from_secs(10), wait)
         .await
         .map_err(|_| "the reaps did not end after the release")??;
-    assert!(confirmed, "the reaps are confirmed");
+    assert_eq!(unresolved, 0, "the reaps are confirmed");
     assert!(
         recorded_process_gone(pid_file).await?,
         "the child is reaped before the channel is free"
@@ -3372,7 +3712,7 @@ async fn a_failed_reap_or_job_keeps_the_channel_held() -> TestResult {
         tokio::task::yield_now().await;
         panic!("a job panic (test)")
     }
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(Arc::default());
     let mut jobs = Jobs::new();
     reservations.start(&mut jobs, "panicked-reap".to_owned(), async {
         Some(process::Overdue::of(vec![tokio::spawn(async {
@@ -3411,7 +3751,7 @@ async fn a_reap_that_failed_in_the_barrier_keeps_the_channel_held() -> TestResul
     let panicked = tokio::spawn(async { panic!("a reap panic (test)") });
     let cancelled = tokio::spawn(std::future::pending::<()>());
     cancelled.abort();
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(Arc::default());
     let mut jobs = Jobs::new();
     for (channel, reap) in [("panicked", panicked), ("cancelled", cancelled)] {
         reservations.start(&mut jobs, channel.to_owned(), async move {
@@ -3437,7 +3777,8 @@ async fn a_reap_that_failed_in_the_barrier_keeps_the_channel_held() -> TestResul
         );
     }
     assert_eq!(
-        reservations.unresolved_reaps, 2,
+        reservations.counts.snapshot(),
+        (2, 2),
         "each unresolved reap takes the logged path once"
     );
     Ok(())
@@ -3451,7 +3792,7 @@ async fn a_reap_that_failed_in_the_barrier_keeps_the_channel_held() -> TestResul
 async fn busy_probes_count_toward_the_per_pass_probe_drain() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = empty_store(dir.path()).await?;
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(Arc::default());
     let mut held = Jobs::new();
     let (_release, hold) = tokio::sync::watch::channel(false);
     reservations.start(
@@ -3498,7 +3839,7 @@ async fn busy_probes_count_toward_the_per_pass_probe_drain() -> TestResult {
 async fn a_recovery_probe_of_a_held_channel_is_deferred() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = empty_store(dir.path()).await?;
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(Arc::default());
     let mut held = Jobs::new();
     let (_release, hold) = tokio::sync::watch::channel(false);
     reservations.start(
@@ -3540,7 +3881,7 @@ async fn a_recovery_probe_of_a_held_channel_is_deferred() -> TestResult {
 async fn a_busy_probe_is_answered_without_a_probe_slot() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = empty_store(dir.path()).await?;
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(Arc::default());
     let mut probe_tasks = Jobs::new();
     for channel in ["slot-one", "slot-two"] {
         reservations.start(&mut probe_tasks, channel.to_owned(), running_job());
@@ -3588,7 +3929,7 @@ async fn the_reservation_cap_counts_running_and_held() -> TestResult {
     let dir = tempfile::tempdir()?;
     let store = empty_store(dir.path()).await?;
     let transports = transports(dir.path());
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(Arc::default());
     reservations.cap = 2;
     let mut jobs = Jobs::new();
     let (release, hold) = tokio::sync::watch::channel(false);
@@ -3646,184 +3987,6 @@ async fn the_reservation_cap_counts_running_and_held() -> TestResult {
     assert_eq!(reservations.channels.len(), 1);
     assert!(!reservations.busy("new"), "admission reopens");
     jobs.shutdown().await;
-    Ok(())
-}
-
-/// Manual-probe admission reserves the attempt's backstop and the reap bound
-/// (timeout + 2 s + `REAP_BOUND`): a deadline just short of it answers
-/// `retrying` and runs nothing; one just past it runs the transport. The
-/// relay exits by itself.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let (store, agent, _batch, pid_file) = backstop_case(dir.path()).await?;
-    script(
-        &dir.path().join("relay.sh"),
-        "#!/bin/sh\necho $$ > \"$1\"\n",
-    )
-    .await?;
-    let stored = store.get_agent(&board_core::AgentLookup::Id(agent)).await?;
-    let channel = stored.delivery_channels[0].clone();
-    let limit = attempt_timeout(&channel.registration) + process::REAP_BOUND;
-    assert_eq!(limit, Duration::from_secs(5 + 2 + 10));
-    let probe_with = |slack: Duration, late: bool| {
-        let (mut probe, answer) = manual_probe(channel.clone());
-        probe.agent = AgentRef::from(&stored);
-        let now = tokio::time::Instant::now();
-        probe.deadline = if late {
-            now + limit - slack
-        } else {
-            now + limit + slack
-        };
-        (probe, answer)
-    };
-    let deliver = |probe| {
-        deliver_probe(
-            Arc::clone(&store),
-            WebhookChannel {
-                home: dir.path().to_path_buf(),
-                allow_remote_https: false,
-            },
-            Arc::new(FleetChannel::default()),
-            probe,
-        )
-    };
-    let (late, answer) = probe_with(Duration::from_secs(1), true);
-    assert!(deliver(late).await.is_none());
-    let result = answer.await??;
-    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
-    assert_eq!(result.failure, None);
-    assert!(!pid_file.exists(), "no probe runs past its admission");
-    let (in_time, answer) = probe_with(Duration::from_secs(5), false);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(30), deliver(in_time))
-            .await?
-            .is_none()
-    );
-    let result = answer.await??;
-    assert!(pid_file.exists(), "an admitted probe ran its transport");
-    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
-    Ok(())
-}
-
-/// While a fleet repoint lookup's child is not reaped (its reap is held past
-/// the bound), the batch records nothing: no second lookup, no send, no
-/// settlement, and the repoint stays pending (never an unknown session).
-/// The batch stays in flight (the store's reclaim decides its outcome).
-/// After the reap, the channel's next settlement continues the repoint. The
-/// code under test kills only its own unreaped child, through its own
-/// handle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let scopes = dir.path().join("scopes");
-    tokio::fs::create_dir_all(&scopes).await?;
-    tokio::fs::write(dir.path().join("state"), "idle").await?;
-    for session in ["ses_current", "ses_pending"] {
-        tokio::fs::write(
-            scopes.join(session),
-            serde_json::to_vec(&serde_json::json!({
-                "session":{"worktree_id":"worktree-one","project_id":"project-one"}
-            }))?,
-        )
-        .await?;
-    }
-    let fleet_path = dir.path().join("fleet");
-    script(
-        &fleet_path,
-        &FAKE_FLEET.replacen(
-            "state=$(",
-            "if [ -f \"$FLEET_HOME/hang\" ]; then exec /bin/sleep 30; fi\nstate=$(",
-            1,
-        ),
-    )
-    .await?;
-    warm_up_fake_fleet(&fleet_path, dir.path()).await?;
-    let now = Timestamp::now();
-    let (store, agent, channel_id, batch) = repoint_fixture(dir.path(), now).await?;
-    let fleet = || Arc::new(FleetChannel::with_path(dir.path().as_os_str().to_owned()));
-    let webhook = WebhookChannel {
-        home: dir.path().to_path_buf(),
-        allow_remote_https: false,
-    };
-    let channel = || async {
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-            store
-                .get_agent(&board_core::AgentLookup::Id(agent))
-                .await?
-                .delivery_channels
-                .into_iter()
-                .find(|channel| channel.id == channel_id)
-                .ok_or("repoint channel missing")?,
-        )
-    };
-    let argv = || async {
-        Ok::<Vec<String>, Box<dyn std::error::Error + Send + Sync>>(
-            tokio::fs::read_to_string(dir.path().join("argv"))
-                .await?
-                .lines()
-                .map(str::to_owned)
-                .collect(),
-        )
-    };
-    tokio::fs::write(dir.path().join("hang"), "").await?;
-    let (mut seams, release, held) = overdue_reap_seams();
-    seams.lookup_timeout = Some(Duration::from_secs(1));
-    let overdue = tokio::time::timeout(
-        Duration::from_secs(30),
-        process::SEAMS.scope(
-            seams,
-            deliver_batch(
-                Arc::clone(&store),
-                webhook,
-                fleet(),
-                batch,
-                store.redaction_generation().finished,
-                None,
-            ),
-        ),
-    )
-    .await?
-    .ok_or("the batch hands over its overdue reap")?;
-    assert_eq!(held.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(
-        argv().await?,
-        ["--json session show ses_current"],
-        "no second lookup or send starts before the reap"
-    );
-    let pending: board_core::DeliveryChannel = channel().await?;
-    assert_eq!(pending.pending_session.as_deref(), Some("ses_pending"));
-    assert!(
-        pending.repoint_refused.is_none(),
-        "an overdue lookup is never settled as a refusal"
-    );
-    let wait = tokio::spawn(overdue.wait());
-    tokio::fs::remove_file(dir.path().join("hang")).await?;
-    release.send(true)?;
-    assert!(tokio::time::timeout(Duration::from_secs(10), wait).await??);
-    // After the reap the repoint continues: the channel's next settlement
-    // runs both lookups and accepts it, with no send.
-    let mut pending_channel = channel().await?;
-    let settled =
-        settle_pending_repoint(store.as_ref(), &fleet(), agent, &mut pending_channel).await;
-    assert!(matches!(
-        settled,
-        RepointSettlement::Ready(Some(ref session)) if session == "ses_pending"
-    ));
-    let accepted: board_core::DeliveryChannel = channel().await?;
-    assert!(accepted.pending_session.is_none());
-    assert!(matches!(
-        accepted.registration,
-        DeliveryChannelRegistration::Fleet { ref session, .. } if session == "ses_pending"
-    ));
-    assert_eq!(
-        argv().await?,
-        [
-            "--json session show ses_current",
-            "--json session show ses_current",
-            "--json session show ses_pending"
-        ]
-    );
     Ok(())
 }
 
@@ -4032,6 +4195,7 @@ impl HeldCase {
                     allow_remote_https: false,
                     fleet_bin: None,
                 },
+                Arc::default(),
                 receiver,
                 nudge_receiver,
                 stop,
@@ -4141,7 +4305,7 @@ async fn a_held_channel_is_neither_claimed_nor_due_until_its_reap() -> TestResul
     let case = HeldCase::new(dir.path()).await?;
     let store = &case.store;
     case.send(&case.held, &case.held_ctx).await?;
-    let mut reservations = Reservations::new();
+    let mut reservations = Reservations::new(Arc::default());
     let first = store
         .claim_delivery(Timestamp::now(), &reservations.excluded())
         .await?

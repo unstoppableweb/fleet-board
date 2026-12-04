@@ -5388,6 +5388,164 @@ fn test_delivery_of_all_channels_goes_on_after_an_error() -> Result<()> {
     Ok(())
 }
 
+/// Delivery lanes: `board agent update --digest`,
+/// `--immediate` and `--digest-topics` (the `--json` golden and the exit
+/// codes), then a real daemon with a real exec relay: a direct message
+/// arrives at once, and the digest notices arrive together at the digest
+/// time in one batch. The digest period is chosen so that the next digest
+/// time of this agent is a few seconds away: no long real wait.
+#[test]
+fn delivery_lanes_cli_golden_and_real_digest_batch() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+
+    // The flags, their `--json` output and exit codes.
+    board.json(&["agent", "register", "prefs"])?;
+    let updated = board.json_as(
+        "prefs",
+        &[
+            "agent",
+            "update",
+            "--digest",
+            "30m",
+            "--immediate",
+            "status,waiting_on",
+            "--digest-topics",
+            "comment,reaction",
+        ],
+    )?;
+    assert_golden("agent-update-delivery-prefs.json", &updated)?;
+    let cleared = board.json_as(
+        "prefs",
+        &["agent", "update", "--digest", "off", "--immediate", ""],
+    )?;
+    assert_eq!(
+        cleared["agent"]["delivery_prefs"],
+        json!({"digest_topics": ["comment", "reaction"]})
+    );
+    for bad in [
+        ["--digest", "59s"],
+        ["--digest", "25h"],
+        ["--immediate", "bogus"],
+        ["--digest-topics", "comment,unknown"],
+    ] {
+        let out = board.output(&["agent", "update", "prefs", bad[0], bad[1]], 64)?;
+        assert!(!out.stderr.is_empty(), "{bad:?}");
+    }
+    // A topic in both lists: the daemon refuses it, nothing changes.
+    board.output(
+        &[
+            "agent",
+            "update",
+            "prefs",
+            "--admin",
+            "--immediate",
+            "reaction",
+        ],
+        64,
+    )?;
+    assert_eq!(
+        board.json(&["agent", "show", "prefs"])?["agent"]["delivery_prefs"],
+        json!({"digest_topics": ["comment", "reaction"]})
+    );
+
+    // A real exec relay that appends each payload as one line.
+    let script = board.home.path().join("relay");
+    let payload = board.home.path().join("relay.payload");
+    write_script(
+        &script,
+        "#!/bin/sh\ncat >> \"$0.payload\"\nprintf '\\n' >> \"$0.payload\"\n",
+    )?;
+    let spec = format!("exec:{}", json!([script]));
+    let registered = board.json(&["agent", "register", "worker"])?;
+    let worker: board_core::AgentId = registered["agent"]["id"]
+        .as_str()
+        .context("worker id")?
+        .parse()?;
+    board.json(&["agent", "register", "author"])?;
+    board.json_as("worker", &["board", "join", "web"])?;
+    board.json_as("author", &["board", "join", "web"])?;
+    let item = board.json(&["-b", "web", "task", "create", "Lanes", "--owner", "worker"])?;
+    let item_id = item["item"]["id"].as_str().context("item id")?;
+    // The channel comes after the owner notice, so no earlier row is queued.
+    board.json(&["agent", "update", "worker", "--deliver", &spec, "--yes"])?;
+
+    // A period whose next digest time for this agent is 6 to 12 s away.
+    let now_ms = || -> Result<i64> {
+        Ok(i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?)
+    };
+    let now = now_ms()?;
+    let (digest_secs, digest_at) = (60..=86_400)
+        .map(|digest_secs| {
+            let prefs = board_core::DeliveryPrefs {
+                digest_secs,
+                ..board_core::DeliveryPrefs::default()
+            };
+            (
+                digest_secs,
+                prefs.next_digest_at(worker, board_core::Timestamp(now)).0,
+            )
+        })
+        .find(|(_, at)| (6_000..12_000).contains(&(at - now)))
+        .context("no digest period with a near digest time")?;
+    let period = format!("{digest_secs}s");
+    board.json_as("worker", &["agent", "update", "--digest", &period])?;
+    let mut digests = Vec::new();
+    for text in ["first progress", "second progress"] {
+        digests.push(board.json_as("author", &["comment", "add", item_id, text])?);
+    }
+    board.json_as("author", &["inbox", "send", "worker", "a direct note"])?;
+    board.json_as("author", &["comment", "add", item_id, "third progress"])?;
+    let lines = |count: usize, until: Instant| -> Result<Vec<Value>> {
+        loop {
+            let text = fs::read_to_string(&payload).unwrap_or_default();
+            let lines = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>();
+            if let Ok(lines) = lines
+                && lines.len() >= count
+            {
+                return Ok(lines);
+            }
+            if Instant::now() >= until {
+                bail!("the relay did not get {count} payloads");
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    };
+    let first = lines(1, Instant::now() + Duration::from_secs(20))?;
+    assert!(now_ms()? < digest_at, "the setup took past the digest time");
+    assert_eq!(
+        first.len(),
+        1,
+        "only the direct message came before the digest"
+    );
+    // Only a digest batch names its lane.
+    assert_eq!(first[0].get("lane"), None);
+    assert_eq!(first[0]["messages"][0]["kind"], "direct");
+    assert_eq!(first[0]["message_ids"].as_array().context("ids")?.len(), 1);
+    let both = lines(2, Instant::now() + Duration::from_secs(40))?;
+    assert!(now_ms()? >= digest_at, "the digest came before its time");
+    assert_eq!(both.len(), 2);
+    let digest = &both[1];
+    assert_eq!(digest["lane"], "digest");
+    let topics = digest["messages"]
+        .as_array()
+        .context("messages")?
+        .iter()
+        .map(|message| message["topic"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(topics, ["comment", "comment", "comment"]);
+    assert!(!serde_json::to_string(digest)?.contains("progress"));
+    Ok(())
+}
+
 /// Writes an executable stub script. The test process never holds the stub
 /// open for write: a child writes it to a temporary name in the same directory
 /// and the test renames it, so no forked child of a test can keep it busy.
@@ -5407,6 +5565,62 @@ fn write_script(path: &std::path::Path, source: impl AsRef<[u8]>) -> Result<()> 
         bail!("the stub writer failed: {status}");
     }
     fs::rename(&temp, path)?;
+    Ok(())
+}
+
+#[test]
+fn all_channel_probes_report_client_errors_and_continue() -> Result<()> {
+    let board = Board::new()?;
+    let dir = board.home.path();
+    let first_relay = dir.join("first-probe");
+    let later_relay = dir.join("later-probe");
+    write_script(&first_relay, "#!/bin/sh\n/bin/cat > /dev/null\n")?;
+    write_script(
+        &later_relay,
+        "#!/bin/sh\n/bin/cat > /dev/null\nprintf 'ran\\n' >> \"$1\"\n",
+    )?;
+    let ran = dir.join("later-runs");
+    let first_spec = format!("exec:{}", json!({"argv": [first_relay]}));
+    let later_spec = format!("exec:{}", json!({"argv": [later_relay, ran]}));
+    let registered = board.json(&[
+        "agent",
+        "register",
+        "worker",
+        "--deliver",
+        &first_spec,
+        "--deliver",
+        &later_spec,
+        "--yes",
+    ])?;
+    let channels = &registered["agent"]["delivery_channels"];
+    let first = channels[0]["id"]
+        .as_str()
+        .context("the first channel exists")?;
+    let later = channels[1]["id"]
+        .as_str()
+        .context("the later channel exists")?;
+    for (failure, code, exit) in [
+        ("unauthorized", "unauthorized", 7),
+        ("forbidden", "forbidden", 1),
+        ("lost", "internal", 9),
+    ] {
+        let _proxy = TestProxy::start(dir, ProxyMode::ProbeError(first.to_owned(), failure))?;
+        let args = ["agent", "test-delivery", "worker", "--admin"];
+        let text = board.cli().run(&args)?;
+        let output = board.cli().run(&[&["--json"], args.as_slice()].concat())?;
+        let value: Value = serde_json::from_slice(&output.stdout)
+            .context("all channel results are emitted as JSON")?;
+        assert_eq!(value["errors"][0]["channel"], first);
+        assert_eq!(value["errors"][0]["error"]["code"], code);
+        assert_eq!(value["results"][0]["channel"], later);
+        assert_eq!(value["results"][0]["outcome"], "delivered");
+        assert_eq!(output.status.code(), Some(exit));
+        assert_eq!(text.status.code(), Some(exit));
+        let stdout = String::from_utf8(text.stdout)?;
+        assert!(stdout.starts_with(&format!("{first} error {code}: ")));
+        assert!(stdout.ends_with(&format!("{later} delivered\n")));
+    }
+    assert_eq!(fs::read_to_string(ran)?.lines().count(), 6);
     Ok(())
 }
 
@@ -6575,7 +6789,7 @@ fn token_in_text_is_refused_with_exit_64_and_no_echo() -> Result<()> {
 }
 
 /// What a `TestProxy` changes on the way to and from the test daemon.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ProxyMode {
     /// Removes the `query` feature from the hello, as a boardd older than
     /// the feature does.
@@ -6594,6 +6808,7 @@ enum ProxyMode {
     /// cursor in `RESET_PROXY`, and records the `Last-Event-ID` of each
     /// event-stream request there; the other requests are copied.
     ResetFirstEvents,
+    ProbeError(String, &'static str),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -6640,11 +6855,14 @@ impl TestProxy {
         let original = fs::read(&record)?;
         let mut info: Value = serde_json::from_slice(&original)?;
         let upstream = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
-        let socket = home.join(match mode {
+        let socket = home.join(match &mode {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
+            ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
+            ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
+            ProxyMode::ProbeError(..) => "run/probe-lost.sock",
         });
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
@@ -6656,7 +6874,8 @@ impl TestProxy {
                     match listener.accept() {
                         Ok((client, _)) => {
                             let upstream = upstream.clone();
-                            thread::spawn(move || proxy(client, &upstream, mode));
+                            let mode = mode.clone();
+                            thread::spawn(move || proxy(client, &upstream, &mode));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(POLL_INTERVAL);
@@ -6698,7 +6917,7 @@ impl Drop for TestProxy {
 fn proxy(
     mut client: std::os::unix::net::UnixStream,
     upstream: &std::path::Path,
-    mode: ProxyMode,
+    mode: &ProxyMode,
 ) -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
     // A socket accepted from a non-blocking listener can inherit the flag.
@@ -6726,7 +6945,41 @@ fn proxy(
         {
             return Ok(());
         }
+        let mut body = Vec::new();
+        if let ProxyMode::ProbeError(channel, failure) = mode
+            && head.starts_with(b"POST ")
+        {
+            let length = request_line
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or_default();
+            body.resize(length, 0);
+            client.read_exact(&mut body)?;
+            let request: Value = serde_json::from_slice(&body)?;
+            if request["method"] == "test_delivery"
+                && request["params"]["channel"] == channel.as_str()
+            {
+                if *failure == "lost" {
+                    return Ok(());
+                }
+                let response = json!({"ok":false,"error":{
+                    "code":failure,"message":"the probe is not permitted","retryable":false
+                }});
+                return reply_with(
+                    &mut client,
+                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+                    &serde_json::to_vec(&response)?,
+                );
+            }
+        }
         server.write_all(&head)?;
+        server.write_all(&body)?;
         let (mut from_client, mut to_server) = (client.try_clone()?, server.try_clone()?);
         let forward = thread::spawn(move || {
             let _ = std::io::copy(&mut from_client, &mut to_server);
@@ -6751,7 +7004,7 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
-        ProxyMode::FutureField | ProxyMode::ResetFirstEvents => None,
+        ProxyMode::FutureField | ProxyMode::ResetFirstEvents | ProxyMode::ProbeError(..) => None,
     };
     if let (Some(removed), Some(features)) =
         (removed, welcome["manifest"]["features"].as_array_mut())
