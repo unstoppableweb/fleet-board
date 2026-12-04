@@ -288,10 +288,16 @@ async fn serve_request(
             "at most {MAX_AGENT_UPLOADS} request bodies per agent and {MAX_DAEMON_UPLOADS} in all may upload at once"
         )));
     };
+    if let Some(hold) = &hold {
+        hold.at_body_read().await;
+    }
     let read = tokio::select! {
         biased;
         () = wait_revoked(auth.revoked.clone()) => {
-            return refused(flag_refusal(&auth, "the agent token was revoked during the request"));
+            return refused_before_dispatch(
+                &auth,
+                flag_refusal(&auth, "the agent token was revoked during the request"),
+            );
         }
         () = wait_shutdown(board.shutdown_receiver()) => {
             return api_error(ApiError::unavailable("the board daemon is shutting down", true));
@@ -359,8 +365,11 @@ async fn serve_request(
                 {
                     // The credential may have been revoked while the body
                     // was read: a revoked token cancels nothing.
+                    if let Some(hold) = &hold {
+                        hold.at_store_check().await;
+                    }
                     if let Err(error) = board.still_valid(&auth).await {
-                        return refused(error);
+                        return refused_before_dispatch(&auth, error);
                     }
                     cancels = Some(id);
                 }
@@ -437,7 +446,7 @@ async fn serve_request(
         if let Some(hold) = &hold {
             hold.at_cancel().await;
         }
-        // The 202 goes out only when the cancel took effect.
+        // The 202 confirms acceptance of the cancellation request.
         if let Err(error) =
             apply_cancel(canceller, hold.as_ref(), || limits.cancel(agent, id)).await
         {
@@ -528,8 +537,16 @@ async fn apply_cancel(
 /// Whether a credential that expires at `expires_at` has expired now (the
 /// test of the daemon's `credential_active`: active while
 /// `expires_at > now`).
-fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
+pub(crate) fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
     expires_at.is_some_and(|at| at.millis() <= board_core::Timestamp::now().millis())
+}
+
+fn refused_before_dispatch(auth: &Authenticated, error: ApiError) -> Response {
+    refused(if expired(auth.agent.expires_at) {
+        ApiError::unauthorized("the agent credential expired")
+    } else {
+        error
+    })
 }
 
 /// The credential checks of the last check, with no await.

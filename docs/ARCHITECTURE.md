@@ -2193,12 +2193,11 @@ generation right before they send:
   `tools/call` that waits) does not end when the flag is set for a change
   in flight: a confirmed revocation ends it with `unauthorized`, and a
   change that is still pending at the bound (also one whose outcome is
-  unknown) ends it with the retryable `unavailable`. Every other `/mcp`
-  credential check never waits for a change: a check of a read, a keyed
-  replay or a wait's result and the reply's last check that meet a pending
-  or unknown change answer the retryable `unavailable` (HTTP 503) at once,
-  and a cancel then answers the same 503 and takes no effect (the `/mcp`
-  JSON reply, below). The
+  unknown) ends it with the retryable `unavailable`. A check of a read, a keyed
+  replay or a wait's result that meets a pending or unknown change answers
+  the retryable `unavailable` (HTTP 503). A last check or a cancel
+  answers that 503 only if no higher answer applies. A refused cancel takes
+  no effect (the `/mcp` JSON reply, below). The
   client keeps its token, waits a short backoff and sends the request
   again, or reconnects (a stream with its last cursor).
   The bound is 10 s (`CHANGE_WAIT`, `crates/board-http/src/mcp.rs`), also
@@ -2219,7 +2218,7 @@ generation right before they send:
   (an RPC mutation or an upload), it is the read-first `unavailable`,
   because the delete can have removed what the key replays, and a resend
   would then create it again.
-  The last check answers in one order: a confirmed revocation
+  The last check answers in one order: a confirmed revocation or expiry
   (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
   RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
   keyed replay whose stored result a delete removed, also while a
@@ -2287,10 +2286,9 @@ generation right before they send:
   revocation or an expiry is `unauthorized` (HTTP 401 with the
   `WWW-Authenticate` challenge). A changed generation is the
   retryable `unavailable` for a read and the read-first `unavailable` for a
-  keyed replay. The answers come in the order of the RPC reply's last
-  check, with the expiry next to the confirmed revocation: a confirmed
-  revocation or an expiry first, also when a change is pending or became
-  unknown at the same time; then the read-first `unavailable` of a keyed
+  keyed replay. The answers come in the same order as for the RPC reply's
+  last check: a confirmed revocation or expiry first, also when a change is
+  pending or unknown; then the read-first `unavailable` of a keyed
   replay whose stored result a delete removed; then the retryable
   pending-change answer; then the retryable `unavailable` of a read that a
   delete overtook. A cancel's checks use the same order for its
@@ -2303,11 +2301,10 @@ generation right before they send:
   A `notifications/cancelled` answers `202` when the daemon accepts it.
   It takes the agent's credential decision lock (the lock that
   a change holds from before its commit until its signal) and, while it
-  holds it, makes the same checks and its effect with no await, so a
-  cancel never crosses a rotation. A pending or unknown credential change
-  is the retryable pending-change `unavailable` (HTTP 503) at once, and a
-  confirmed revocation or an expiry is `unauthorized` (HTTP 401 with the
-  challenge): a cancel never waits for a credential change. While another
+  holds it, makes the same checks and its effect with no await. A confirmed
+  revocation or expiry gets `unauthorized` (HTTP 401 with the challenge)
+  first. Otherwise, a pending or unknown credential change gets the
+  retryable `unavailable` (HTTP 503). While another
   cancel or a stream frame of the same agent holds the decision lock, the
   cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
@@ -2409,7 +2406,8 @@ delivered copies.
 | Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
-| Probe, shutdown | `test_delivery`, `shutdown` | not run again: the reply holds no stored text |
+| Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
+| Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS

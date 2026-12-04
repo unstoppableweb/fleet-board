@@ -834,7 +834,7 @@ async fn hello(
     }
 }
 
-/// The last redaction check of a response that holds stored text. The
+/// The last credential or redaction check of a response. The
 /// handler puts it on the response, and the request guard runs it after its
 /// own awaits, right before the response goes to hyper (ARCHITECTURE §5
 /// "Buffered copies").
@@ -846,6 +846,8 @@ enum LastCheck {
     /// `generation`. A failed check tells the client to read the current
     /// state first: a resend could create again what the delete removed.
     Replay(u64),
+    /// A reply that needs a credential check but holds no stored text.
+    Credential,
     /// A download's headers: the attachment row must still exist.
     Download {
         generation: u64,
@@ -919,6 +921,7 @@ async fn last_check(
             Some(generation)
         }
         LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
+        LastCheck::Credential => None,
         LastCheck::Mcp { generation, .. } => {
             identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
             generation
@@ -936,11 +939,10 @@ async fn last_check(
             return Err(board_daemon::board::first_run_reply_withheld());
         }
     };
-    // One answer order (ARCHITECTURE §5): a confirmed revocation (and on
-    // `/mcp` an expiry) (401); then the read-first answer of a keyed replay whose
-    // stored result a delete removed; then a pending or unknown credential
-    // change (the retryable 503); then a reply that a delete overtook. No
-    // `/mcp` check waits at the credential lock.
+    // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
+    // (401), read-first for a keyed replay whose stored result a delete
+    // removed, retryable 503 for a pending or unknown credential change,
+    // then a reply that a delete overtook.
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
@@ -971,7 +973,7 @@ async fn last_check(
 }
 
 /// The credential answers of a last check, final first: a confirmed
-/// revocation (and on `/mcp` an expiry) as `unauthorized`, and the
+/// revocation or expiry as `unauthorized`, and the
 /// retryable pending-change answer for a pending or unknown change (on
 /// `/mcp` also when one of the request's own checks met a pending change
 /// that has ended since).
@@ -994,7 +996,11 @@ fn credential_answers(
             Some(refusal) if refusal.code == board_protocol::ErrorCode::Unauthorized => {
                 (Some(refusal), None)
             }
-            other => (None, other),
+            pending => (
+                mcp::expired(auth.agent.expires_at)
+                    .then(|| ApiError::unauthorized("the agent credential expired")),
+                pending,
+            ),
         },
     }
 }
@@ -1054,10 +1060,11 @@ async fn rpc(
     }
     // A probe waits on worker I/O and has no credential-bearing store write.
     // Recheck its caller as for reads before returning the outcome.
-    let mutates = request.body.mutates() && !matches!(request.body, RequestBody::TestDelivery(_));
+    let probe = matches!(request.body, RequestBody::TestDelivery(_));
+    let mutates = request.body.mutates() && !probe;
     // A probe outcome and a shutdown acknowledgement hold no stored text,
     // and running them again is not safe: they are never run again.
-    let rerun = !shutdown && !matches!(request.body, RequestBody::TestDelivery(_));
+    let rerun = !shutdown && !probe;
     let store = state.board.store();
     let mut runs = 0;
     // The first reply of a keyed replay: a run again only reads its stored
@@ -1093,14 +1100,14 @@ async fn rpc(
         // its own commit; with none noted, against the one noted before the
         // dispatch (fail closed). ARCHITECTURE §5 "First-run mutation replies".
         let last = match &result {
-            Ok(_) if rerun && reread && mutates => Some(LastCheck::Replay(generation)),
-            Ok(_) if rerun && reread => Some(LastCheck::Reply(generation)),
-            Ok(_) if rerun && mutates && !first_run_unchecked(&request.body) => {
-                Some(LastCheck::Committed {
-                    expected: note.expected().unwrap_or(generation),
-                    method: request.body.name(),
-                })
-            }
+            Ok(_) if shutdown => None,
+            Ok(_) if probe => Some(LastCheck::Credential),
+            Ok(_) if reread && mutates => Some(LastCheck::Replay(generation)),
+            Ok(_) if reread => Some(LastCheck::Reply(generation)),
+            Ok(_) if mutates && !first_run_unchecked(&request.body) => Some(LastCheck::Committed {
+                expected: note.expected().unwrap_or(generation),
+                method: request.body.name(),
+            }),
             _ => None,
         };
         if reread && let Some(auth) = &identity.0 {
@@ -2107,6 +2114,7 @@ pub mod test_support {
         cancel_retry: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next last check.
         credential_read: std::sync::Mutex<Option<ReplyHold>>,
+        body_read: std::sync::Mutex<Option<ReplyHold>>,
         /// When each reported chunk was queued, with the chunk.
         queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
         /// A pause of the next `/mcp` credential check before its store read.
@@ -2149,6 +2157,7 @@ pub mod test_support {
                     cancel_effect: std::sync::Mutex::new(None),
                     cancel_retry: std::sync::Mutex::new(None),
                     credential_read: std::sync::Mutex::new(None),
+                    body_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
@@ -2363,9 +2372,24 @@ pub mod test_support {
             Self::held(&self.credential_read).await;
         }
 
-        /// Holds the next `/mcp` credential check of a read, a replay or a
-        /// wait's result, once, right before its store-backed check
-        /// (`Board::still_valid`). As [`Self::hold_next_reply`].
+        /// Holds the next authenticated `/mcp` body read before it can end.
+        #[must_use]
+        pub fn hold_next_body_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.body_read)
+        }
+
+        pub(crate) async fn at_body_read(&self) {
+            Self::held(&self.body_read).await;
+        }
+
+        /// Holds the next `/mcp` credential check of a read, a replay, a
+        /// wait's result or a cancellation, once, before `Board::still_valid`.
+        /// As [`Self::hold_next_reply`].
         #[must_use]
         pub fn hold_next_store_check(
             &self,
@@ -2509,6 +2533,10 @@ mod test_support {
         }
 
         pub(crate) fn at_credential_read(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_body_read(&self) -> std::future::Ready<()> {
             match *self {}
         }
 
