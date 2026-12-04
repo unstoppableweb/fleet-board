@@ -3,10 +3,11 @@
 //!
 //! - the order is the exact reverse of the forward read, with the same
 //!   content, also for items with the same timestamp
-//! - the pages chain to older items, once each, and an item that is written
-//!   between two pages is not in the older pages
+//! - the pages chain to older items, once each. The walk is live: each page
+//!   reads the rows that exist when it runs, below its token.
 //! - `since` stays the lower bound of the history
-//! - a token of the other order is refused
+//! - a token of the other order is refused, and so is a token that another
+//!   read, another item or another `since` made
 
 use std::sync::Arc;
 
@@ -216,6 +217,123 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
     // The history of the newest comment: the last event is the comment.
     if newest_history.items.first().map(|e| e.body.kind()) != Some(EventKind::CommentAdded) {
         return Err(internal("the newest event is not the new comment"));
+    }
+
+    // A page token is bound to its read, its item and its `since`: a token
+    // that another read, item or `since` made is refused.
+    let other = make_item(&store, board.board.id, None, "Other item", 90)
+        .await?
+        .item
+        .id;
+    for now in [91, 92, 93] {
+        comment(&store, other, now).await?;
+    }
+    let two = || PageRequest::new(Some(2), None);
+    let comment_token = store.list_comments_newest_first(item, two()?).await?.next;
+    let history_token = store
+        .item_history_newest_first(item, None, two()?)
+        .await?
+        .next;
+    let cursor_token = store
+        .item_history_newest_first(item, Some(ActivitySince::Cursor(since)), two()?)
+        .await?
+        .next;
+    let time = board_core::Timestamp(0);
+    let time_token = store
+        .item_history_newest_first(item, Some(ActivitySince::Timestamp(time)), two()?)
+        .await?
+        .next;
+    if comment_token.is_none()
+        || history_token.is_none()
+        || cursor_token.is_none()
+        || time_token.is_none()
+    {
+        return Err(internal("a first page of two has no token"));
+    }
+    for (what, refused) in [
+        (
+            "a comment token of one item, on another item",
+            store
+                .list_comments_newest_first(other, small(comment_token.clone())?)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token of one item, on another item",
+            store
+                .item_history_newest_first(other, None, small(history_token.clone())?)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token with a cursor, with another cursor",
+            store
+                .item_history_newest_first(
+                    item,
+                    Some(ActivitySince::Cursor(newest_history.cursor)),
+                    small(cursor_token.clone())?,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token with a time, with another time",
+            store
+                .item_history_newest_first(
+                    item,
+                    Some(ActivitySince::Timestamp(board_core::Timestamp(1))),
+                    small(time_token.clone())?,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token with a cursor, with a time",
+            store
+                .item_history_newest_first(
+                    item,
+                    Some(ActivitySince::Timestamp(time)),
+                    small(cursor_token.clone())?,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token with a cursor, without a since",
+            store
+                .item_history_newest_first(item, None, small(cursor_token.clone())?)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token without a since, with a cursor",
+            store
+                .item_history_newest_first(
+                    item,
+                    Some(ActivitySince::Cursor(since)),
+                    small(history_token.clone())?,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a comment token, on the history read",
+            store
+                .item_history_newest_first(item, None, small(comment_token.clone())?)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token, on the comments read",
+            store
+                .list_comments_newest_first(item, small(history_token.clone())?)
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        if !matches!(refused, Err(StoreError::Invalid(_))) {
+            return Err(internal(format!("{what}: {refused:?}")));
+        }
     }
 
     // A token of the other order is refused, in both reads and both ways.

@@ -1801,7 +1801,9 @@ pub struct ItemHistoryParams {
     pub after: Option<PageToken>,
     /// List the newest events first (feature `list.newest_first`). The
     /// next token then pages to older events, and `since` is still the
-    /// lower bound. A token of the other order is `invalid_request`.
+    /// lower bound. Send the same item and `since` with each `next` token:
+    /// a token of the other order, or one that another item or `since`
+    /// made, is `invalid_request`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub newest_first: bool,
 }
@@ -1894,8 +1896,9 @@ pub struct ListCommentsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<PageToken>,
     /// List the newest comments first (feature `list.newest_first`). The
-    /// next token then pages to older comments. A token of the other order
-    /// is `invalid_request`.
+    /// next token then pages to older comments. Send the same item with
+    /// each `next` token: a token of the other order, or one that another
+    /// item made, is `invalid_request`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub newest_first: bool,
 }

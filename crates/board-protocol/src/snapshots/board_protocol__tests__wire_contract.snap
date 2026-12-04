@@ -3094,6 +3094,16 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "since": "dbs_00000000000000000000000000.7.0a0b0c0d"
       }
     },
+    "item_history_default": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "item_history",
+      "params": {
+        "item": "web#42",
+        "limit": 50
+      }
+    },
     "join_board": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -3180,6 +3190,16 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "item": "web#42",
         "limit": 20,
         "newest_first": true
+      }
+    },
+    "list_comments_default": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "list_comments",
+      "params": {
+        "item": "web#42",
+        "limit": 20
       }
     },
     "list_inbox": {

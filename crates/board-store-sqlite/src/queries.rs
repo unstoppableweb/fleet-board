@@ -128,11 +128,61 @@ pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>
 }
 /// The page token of a newest-first list. It is an object, and a forward
 /// token is an array or a number, so a token of the other order does not
-/// decode and the read refuses it.
+/// decode and the read refuses it. It also names the read, the item and the
+/// `since` that made it: a read refuses a token that another one made.
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Newest<T> {
     newest_first: T,
+    read: NewestRead,
+    item: String,
+    since: Option<NewestSince>,
+}
+
+/// The read that made a newest-first token.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NewestRead {
+    Comments,
+    History,
+}
+
+/// The `since` bound of the history read that made a newest-first token.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NewestSince {
+    Seq(u64),
+    At(i64),
+}
+
+fn newest<P>(position: P, read: NewestRead, item: ItemId, since: Option<NewestSince>) -> Newest<P> {
+    Newest {
+        newest_first: position,
+        read,
+        item: item.to_string(),
+        since,
+    }
+}
+
+/// Decodes the newest-first token of a request. A token that another read,
+/// item or `since` made is `Invalid`; the text has no token content.
+fn newest_token<P: DeserializeOwned>(
+    request: &PageRequest,
+    read: NewestRead,
+    item: ItemId,
+    since: Option<NewestSince>,
+) -> Result<Option<P>> {
+    let Some(found) = token::<Newest<serde_json::Value>>(request)? else {
+        return Ok(None);
+    };
+    if found.read != read || found.item != item.to_string() || found.since != since {
+        return Err(StoreError::Invalid(
+            "the page token belongs to another read".into(),
+        ));
+    }
+    serde_json::from_value(found.newest_first)
+        .map(Some)
+        .map_err(db::invalid)
 }
 pub(crate) fn page<T, K: Serialize>(
     mut items: Vec<T>,
@@ -800,13 +850,10 @@ pub(crate) fn comments_newest_first(
     request: &PageRequest,
 ) -> Result<Page<Comment>> {
     let _: ItemDetail = db::one(conn, "items", item, "item")?;
-    let before: Option<Newest<(i64, String)>> = token(request)?;
+    let before: Option<(i64, String)> = newest_token(request, NewestRead::Comments, item, None)?;
     let sql = comments_newest_first_sql(before.is_some());
     let mut values: Vec<Value> = vec![item.to_string().into()];
-    if let Some(Newest {
-        newest_first: (at, id),
-    }) = before
-    {
+    if let Some((at, id)) = before {
         values.push(at.into());
         values.push(id.into());
     }
@@ -815,9 +862,12 @@ pub(crate) fn comments_newest_first(
     attachments::hydrate_comments(conn, &mut rows)?;
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
-        Newest {
-            newest_first: (c.created_at.0, c.id.to_string()),
-        }
+        newest(
+            (c.created_at.0, c.id.to_string()),
+            NewestRead::Comments,
+            item,
+            None,
+        )
     })
 }
 
@@ -1043,8 +1093,12 @@ fn history_page(
     request: &PageRequest,
     newest_first: bool,
 ) -> Result<Page<Event>> {
+    let bound = since.as_ref().map(|since| match since {
+        ActivitySince::Cursor(cursor) => NewestSince::Seq(cursor.seq.0),
+        ActivitySince::Timestamp(at) => NewestSince::At(at.0),
+    });
     let token_seq: Option<u64> = if newest_first {
-        token::<Newest<u64>>(request)?.map(|t| t.newest_first)
+        newest_token(request, NewestRead::History, item, bound)?
     } else {
         token(request)?
     };
@@ -1094,9 +1148,7 @@ fn history_page(
             .last()
             .map(|event| {
                 if newest_first {
-                    db::encode(&Newest {
-                        newest_first: event.seq.0,
-                    })
+                    db::encode(&newest(event.seq.0, NewestRead::History, item, bound))
                 } else {
                     db::encode(&event.seq.0)
                 }

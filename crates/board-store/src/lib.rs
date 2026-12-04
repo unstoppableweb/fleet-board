@@ -1489,7 +1489,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// as [`Store::item_history_since`], newest first). `since` is still the
     /// lower bound, so the pages walk down to it. The `next` token pages to
     /// older events. A token that [`Store::item_history_since`] made (or the
-    /// reverse) is `Invalid`.
+    /// reverse) is `Invalid`, and so is a token that another read, item or
+    /// `since` made.
     async fn item_history_newest_first(
         &self,
         item: ItemId,
@@ -1541,7 +1542,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Lists an item's comments in descending creation order (the same
     /// comments as [`Store::list_comments`], newest first, with the same
     /// content). The `next` token pages to older comments. A token that
-    /// [`Store::list_comments`] made (or the reverse) is `Invalid`.
+    /// [`Store::list_comments`] made (or the reverse) is `Invalid`, and so is
+    /// a token that another read or item made.
     async fn list_comments_newest_first(
         &self,
         item: ItemId,
