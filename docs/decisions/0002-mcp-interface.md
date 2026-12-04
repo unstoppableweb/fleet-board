@@ -181,6 +181,8 @@ lists these methods:
   change names its toolset. (`query_items` and `parse_filter` are tools
   since the query-engine gate opened: `board_item_query` in `core`,
   `board_filter_parse` in `items`.)
+- `stats`. The Statistics page's day series; a later change names its
+  toolset.
 
 ### Results
 

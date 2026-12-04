@@ -2745,6 +2745,97 @@ async fn query_today_is_echoed_bounded_and_kept_by_the_page_token() -> TestResul
     Ok(())
 }
 
+/// Every registered agent can read every board, so `stats` covers the same
+/// boards as `facet_counts` for an agent that is a member of none of them,
+/// and both refuse a board that does not exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_reads_every_board_like_facet_counts() -> TestResult {
+    use board_core::DueDate;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let concrete = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let store: Arc<dyn Store> = concrete.clone();
+    let board = Board::new(Arc::clone(&store), meta());
+    let owner = test_actor(concrete.as_ref()).await?;
+    let reader = named_actor(
+        concrete.as_ref(),
+        "stats-reader",
+        board_core::AgentKind::Agent,
+        2,
+    )
+    .await?;
+    for slug in ["one", "two"] {
+        board
+            .dispatch(
+                request(json!({"method":"create_board","params":{"slug":slug}}))?,
+                &owner,
+            )
+            .await?;
+        for title in ["a", "b"] {
+            board
+                .dispatch(
+                    request(json!({"method":"create_item","params":{
+                        "board":slug,"kind":"task","title":title
+                    }}))?,
+                    &owner,
+                )
+                .await?;
+        }
+    }
+    board
+        .dispatch(
+            request(json!({"method":"set_waiting","params":{
+                "item":"two#1","agent":"stats-reader","question":"Which one?"
+            }}))?,
+            &owner,
+        )
+        .await?;
+
+    let utc = DueDate::utc_date(Timestamp::now());
+    let day = |offset: i64| DueDate::from_days(utc.days() + offset).map(|d| d.to_string());
+    let (from, to) = (day(-1)?, day(1)?);
+    let stats = |scope: Value| {
+        let mut params = json!({"from": from, "to": to});
+        params[scope["key"].as_str().unwrap_or("all_boards")] = scope["value"].clone();
+        request(json!({"method":"stats","params":params}))
+    };
+    let facets = |scope: Value| {
+        let mut params = json!({"kind":"task","filter":"","property":"status"});
+        params[scope["key"].as_str().unwrap_or("all_boards")] = scope["value"].clone();
+        request(json!({"method":"facet_counts","params":params}))
+    };
+    let every = json!({"key":"all_boards","value":true});
+    let named = |slug: &str| json!({"key":"boards","value":[slug]});
+
+    // The reader belongs to neither board and sees both, in both reads.
+    let counts = board.dispatch(facets(every.clone())?, &reader).await?;
+    assert_eq!(counts["total"], json!(4), "{counts}");
+    let result = board.dispatch(stats(every)?, &reader).await?;
+    let created: u64 = result["days"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["created"].as_u64())
+        .sum();
+    assert_eq!(created, 4, "{result}");
+    assert_eq!(result["waits_open_now"], json!(1), "{result}");
+    // A named board gives that board's items only.
+    let result = board.dispatch(stats(named("one"))?, &reader).await?;
+    assert_eq!(result["waits_open_now"], json!(0), "{result}");
+
+    // A board that does not exist is refused by both reads.
+    for (name, refused) in [
+        ("stats", stats(named("nowhere"))?),
+        ("facet_counts", facets(named("nowhere"))?),
+    ] {
+        let Err(error) = board.dispatch(refused, &reader).await else {
+            return Err(format!("{name} on a board that does not exist was not refused").into());
+        };
+        assert_eq!(error.code, ErrorCode::NotFound, "{name}: {}", error.message);
+    }
+    Ok(())
+}
+
 /// A `query_items` page that stops at its deadline fails as `unavailable`,
 /// with an additive `details.reason`. Both stops stay
 /// retryable, as before:
