@@ -433,7 +433,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
             <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
               <Show when={groups().length > 0} fallback={<p class="muted">No tasks.</p>}>
-                <GroupedRows groups={groups()} href={(card) => itemHash(props.slug(), "task", card.number)} label={label} now={minuteNow} testid="project-task-list" />
+                <GroupedRows groups={groups()} card={(card) => card} href={(card) => itemHash(props.slug(), "task", card.number)} label={label} now={minuteNow} testid="project-task-list" />
               </Show>
             </Show>
           </Show>

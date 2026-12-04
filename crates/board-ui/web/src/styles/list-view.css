@@ -1,0 +1,50 @@
+.board-list {
+  --list-row-height: 44px;
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: auto;
+  padding: var(--space-tight);
+}
+
+.list-window {
+  --list-rows: 0;
+  position: relative;
+  height: calc(var(--list-row-height) * var(--list-rows));
+}
+
+.list-window > li {
+  position: absolute;
+  inset-inline: 0;
+}
+
+.list-window .grouped-row {
+  height: var(--list-row-height);
+}
+
+.list-window [aria-selected="true"] .grouped-row {
+  background: var(--overlay-selected);
+}
+
+.board-list .grouped-labels,
+.board-list .grouped-owner {
+  max-width: 25%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.grouped-progress {
+  flex: none;
+  color: var(--fg-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.list-more {
+  align-self: flex-start;
+}
+
+@media (width < 768px) {
+  .board-list .grouped-labels { display: none; }
+  .board-list .grouped-toggle, .list-more { min-height: var(--list-row-height); }
+}

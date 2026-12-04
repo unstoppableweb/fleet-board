@@ -49,3 +49,24 @@ export function writeSettings(patch: Partial<Settings>): boolean {
     return false;
   }
 }
+
+interface BoardViewSettings {
+  list?: boolean;
+  closed?: string[];
+}
+
+export function readBoardView(id: string): BoardViewSettings {
+  try {
+    return JSON.parse(storage()?.getItem(`board.view.${id}`) ?? "{}") ?? {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeBoardView(id: string, patch: BoardViewSettings): void {
+  try {
+    storage()?.setItem(`board.view.${id}`, JSON.stringify({ ...readBoardView(id), ...patch }));
+  } catch {
+    return;
+  }
+}
