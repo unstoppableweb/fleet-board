@@ -596,21 +596,16 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         .as_str()
         .context("item id")?
         .to_owned();
+    // Workaround: waits until the new token is saved before the wait reconnects.
+    let release_stream = hold_event_stream_close(home.path())?;
     let mut mcp = home.mcp(Some("alice"))?;
     let pending = mcp.send(
         "tools/call",
         json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
     )?;
-    // Rotate only once the wait follows the event stream (the daemon counts
-    // its subscriber): the rotation revokes the token that the stream uses,
-    // so the stream ends and the wait re-reads the credential file.
     let following = std::time::Instant::now() + Duration::from_secs(5);
-    while home.ok(None, &["daemon", "status"])?["subscribers"]
-        .as_u64()
-        .unwrap_or(0)
-        == 0
-    {
+    while home.ok(None, &["daemon", "status"])?["subscribers"].as_u64() != Some(1) {
         ensure!(
             std::time::Instant::now() < following,
             "the wait does not follow the event stream"
@@ -618,6 +613,7 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     home.ok(Some("alice"), &["agent", "rotate-token"])?;
+    release_stream.send(())?;
     let result = mcp.reply(pending)?["result"].clone();
     assert_eq!(
         result["structuredContent"]["reason"], "timeout",
@@ -627,6 +623,55 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         result["structuredContent"]["may_have_missed"], true,
         "a timeout after a credential retry does not say so: {result}"
     );
+    Ok(())
+}
+
+fn hold_event_stream_close(home: &Path) -> Result<mpsc::Sender<()>> {
+    let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
+    let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
+    let upstream = socket.with_file_name("wait-up.sock");
+    std::fs::rename(&socket, &upstream)?;
+    let listener = UnixListener::bind(&socket)?;
+    let (release, held_close) = mpsc::channel();
+    let held_close = Arc::new(Mutex::new(Some(held_close)));
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (upstream, held_close) = (upstream.clone(), Arc::clone(&held_close));
+            thread::spawn(move || relay_until_close(client, &upstream, &held_close));
+        }
+    });
+    Ok(release)
+}
+
+fn relay_until_close(
+    mut client: UnixStream,
+    upstream: &Path,
+    held_close: &Mutex<Option<mpsc::Receiver<()>>>,
+) -> Result<()> {
+    let Some((mut head, body)) = read_http(&mut BufReader::new(&client))? else {
+        return Ok(());
+    };
+    let release = head
+        .lines()
+        .next()
+        .filter(|line| line.starts_with("GET ") && line.contains(board_protocol::PATH_EVENTS))
+        .and_then(|_| {
+            held_close
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        });
+    if release.is_some() {
+        head = head.replacen(" HTTP/1.1\r\n", " HTTP/1.0\r\n", 1);
+    }
+    head.insert_str(head.len() - 2, "connection: close\r\n");
+    let mut daemon = UnixStream::connect(upstream)?;
+    daemon.write_all(head.as_bytes())?;
+    daemon.write_all(&body)?;
+    std::io::copy(&mut daemon, &mut client)?;
+    if let Some(release) = release {
+        release.recv_timeout(REPLY_TIMEOUT)?;
+    }
     Ok(())
 }
 
