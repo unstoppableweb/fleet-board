@@ -2602,10 +2602,13 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
   it("caps the preview and reads an unchanged full read once", () => {
     const read = capped("x".repeat(TEXT_PREVIEW_MAX + 2 * PREVIEW_OVERREAD));
     const decoder = vi.spyOn(safeLinks, "decodedView");
+    const redactor = vi.spyOn(safeLinks, "redactEdits");
     try {
       expect.soft(withheldTail(read, "text").length).toBe(TEXT_PREVIEW_MAX);
       expect(decoder.mock.calls.filter(([source]) => source === read).length).toBe(3);
+      expect(redactor).toHaveBeenCalledTimes(2 * 52);
     } finally {
+      redactor.mockRestore();
       decoder.mockRestore();
     }
   }, LINEAR_TIMEOUT_MS);

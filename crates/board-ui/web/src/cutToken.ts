@@ -22,13 +22,8 @@ const PROBE = "a".repeat(52);
  * it reads in both readings (a capped preview of any text).
  */
 export function cutTokenStart(text: string, markdown = false): number | null {
-  // Each reading probes its own window, from its own view: the reach counts
-  // in that view (the Markdown reading leaves a mark run of any length out),
-  // and the window ends where that reading's text ends. The cut can fall
-  // inside the blanks before a line break or right after a hard break's
-  // `\` (in the Markdown reading also among marks): the probe goes on before
-  // them, as the line's next part would (fail closed).
-  let open: number | null = null;
+  // Count reach in each view. Probe before trailing blanks or a hard-break backslash.
+  const windows: { reading: boolean; from: number; tail: string }[] = [];
   for (const reading of markdown ? [false, true] : [false]) {
     const view = decodedView(text, null, true, true, false, reading) as View;
     let kept = view.text.length;
@@ -36,6 +31,11 @@ export function cutTokenStart(text: string, markdown = false): number | null {
     if (kept === 0) continue;
     const from = view.from[Math.max(0, kept - OPEN_REACH)] as number;
     const tail = text.slice(from, (view.from[kept - 1] as number) + (view.width[kept - 1] as number));
+    if (windows[0]?.from === from && windows[0].tail === tail) windows.pop();
+    windows.push({ reading, from, tail });
+  }
+  let open: number | null = null;
+  for (const { reading, from, tail } of windows) {
     for (let length = 1; length <= PROBE.length; length += 1) {
       for (const e of redactEdits(tail + PROBE.slice(0, length), null, reading)) {
         if (e.start < tail.length && e.start + e.removed > tail.length) open = Math.min(open ?? from + e.start, from + e.start);
