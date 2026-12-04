@@ -55,14 +55,15 @@ export function pickerController(env: PickerEnv): PickerController {
    * render again later (the unified view moves it on the daemon's event), and
    * stops once focus is somewhere else (the user moved on).
    */
-  const keepFocus = (id: ItemId): (() => void) => {
-    const column = cardEl(id)?.closest<HTMLElement>("[data-status]")?.dataset.status;
+  const keepFocus = (id: ItemId, focusRow?: () => void): (() => void) => {
+    const column = focusRow ? undefined : cardEl(id)?.closest<HTMLElement>("[data-status]")?.dataset.status;
     const at = column === undefined ? -1 : env.ids(column).indexOf(id);
+    const restore = focusRow ?? (() => focusCard(id, column, at));
     return () => {
       let frames = 60;
       const watch = (): void => {
         const active = document.activeElement;
-        if (active === null || active === document.body) focusCard(id, column, at);
+        if (active === null || active === document.body) restore();
         else if (!cardEl(id)?.contains(active)) return;
         if ((frames -= 1) > 0) requestAnimationFrame(watch);
       };
@@ -100,7 +101,7 @@ export function pickerController(env: PickerEnv): PickerController {
           const keeping =
             <T,>(send: (value: T, version: number, fresh?: ItemCard) => Promise<ItemCard | void>) =>
             (value: T, version: number, fresh?: ItemCard): Promise<ItemCard | void> => {
-              const keep = keepFocus(was.id);
+              const keep = keepFocus(was.id, was.ctx.keepRowFocus?.(was.id));
               const written = send(value, version, fresh);
               requestAnimationFrame(keep);
               const after = (): void => void requestAnimationFrame(keep);

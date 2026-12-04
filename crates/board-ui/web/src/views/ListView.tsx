@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, mapArray, onCleanup, onMount, Show, type JSX } from "solid-js";
 import type { Status } from "../api/types";
-import { itemHash, withQuery } from "../route";
+import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { registerShortcut } from "../ui/shortcuts";
@@ -15,7 +15,7 @@ export default function ListView(props: {
   ctx: BoardCtx;
   viewKey: string;
   statuses: () => readonly Status[];
-  query: () => string;
+  onOrder: (order: (() => Iterable<string>) | undefined) => void;
   open: (number: number) => void;
   keyboard: () => boolean;
 }): JSX.Element {
@@ -55,18 +55,37 @@ export default function ListView(props: {
     };
   });
   const expanded = createMemo(() => groups().filter((group) => !closed().has(group.id)));
+  function* order(): Iterable<string> {
+    for (const group of expanded()) yield* group.rows;
+  }
+  props.onOrder(order);
+  onCleanup(() => props.onOrder(undefined));
   const sizes = mapArray(expanded, (group) => createMemo(() => group.rows.length));
   createEffect(() => {
     for (const size of sizes()) size();
     refresh();
   });
+  const focusRow = (id: string): void => {
+    setSelected(id);
+    queueMicrotask(() => scroll.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`)?.focus());
+  };
+  ctx.keepRowFocus = (id) => {
+    const at = Array.from(order()).indexOf(id);
+    return () => {
+      if (!scroll.isConnected) return;
+      const ids = Array.from(order());
+      const target = ids.includes(id) ? id : ids[Math.max(0, Math.min(at, ids.length - 1))];
+      if (target !== undefined) return focusRow(target);
+      const status = ctx.store.card(id)?.status_id;
+      if (status !== undefined) scroll.querySelector<HTMLElement>(`[data-status="${CSS.escape(status)}"] .grouped-toggle`)?.focus();
+    };
+  };
+  onCleanup(() => { delete ctx.keepRowFocus; });
   const move = (direction: number): void => {
-    const ids = expanded().flatMap((group) => group.rows);
+    const ids = Array.from(order());
     const current = ids.indexOf(selected() ?? "");
     const next = ids[current < 0 ? (direction > 0 ? 0 : ids.length - 1) : Math.max(0, Math.min(ids.length - 1, current + direction))];
-    if (next === undefined) return;
-    setSelected(next);
-    queueMicrotask(() => scroll.querySelector<HTMLElement>(`[data-task="${CSS.escape(next)}"]`)?.focus());
+    if (next !== undefined) focusRow(next);
   };
   const navigationAvailable = (): boolean => {
     const active = document.activeElement;
@@ -92,7 +111,7 @@ export default function ListView(props: {
         card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
         label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
         now={minuteNow}
-        href={(card) => withQuery(itemHash(ctx.slug(), ctx.kind, card.number), props.query())}
+        href={(card) => itemHash(ctx.slug(), ctx.kind, card.number)}
         open={(card) => props.open(card.number)}
         closed={closed()}
         onToggle={(next) => { setClosed(next); writePreference(viewKey, { ...readPreference(viewKey), closed: [...next] }); }}
@@ -100,8 +119,9 @@ export default function ListView(props: {
         window={(group, render) => {
           const [list, setList] = createSignal<HTMLUListElement>();
           const pinned = createMemo(() => {
+            const rows = group.rows;
             const id = selected();
-            return id !== undefined && ctx.store.card(id)?.status_id === group.id ? group.rows.indexOf(id) : -1;
+            return id !== undefined && ctx.store.card(id)?.status_id === group.id ? rows.indexOf(id) : -1;
           });
           const range = createMemo(() => {
             const { top, height } = viewport();

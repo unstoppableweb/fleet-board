@@ -41,6 +41,7 @@ export interface BoardCtx {
   create(status: StatusId): void;
   /** Opens the quick priority picker for a card under `anchor` (its icon; `p` on the focused card). */
   pickPriority(id: string, anchor: HTMLElement): void;
+  keepRowFocus?(id: string): () => void;
   /** The card's board RPC, for the property pickers' writes. */
   rpc: Rpc;
   /** The signed-in agent's id ("Assign to me"), null when signed out. */

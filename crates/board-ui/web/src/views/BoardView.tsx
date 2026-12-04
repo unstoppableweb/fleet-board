@@ -28,7 +28,7 @@ import { Brand, TopbarMore } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
 import { propertyPicker, propertyShortcuts } from "./properties";
-import { registerShortcut } from "../ui/shortcuts";
+import { keyLabel, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { ROW, type BoardCtx } from "./context";
 import { dismissOutside } from "../ui/dismiss";
@@ -587,6 +587,7 @@ export function BoardView(props: {
     },
   });
   const openerBusy = (): boolean => settingsOpen() || creating() !== null || pendingDrop() !== null || modalOpen();
+  const [listOrder, setListOrder] = createSignal<() => Iterable<string>>();
   const opener = itemOpener({
     root: () => root,
     openKey: () => (props.item() === null ? null : String(props.item())),
@@ -597,6 +598,11 @@ export function BoardView(props: {
     // Tracked as a column tracks its cards (`Column.tsx`), so the page's previous and next follow
     // live changes: a task moved, removed, or no longer matching the search.
     order: function* () {
+      const list = listOrder();
+      if (list) {
+        yield* list();
+        return;
+      }
       for (const status of shownStatuses()) {
         view.column(status.id);
         if (filtering() || sortedByActivity()) for (const id of store.columnIds(status.id)) view.card(id);
@@ -610,6 +616,7 @@ export function BoardView(props: {
   const openItem = (number: number): void => opener.open(openable(number));
   const layoutAvailable = (): boolean => !!viewKey() && !openerBusy() && props.item() === null && dragging() === null;
   onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listKey()) }));
+  const layoutKey = keyLabel(shortcutKey("board.layout"));
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ id: "search.open", key: "Mod+k", scope: "global", label: "Quick open", whileTyping: true, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
@@ -939,8 +946,9 @@ export function BoardView(props: {
             const pressed = () => next === !!listKey();
             return (
               <button type="button" class="ui-button" data-size="sm" data-variant={pressed() ? "secondary" : "ghost"}
-                aria-pressed={pressed()} aria-keyshortcuts={pressed() ? undefined : "V"} onClick={() => changeLayout(next)}>
+                aria-pressed={pressed()} aria-keyshortcuts={pressed() ? undefined : layoutKey} onClick={() => changeLayout(next)}>
                 {next ? "List" : "Board"}
+                <Show when={!pressed()}><kbd class="ui-button-shortcut" aria-hidden="true">{layoutKey}</kbd></Show>
               </button>
             );
           })}
@@ -1120,7 +1128,7 @@ export function BoardView(props: {
       >
         <Show when={!deleted()}>
           <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
-            {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} query={query} open={openItem} keyboard={layoutAvailable} />}
+            {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} keyboard={layoutAvailable} />}
           </Show>
         </Show>
       </main>
