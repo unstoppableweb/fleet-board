@@ -1020,6 +1020,8 @@ fn start_channel_probes(
         if reservations.busy(&probe.channel.id) {
             continue;
         }
+        #[cfg(test)]
+        step("recovery");
         let channel = probe.channel.id.clone();
         reservations.start(
             tasks,
@@ -1043,8 +1045,14 @@ fn start_probes(
     reservations: &mut Reservations,
     waiting: &mut VecDeque<Probe>,
     tasks: &mut Jobs,
+    shutdown: &watch::Receiver<bool>,
 ) {
     for probe in std::mem::take(waiting) {
+        let stopping = shutdown.borrow();
+        if *stopping {
+            waiting.clear();
+            break;
+        }
         if reservations.busy(&probe.channel.id) {
             let _ = probe.reply.send(Err(busy()));
         } else if tasks.len() < PROBE_SLOTS {
@@ -1059,6 +1067,11 @@ fn start_probes(
                     probe,
                 ),
             );
+            drop(stopping);
+            #[cfg(test)]
+            if let Some(shutdown) = process::seams().shutdown_after_probe_start {
+                shutdown.send_replace(true);
+            }
         } else {
             waiting.push_back(probe);
         }
@@ -1100,7 +1113,7 @@ fn drain_probes(
     for probe in incoming.take(PROBE_SLOTS) {
         admit(reservations, waiting, probe);
     }
-    start_probes(store, transports, reservations, waiting, tasks);
+    start_probes(store, transports, reservations, waiting, tasks, shutdown);
 }
 
 /// The test pause in the maintenance await: taken once, at a pass where a
@@ -1499,6 +1512,19 @@ pub(crate) async fn run(
                 let _ = go.await;
             }
         }
+        #[cfg(test)]
+        if probe_tasks.len() == PROBE_SLOTS
+            && let Some(gap) = process::seams().full_probe_wait
+        {
+            let pause = gap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((paused, go)) = pause {
+                let _ = paused.send(());
+                let _ = go.await;
+            }
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
@@ -1506,6 +1532,12 @@ pub(crate) async fn run(
             Some(ended) = probe_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = recovery_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = reservations.reaps.join_next_with_id() => reservations.reap_ended(ended),
+            agent = nudges.recv(), if nudges_open => match agent {
+                Some(agent) => {
+                    claim_channel_probes(store.as_ref(), &mut recovery_queue, Some(agent)).await;
+                }
+                None => nudges_open = false,
+            },
             // Only takes the probe: the next pass admits it after its claims.
             probe = probes.recv(), if carried.is_none() => {
                 if probe.is_none() {
@@ -1513,12 +1545,6 @@ pub(crate) async fn run(
                 }
                 carried = probe;
             }
-            agent = nudges.recv(), if nudges_open => match agent {
-                Some(agent) => {
-                    claim_channel_probes(store.as_ref(), &mut recovery_queue, Some(agent)).await;
-                }
-                None => nudges_open = false,
-            },
             result = inbox.recv() => { if result.is_err() { inbox = store.inbox_feed(); } },
             result = events.recv() => { if result.is_err() { events = store.feed(); } },
             () = tokio::time::sleep(delay) => {},
