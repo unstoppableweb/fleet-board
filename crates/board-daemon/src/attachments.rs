@@ -678,7 +678,7 @@ impl AttachmentService {
         }
         let _pass = CollectorPass(&self.collector_running);
         self.deleted_since_pass.swap(0, Ordering::AcqRel);
-        let store_id = self.store.store_id().to_string();
+        let store_id = self.store.store_id();
         match self
             .blobs
             .read_store_id()
@@ -686,11 +686,7 @@ impl AttachmentService {
             .map_err(|error| map_blob_error(&error))?
         {
             Some(recorded) if recorded != store_id => {
-                tracing::error!(
-                    blob_store_id = %recorded,
-                    store_id = %store_id,
-                    "attachment.collector.store_id_mismatch"
-                );
+                tracing::error!("attachment.collector.store_id_mismatch");
                 return Ok(CollectionStats::default());
             }
             Some(_) => {}
@@ -721,7 +717,7 @@ impl AttachmentService {
                     return Ok(CollectionStats::default());
                 }
                 self.blobs
-                    .write_store_id(&store_id)
+                    .write_store_id(store_id)
                     .await
                     .map_err(|error| map_blob_error(&error))?;
             }
@@ -1116,7 +1112,7 @@ impl AttachmentService {
         if self.store_id_recorded.load(Ordering::Acquire) {
             return Ok(());
         }
-        let store_id = self.store.store_id().to_string();
+        let store_id = self.store.store_id();
         match self
             .blobs
             .read_store_id()
@@ -1124,11 +1120,7 @@ impl AttachmentService {
             .map_err(|error| map_blob_error(&error))?
         {
             Some(recorded) if recorded != store_id => {
-                tracing::error!(
-                    blob_store_id = %recorded,
-                    store_id = %store_id,
-                    "attachment.upload.store_id_mismatch"
-                );
+                tracing::error!("attachment.upload.store_id_mismatch");
                 return Err(ApiError::unavailable(
                     "attachment storage belongs to another database; see the daemon log",
                     false,
@@ -1166,7 +1158,7 @@ impl AttachmentService {
                     }
                 }
                 self.blobs
-                    .write_store_id(&store_id)
+                    .write_store_id(store_id)
                     .await
                     .map_err(|error| map_blob_error(&error))?;
             }

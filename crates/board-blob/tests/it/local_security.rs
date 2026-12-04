@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::{FileTypeExt, MetadataExt, symlink},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -14,6 +14,8 @@ use std::{
 };
 
 use board_blob::{BlobError, BlobKey, BlobStore, LocalBlobStore};
+use board_core::StoreId;
+use nix::{sys::stat::Mode, unistd::mkfifo};
 use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
 
 async fn open_store(root: &Path) -> Result<LocalBlobStore, BlobError> {
@@ -213,20 +215,144 @@ async fn store_id_refuses_symlinks() {
     let root = directory.path().join("blobs");
     let store = open_store(&root).await.expect("open blob store");
     let outside = directory.path().join("outside-store-id");
-    fs::write(&outside, b"outside-id").expect("write outside store id");
-    symlink(&outside, root.join("store_id")).expect("create store id symlink");
+    let marker = root.join("store_id");
+    let id = StoreId::new();
+    let contents = id.to_string();
+    fs::write(&outside, &contents).expect("write outside store id");
+    symlink(&outside, &marker).expect("create store id symlink");
 
     assert!(matches!(
         store.read_store_id().await,
         Err(BlobError::Corrupt(_))
     ));
     assert!(matches!(
-        store.write_store_id("new-id").await,
+        store.write_store_id(id).await,
         Err(BlobError::Corrupt(_))
     ));
     assert_eq!(
-        fs::read(outside).expect("read outside store id"),
-        b"outside-id"
+        fs::read(&outside).expect("read outside store id"),
+        contents.as_bytes()
+    );
+    assert_eq!(fs::read_link(marker).expect("read marker link"), outside);
+}
+
+#[tokio::test]
+async fn store_id_requires_an_open_root() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await.expect("open blob store");
+    fs::rename(&root, directory.path().join("other-root")).expect("move blob root");
+
+    assert!(store.read_store_id().await.is_err());
+    assert!(store.write_store_id(StoreId::new()).await.is_err());
+    assert!(!root.exists());
+}
+
+#[tokio::test]
+async fn store_id_refuses_noncanonical_markers() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await.expect("open blob store");
+    let marker = root.join("store_id");
+    let id = StoreId::new();
+    let canonical = id.to_string();
+    let spaced = format!(" {canonical}\n");
+    let other_prefix = canonical.replacen(StoreId::PREFIX, "tsk_", 1);
+    let cases: [(&str, &[u8]); 7] = [
+        ("empty marker", b""),
+        ("marker with whitespace", spaced.as_bytes()),
+        (
+            "marker with uppercase letters",
+            b"dbs_A0000000000000000000000000",
+        ),
+        ("marker with a different prefix", other_prefix.as_bytes()),
+        ("marker with a short id", b"dbs_0"),
+        ("marker with invalid UTF-8", b"\xff"),
+        ("marker over the byte limit", &[b'x'; 129]),
+    ];
+    for (label, contents) in cases {
+        fs::write(&marker, contents).expect("write marker fixture");
+        assert!(store.read_store_id().await.is_err(), "{label}");
+        assert!(store.write_store_id(id).await.is_err(), "{label}");
+        assert_eq!(
+            fs::read(&marker).expect("read marker fixture"),
+            contents,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn store_id_requires_a_regular_file() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await.expect("open blob store");
+    let marker = root.join("store_id");
+    fs::create_dir(&marker).expect("create marker directory");
+    let id = StoreId::new();
+
+    assert!(matches!(
+        store.read_store_id().await,
+        Err(BlobError::Corrupt(_))
+    ));
+    assert!(matches!(
+        store.write_store_id(id).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    fs::remove_dir(&marker).expect("remove marker directory");
+    mkfifo(&marker, Mode::S_IRUSR | Mode::S_IWUSR).expect("create marker pipe");
+    assert!(matches!(
+        store.read_store_id().await,
+        Err(BlobError::Corrupt(_))
+    ));
+    assert!(matches!(
+        store.write_store_id(id).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    assert!(
+        fs::symlink_metadata(marker)
+            .expect("read marker metadata")
+            .file_type()
+            .is_fifo()
+    );
+}
+
+#[tokio::test]
+async fn store_id_accepts_one_value() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await.expect("open blob store");
+    let marker = root.join("store_id");
+    let first = StoreId::new();
+    let second = StoreId::new();
+
+    let (first_result, second_result) =
+        tokio::join!(store.write_store_id(first), store.write_store_id(second));
+    let (owner, other) = match (first_result, second_result) {
+        (Ok(()), Err(BlobError::Corrupt(_))) => (first, second),
+        (Err(BlobError::Corrupt(_)), Ok(())) => (second, first),
+        results => panic!("expected one owner: {results:?}"),
+    };
+    assert_eq!(
+        store.read_store_id().await.expect("read marker"),
+        Some(owner)
+    );
+    let inode = fs::metadata(&marker).expect("read marker metadata").ino();
+    store
+        .write_store_id(owner)
+        .await
+        .expect("confirm marker owner");
+    assert!(matches!(
+        store.write_store_id(other).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    assert_eq!(
+        fs::metadata(&marker).expect("read marker metadata").ino(),
+        inode
+    );
+    assert_eq!(
+        fs::read(&marker).expect("read marker bytes"),
+        owner.to_string().as_bytes()
     );
 }
 

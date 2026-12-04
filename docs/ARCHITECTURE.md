@@ -88,9 +88,9 @@ departs from it.
 Later, additive crates: `board-store-postgres`.
 
 **Dependency rule.** `board-core` ← everything. `board-protocol` ← core.
-`board-store` ← core. `board-store-sqlite` ← store, core. `board-blob` has no
-internal dependencies; `board-store` does not depend on it (the `BlobDigest`
-the store takes is defined in core). `board-daemon` ← core, protocol, store,
+`board-store` ← core. `board-store-sqlite` ← store, core. `board-blob` ← core
+for the canonical `StoreId`. `board-store` does not depend on `board-blob`
+(the `BlobDigest` the store takes is defined in core). `board-daemon` ← core, protocol, store,
 blob (the traits, never a backend). `board-mcp` ← core, protocol (never the
 daemon, a store or `board-client`; transports plug in through its `Backend`
 trait). `board-http` ← daemon, protocol, ui, mcp. `board-client` ← core,

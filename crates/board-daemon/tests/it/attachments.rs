@@ -15,7 +15,7 @@ use board_blob::{
     BlobError, BlobKey, BlobLock, BlobObject, BlobRef, BlobSpace, BlobStat, BlobStore,
     LocalBlobStore, Staged,
 };
-use board_core::{ActorRef, IdempotencyKey, ItemId, ItemRef, Timestamp};
+use board_core::{ActorRef, IdempotencyKey, ItemId, ItemRef, StoreId, Timestamp};
 use board_daemon::{AttachmentLimits, Board, DaemonMeta, attachments::UploadRequest};
 use board_protocol::{ApiError, ErrorCode, Request};
 use board_store::Store;
@@ -158,11 +158,11 @@ impl BlobStore for ControlledBlobStore {
         }))
     }
 
-    async fn read_store_id(&self) -> Result<Option<String>, BlobError> {
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
         self.inner.read_store_id().await
     }
 
-    async fn write_store_id(&self, id: &str) -> Result<(), BlobError> {
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
         self.inner.write_store_id(id).await
     }
 
@@ -286,9 +286,7 @@ async fn collector_waits_for_deduplicating_upload_to_commit_its_row() -> TestRes
     // The blob store already belongs to this database (the restore guard
     // would otherwise refuse the pass before it ever waits for the lock),
     // and no grace period: only the lock can keep the old blob alive.
-    local
-        .write_store_id(&board.store().store_id().to_string())
-        .await?;
+    local.write_store_id(board.store().store_id()).await?;
     service.set_collection_grace_for_testing(Duration::ZERO);
     let upload_actor = actor.clone();
     let upload_size = u64::try_from(bytes.len())?;
@@ -437,8 +435,9 @@ async fn collector_refuses_a_blob_store_recorded_for_another_database() -> TestR
         .read_store_id()
         .await?
         .ok_or("the upload recorded no store id")?;
-    let foreign_id = board_core::StoreId::new().to_string();
-    local.write_store_id(&foreign_id).await?;
+    let marker = temp.path().join("attachments/store_id");
+    let other_id = StoreId::new();
+    tokio::fs::write(&marker, other_id.to_string()).await?;
 
     // Two passes past the grace: the orphan would be eligible, but the store
     // belongs to another database.
@@ -448,7 +447,7 @@ async fn collector_refuses_a_blob_store_recorded_for_another_database() -> TestR
     assert_eq!(local.stat(&orphan.key).await?.size, 6);
 
     // Control: with this database's id back, the same passes collect it.
-    local.write_store_id(&own_id).await?;
+    tokio::fs::write(&marker, own_id.to_string()).await?;
     service.collect_garbage().await?;
     sleep(Duration::from_millis(25)).await;
     service.collect_garbage().await?;

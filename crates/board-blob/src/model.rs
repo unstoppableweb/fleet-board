@@ -1,6 +1,7 @@
 use std::{any::Any, fmt, pin::Pin, str::FromStr, time::Duration};
 
 use async_trait::async_trait;
+use board_core::StoreId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -269,13 +270,13 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
         Ok(None)
     }
 
-    /// Reads the backend's persistent store identity when supported.
-    async fn read_store_id(&self) -> Result<Option<String>, BlobError> {
+    /// Reads the backend's canonical store identity when supported.
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
         Ok(None)
     }
 
-    /// Writes the backend's persistent store identity when supported.
-    async fn write_store_id(&self, _id: &str) -> Result<(), BlobError> {
+    /// Records the identity if absent or confirms the same identity when supported.
+    async fn write_store_id(&self, _id: StoreId) -> Result<(), BlobError> {
         Ok(())
     }
 

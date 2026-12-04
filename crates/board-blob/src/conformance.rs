@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use board_core::StoreId;
 use sha2::Digest as _;
 use tokio::io::AsyncReadExt;
 
@@ -162,11 +163,53 @@ pub async fn delete_many_contract(store: Arc<dyn BlobStore>) -> Result<(), BlobE
 
 /// Verifies persistent store identities on backends that support them.
 pub async fn store_id_contract(store: Arc<dyn BlobStore>) -> Result<(), BlobError> {
-    let expected = "board-blob-conformance-store-id";
+    let expected = StoreId::new();
+    assert_eq!(store.read_store_id().await?, None);
     store.write_store_id(expected).await?;
     if let Some(actual) = store.read_store_id().await? {
         assert_eq!(actual, expected);
+        store.write_store_id(expected).await?;
+        assert!(store.write_store_id(StoreId::new()).await.is_err());
+        assert_eq!(store.read_store_id().await?, Some(expected));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn store_id_refuses_read_errors() {
+    use std::io;
+
+    struct Unreadable;
+
+    impl io::Read for Unreadable {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    assert!(matches!(
+        crate::local::read_marker_contents(Unreadable),
+        Err(BlobError::Unavailable(_))
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn store_id_install_keeps_existing_marker() -> std::io::Result<()> {
+    use std::fs::{self, File};
+
+    let directory = tempfile::tempdir()?;
+    let root = File::open(directory.path())?;
+    let marker = directory.path().join("store_id");
+    let owner = StoreId::new().to_string();
+    fs::write(&marker, &owner)?;
+
+    assert_eq!(
+        crate::local::install_store_id(&root, StoreId::new()),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&marker)?, owner.as_bytes());
     Ok(())
 }
 

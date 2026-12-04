@@ -9,6 +9,13 @@ use std::{
 };
 
 use async_trait::async_trait;
+use board_core::StoreId;
+use nix::{
+    errno::Errno,
+    fcntl::{AtFlags, OFlag, openat},
+    sys::stat::Mode,
+    unistd::{UnlinkatFlags, linkat, unlinkat},
+};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use url::Url;
@@ -189,17 +196,16 @@ impl BlobStore for LocalBlobStore {
         .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
-    async fn read_store_id(&self) -> Result<Option<String>, BlobError> {
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || read_store_id_blocking(&root))
+        tokio::task::spawn_blocking(move || read_store_id_at(&open_marker_root(&root)?))
             .await
             .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
-    async fn write_store_id(&self, id: &str) -> Result<(), BlobError> {
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
         let root = self.root.clone();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || write_store_id_blocking(&root, &id))
+        tokio::task::spawn_blocking(move || write_store_id_at(&open_marker_root(&root)?, id))
             .await
             .map_err(|error| BlobError::Internal(error.to_string()))?
     }
@@ -329,31 +335,38 @@ fn create_stage_file(root: &Path) -> Result<(File, LocalStage), BlobError> {
     ))
 }
 
+const STORE_ID_MARKER: &str = "store_id";
 const STORE_ID_MAX_BYTES: usize = 128;
 
-fn read_store_id_blocking(root: &Path) -> Result<Option<String>, BlobError> {
-    match ensure_existing_private_dir(root) {
-        Ok(()) => {}
-        Err(BlobError::NotFound) => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let path = root.join("store_id");
-    let mut options = OpenOptions::new();
-    options
+fn open_marker_root(root: &Path) -> Result<File, BlobError> {
+    let directory = OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    let file = match options.open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(map_object_open_io(error)),
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(root)
+        .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+    verify_private_dir(root, &directory.metadata().map_err(map_io)?)?;
+    Ok(directory)
+}
+
+fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = match openat(root, STORE_ID_MARKER, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => return Err(map_object_open_io(error.into())),
     };
     if !file.metadata().map_err(map_io)?.is_file() {
         return Err(BlobError::Corrupt(
             "store_id is not a regular file".to_owned(),
         ));
     }
+    read_marker_contents(file).map(Some)
+}
+
+pub(crate) fn read_marker_contents(reader: impl io::Read) -> Result<StoreId, BlobError> {
     let mut contents = Vec::with_capacity(STORE_ID_MAX_BYTES + 1);
-    file.take((STORE_ID_MAX_BYTES + 1) as u64)
+    reader
+        .take((STORE_ID_MAX_BYTES + 1) as u64)
         .read_to_end(&mut contents)
         .map_err(map_io)?;
     if contents.len() > STORE_ID_MAX_BYTES {
@@ -361,36 +374,58 @@ fn read_store_id_blocking(root: &Path) -> Result<Option<String>, BlobError> {
             limit: STORE_ID_MAX_BYTES as u64,
         });
     }
-    let id = String::from_utf8(contents)
-        .map_err(|error| BlobError::Corrupt(format!("store_id is not UTF-8: {error}")))?;
-    Ok(Some(id.trim().to_owned()))
+    let id = std::str::from_utf8(&contents)
+        .map_err(|_| BlobError::Corrupt("store_id is not UTF-8".to_owned()))?;
+    id.parse()
+        .map_err(|_| BlobError::Corrupt("store_id is not a canonical id".to_owned()))
 }
 
-fn write_store_id_blocking(root: &Path, id: &str) -> Result<(), BlobError> {
-    if id.len() > STORE_ID_MAX_BYTES {
-        return Err(BlobError::TooLarge {
-            limit: STORE_ID_MAX_BYTES as u64,
-        });
-    }
-    ensure_private_dir(root)?;
-    let path = root.join("store_id");
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err(BlobError::Corrupt(
-                "store_id is not a regular file".to_owned(),
-            ));
+fn write_store_id_at(root: &File, id: StoreId) -> Result<(), BlobError> {
+    let recorded = match read_store_id_at(root)? {
+        None => {
+            if install_store_id(root, id)? {
+                Some(id)
+            } else {
+                read_store_id_at(root)?
+            }
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(map_io(error)),
+        recorded => recorded,
+    };
+    if recorded != Some(id) {
+        return Err(BlobError::Corrupt("store_id does not match".to_owned()));
     }
-    let (mut file, staged) = create_stage_file(root)?;
-    file.write_all(id.as_bytes()).map_err(map_io)?;
-    file.sync_all().map_err(map_io)?;
-    drop(file);
-    fs::rename(&staged.path, &path).map_err(map_io)?;
-    drop(staged);
-    sync_directory(root)
+    root.sync_all().map_err(map_io)
+}
+
+pub(crate) fn install_store_id(root: &File, id: StoreId) -> Result<bool, BlobError> {
+    let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
+    for _ in 0..16 {
+        let random: [u8; 16] = rand::random();
+        let name = format!(".store_id.{}", lower_hex(&random));
+        let mut file = match openat(root, name.as_str(), flags, Mode::S_IRUSR | Mode::S_IWUSR) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::EEXIST) => continue,
+            Err(error) => return Err(map_io(error.into())),
+        };
+        let installed = file
+            .write_all(id.to_string().as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(map_io)
+            .and_then(|()| {
+                match linkat(root, name.as_str(), root, STORE_ID_MARKER, AtFlags::empty()) {
+                    Ok(()) => Ok(true),
+                    Err(Errno::EEXIST) => Ok(false),
+                    Err(error) => Err(map_io(error.into())),
+                }
+            });
+        let cleanup = unlinkat(root, name.as_str(), UnlinkatFlags::NoRemoveDir);
+        let installed = installed?;
+        cleanup.map_err(|error| map_io(error.into()))?;
+        return Ok(installed);
+    }
+    Err(BlobError::Unavailable(
+        "could not allocate a temporary marker file".to_owned(),
+    ))
 }
 
 fn publish_blocking(
