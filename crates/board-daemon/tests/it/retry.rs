@@ -753,6 +753,9 @@ impl Store for GateStore {
     ) -> Result<board_core::filter::FacetCounts, StoreError> {
         self.inner.facet_counts(query, property).await
     }
+    async fn stats(&self, query: board_store::StatsQuery) -> Result<board_core::Stats, StoreError> {
+        self.inner.stats(query).await
+    }
     async fn query_items_in_scope(
         &self,
         scope: board_store::CatalogQuery,

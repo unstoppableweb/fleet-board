@@ -1,6 +1,7 @@
 //! SQLite persistence: a bounded single-writer queue, transactional outbox,
-//! group commit, and four read-only snapshot connections ([`READERS`]), of
-//! which `query_items` pages can hold at most two ([`QUERY_READERS`]).
+//! group commit, and five read-only snapshot connections ([`READERS`]), of
+//! which `query_items` pages can hold at most two ([`QUERY_READERS`]) and
+//! `stats` reads one ([`STATS_READERS`]).
 
 mod attachments;
 mod budget;
@@ -13,6 +14,7 @@ mod item_redaction;
 mod operations;
 mod queries;
 mod query;
+mod stats;
 pub mod token_pass;
 
 use board_core::{Cursor, Event, StoreId, Timestamp};
@@ -35,12 +37,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 pub const SCHEMA_VERSION: u32 = db::CURRENT_SCHEMA_VERSION;
 
 /// The read connections of the pool.
-const READERS: usize = 4;
+const READERS: usize = 5;
 
 /// The read connections that budgeted pages (`query_items`) can hold at one
 /// time. The other connections stay free for the other reads: the board
 /// view, `get_item` and the inbox always get a connection.
 const QUERY_READERS: usize = 2;
+
+/// The read connections that `stats` reads can hold at one time. They never
+/// take a [`QUERY_READERS`] permit, so a long `stats` read leaves the
+/// `query_items` capacity as it is.
+const STATS_READERS: usize = 1;
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 type Work = Box<dyn FnOnce(&Connection) -> Result<Outcome> + Send>;
@@ -161,6 +168,8 @@ pub struct SqliteStore {
     permits: Arc<Semaphore>,
     /// A budgeted page holds one of these and one of `permits`.
     query_permits: Arc<Semaphore>,
+    /// A `stats` read holds one of these and one of `permits`.
+    stats_permits: Arc<Semaphore>,
     /// The time budget of one `query_items` page, in milliseconds
     /// ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]; tests can change it).
     query_budget_ms: AtomicU64,
@@ -305,6 +314,7 @@ impl SqliteStore {
             readers: Arc::new(Mutex::new(readers)),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
+            stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
             query_budget_ms: AtomicU64::new(board_core::limits::QUERY_PAGE_BUDGET_MS),
             query_small_set_cap: AtomicUsize::new(board_core::limits::QUERY_SMALL_SET_CAP),
             #[cfg(feature = "test-support")]
@@ -364,6 +374,25 @@ impl SqliteStore {
             .wait(Arc::clone(&self.query_permits).acquire_owned())
             .await?;
         self.lease(deadline, Some(query_permit), f).await
+    }
+
+    /// A read with the `stats` time budget
+    /// ([`board_core::limits::STATS_BUDGET_MS`]), on a `stats` permit. As
+    /// for [`Self::read_budgeted`], the deadline starts before the waits.
+    async fn read_stats<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection, StoreId, &budget::Deadline) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let budget = Duration::from_millis(board_core::limits::STATS_BUDGET_MS);
+        #[cfg(feature = "test-support")]
+        let probe = self.query_probe.get()?;
+        #[cfg(not(feature = "test-support"))]
+        let probe = None;
+        let deadline = budget::Deadline::start(budget, probe);
+        let stats_permit = deadline
+            .wait(Arc::clone(&self.stats_permits).acquire_owned())
+            .await?;
+        self.lease(deadline, Some(stats_permit), f).await
     }
 
     /// The cap of the small-set path of a `query_items` page.

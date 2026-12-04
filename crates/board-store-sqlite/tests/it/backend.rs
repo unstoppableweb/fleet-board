@@ -3772,7 +3772,7 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         Ok((count, timeout))
     })
     .await?;
-    assert_eq!(readers, vec![(200_000, 5_000); 4]);
+    assert_eq!(readers, vec![(200_000, 5_000); 5]);
 
     // With the production budget, the same pages run to their end.
     test_support::set_query_budget(
@@ -5014,7 +5014,7 @@ async fn query_budget_ends_a_late_lock_wait_at_the_deadline() -> TestResult {
             .map_err(|e| StoreError::Internal(e.to_string()))
     })
     .await?;
-    assert_eq!(readers, vec![5_000; 4]);
+    assert_eq!(readers, vec![5_000; 5]);
     Ok(())
 }
 
