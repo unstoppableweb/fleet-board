@@ -2220,7 +2220,8 @@ generation right before they send:
   because the delete can have removed what the key replays, and a resend
   would then create it again.
   The last check answers in one order: a confirmed revocation
-  (`unauthorized`, HTTP 401) first; then the read-first `unavailable` of a
+  (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
+  RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
   keyed replay whose stored result a delete removed, also while a
   credential change is pending; then a credential change that is still
   pending (the retryable pending-change `unavailable`); then the retryable

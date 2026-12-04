@@ -532,33 +532,29 @@ fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
     expires_at.is_some_and(|at| at.millis() <= board_core::Timestamp::now().millis())
 }
 
-/// The credential checks of a last check, with no await and no wait, in
-/// one order: a final answer ([`final_refusal`], `unauthorized`) comes
-/// before a retryable one ([`pending_refusal`]).
+/// The credential checks of the last check, with no await.
 pub(crate) fn credential_refusal(auth: &Authenticated) -> Option<ApiError> {
-    final_refusal(auth).or_else(|| pending_refusal(auth))
+    let (refused, pending) = credential_answers(auth);
+    refused.or(pending)
 }
 
-/// The final credential answer of a check, with no await: a confirmed
-/// revocation ([`Authenticated::refusal`]) or an expiry, as `unauthorized`.
-pub(crate) fn final_refusal(auth: &Authenticated) -> Option<ApiError> {
-    auth.refusal()
-        .filter(|refusal| refusal.code == ErrorCode::Unauthorized)
-        .or_else(|| {
-            expired(auth.agent.expires_at)
-                .then(|| ApiError::unauthorized("the agent credential expired"))
-        })
-}
-
-/// The retryable credential answer of a check, with no await: a change that
-/// became unknown since the authentication, or a pending change (the
-/// retryable pending-change answer).
-pub(crate) fn pending_refusal(auth: &Authenticated) -> Option<ApiError> {
-    if auth.credential.unknowns() != auth.unknowns {
-        return Some(board_daemon::board::credential_change_pending());
-    }
-    auth.refusal()
-        .filter(|refusal| refusal.code != ErrorCode::Unauthorized)
+/// The credential answers of a check, from one read of the revocation flag
+/// (`Authenticated::refusal`).
+pub(crate) fn credential_answers(auth: &Authenticated) -> (Option<ApiError>, Option<ApiError>) {
+    let (revoked, pending) = match auth.refusal() {
+        Some(refusal) if refusal.code == ErrorCode::Unauthorized => (Some(refusal), None),
+        other => (None, other),
+    };
+    let refused = revoked.or_else(|| {
+        expired(auth.agent.expires_at)
+            .then(|| ApiError::unauthorized("the agent credential expired"))
+    });
+    let pending = if auth.credential.unknowns() == auth.unknowns {
+        pending
+    } else {
+        Some(board_daemon::board::credential_change_pending())
+    };
+    (refused, pending)
 }
 
 /// Ends when a credential that expires at `expires_at` has expired (never

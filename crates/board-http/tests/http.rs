@@ -11770,6 +11770,54 @@ async fn mcp_a_reply_with_an_expired_credential_answers_401_during_an_unknown_ch
     finish_shared(h).await
 }
 
+/// A cancel that must take no effect: the call that it names stays open.
+async fn refused_cancel_answer(
+    cancelling: JoinHandle<TestResult<McpReply>>,
+    mut effect: tokio::sync::oneshot::Receiver<()>,
+    agent: board_core::AgentId,
+) -> TestResult<McpReply> {
+    let reply = tokio::select! {
+        reply = tokio::time::timeout(Duration::from_secs(30), cancelling) => reply???,
+        _ = &mut effect => return Err("the cancel took effect".into()),
+    };
+    assert!(effect.try_recv().is_err(), "the cancel took effect");
+    assert_eq!(
+        board_http::test_support::mcp_open_waits(agent),
+        1,
+        "the named call ended"
+    );
+    Ok(reply)
+}
+
+/// A `/mcp` tool reply after a confirmed revocation answers 401 with the challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    // Arrange: a revocation.
+    let (rotate, release_change) = pending_change(&h, false).await?;
+    let (at_read, release_read) = gate.hold_next_credential_read();
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+    release_change
+        .send(())
+        .map_err(|()| "the change stopped waiting")?;
+    rotated_token(&tokio::time::timeout(Duration::from_secs(10), rotate).await??)?;
+    // Act: the reply reaches its last check.
+    release_read
+        .send(())
+        .map_err(|()| "the check did not wait")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply after the confirmed revocation: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
 /// A cancel whose credential expires while a change of it is pending
 /// answers 401 with the challenge, which comes before the retryable
 /// pending-change answer, and takes no effect: the call that it names goes
@@ -11778,10 +11826,12 @@ async fn mcp_a_reply_with_an_expired_credential_answers_401_during_an_unknown_ch
 async fn mcp_a_cancel_with_an_expired_credential_answers_401_during_a_credential_change()
 -> TestResult {
     let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
     let live = open_live_wait(&h, 40).await?;
     let expires_at = expire_test_agent_in(&h, 2_000).await?;
     // The cancel is held before its decision while the change starts.
     let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
     let cancelling = spawn_cancel(&h, 40);
     tokio::time::timeout(Duration::from_secs(10), held).await??;
     let (rotate, release_change) = pending_change(&h, true).await?;
@@ -11789,13 +11839,12 @@ async fn mcp_a_cancel_with_an_expired_credential_answers_401_during_a_credential
     release
         .send(())
         .map_err(|()| "the cancel stopped waiting")?;
-    let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
     assert!(
         reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
         "the cancel of an expired credential: {}",
         reply_shape(&reply)
     );
-    assert!(!live.is_finished(), "the named call ended");
     refused_change(rotate, release_change).await?;
     live.abort();
     let _ = live.await;
@@ -11809,9 +11858,11 @@ async fn mcp_a_cancel_with_an_expired_credential_answers_401_during_a_credential
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_a_cancel_during_an_unknown_change_answers_503_and_takes_no_effect() -> TestResult {
     let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
     let live = open_live_wait(&h, 41).await?;
     // The cancel is held before its decision while the change runs.
     let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
     let cancelling = spawn_cancel(&h, 41);
     tokio::time::timeout(Duration::from_secs(10), held).await??;
     board_daemon::test_support::skip_precommit_revocation(&h.board);
@@ -11821,13 +11872,12 @@ async fn mcp_a_cancel_during_an_unknown_change_answers_503_and_takes_no_effect()
     release
         .send(())
         .map_err(|()| "the cancel stopped waiting")?;
-    let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
     assert!(
         is_pending_change(&reply),
         "the cancel during the unknown change: {}",
         reply_shape(&reply)
     );
-    assert!(!live.is_finished(), "the named call ended");
     live.abort();
     let _ = live.await;
     finish_shared(h).await

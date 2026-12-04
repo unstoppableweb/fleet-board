@@ -941,6 +941,9 @@ async fn last_check(
     // stored result a delete removed; then a pending or unknown credential
     // change (the retryable 503); then a reply that a delete overtook. No
     // `/mcp` check waits at the credential lock.
+    if let Some(gate) = &state.egress {
+        gate.at_credential_read().await;
+    }
     let (refused, pending) = credential_answers(&check, identity);
     if let Some(refusal) = refused {
         return Err(refusal);
@@ -980,11 +983,13 @@ fn credential_answers(
         return (None, None);
     };
     match check {
-        LastCheck::Mcp { pending, .. } => (
-            mcp::final_refusal(auth),
-            mcp::pending_refusal(auth)
-                .or_else(|| pending.then(board_daemon::board::credential_change_pending)),
-        ),
+        LastCheck::Mcp { pending, .. } => {
+            let (refused, retryable) = mcp::credential_answers(auth);
+            (
+                refused,
+                retryable.or_else(|| pending.then(board_daemon::board::credential_change_pending)),
+            )
+        }
         _ => match auth.refusal() {
             Some(refusal) if refusal.code == board_protocol::ErrorCode::Unauthorized => {
                 (Some(refusal), None)
@@ -2100,6 +2105,8 @@ pub mod test_support {
         /// A pause of the next `/mcp` cancellation whose first try of the
         /// decision lock found it held, before its bounded retry.
         cancel_retry: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next last check.
+        credential_read: std::sync::Mutex<Option<ReplyHold>>,
         /// When each reported chunk was queued, with the chunk.
         queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
         /// A pause of the next `/mcp` credential check before its store read.
@@ -2141,6 +2148,7 @@ pub mod test_support {
                     cancel: std::sync::Mutex::new(None),
                     cancel_effect: std::sync::Mutex::new(None),
                     cancel_retry: std::sync::Mutex::new(None),
+                    credential_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
@@ -2340,6 +2348,21 @@ pub mod test_support {
             Self::held(&self.cancel_retry).await;
         }
 
+        /// Holds the next last check once, as [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_credential_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.credential_read)
+        }
+
+        pub(crate) async fn at_credential_read(&self) {
+            Self::held(&self.credential_read).await;
+        }
+
         /// Holds the next `/mcp` credential check of a read, a replay or a
         /// wait's result, once, right before its store-backed check
         /// (`Board::still_valid`). As [`Self::hold_next_reply`].
@@ -2482,6 +2505,10 @@ mod test_support {
         }
 
         pub(crate) fn at_cancel_retry(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_credential_read(&self) -> std::future::Ready<()> {
             match *self {}
         }
 
