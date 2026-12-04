@@ -71,9 +71,14 @@ Each `messages[]` entry of a JSON payload (exec, webhook, fleet
 feature `delivery.urgency` also `event_id` (the message id: stable through
 retries, on every notice, so a receiver deduplicates by it), `seq` (the
 board event, absent for direct, escalation and overflow notices), `role`
-and `urgency` (`immediate` or `digest`). All are optional: a relay must
-ignore fields it does not know. Shadow mode: `urgency` is information
-only; every notice is still delivered as before.
+and `urgency` (`immediate` or `digest`). With feature `delivery.lanes` a digest
+batch's payload also has `lane: "digest"`; an immediate batch's payload has
+no `lane`. An agent that turned digests on (`board agent update
+--digest 30m`) gets its routine notices in one `digest` batch at its digest
+time; immediate notices never wait behind it. A fleet channel's `quiet=N`
+holds for digests too: a digest notice goes out at the first digest time at
+least N seconds after it was queued. All are optional: a relay must
+ignore fields it does not know.
 
 Fleet's default text prompt has a framed header, one metadata line per message
 with its sender, topic, item reference and title, and the status transition for

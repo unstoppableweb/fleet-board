@@ -5388,6 +5388,164 @@ fn test_delivery_of_all_channels_goes_on_after_an_error() -> Result<()> {
     Ok(())
 }
 
+/// Delivery lanes: `board agent update --digest`,
+/// `--immediate` and `--digest-topics` (the `--json` golden and the exit
+/// codes), then a real daemon with a real exec relay: a direct message
+/// arrives at once, and the digest notices arrive together at the digest
+/// time in one batch. The digest period is chosen so that the next digest
+/// time of this agent is a few seconds away: no long real wait.
+#[test]
+fn delivery_lanes_cli_golden_and_real_digest_batch() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+
+    // The flags, their `--json` output and exit codes.
+    board.json(&["agent", "register", "prefs"])?;
+    let updated = board.json_as(
+        "prefs",
+        &[
+            "agent",
+            "update",
+            "--digest",
+            "30m",
+            "--immediate",
+            "status,waiting_on",
+            "--digest-topics",
+            "comment,reaction",
+        ],
+    )?;
+    assert_golden("agent-update-delivery-prefs.json", &updated)?;
+    let cleared = board.json_as(
+        "prefs",
+        &["agent", "update", "--digest", "off", "--immediate", ""],
+    )?;
+    assert_eq!(
+        cleared["agent"]["delivery_prefs"],
+        json!({"digest_topics": ["comment", "reaction"]})
+    );
+    for bad in [
+        ["--digest", "59s"],
+        ["--digest", "25h"],
+        ["--immediate", "bogus"],
+        ["--digest-topics", "comment,unknown"],
+    ] {
+        let out = board.output(&["agent", "update", "prefs", bad[0], bad[1]], 64)?;
+        assert!(!out.stderr.is_empty(), "{bad:?}");
+    }
+    // A topic in both lists: the daemon refuses it, nothing changes.
+    board.output(
+        &[
+            "agent",
+            "update",
+            "prefs",
+            "--admin",
+            "--immediate",
+            "reaction",
+        ],
+        64,
+    )?;
+    assert_eq!(
+        board.json(&["agent", "show", "prefs"])?["agent"]["delivery_prefs"],
+        json!({"digest_topics": ["comment", "reaction"]})
+    );
+
+    // A real exec relay that appends each payload as one line.
+    let script = board.home.path().join("relay");
+    let payload = board.home.path().join("relay.payload");
+    write_script(
+        &script,
+        "#!/bin/sh\ncat >> \"$0.payload\"\nprintf '\\n' >> \"$0.payload\"\n",
+    )?;
+    let spec = format!("exec:{}", json!([script]));
+    let registered = board.json(&["agent", "register", "worker"])?;
+    let worker: board_core::AgentId = registered["agent"]["id"]
+        .as_str()
+        .context("worker id")?
+        .parse()?;
+    board.json(&["agent", "register", "author"])?;
+    board.json_as("worker", &["board", "join", "web"])?;
+    board.json_as("author", &["board", "join", "web"])?;
+    let item = board.json(&["-b", "web", "task", "create", "Lanes", "--owner", "worker"])?;
+    let item_id = item["item"]["id"].as_str().context("item id")?;
+    // The channel comes after the owner notice, so no earlier row is queued.
+    board.json(&["agent", "update", "worker", "--deliver", &spec, "--yes"])?;
+
+    // A period whose next digest time for this agent is 6 to 12 s away.
+    let now_ms = || -> Result<i64> {
+        Ok(i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )?)
+    };
+    let now = now_ms()?;
+    let (digest_secs, digest_at) = (60..=86_400)
+        .map(|digest_secs| {
+            let prefs = board_core::DeliveryPrefs {
+                digest_secs,
+                ..board_core::DeliveryPrefs::default()
+            };
+            (
+                digest_secs,
+                prefs.next_digest_at(worker, board_core::Timestamp(now)).0,
+            )
+        })
+        .find(|(_, at)| (6_000..12_000).contains(&(at - now)))
+        .context("no digest period with a near digest time")?;
+    let period = format!("{digest_secs}s");
+    board.json_as("worker", &["agent", "update", "--digest", &period])?;
+    let mut digests = Vec::new();
+    for text in ["first progress", "second progress"] {
+        digests.push(board.json_as("author", &["comment", "add", item_id, text])?);
+    }
+    board.json_as("author", &["inbox", "send", "worker", "a direct note"])?;
+    board.json_as("author", &["comment", "add", item_id, "third progress"])?;
+    let lines = |count: usize, until: Instant| -> Result<Vec<Value>> {
+        loop {
+            let text = fs::read_to_string(&payload).unwrap_or_default();
+            let lines = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>();
+            if let Ok(lines) = lines
+                && lines.len() >= count
+            {
+                return Ok(lines);
+            }
+            if Instant::now() >= until {
+                bail!("the relay did not get {count} payloads");
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    };
+    let first = lines(1, Instant::now() + Duration::from_secs(20))?;
+    assert!(now_ms()? < digest_at, "the setup took past the digest time");
+    assert_eq!(
+        first.len(),
+        1,
+        "only the direct message came before the digest"
+    );
+    // Only a digest batch names its lane.
+    assert_eq!(first[0].get("lane"), None);
+    assert_eq!(first[0]["messages"][0]["kind"], "direct");
+    assert_eq!(first[0]["message_ids"].as_array().context("ids")?.len(), 1);
+    let both = lines(2, Instant::now() + Duration::from_secs(40))?;
+    assert!(now_ms()? >= digest_at, "the digest came before its time");
+    assert_eq!(both.len(), 2);
+    let digest = &both[1];
+    assert_eq!(digest["lane"], "digest");
+    let topics = digest["messages"]
+        .as_array()
+        .context("messages")?
+        .iter()
+        .map(|message| message["topic"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(topics, ["comment", "comment", "comment"]);
+    assert!(!serde_json::to_string(digest)?.contains("progress"));
+    Ok(())
+}
+
 /// Writes an executable stub script. The test process never holds the stub
 /// open for write: a child writes it to a temporary name in the same directory
 /// and the test renames it, so no forked child of a test can keep it busy.

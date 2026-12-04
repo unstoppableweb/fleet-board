@@ -52,7 +52,9 @@ The fleet spec's options:
   active turn. `wake=idle|parked` delivers only at turn boundaries. Add
   `stopped` only if restarting a stopped session is intended.
 - `quiet=N` holds the next batch until N seconds after its first message,
-  so a burst of hand-offs arrives as one prompt.
+  so a burst of hand-offs arrives as one prompt. It holds digest notices
+  too: a digest notice goes out at the first digest time at least N seconds
+  after it was queued.
 - `format=json` sends the legacy JSON envelope instead of the readable text
   prompt. Use it only for a relay that parses it.
 - `content=summary` adds the newest subject and a bounded body excerpt. The

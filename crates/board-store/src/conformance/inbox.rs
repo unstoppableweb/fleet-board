@@ -1690,7 +1690,7 @@ pub async fn inbox_notifications_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
-async fn human_context(store: &dyn Store, name: &str, now: i64) -> CaseResult<WriteCtx> {
+pub(super) async fn human_context(store: &dyn Store, name: &str, now: i64) -> CaseResult<WriteCtx> {
     let name = AgentName::parse(name)?;
     let token_digest = TokenDigest::new({
         let mut bytes = [0; 32];

@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    inbox::{MessageKind, Topic},
+    AgentId, CoreError, Timestamp,
+    inbox::{Message, MessageKind, Topic},
     status::StatusCategory,
 };
 
@@ -222,6 +223,7 @@ const fn notice_urgency(
         | Topic::DeliveryRecovered
         | Topic::DeliveryRepointed
         | Topic::DeliveryRepointRefused
+        | Topic::RoleChanged
         | Topic::Unknown => Urgency::Immediate,
         Topic::Comment
         | Topic::Subscribe
@@ -248,6 +250,232 @@ const fn notice_urgency(
     }
 }
 
+/// The delivery lane of one outbox row (feature `delivery.lanes`). It is
+/// chosen once, when the row is enqueued ([`DeliveryPrefs::lane`]), and
+/// never changes. Each lane of a channel has its own head and its own
+/// batches, so an immediate row is never behind a digest row.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryLane {
+    /// Delivered when the row is due (after the channel's `quiet_secs`).
+    Immediate,
+    /// Held until the recipient's next digest time.
+    Digest,
+    /// A lane this build does not know.
+    #[serde(other)]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    Unknown,
+}
+
+impl DeliveryLane {
+    /// Stable wire and storage spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::Digest => "digest",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The shortest digest period, in seconds, when digests are on.
+pub const DIGEST_SECS_MIN: u32 = 60;
+/// The longest digest period, in seconds (24 hours).
+pub const DIGEST_SECS_MAX: u32 = 86_400;
+/// The most topics one preference list holds.
+pub const PREF_TOPICS_MAX: usize = 32;
+
+/// A recipient's delivery preferences. The default (all
+/// empty, `digest_secs` 0) is today's delivery: every row is immediate.
+///
+/// A preference only moves a notice between lanes; it never drops one, and
+/// the inbox always holds every message.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryPrefs {
+    /// Digest period in seconds: 0 turns digests off; else 60 to 86400.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub digest_secs: u32,
+    /// Topics delivered at once, whatever their urgency.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub immediate_topics: Vec<Topic>,
+    /// Topics that may wait for the digest, whatever their urgency.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub digest_topics: Vec<Topic>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl DeliveryPrefs {
+    /// Whether these are the default preferences (digests off).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The lane of a new outbox row for `message`. `human` is true when a
+    /// human's request wrote the message.
+    ///
+    /// Always immediate: digests off, an urgent direct message, a message a
+    /// human's change caused, a direct message (no topic) and the delivery
+    /// health topics. Otherwise `immediate_topics`, then `digest_topics`,
+    /// then the message's urgency decide; an urgency this build does not
+    /// know is immediate.
+    #[must_use]
+    pub fn lane(&self, message: &Message, human: bool) -> DeliveryLane {
+        let Some(topic) = message.topic else {
+            return DeliveryLane::Immediate;
+        };
+        if self.digest_secs == 0 || message.urgent || human || topic.is_delivery_health() {
+            return DeliveryLane::Immediate;
+        }
+        if self.immediate_topics.contains(&topic) {
+            DeliveryLane::Immediate
+        } else if self.digest_topics.contains(&topic) || message.urgency == Some(Urgency::Digest) {
+            DeliveryLane::Digest
+        } else {
+            DeliveryLane::Immediate
+        }
+    }
+
+    /// The next digest time of `agent` strictly after `now`: the next
+    /// multiple of `digest_secs` from the agent's anchor (a hash of its id),
+    /// so a burst lands in one batch and agents do not all fire on the same
+    /// minute. `now` itself when digests are off.
+    #[must_use]
+    pub fn next_digest_at(&self, agent: AgentId, now: Timestamp) -> Timestamp {
+        let period = i64::from(self.digest_secs).saturating_mul(1_000);
+        if period == 0 {
+            return now;
+        }
+        // FNV-1a: stable across builds and platforms, unlike std's hasher.
+        let hash = agent
+            .to_string()
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        let offset = i64::try_from(hash % period.unsigned_abs()).unwrap_or(0);
+        let last = now
+            .0
+            .saturating_sub(now.0.saturating_sub(offset).rem_euclid(period));
+        Timestamp(last.saturating_add(period))
+    }
+
+    /// When a digest row of `agent` is due if it is queued, or moved, at
+    /// `now` and its channel's quiet window holds it until `quiet_until`:
+    /// the first digest time after `now` that is not before `quiet_until`,
+    /// so the quiet window is a lower bound and the row still goes out with
+    /// a digest batch. With digests off, the later of `now` and
+    /// `quiet_until`.
+    #[must_use]
+    pub fn digest_due_at(
+        &self,
+        agent: AgentId,
+        now: Timestamp,
+        quiet_until: Timestamp,
+    ) -> Timestamp {
+        if self.digest_secs == 0 {
+            return now.max(quiet_until);
+        }
+        let due = self.next_digest_at(agent, now);
+        if due >= quiet_until {
+            due
+        } else {
+            self.next_digest_at(agent, Timestamp(quiet_until.0.saturating_sub(1)))
+        }
+    }
+
+    /// Checks the ranges, the topics and the counts.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.digest_secs != 0 && !(DIGEST_SECS_MIN..=DIGEST_SECS_MAX).contains(&self.digest_secs)
+        {
+            return Err(CoreError::invalid(
+                "delivery_prefs.digest_secs",
+                "must be 0 (off) or 60 to 86400 seconds",
+            ));
+        }
+        for (field, topics) in [
+            ("delivery_prefs.immediate_topics", &self.immediate_topics),
+            ("delivery_prefs.digest_topics", &self.digest_topics),
+        ] {
+            if topics.len() > PREF_TOPICS_MAX {
+                return Err(CoreError::invalid(field, "at most 32 topics"));
+            }
+            if topics.contains(&Topic::Unknown) {
+                return Err(CoreError::invalid(field, "must name known topics"));
+            }
+        }
+        if self
+            .immediate_topics
+            .iter()
+            .any(|topic| self.digest_topics.contains(topic))
+        {
+            return Err(CoreError::invalid(
+                "delivery_prefs",
+                "a topic cannot be in both immediate_topics and digest_topics",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A change to [`DeliveryPrefs`]: each present field replaces that field.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryPrefsPatch {
+    /// New digest period in seconds: 0 turns digests off; else 60 to 86400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_secs: Option<u32>,
+    /// New list of topics delivered at once (an empty list clears it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immediate_topics: Option<Vec<Topic>>,
+    /// New list of topics that may wait for the digest (an empty list clears it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_topics: Option<Vec<Topic>>,
+}
+
+impl DeliveryPrefsPatch {
+    /// The preferences after this patch, with each list sorted and without
+    /// duplicates, validated.
+    pub fn apply(self, prefs: &DeliveryPrefs) -> Result<DeliveryPrefs, CoreError> {
+        let list = |field, patch: Option<Vec<Topic>>, old: &[Topic]| {
+            if patch
+                .as_ref()
+                .is_some_and(|topics| topics.len() > PREF_TOPICS_MAX)
+            {
+                return Err(CoreError::invalid(field, "at most 32 topics"));
+            }
+            let mut topics = patch.unwrap_or_else(|| old.to_vec());
+            topics.sort_unstable();
+            topics.dedup();
+            Ok(topics)
+        };
+        let prefs = DeliveryPrefs {
+            digest_secs: self.digest_secs.unwrap_or(prefs.digest_secs),
+            immediate_topics: list(
+                "delivery_prefs.immediate_topics",
+                self.immediate_topics,
+                &prefs.immediate_topics,
+            )?,
+            digest_topics: list(
+                "delivery_prefs.digest_topics",
+                self.digest_topics,
+                &prefs.digest_topics,
+            )?,
+        };
+        prefs.validate()?;
+        Ok(prefs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,7 +496,7 @@ mod tests {
     ];
 
     /// Every topic. `topic_list_is_complete` fails when one is missing.
-    const TOPICS: [Topic; 20] = [
+    const TOPICS: [Topic; 21] = [
         Topic::Comment,
         Topic::Status,
         Topic::Owner,
@@ -288,6 +516,7 @@ mod tests {
         Topic::Board,
         Topic::MemberRemoved,
         Topic::Reaction,
+        Topic::RoleChanged,
         Topic::Unknown,
     ];
 
@@ -440,6 +669,14 @@ mod tests {
             ),
             (
                 Some(Topic::MemberRemoved),
+                Notification,
+                R::Member,
+                false,
+                false,
+                Immediate,
+            ),
+            (
+                Some(Topic::RoleChanged),
                 Notification,
                 R::Member,
                 false,
@@ -739,5 +976,170 @@ mod tests {
             serde_json::from_value::<RecipientRole>(serde_json::json!("lead")).unwrap(),
             RecipientRole::Unknown
         );
+    }
+
+    /// Delivery lanes: the lane rule, the digest clock and the preference
+    /// checks.
+    #[test]
+    fn lanes_follow_the_preferences_and_the_digest_clock_is_anchored() {
+        use crate::{MessageBody, MessageId};
+        let message = |topic: Option<Topic>, urgency: Urgency, urgent: bool| Message {
+            id: MessageId::new(),
+            recipient: AgentId::new(),
+            thread: None,
+            sender: None,
+            kind: if topic.is_some() {
+                MessageKind::Notification
+            } else {
+                MessageKind::Direct
+            },
+            topic,
+            subject: None,
+            body: MessageBody::parse("x").unwrap(),
+            reference: None,
+            created_at: Timestamp(0),
+            read_at: None,
+            instructions: None,
+            answers: None,
+            role: None,
+            urgency: Some(urgency),
+            urgent,
+        };
+        let off = DeliveryPrefs::default();
+        let on = DeliveryPrefs {
+            digest_secs: 600,
+            immediate_topics: vec![Topic::Status],
+            digest_topics: vec![Topic::DepsCleared, Topic::DeliveryDegraded],
+        };
+        let comment = message(Some(Topic::Comment), Urgency::Digest, false);
+        assert_eq!(off.lane(&comment, false), DeliveryLane::Immediate);
+        assert_eq!(on.lane(&comment, false), DeliveryLane::Digest);
+        assert_eq!(on.lane(&comment, true), DeliveryLane::Immediate, "human");
+        let status = message(Some(Topic::Status), Urgency::Digest, false);
+        assert_eq!(on.lane(&status, false), DeliveryLane::Immediate);
+        let deps = message(Some(Topic::DepsCleared), Urgency::Immediate, false);
+        assert_eq!(on.lane(&deps, false), DeliveryLane::Digest);
+        assert_eq!(on.lane(&deps, true), DeliveryLane::Immediate);
+        let health = message(Some(Topic::DeliveryDegraded), Urgency::Immediate, false);
+        assert_eq!(on.lane(&health, false), DeliveryLane::Immediate);
+        for direct in [
+            message(None, Urgency::Immediate, true),
+            message(None, Urgency::Digest, false),
+        ] {
+            assert_eq!(on.lane(&direct, false), DeliveryLane::Immediate);
+        }
+        let unknown = message(Some(Topic::Comment), Urgency::Unknown, false);
+        assert_eq!(on.lane(&unknown, false), DeliveryLane::Immediate);
+
+        let agent = AgentId::new();
+        let first = on.next_digest_at(agent, Timestamp(1_000_000));
+        assert!(first.0 > 1_000_000 && first.0 <= 1_600_000);
+        // Every time in one period maps to the same digest time.
+        assert_eq!(on.next_digest_at(agent, Timestamp(first.0 - 1)), first);
+        assert_eq!(
+            on.next_digest_at(agent, Timestamp(first.0 - 599_999)),
+            first
+        );
+        assert_eq!(
+            on.next_digest_at(agent, first),
+            Timestamp(first.0 + 600_000)
+        );
+        assert_eq!(off.next_digest_at(agent, Timestamp(5)), Timestamp(5));
+
+        for (patch, ok) in [
+            (
+                DeliveryPrefsPatch {
+                    digest_secs: Some(59),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                DeliveryPrefsPatch {
+                    digest_secs: Some(86_401),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                DeliveryPrefsPatch {
+                    digest_secs: Some(0),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                DeliveryPrefsPatch {
+                    digest_secs: Some(86_400),
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                DeliveryPrefsPatch {
+                    digest_topics: Some(vec![Topic::Status]),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                DeliveryPrefsPatch {
+                    immediate_topics: Some(vec![Topic::Unknown]),
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(patch.clone().apply(&on).is_ok(), ok, "{patch:?}");
+        }
+        let merged = DeliveryPrefsPatch {
+            immediate_topics: Some(vec![Topic::Comment, Topic::Comment, Topic::Status]),
+            ..Default::default()
+        }
+        .apply(&on)
+        .unwrap();
+        assert_eq!(merged.immediate_topics, vec![Topic::Comment, Topic::Status]);
+        assert_eq!(merged.digest_secs, 600);
+        assert_eq!(merged.digest_topics, on.digest_topics);
+    }
+
+    #[test]
+    fn delivery_prefs_patch_limits_supplied_topic_lists() {
+        let known: Vec<_> = TOPICS
+            .into_iter()
+            .filter(|topic| *topic != Topic::Unknown)
+            .collect();
+        let defaults = DeliveryPrefs::default();
+        let accepted = DeliveryPrefsPatch {
+            immediate_topics: Some(known.clone()),
+            ..Default::default()
+        }
+        .apply(&defaults)
+        .unwrap();
+        assert_eq!(accepted.immediate_topics.len(), known.len());
+
+        let mut mixed = known;
+        mixed.resize(33, Topic::Comment);
+        for (field, patch) in [
+            (
+                "delivery_prefs.immediate_topics",
+                DeliveryPrefsPatch {
+                    immediate_topics: Some(vec![Topic::Comment; 33]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "delivery_prefs.digest_topics",
+                DeliveryPrefsPatch {
+                    digest_topics: Some(mixed),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert!(
+                patch.apply(&defaults) == Err(CoreError::invalid(field, "at most 32 topics")),
+                "field={field}: limit_error=false"
+            );
+        }
     }
 }
