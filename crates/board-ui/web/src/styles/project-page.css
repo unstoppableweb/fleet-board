@@ -4,8 +4,19 @@
    the Activity and Tasks tabs at the lane's width. Colors are tokens; the
    burndown's geometry is its SVG attributes. */
 
-.project-page:not([data-tab="overview"]) .page-lane > :not([role="tabpanel"]) {
-  display: none;
+@media (max-width: 900px) {
+  .item-page .project-page .page-grid {
+    grid-template-areas:
+      "top"
+      "lane"
+      "gutter";
+  }
+
+  .item-page .project-page .page-gutter {
+    border-bottom: 0;
+    margin-top: var(--space-group);
+    margin-bottom: 0;
+  }
 }
 
 .project-panel {

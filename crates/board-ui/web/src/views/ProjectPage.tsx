@@ -36,7 +36,7 @@ export interface ProjectPageProps {
   /** The board's statuses (both kinds, in board order); empty until read. */
   statuses: () => readonly Status[];
   /** Builds the page grid with the shared header, gutter sections and tab panels. */
-  grid: (extra: JSX.Element, lane: JSX.Element, pageTop: JSX.Element) => JSX.Element;
+  grid: (extra: JSX.Element, lane: JSX.Element, pageTop: JSX.Element, overview?: (body: JSX.Element) => JSX.Element) => JSX.Element;
   /** The title and waiting controls, shared across tabs. */
   top: JSX.Element;
   /** The item panel's activity section, shown in the Activity tab. */
@@ -324,7 +324,6 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   const lane = (
     <>
-      <div role="tabpanel" id={tabIds(TABS_ID, "overview").panel} aria-labelledby={tabIds(TABS_ID, "overview").tab} hidden={tab() !== "overview"} data-testid="project-overview" />
       <div role="tabpanel" id={tabIds(TABS_ID, "activity").panel} aria-labelledby={tabIds(TABS_ID, "activity").tab} hidden={tab() !== "activity"} class="project-panel" data-testid="project-activity-tab">
         {p.activity}
         {feedView}
@@ -369,6 +368,11 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         </>,
         lane,
         pageTop,
+        (body) => (
+          <div role="tabpanel" id={tabIds(TABS_ID, "overview").panel} aria-labelledby={tabIds(TABS_ID, "overview").tab} hidden={tab() !== "overview"} class="project-panel" data-testid="project-overview">
+            {body}
+          </div>
+        ),
       )}
     </div>
   );
