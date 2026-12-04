@@ -30,8 +30,24 @@ mod startup;
 /// How long an exit waits for queued log lines to reach stderr.
 const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
-/// Set when the startup watcher takes a signal: that signal ends the process.
-static STARTUP_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Who ends the start: open, the startup watcher (a signal ends the process),
+/// or `run_owned` (the normal signal handler takes over). One compare-and-swap
+/// from open decides; the other side then loses.
+static STARTUP_OWNER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(STARTUP_OPEN);
+const STARTUP_OPEN: u8 = 0;
+const STARTUP_WATCHER: u8 = 1;
+const STARTUP_RUN: u8 = 2;
+
+fn take_startup(owner: u8) -> bool {
+    STARTUP_OWNER
+        .compare_exchange(
+            STARTUP_OPEN,
+            owner,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+}
 
 /// The fleet-board daemon. Always runs in the foreground.
 #[derive(Debug, Parser)]
@@ -413,10 +429,10 @@ async fn run_owned(
     // The normal handler's streams exist (above), so a signal from here on is
     // queued for it; the startup watcher can go, unless it already took a
     // signal: then it ends the process, and discovery is never published.
-    if STARTUP_EXIT.load(std::sync::atomic::Ordering::Acquire) {
-        let _ = startup_signals.await;
-    } else {
+    if take_startup(STARTUP_RUN) {
         startup_signals.abort();
+    } else {
+        let _ = startup_signals.await;
     }
     // Serialize discovery off the runtime, retaining the run-dir owner here.
     let publish_owner = Arc::clone(owner);
@@ -630,9 +646,11 @@ fn spawn_startup_signals(alive: PathBuf) -> Result<tokio::task::JoinHandle<()>> 
                     continue;
                 }
             };
-            STARTUP_EXIT.store(true, std::sync::atomic::Ordering::Release);
+            if !take_startup(STARTUP_WATCHER) {
+                // run_owned owns the start: its handler has this signal too.
+                continue;
+            }
             tracing::info!(cause, phase = "startup", "daemon.shutdown_requested");
-            // Awaited, so the cancel above can still reach this task.
             let _ = tokio::task::spawn_blocking(|| log_queue::flush(LOG_FLUSH_WAIT)).await;
             liveness::remove_if_owned(&alive, std::process::id());
             std::process::exit(code);
