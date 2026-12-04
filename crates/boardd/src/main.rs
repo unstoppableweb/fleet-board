@@ -11,6 +11,7 @@ use board_core::{Timestamp, limits};
 use board_daemon::{
     AttachmentLimits, Board, DaemonMeta,
     run::{RunDir, RunError},
+    startup_handoff::{StartupHandoff, StartupSignal},
 };
 use board_http::Listeners;
 use board_protocol::{DaemonInfo, PROTOCOL_MAX, PROTOCOL_MIN, ProtocolRange};
@@ -30,24 +31,9 @@ mod startup;
 /// How long an exit waits for queued log lines to reach stderr.
 const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
-/// Who ends the start: open, the startup watcher (a signal ends the process),
-/// or `run_owned` (the normal signal handler takes over). One compare-and-swap
-/// from open decides; the other side then loses.
-static STARTUP_OWNER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(STARTUP_OPEN);
-const STARTUP_OPEN: u8 = 0;
-const STARTUP_WATCHER: u8 = 1;
-const STARTUP_RUN: u8 = 2;
-
-fn take_startup(owner: u8) -> bool {
-    STARTUP_OWNER
-        .compare_exchange(
-            STARTUP_OPEN,
-            owner,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        )
-        .is_ok()
-}
+/// Who ends the start: the startup signal watcher or `run_owned`, and the
+/// signal the watcher kept.
+static STARTUP: StartupHandoff = StartupHandoff::new();
 
 /// The fleet-board daemon. Always runs in the foreground.
 #[derive(Debug, Parser)]
@@ -429,8 +415,12 @@ async fn run_owned(
     // The normal handler's streams exist (above), so a signal from here on is
     // queued for it; the startup watcher can go, unless it already took a
     // signal: then it ends the process, and discovery is never published.
-    if take_startup(STARTUP_RUN) {
+    let mut late_signal = None;
+    if STARTUP.run_takes() {
         startup_signals.abort();
+        // Once the watcher is finished, a signal it kept is stored.
+        let _ = startup_signals.await;
+        late_signal = STARTUP.take_kept();
     } else {
         let _ = startup_signals.await;
     }
@@ -463,6 +453,11 @@ async fn run_owned(
         signal_board.request_shutdown();
         tracing::info!(cause, "daemon.shutdown_requested");
     });
+    if let Some(signal) = late_signal {
+        signalled.store(true, std::sync::atomic::Ordering::Release);
+        board.request_shutdown();
+        tracing::info!(cause = signal.name(), "daemon.shutdown_requested");
+    }
     let result = board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
     if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
         tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
@@ -638,19 +633,23 @@ fn spawn_startup_signals(alive: PathBuf) -> Result<tokio::task::JoinHandle<()>> 
     let mut hangup = signal(SignalKind::hangup())?;
     Ok(tokio::spawn(async move {
         loop {
-            let (cause, code) = tokio::select! {
-                _ = interrupt.recv() => ("SIGINT", 130),
-                _ = terminate.recv() => ("SIGTERM", 143),
+            let (signal, code) = tokio::select! {
+                _ = interrupt.recv() => (StartupSignal::Interrupt, 130),
+                _ = terminate.recv() => (StartupSignal::Terminate, 143),
                 _ = hangup.recv() => {
                     tracing::warn!(signal = "SIGHUP", phase = "startup", "daemon.signal_ignored");
                     continue;
                 }
             };
-            if !take_startup(STARTUP_WATCHER) {
-                // run_owned owns the start: its handler has this signal too.
+            if !STARTUP.watcher_takes(signal) {
+                // run_owned owns the start and keeps this signal.
                 continue;
             }
-            tracing::info!(cause, phase = "startup", "daemon.shutdown_requested");
+            tracing::info!(
+                cause = signal.name(),
+                phase = "startup",
+                "daemon.shutdown_requested"
+            );
             let _ = tokio::task::spawn_blocking(|| log_queue::flush(LOG_FLUSH_WAIT)).await;
             liveness::remove_if_owned(&alive, std::process::id());
             std::process::exit(code);
