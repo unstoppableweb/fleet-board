@@ -227,19 +227,20 @@ lists these methods:
 - end on a client disconnect, on `notifications/cancelled`, on the
   credential's revocation (`unauthorized`: on HTTP the reply's last check
   makes it a 401) and on daemon shutdown. Nothing is stored, so nothing needs cleaning up.
-- on HTTP, answer a `notifications/cancelled` with `202` only when it took
-  effect: during a credential change it is the retryable `unavailable`
-  (HTTP 503) at once; it waits at most 100 ms for another cancel or stream
-  frame of the same agent, never for a credential change, and past that
-  bound it is the same retryable 503. The client sends it again after a
-  short backoff.
+- on HTTP, answer a `notifications/cancelled` with `202` when the daemon
+  accepts the request. A confirmed revocation or expiry gets HTTP 401
+  with the challenge first. Otherwise, a pending or unknown credential
+  change gets the retryable `unavailable` (HTTP 503). A cancel waits at
+  most 100 ms for another cancel or stream frame of the same agent. At
+  that bound it gets the same
+  retryable 503. The client sends it again after a short backoff.
 
 ## Errors
 
 | Daemon `ErrorCode` | MCP surface |
 |---|---|
 | `invalid_request`, `forbidden`, `not_found`, `conflict` (with `details.reason`), `snapshot_required`, `rate_limited`, `timeout`, `unavailable` | **Tool execution error:** `isError: true`, `structuredContent: {error: {code, message, details?, retryable}}`, text `"<code>: <message>"`. The body is the RPC error envelope, so a model can re-read, retry with its key, or pick another task. |
-| `unauthorized` | HTTP: a token that fails at the transport (missing, malformed, invalid, rotated or disabled when the request arrives) gets **401**, before JSON-RPC, with `WWW-Authenticate: Bearer realm="fleet-board"`. A token that is revoked **during** a read, a keyed replay, a wait or a poll gets **401** with the challenge at the reply's last check in the request guard (a credential change still pending or unknown at that check is HTTP 503, retryable, at once: `/mcp` never waits for a credential change, and the client sends the request again after a short backoff). A first-run write gets no last check: its transaction refuses a revoked token, and the reply is an `unauthorized` tool execution error at HTTP 200. The next request gets 401. stdio: a tool execution error, after one re-read of the credential file. |
+| `unauthorized` | HTTP: a token that fails at the transport (missing, malformed, invalid, rotated or disabled when the request arrives) gets **401**, before JSON-RPC, with `WWW-Authenticate: Bearer realm="fleet-board"`. A token that is revoked **during** a read, a keyed replay, a wait or a poll gets **401** with the challenge at the reply's last check in the request guard (a credential change still pending or unknown at that check is HTTP 503, retryable, unless a higher answer below applies). An expired or confirmed-revoked token gets the 401 first, also when a change is pending or unknown at the same time; a keyed replay whose stored result a delete removed gets the read-first `unavailable` before a pending change's 503. A first-run write gets no last check: its transaction refuses a revoked token, and the reply is an `unauthorized` tool execution error at HTTP 200. The next request gets 401. stdio: a tool execution error, after one re-read of the credential file. |
 | `unsupported` (the method is absent from the manifest) | The tool is not listed. Called anyway: JSON-RPC **`-32602`** "Unknown tool". |
 | `internal` | JSON-RPC **`-32603`**. |
 | Arguments that do not decode into the params type, or that name a field the tool's schema does not have | Tool execution error, `invalid_request`, naming the field (the spec treats input validation as an execution error). An unknown field is refused, not ignored. |

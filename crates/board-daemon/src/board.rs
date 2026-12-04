@@ -266,6 +266,8 @@ pub struct Authenticated {
 pub struct CredentialLock {
     lock: Arc<tokio::sync::RwLock<()>>,
     unknown: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    pub(crate) refusal_reads: std::sync::atomic::AtomicUsize,
     /// Wakes [`Self::unknown_past`] when the unknown count rises.
     unknown_rose: tokio::sync::Notify,
 }
@@ -366,6 +368,10 @@ impl Authenticated {
     /// revocation, else [`credential_change_pending`] (a change is in flight
     /// or ended unknown, and the token can stay valid).
     pub fn refusal(&self) -> Option<ApiError> {
+        #[cfg(feature = "test-support")]
+        self.credential
+            .refusal_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (*self.revoked.borrow()).then(|| flag_refusal(&self.confirmed))
     }
 }
