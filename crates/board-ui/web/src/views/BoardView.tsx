@@ -365,6 +365,7 @@ export function BoardView(props: {
       token: props.client.token,
       board: board.id,
       after: cursor,
+      poll: (after, limit, signal) => props.client.rpc("events_after", { after, boards: [board.id], limit, budgeted: true }, signal),
       // Presence frames are global, so one stream per session carries them:
       // the inbox stream, or this one when the session has no inbox.
       presence: presence !== null && props.inbox === null,
@@ -406,7 +407,10 @@ export function BoardView(props: {
     startStream(cursor);
     // Events between the old stream and this snapshot are not replayed: the
     // item panel re-reads its item.
-    if (!first) for (const reload of reloads) reload();
+    if (!first) {
+      for (const reload of reloads) reload();
+      void props.waiting?.feed.load();
+    }
   });
   void controller.load().catch(fail);
 
