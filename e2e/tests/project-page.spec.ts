@@ -50,7 +50,9 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   const commentRow = feed.locator('[data-kind="comment_added"]');
   await expect(commentRow).toHaveCount(1);
   await expect(commentRow.getByText("commented", { exact: true })).toBeVisible();
-  await expect(commentRow.getByRole("link", { name: `#${first.number}`, exact: true })).toHaveAttribute("href", `#/b/${board}/i/${first.number}`);
+  const taskLink = commentRow.getByRole("link", { name: `#${first.number} ${first.title}`, exact: true });
+  await expect(taskLink).toHaveAttribute("href", `#/b/${board}/i/${first.number}`);
+  await expect(taskLink).toHaveText(`#${first.number}`);
   await expect(commentRow.locator("time")).toBeVisible();
   await expect(commentRow).not.toContainText("Waiting on the store review guidelines.");
   await expect(commentRow).not.toContainText(first.title);
