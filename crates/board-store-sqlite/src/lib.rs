@@ -1232,7 +1232,10 @@ fn truncate_wal(conn: &Connection) -> bool {
 pub mod test_support {
     pub use crate::budget::{Probe, Step};
     pub use crate::queries::activity_sql_without_extra_filters as activity_sql;
-    pub use crate::queries::{ENDED_WAIT_SQL, WAIT_BOUND_SQL};
+    /// The wait lookup statement used by the plan test.
+    pub const WAIT_BOUND_SQL: &str = crate::queries::WAIT_BOUND_SQL;
+    /// The wait lookup statement used by the plan test.
+    pub const ENDED_WAIT_SQL: &str = crate::queries::ENDED_WAIT_SQL;
     pub use rusqlite::Connection;
 
     use board_store::StoreError;
