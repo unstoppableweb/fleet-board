@@ -730,7 +730,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           middle={crumb()}
           itemRef={itemRef()}
           title={card()?.title ?? ""}
-          hash={itemHash(props.slug(), props.kind, props.number)}
+          kind={props.kind}
           number={props.number}
           siblings={siblings?.() ?? null}
           close={() => props.close()}
@@ -808,6 +808,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   />
                 </Show>
               );
+              const top = [title, waiting];
               const prs = (
                 <Show when={props.pullRequests && c().kind === "task"}>
                   <PullRequestsSection controller={controller} track={track} write={write} />
@@ -893,12 +894,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               // containers as a single column (`display: contents`), so expanding a peek moves no
               // node, and the visual order is the DOM's for Tab and screen readers.
               // `extra`: the project page's gutter sections; `lane`: the activity, which the project page shows in its own tab.
-              const grid = (extra?: JSX.Element, lane?: JSX.Element): JSX.Element => (
+              const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element): JSX.Element => (
                 <div class="page-grid">
-                  <div class="page-top">
-                    {title}
-                    {waiting}
-                  </div>
+                  {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
                     {prs}
@@ -918,7 +916,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 </div>
               );
               return (
-                <Show when={projectPage()} fallback={grid(undefined, activity)}>
+                <Show when={projectPage()} fallback={grid(undefined, activity, <div class="page-top">{top}</div>)}>
                   <ProjectPage
                     panel={props}
                     project={c}
@@ -927,6 +925,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       return controller.statuses();
                     }}
                     grid={grid}
+                    top={top}
                     activity={activity}
                     refreshComments={runLoad}
                   />
@@ -2177,14 +2176,6 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   );
   const feed = (
     <>
-      <div class="section-head">
-        <h3 id="item-activity-head">
-          Activity{" "}
-          <span class="muted">
-            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
-          </span>
-        </h3>
-      </div>
       <Show when={entries().length > 0} fallback={<Show when={!historyFailed()}><p class="muted">{loaded() ? "No activity yet." : "Loading…"}</p></Show>}>
         <ol class="history feed" data-testid="feed">
           <For each={rows()}>
@@ -2262,9 +2253,18 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       <MentionNotes notes={notes()} />
     </form>
   );
+  const projectPage = (): boolean => p.props.layout === "page" && p.props.kind === "project";
   return (
     <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
-      {p.props.layout === "page" && store.card?.kind === "project" ? [composer, feed] : [feed, composer]}
+      <div class="section-head">
+        <h3 id="item-activity-head">
+          {projectPage() ? "Project activity" : "Activity"}{" "}
+          <span class="muted">
+            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
+          </span>
+        </h3>
+      </div>
+      {projectPage() ? [composer, feed] : [feed, composer]}
     </section>
   );
 }

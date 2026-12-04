@@ -37,10 +37,12 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await page.getByRole("tab", { name: "Activity" }).click();
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/activity$`));
   await expect(projectPage).toHaveAttribute("data-tab", "activity");
+  await expect(projectPage.getByTestId("item-title")).toBeVisible();
   const feed = page.getByTestId("project-activity");
   await expect(feed).toHaveAttribute("data-loaded", "true");
   await expect(feed.getByTestId("activity-comment")).toHaveCount(1);
   const activity = page.getByTestId("project-activity-tab");
+  await expect(activity.getByRole("heading", { name: "Project activity 2 comments" })).toBeVisible();
   await expect(activity.getByTestId("comment")).toHaveCount(2);
   await expect(activity.getByTestId("comment").first()).toBeVisible();
   await expect(activity.getByTestId("comment-form")).toBeVisible();
@@ -52,6 +54,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   expect(await page.evaluate(() => history.length)).toBe(historyLength);
   await page.reload();
   await expect(projectPage).toHaveAttribute("data-tab", "tasks", { timeout: 15_000 });
+  await expect(projectPage.getByTestId("item-title")).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/tasks$`));
   const counts = page.getByTestId("project-tasks").getByTestId("grouped-count");
   await expect(counts).toHaveText(["6", "5", "4", "2", "7"]);

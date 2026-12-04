@@ -55,6 +55,8 @@ describe("attachment previews in the address", () => {
   });
 
   it("adds, replaces and removes the suffix, and leaves other addresses alone", () => {
+    expect(itemHash("web", "task", 12, undefined, "att_1")).toBe("#/b/web/i/12/a/att_1");
+    expect(itemHash("web", "project", 3, undefined, "att_1")).toBe("#/b/web/projects/i/3/a/att_1");
     expect(withAttachment("#/b/web/i/12", "att_1")).toBe("#/b/web/i/12/a/att_1");
     expect(withAttachment("#/b/web/i/12/a/att_1", "att_2")).toBe("#/b/web/i/12/a/att_2");
     expect(withAttachment("#/b/web/i/12/a/att_1", null)).toBe("#/b/web/i/12");
@@ -69,6 +71,8 @@ describe("attachment previews in the address", () => {
     const preview = `${hash}/a/att_1?q=x`;
     expect(withAttachment(`${hash}?q=x`, "att_1")).toBe(preview);
     expect(parseRoute(preview)).toEqual({ kind: "project", slug: "web", item: 3, tab, attachment: "att_1" });
+    const shown = parseRoute(preview);
+    expect(itemHash("renamed", "project", 3, shown?.tab, shown?.attachment)).toBe(`#/b/renamed/projects/i/3/${tab}/a/att_1`);
     expect(attachmentInHash(preview)).toBe("att_1");
     expect(withAttachment(preview, "att_2")).toBe(`${hash}/a/att_2?q=x`);
     expect(withAttachment(preview, null)).toBe(`${hash}?q=x`);

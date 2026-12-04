@@ -1,6 +1,6 @@
 // The board activity panel (loaded lazily with its feed, `lazy.tsx`): the
 // board's recent activity, newest first, with a kind filter and paging.
-import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { isApiError } from "../api/client";
 import type { ActivityKind, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { describeEvent, withoutSubscriberPairs, type Described } from "../history";
@@ -38,7 +38,7 @@ export function ActivityEntry(p: {
   slug: () => string;
   now: () => number;
 }): JSX.Element {
-  const described = p.describe(p.event);
+  const described = createMemo(() => p.describe(p.event));
   const id = eventItemId(p.event);
   const info = () => {
     p.track();
@@ -66,18 +66,18 @@ export function ActivityEntry(p: {
         <time dateTime={new Date(p.event.at).toISOString()}>{ago(p.event.at, p.now())}</time>
       </div>
       <div class="history-line">
-        <Show when={!described.actorless}>
+        <Show when={!described().actorless}>
           <span class="history-actor">
             {redactText(p.event.actor_name || "administrator")}
             {p.event.via === "local_admin" ? " (as local admin)" : ""}
           </span>{" "}
         </Show>
         <span class="history-text">
-          <Row parts={described.rows[0] ?? []} ctx={p.ctx} />
+          <Row parts={described().rows[0] ?? []} ctx={p.ctx} />
         </span>
       </div>
-      <MoreRows described={described} ctx={p.ctx} />
-      <Show when={described.comment}>
+      <MoreRows described={described()} ctx={p.ctx} />
+      <Show when={described().comment}>
         {(comment) => (
           <p class="activity-comment" data-testid="activity-comment">
             {excerpt(comment().body)}
@@ -85,14 +85,14 @@ export function ActivityEntry(p: {
         )}
       </Show>
       {/* A wait's question, excerpted like a comment's body: a text node. */}
-      <Show when={described.question}>
+      <Show when={described().question}>
         {(question) => (
           <p class="activity-comment" data-testid="activity-question">
             {excerpt(question())}
           </p>
         )}
       </Show>
-      <Show when={described.message}>{(message) => <Markdown text={message()} class="history-message" testid="history-message" />}</Show>
+      <Show when={described().message}>{(message) => <Markdown text={message()} class="history-message" testid="history-message" />}</Show>
     </li>
   );
 }

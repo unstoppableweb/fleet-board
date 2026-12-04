@@ -34,8 +34,10 @@ export interface ProjectPageProps {
   project: () => ItemCard;
   /** The board's statuses (both kinds, in board order); empty until read. */
   statuses: () => readonly Status[];
-  /** Builds the item panel's page body (a new `.page-grid` each call), with `extra` at the end of its gutter: the Overview. */
+  /** Builds the Overview body, with `extra` at the end of its gutter. */
   grid: (extra: JSX.Element) => JSX.Element;
+  /** The title and waiting controls, shared across tabs. */
+  top: JSX.Element;
   /** The item panel's activity section, shown in the Activity tab. */
   activity: JSX.Element;
   refreshComments: () => void;
@@ -52,6 +54,7 @@ const TABS_ID = "project-tabs";
 const PAGE = 500;
 /** Events that can change a task row, or which tasks are the project's. */
 const TASK_EVENTS = new Set(["item_created", "item_updated", "owner_changed", "item_moved", "item_claimed", "item_released", "item_deleted", "item_board_changed"]);
+const ACTIVITY_RELOAD_EVENTS = new Set(["item_deleted", "comment_deleted", "comment_revisions_purged", "attachment_removed"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -74,7 +77,9 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   window.addEventListener("hashchange", onHash);
   onCleanup(() => window.removeEventListener("hashchange", onHash));
   const choose = (id: string, replace = false): void => {
-    const hash = withQuery(`${itemHash(props.slug(), "project", props.number)}${id === "overview" ? "" : `/${id}`}`, hashQuery(location.hash));
+    const next = id === "activity" || id === "tasks" ? id : undefined;
+    const path = itemHash(props.slug(), "project", props.number, next, parseRoute(location.hash)?.attachment);
+    const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);
     else {
       replaceAddress(history.state, location.search + hash);
@@ -106,7 +111,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       let after: string | undefined;
       for (let remaining = PROGRESS_CAP; remaining > 0; remaining -= PAGE) {
         const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) });
-        if (!alive) return;
+        if (!alive || refresh) return;
         for (const card of page.items) found.set(card.id, card);
         after = page.next;
         if (after === undefined) break;
@@ -116,7 +121,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       setFailed(false);
       setLoaded(true);
     } catch {
-      if (!alive) return;
+      if (!alive || refresh) return;
       setFailed(true);
       setLoaded(true);
     } finally {
@@ -135,33 +140,44 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const track = (): void => void tick();
   onCleanup(tasksFeed.subscribe(() => setTick(0)));
   onCleanup(() => tasksFeed.dispose());
+  let activityOpened = false;
   createEffect(() => {
-    if (tab() === "activity") void tasksFeed.reload();
+    if (tab() !== "activity" || activityOpened) return;
+    activityOpened = true;
+    void tasksFeed.reload();
   });
 
   onCleanup(
     props.tap((event) => {
+      if (event.kind === "statuses_reordered") {
+        if (reading && event.board === props.boardId) refresh = true;
+        return;
+      }
       const id = eventItemId(event);
       if (id === undefined) return;
       if (id === projectId()) {
         if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") p.refreshComments();
         return;
       }
-      if (!TASK_EVENTS.has(event.kind)) return;
+      const taskChanged = TASK_EVENTS.has(event.kind);
+      const activityChanged = activityOpened && ACTIVITY_RELOAD_EVENTS.has(event.kind);
+      if (!taskChanged && !activityChanged) return;
       const data = isRecord(event.data) ? event.data : {};
       const card = isRecord(data.item) ? data.item : undefined;
       const change = readChanges(data)?.find((field) => field.field === "project_id");
       const left = change?.field === "project_id" && change.from?.id === projectId();
-      const inProject = left || (data.departure !== true && card?.project_id === projectId()) || (event.kind === "item_deleted" && data.project_id === projectId());
-      if (inProject || taskIds().has(id)) soon ??= setTimeout(() => void read(), 250);
+      const inProject = left || (data.departure !== true && card?.project_id === projectId()) || (event.kind === "item_deleted" && data.project_id === projectId()) || taskIds().has(id);
+      if (taskChanged && inProject) soon ??= setTimeout(() => void read(), 250);
+      if (!activityChanged) return;
+      if (inProject || tasksFeed.items.some((row) => eventItemId(row) === id)) void tasksFeed.reload();
+      else if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") {
+        void props.rpc("get_item", { item: id }).then(({ item }) => {
+          if (alive && item.project_id === projectId()) void tasksFeed.reload();
+        }, () => undefined);
+      }
     }),
   );
-  onCleanup(
-    props.onReload(() => {
-      void read();
-      if (tab() === "activity") void tasksFeed.reload();
-    }),
-  );
+  onCleanup(props.onReload(() => void read()));
 
   // ---- Progress and assignees --------------------------------------------
   const statusById = createMemo(() => new Map(p.statuses().map((status) => [status.id, status])));
@@ -252,11 +268,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     track();
     return withoutSubscriberPairs(tasksFeed.items);
   });
+  const loadingActivity = (): boolean => (track(), tasksFeed.loading);
   const feedView = (
-    <section class="item-section" aria-labelledby="project-task-activity-head" data-testid="project-activity" data-loaded={(track(), tasksFeed.loaded) ? "true" : "false"}>
+    <section class="item-section" aria-labelledby="project-task-activity-head" aria-busy={loadingActivity()} data-testid="project-activity" data-loaded={(track(), tasksFeed.loaded) ? "true" : "false"}>
       <div class="section-head">
         <h3 id="project-task-activity-head">Tasks' activity</h3>
-        <Button size="sm" disabled={(track(), tasksFeed.loading)} onClick={() => void tasksFeed.reload()}>
+        <Button size="sm" disabled={loadingActivity()} onClick={() => void tasksFeed.reload()}>
           Refresh
         </Button>
       </div>
@@ -276,13 +293,13 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         when={(track(), tasksFeed.error !== null)}
         fallback={
           <Show when={(track(), tasksFeed.more)}>
-            <Button variant="secondary" size="sm" class="more" testid="project-activity-more" disabled={(track(), tasksFeed.loading)} onClick={() => void tasksFeed.loadMore()}>
-              {(track(), tasksFeed.loading) ? "Loading…" : "Load more"}
+            <Button variant="secondary" size="sm" class="more" testid="project-activity-more" disabled={loadingActivity()} onClick={() => void tasksFeed.loadMore()}>
+              {loadingActivity() ? "Loading…" : "Older"}
             </Button>
           </Show>
         }
       >
-        <LoadError retry={() => void tasksFeed.retry()} />
+        <LoadError activity retry={() => void tasksFeed.retry()} />
       </Show>
     </section>
   );
@@ -313,6 +330,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   return (
     <div class="project-page" data-testid="project-page" data-tab={tab()}>
+      <div class="project-top">{p.top}</div>
       <div class="project-tabs">
         <Tabs id={TABS_ID} tabs={TABS} value={tab()} onChange={choose} label="Project" testid="project-tabs" />
       </div>
@@ -354,10 +372,10 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 }
 
 /** A failed read, with a Retry. */
-function LoadError(props: { retry: () => void }): JSX.Element {
+function LoadError(props: { retry: () => void; activity?: boolean }): JSX.Element {
   return (
-    <p class="notice error page-error" role="alert" data-testid="project-load-error">
-      <span>Could not load the project's tasks or activity.</span>
+    <p class="notice error page-error" role="alert" data-testid={props.activity ? "project-activity-error" : "project-load-error"}>
+      <span>{props.activity ? "Could not load the tasks' activity." : "Could not load the project's tasks."}</span>
       <Button variant="secondary" size="sm" onClick={() => props.retry()}>
         Retry
       </Button>
