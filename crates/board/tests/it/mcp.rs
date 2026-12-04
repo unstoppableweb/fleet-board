@@ -413,6 +413,12 @@ fn mcp_stdio_smoke() -> Result<()> {
             Some("if_version"),
         ),
         (
+            "position variant type",
+            json!({ "item": item, "to": { "status": "done", "position": { "before": [marker] } } }),
+            "board_item_move",
+            Some("to.position.before"),
+        ),
+        (
             "missing required argument",
             json!({ "all_boards": true, marker.as_str(): 1 }),
             "board_item_query",

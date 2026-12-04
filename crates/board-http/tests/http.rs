@@ -1522,6 +1522,14 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             (false, get(&format!("/api/v1/events?after={bad_utf8}"))?),
             Refusal::Api(400, None),
         ),
+        (
+            "events protocol query utf8",
+            (
+                false,
+                get(&format!("/api/v1/events?protocol=%{:02X}", u8::MAX))?,
+            ),
+            Refusal::Api(400, None),
+        ),
     ];
     for (param, value) in [
         ("board", format!("{marker}!")),
@@ -1640,6 +1648,15 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             Refusal::Tool(Some("idempotency_key")),
         ),
         (
+            "mcp position variant type",
+            mcp_call(
+                1,
+                "board_item_move",
+                &json!({"item":item,"to":{"status":"Queued","position":{"before":[marker]}}}),
+            ),
+            Refusal::Tool(Some("to.position.before")),
+        ),
+        (
             "events arguments",
             poll(json!({"name":"fleet_board.board_event","arguments":{"boards":marker}})),
             Refusal::JsonRpc(Some("boards")),
@@ -1665,18 +1682,26 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             refusal,
         ));
     }
-    for (label, path) in [
+    for (label, path, field) in [
         (
             "mcp duplicate toolsets",
             format!("/mcp?toolsets=core&toolsets={marker}"),
+            Some("toolsets"),
         ),
         (
             "mcp encoded duplicate toolsets",
             format!("/mcp?toolsets=core&%74oolsets={marker}"),
+            Some("toolsets"),
         ),
         (
             "mcp invalid toolsets",
             format!("/mcp?toolsets=core,{marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp toolsets query key utf8",
+            format!("/mcp?{bad_utf8}=1"),
+            None,
         ),
     ] {
         let reply = h
@@ -1692,7 +1717,7 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             reply.status.as_u16(),
             reply.bytes,
             reply.body,
-            Refusal::Api(400, Some("toolsets")),
+            Refusal::Api(400, field),
         ));
     }
     let fixed_message =

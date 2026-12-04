@@ -935,19 +935,23 @@ fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
         return Ok(Toolsets::default());
     };
     let mut found = None;
+    let mut repeated = false;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode_utf8(key).as_deref() == Some("toolsets") {
-            if found.is_some() {
-                return Err(ApiError::malformed_request(Some("toolsets")));
-            }
-            found = Some(value.replace("%2C", ",").replace("%2c", ","));
+        let key = percent_decode_utf8(key).ok_or_else(|| ApiError::malformed_request(None))?;
+        if key == "toolsets" {
+            repeated |= found.replace(value).is_some();
         }
+    }
+    if repeated {
+        return Err(ApiError::malformed_request(Some("toolsets")));
     }
     match found {
         None => Ok(Toolsets::default()),
         // The error never repeats the value: a query can carry anything.
         Some(list) => list
+            .replace("%2C", ",")
+            .replace("%2c", ",")
             .parse::<Toolsets>()
             .map_err(|_| ApiError::malformed_request(Some("toolsets"))),
     }

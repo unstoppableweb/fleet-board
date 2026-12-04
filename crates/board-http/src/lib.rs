@@ -800,7 +800,11 @@ fn protocol_error(
     if !api {
         return None;
     }
-    let query = if matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
+    let header = headers.get("board-protocol");
+    let query = if header.is_none() && matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
+        if query_has_invalid_encoding(uri) {
+            return Some((StatusCode::BAD_REQUEST, ApiError::malformed_request(None)));
+        }
         Query::<Vec<(String, String)>>::try_from_uri(uri)
             .ok()
             .and_then(|q| {
@@ -811,8 +815,7 @@ fn protocol_error(
     } else {
         None
     };
-    let value = headers
-        .get("board-protocol")
+    let value = header
         .map(|value| value.to_str().unwrap_or_default())
         .or(query.as_deref());
     if let Some(value) = value
@@ -1511,11 +1514,14 @@ fn request_has_on_behalf_of(body: &[u8]) -> Result<bool, ApiError> {
         .is_some_and(|meta| meta.contains_key("on_behalf_of")))
 }
 
-fn event_query(uri: &http::Uri) -> Result<Vec<(String, String)>, ApiError> {
-    if uri
-        .query()
+/// Checks for invalid percent escapes or invalid UTF-8 in the query.
+fn query_has_invalid_encoding(uri: &http::Uri) -> bool {
+    uri.query()
         .is_some_and(|query| query.contains('%') && percent_decode_utf8(query).is_none())
-    {
+}
+
+fn event_query(uri: &http::Uri) -> Result<Vec<(String, String)>, ApiError> {
+    if query_has_invalid_encoding(uri) {
         return Err(ApiError::malformed_request(None));
     }
     Query::<Vec<(String, String)>>::try_from_uri(uri)

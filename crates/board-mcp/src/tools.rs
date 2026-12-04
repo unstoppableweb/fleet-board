@@ -292,6 +292,17 @@ pub(crate) fn schema_path(path: &serde_path_to_error::Path, schema: &Value) -> O
                 shown.push_str(key);
                 next
             }
+            Segment::Enum { variant } => {
+                let Some(next) = declared(at, |schema| schema.get("properties")?.get(variant))
+                else {
+                    break;
+                };
+                if !shown.is_empty() {
+                    shown.push('.');
+                }
+                shown.push_str(variant);
+                next
+            }
             Segment::Seq { index } if !shown.is_empty() => {
                 let Some(next) = declared(at, |schema| schema.get("items")) else {
                     break;
