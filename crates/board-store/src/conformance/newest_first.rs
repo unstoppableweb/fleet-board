@@ -56,9 +56,10 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .item
         .id;
-    // Seven comments. The third and the fourth have the same timestamp.
+    // Seven comments. The third, the fourth and the fifth have the same
+    // timestamp, so the first page of three ends inside the tie.
     let mut after_third = None;
-    for (n, now) in [10, 20, 30, 30, 40, 50, 60].into_iter().enumerate() {
+    for (n, now) in [10, 20, 30, 30, 30, 50, 60].into_iter().enumerate() {
         let (_, cursor) = comment(&store, item, now).await?;
         if n == 2 {
             after_third = Some(cursor);
@@ -188,6 +189,29 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     if newest_since.items.iter().any(|e| e.seq <= since.seq) {
         return Err(internal("an event at or before `since` is in the list"));
+    }
+    // The same bounds page by page: `since` is sent again with each token, so
+    // no page reaches an event at or before it.
+    let mut paged = Vec::new();
+    let mut pages = 0;
+    let mut token = None;
+    let mut ended = false;
+    for _ in 0..=forward_seqs.len() {
+        let page = store
+            .item_history_newest_first(item, Some(ActivitySince::Cursor(since)), small(token)?)
+            .await?;
+        pages += 1;
+        paged.extend(page.items.iter().map(|e| e.seq));
+        token = page.next;
+        if token.is_none() {
+            ended = true;
+            break;
+        }
+    }
+    if !ended || pages < 2 || paged != forward_seqs {
+        return Err(internal(format!(
+            "history since a cursor, by page: {paged:?} in {pages} pages (ended: {ended}), want {forward_seqs:?}"
+        )));
     }
     // The history of the newest comment: the last event is the comment.
     if newest_history.items.first().map(|e| e.body.kind()) != Some(EventKind::CommentAdded) {
