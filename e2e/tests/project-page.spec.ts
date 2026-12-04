@@ -45,10 +45,12 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/activity$`));
   await expect(projectPage).toHaveAttribute("data-tab", "activity");
   await expect(projectPage.getByTestId("item-title")).toBeVisible();
+  await expect(projectPage.getByTestId("project-progress")).toBeVisible();
   const feed = page.getByTestId("project-activity");
   await expect(feed).toHaveAttribute("data-loaded", "true");
   const commentRow = feed.locator('[data-kind="comment_added"]');
   await expect(commentRow).toHaveCount(1);
+  await expect(commentRow.getByText(owners[1].agent.name, { exact: true })).toBeVisible();
   await expect(commentRow.getByText("commented", { exact: true })).toBeVisible();
   const taskLink = commentRow.getByRole("link", { name: `#${first.number} ${first.title}`, exact: true });
   await expect(taskLink).toHaveAttribute("href", `#/b/${board}/i/${first.number}`);

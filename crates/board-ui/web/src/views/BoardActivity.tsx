@@ -4,7 +4,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX 
 import { isApiError } from "../api/client";
 import type { ActivityKind, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { describeEvent, withoutSubscriberPairs, type Described } from "../history";
-import { ACTIVITY_FILTERS, ActivityFeed, eventItemId, itemLink } from "../store/activity";
+import { ACTIVITY_FILTERS, ActivityFeed, actorLabel, eventItemId, itemLink } from "../store/activity";
 import { MoreRows, Row, type PartContext } from "./Activity";
 import { ago } from "./Inbox";
 import { Markdown } from "./Markdown";
@@ -67,10 +67,7 @@ function ActivityEntry(p: {
       </div>
       <div class="history-line">
         <Show when={!described().actorless}>
-          <span class="history-actor">
-            {redactText(p.event.actor_name || "administrator")}
-            {p.event.via === "local_admin" ? " (as local admin)" : ""}
-          </span>{" "}
+          <span class="history-actor">{actorLabel(p.event)}</span>{" "}
         </Show>
         <span class="history-text">
           <Row parts={described().rows[0] ?? []} ctx={p.ctx} />
