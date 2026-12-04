@@ -1062,8 +1062,7 @@ fn drain_probes(
     tasks: &mut Jobs,
     shutdown: &watch::Receiver<bool>,
 ) {
-    let stopping = shutdown.borrow();
-    if *stopping {
+    if *shutdown.borrow() {
         return;
     }
     for probe in incoming.take(PROBE_SLOTS) {
