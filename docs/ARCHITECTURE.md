@@ -1655,7 +1655,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - `rank`: one board only, status position then rank (the board's columns). It is the default for one board. A board named twice (or by slug and id) counts as one. Across boards it is `invalid_request`, because manual order exists only within one status column of one board. With a grouping other than `status` (or with a sub-grouping) it is `invalid_request` too.
   - `unified`: priority (urgent first, unknown last), board slug and id, status position and id, rank. It is the default for several boards or `all_boards`.
   - `priority`, `created`, `updated`, `status_changed`, `title` (ASCII letters compared without case, then bytewise), `completed` (cards that are not complete come last in both directions), `estimate` (points; cards with no estimate come last in both directions, read as a second index range like `completed`) and `due` (the due date; cards with no due date come last in both directions, read the same way over migration 0039's indexes), each ascending or `_desc`.
-  - `waiting` (feature `query.waiting_order`): when the current wait started (`waiting_since`), each ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. A few waits read through the small set (`items_waiting_on`). Above the small-set cap, a top-level `waiting:` condition with one agent seeks in `items_waiting_since (waiting_on, waiting_since, id)` (migration `0041`): the page reads that agent's waits in key order from its token and sorts nothing. Several agents or an OR group read only those agents' entries of `items_waiting_on` and sort them; a page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
+  - `waiting` (feature `query.waiting_order`): when the current wait started (`waiting_since`), each ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. A few waits read through the small set (`items_waiting_on`). Above the small-set cap, the page seeks in `items_waiting_since (waiting_on, waiting_since, id)` (migration `0041`) and never sorts all the waits: a top-level `waiting:` condition with one agent reads that agent's waits in key order from its token; several agents or an OR group read at most limit + 1 matching waits of each agent, one read per agent from the same token, and merge each read into the page by `(waiting_since, id)` (the page keeps at most limit + 1 rows plus one read). A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
   - Every order breaks ties by item id, in the order's direction.
 - **Result:** `{items, next?, cursor}`, the shape of a page (`Page<ItemCard>`). Each card carries its `status_category`. Agent references carry `presence`, as on the board view and `get_unified_column` (an optional field). The `cursor` is the one the page's snapshot is consistent with.
 - **Grouping:** `group_by` takes `status`, `status_category`, `owner`, `priority`, `label_group:NAME`, `project`, `parent` or `board`. `sub_group_by` takes another of them.
@@ -1913,6 +1913,22 @@ activity and is never reused:
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
 stream) and `inbox_after`.
+- **An `inbox_after` page** (feature `inbox.more`). A stored row of a kind
+  that this build does not know (a newer boardd wrote it) is skipped, and
+  only returned events count toward
+  `limit`. The call reads store pages after the requested cursor until it
+  has `limit` events, reaches the end of the stream, or has read the scan
+  cap (`INBOX_SCAN_CAP`, 1,000 rows: two of the largest pages, so a full
+  page of known events always fits and a skipped run costs one call per
+  1,000 rows). The batch's `cursor` is that of the last row read, returned
+  or skipped (the requested cursor when it read none), so a skipped row is
+  never read again. `more` is `true` when the call stopped at the limit or
+  at the cap, not at the end: more rows may follow, and the client polls
+  again at once from `cursor`. So an empty batch can carry an advanced
+  cursor: with `more`, a run of unknown rows longer than the cap; without
+  it, a skipped tail at the end of the stream. `more` is omitted when
+  `false`; a daemon without the feature never sends it, and a client then
+  treats a full page as "more may follow".
 - **Cursors** are positions in the recipient's own log:
   `<store_id>.<seq>.<tag>`, validated against the store, the agent's counter
   and the row's tag.
@@ -2717,15 +2733,28 @@ appends `comment_revisions_purged` when it removed anything.
 
 Updates flow one way (server → client); every mutation is an ordinary RPC
 with an ordinary response. SSE is plain HTTP on the same router and auth,
-needs no extra protocol or dependency, resumes through the standard
-`Last-Event-ID` (our cursor), is trivial for the CLI and `curl` to consume,
-and passes through proxies. (The browser reads it with `fetch` rather than
-`EventSource`, so it can send the bearer token, §9; the parser and
-reconnect loop are a few dozen lines.) WebSocket would add a second framing, its own
-auth handshake and reconnect logic, for a bidirectional channel we do not
-need. The HTTP/1.1 limit of six connections per origin is the known cost:
-one stream per tab is all the UI opens, and it is shared by every view in
-the tab.
+needs no extra protocol or dependency, resumes through `Last-Event-ID`,
+and works with the CLI, `curl` and proxies. The browser reads SSE with `fetch`
+so it can send the bearer token (§9). A WebSocket would require a separate
+authentication exchange. Browser HTTP/2 would require HTTPS on the listener.
+
+A signed-in board or unified tab can open two SSE requests: one for the
+board views and one for the private inbox. The web UI uses four
+origin-scoped Web Locks as SSE slots. A feed without a slot uses short
+reads (`events_after` or `inbox_after`) from the same cursor.
+A failed stream releases its slot and uses short reads from its last cursor.
+Repeated stream failures double the wait before the next stream try, from five
+seconds up to one minute.
+A retryable redaction stop keeps that cursor and repeats the short read once
+before the next slot check. A short read that the daemon stops at its time
+budget repeats from the same cursor with backoff. The feed aborts a short read
+after five seconds.
+It also aborts an SSE request that has not received headers in five seconds.
+An open stream that sends no bytes for 30 seconds (two heartbeats) has failed.
+Success, timeout or another retryable failure returns to the slot check on its
+normal schedule. If Web Locks are unavailable, every feed uses short reads.
+This keeps normal RPCs moving without sharing credentials or private events
+between tabs. The CLI still uses SSE as before.
 
 ### Activity history
 
@@ -3403,11 +3432,27 @@ One database file `$BOARD_HOME/board.db`.
     waiting order whose filter names one agent in a top-level `waiting:`
     condition reads that agent's waits in the order's key and seeks to its
     token, as the other keyed orders do. Before it, each page read all of the
-    agent's waits and sorted them. Several agents or an OR group still read
-    `items_waiting_on` and sort. It changes no data. The migration keeps the
+    agent's waits and sorted them. Several agents or an OR group read the
+    index once per agent (at most limit + 1 matching waits each) and merge
+    the reads.
+    It changes no data. The migration keeps the
     `store_id` and cursors, and its upgrade test starts at version 40. Its
     downgrade is lossless: see "41 → 40" below.
-    `CURRENT_SCHEMA_VERSION = 41` (exported as
+  - `0042` changes no table, column, index or data: it only raises the
+    version. A binary before it decodes every stored private inbox event
+    into a closed set of kinds, so its private inbox replay stops at a row
+    of a kind it does not know (the stream closes without moving its
+    cursor). With the higher version that binary refuses the store at start
+    ("database schema is newer than this binary") instead. Binaries from
+    this version on decode an inbox event kind they do not know as
+    `Unknown`, and replay (the stream and `inbox_after`, see "An
+    `inbox_after` page" in §5) skips it and moves the cursor past it, so a
+    later kind needs no version raise for this reason. The migration keeps
+    the `store_id` and cursors, and its upgrade test starts at version 41.
+    Its downgrade: see "42 → 41" below. The number is provisional until
+    merge: a branch that merges after another one that adds `0042`
+    renumbers.
+    `CURRENT_SCHEMA_VERSION = 42` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -3487,6 +3532,73 @@ One database file `$BOARD_HOME/board.db`.
   DROP TABLE downgrade_guard;
   COMMIT;
   ```
+
+  **42 → 41 downgrade (inbox event kinds).** A version-41 binary refuses
+  a version-42 store at start. `0042` changes no data, so the step only sets
+  the version back, but a version-41 binary cannot replay an inbox kind
+  outside the kinds it decodes. A version-42 binary can write such a kind
+  (a later change adds it with no version raise, see `0042` above). So the
+  guard refuses a store whose `inbox_events` holds any kind outside the
+  version-41 set. For such a store, the way back is the backup of the most
+  recent upgrade: the newest `board.db.pre-*.bak` by modification time
+  (for example `ls -t "$BOARD_HOME"/board.db.pre-*.bak | head -1`). Before
+  the restore, check its version with
+  `sqlite3 <file> 'PRAGMA user_version;'`, and restore it only if a
+  version-41 binary opens that version: 41 or lower, as a version-41
+  binary migrates an older one, but version 1 or 2 is the legacy archive,
+  which no binary migrates (a version-41 binary that opens it gives an
+  empty store with a new store id). A restore discards every write made
+  after that backup (the restore steps for `pre-32` above apply, with that
+  file; the warning about old comment text below applies too). With no
+  such backup, this step is the only way down, and while the store holds a
+  later kind it refuses, so fix forward or restore a `board backup` copy
+  taken before the store held that kind. The version-41 set is exactly the
+  kinds that the version-41 code decodes:
+  `message_received`, `messages_read`, `messages_removed`,
+  `delivery_failed` and `hook_acknowledged`. This list is fixed: a later
+  kind is never added to it (version 41 cannot decode it). A change that
+  adds a kind with its own downgrade step removes its rows in that step,
+  which runs before this one. Stop the daemon and every agent that can
+  start it, in the launchd order above, keep the backup, and rehearse on a
+  copy. Run the block below only as a file, with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-42-to-41.sql`;
+  never paste it into an interactive `sqlite3` prompt. The step has
+  two guards, and each refusal leaves the database unchanged and names
+  what to do. The version guard runs first: a database that is not at
+  exactly version 42 is refused with "CHECK constraint failed: downgrade
+  42 to 41 needs user_version 42: a newer store runs its newer downgrade
+  steps first; an older store does not need this step". The kinds guard
+  then refuses a database that holds another kind with "CHECK constraint
+  failed: inbox holds a kind that version 41 cannot read: restore the
+  upgrade backup or a board backup instead":
+
+  ```sql
+  -- 42 → 41: only version-41 inbox kinds; set the version back.
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (v INTEGER NOT NULL,
+    CONSTRAINT "downgrade 42 to 41 needs user_version 42: a newer store runs its newer downgrade steps first; an older store does not need this step"
+    CHECK (v = 42));
+  INSERT INTO downgrade_version_guard SELECT
+    (SELECT user_version FROM pragma_user_version);
+  CREATE TEMP TABLE downgrade_kinds_guard (safe INTEGER NOT NULL,
+    CONSTRAINT "inbox holds a kind that version 41 cannot read: restore the upgrade backup or a board backup instead"
+    CHECK(safe=1));
+  INSERT INTO downgrade_kinds_guard SELECT
+    NOT EXISTS (SELECT 1 FROM inbox_events WHERE kind NOT IN (
+      'message_received', 'messages_read', 'messages_removed',
+      'delivery_failed', 'hook_acknowledged'));
+  PRAGMA user_version=41;
+  DROP TABLE downgrade_version_guard;
+  DROP TABLE downgrade_kinds_guard;
+  COMMIT;
+  ```
+
+  The guard reads the version once and refuses any value other than 42.
+  The step drops its guard tables before `COMMIT`, so the next step can run
+  in the same session. The v41 upgrade test runs this block from this file,
+  at 42, and at 40 and 43 (refused). To go further back, run it first, then
+  the 41 → 40 step below.
 
   **40 → 39 downgrade (the owner seek index).** It is lossless: `0040`
   changes only an index. Stop the daemon and every agent that can start it,
@@ -3579,7 +3691,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
+  above. To return to the schema-37 binary, run 42 → 41, 41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use SQLite 3.35 or later and
   `sqlite3 -bail "$BOARD_HOME/board.db"`, and rehearse on a copy first:

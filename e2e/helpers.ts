@@ -137,6 +137,48 @@ export function column(page: Page, name: string) {
   return page.locator(`section.column[data-status-name="${name}"]`);
 }
 
+export async function blockLiveUpdates(page: Page): Promise<void> {
+  await page.route(/\/api\/v1\/(?:inbox\/)?events(?:\?|$)/, (route) => route.abort());
+  await page.route("**/api/v1/rpc", (route) => {
+    const method = route.request().postDataJSON()?.method;
+    return method === "events_after" || method === "inbox_after" ? route.abort() : route.continue();
+  });
+}
+
+/** Holds the board event stream requests and blocks the short reads until end(). */
+export async function holdBoardStream(page: Page): Promise<{ end: () => void }> {
+  let ended = false;
+  let answered = false;
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(
+    (url) => url.pathname === "/api/v1/events",
+    async (route) => {
+      if (answered) return route.fallback();
+      await held;
+      // The next stream request gets the reset.
+      if (route.request().failure() !== null) return;
+      try {
+        await route.fulfill({ status: 410, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "snapshot_required", message: "cursor expired", retryable: true } }) });
+        answered = true;
+      } catch {
+        // The next stream request gets the reset.
+      }
+    },
+  );
+  await page.route("**/api/v1/rpc", (route) => {
+    if (ended) return route.fallback();
+    const method = route.request().postDataJSON()?.method;
+    return method === "events_after" || method === "inbox_after" ? route.abort() : route.fallback();
+  });
+  return {
+    end: () => {
+      ended = true;
+      release();
+    },
+  };
+}
+
 export async function dragCard(page: Page, reference: string, targetName: string): Promise<void> {
   const card = page.locator(`article.card[data-ref="${reference}"]`);
   const targetScroll = column(page, targetName).locator("[data-scroll]");

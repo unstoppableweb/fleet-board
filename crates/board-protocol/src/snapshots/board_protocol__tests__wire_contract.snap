@@ -5299,7 +5299,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "redacted": true,
             "seq": 9
           }
-        ]
+        ],
+        "more": true
       }
     },
     "inbox_counts": {
@@ -7501,6 +7502,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment.reactions",
         "comment.if_version",
         "delivery.urgency",
+        "inbox.more",
         "item.due",
         "query.due",
         "error.read_first",

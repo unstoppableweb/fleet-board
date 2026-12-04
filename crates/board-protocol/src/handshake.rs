@@ -140,6 +140,10 @@ pub mod feature {
     /// finished batch) for the local administrator, the agent itself and an
     /// agent that shares a board with it.
     pub const DELIVERY_SUMMARY: &str = "delivery.summary";
+    /// `inbox_after` counts only known events toward its limit, returns the
+    /// cursor of the last row it read (also on an empty batch) and sets
+    /// `more` when more rows may follow.
+    pub const INBOX_MORE: &str = "inbox.more";
     /// Item owners can report liveness through heartbeats and owner activity events.
     pub const ITEM_OWNER_ACTIVITY: &str = "item.owner_activity";
     /// Board membership roles and owner-only move policies.
@@ -398,6 +402,7 @@ impl Manifest {
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
                 feature::DELIVERY_URGENCY,
+                feature::INBOX_MORE,
                 feature::ITEM_DUE,
                 feature::QUERY_DUE,
                 feature::ERROR_READ_FIRST,
