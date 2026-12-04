@@ -2,7 +2,7 @@
 // progress and assignees from the project's tasks, a task opened from the
 // Tasks tab).
 import { expect, test } from "@playwright/test";
-import { authorize, boardUrl, createBoard, newAgent, readState, seedProject } from "../helpers";
+import { authorize, boardUrl, createBoard, newAgent, readState, rpc, seedProject } from "../helpers";
 
 test("a project page keeps its tab in the address, counts its tasks, draws the burndown and opens a task from the Tasks tab", async ({ page }) => {
   test.setTimeout(90_000);
@@ -11,6 +11,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   const board = await createBoard(state, "launch");
   const owners = [await newAgent(state, "ada"), await newAgent(state, "kai"), await newAgent(state, "lin")];
   const { project, tasks } = await seedProject(state, board, owners);
+  const first = tasks[0].item;
   const address = `${boardUrl(state, board, "project")}/i/${project.item.number}`;
   await authorize(page, state);
   await page.goto(address);
@@ -34,16 +35,37 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(assignees.last()).toContainText("3");
 
   // Activity: the project's comment threads and task activity have separate rows.
+  let taskActivityReads = 0;
+  page.on("request", (request) => {
+    if (!request.url().endsWith("/api/v1/rpc")) return;
+    const body = request.postDataJSON();
+    if (body?.method === "activity" && body.params?.project === project.item.id) taskActivityReads += 1;
+  });
   await page.getByRole("tab", { name: "Activity" }).click();
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/activity$`));
   await expect(projectPage).toHaveAttribute("data-tab", "activity");
+  await expect(projectPage.getByTestId("item-title")).toBeVisible();
   const feed = page.getByTestId("project-activity");
   await expect(feed).toHaveAttribute("data-loaded", "true");
-  await expect(feed.getByTestId("activity-comment")).toHaveCount(1);
+  const commentRow = feed.locator('[data-kind="comment_added"]');
+  await expect(commentRow).toHaveCount(1);
+  await expect(commentRow.getByText("commented", { exact: true })).toBeVisible();
+  await expect(commentRow.getByRole("link", { name: `#${first.number}`, exact: true })).toHaveAttribute("href", `#/b/${board}/i/${first.number}`);
+  await expect(commentRow.locator("time")).toBeVisible();
+  await expect(commentRow).not.toContainText("Waiting on the store review guidelines.");
+  await expect(commentRow).not.toContainText(first.title);
   const activity = page.getByTestId("project-activity-tab");
+  await expect(activity.getByRole("heading", { name: "Project activity 2 comments" })).toBeVisible();
   await expect(activity.getByTestId("comment")).toHaveCount(2);
   await expect(activity.getByTestId("comment").first()).toBeVisible();
   await expect(activity.getByTestId("comment-form")).toBeVisible();
+
+  const reads = taskActivityReads;
+  const taskComments = await rpc(state, "list_comments", { item: `${board}#${first.number}` }, owners[1]);
+  await rpc(state, "delete_comment", { comment: taskComments.items[0].id }, owners[1]);
+  await rpc(state, "add_comment", { item: `${board}#${project.item.number}`, body: "The project checklist is ready." }, owners[0]);
+  await expect(activity.getByTestId("comment-count")).toHaveText("3");
+  expect(taskActivityReads).toBe(reads);
 
   // Tasks, by the arrow key: its own address, which a reload keeps; the groups in board order with their counts.
   const historyLength = await page.evaluate(() => history.length);
@@ -52,6 +74,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   expect(await page.evaluate(() => history.length)).toBe(historyLength);
   await page.reload();
   await expect(projectPage).toHaveAttribute("data-tab", "tasks", { timeout: 15_000 });
+  await expect(projectPage.getByTestId("item-title")).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/tasks$`));
   const counts = page.getByTestId("project-tasks").getByTestId("grouped-count");
   await expect(counts).toHaveText(["6", "5", "4", "2", "7"]);
@@ -66,10 +89,18 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(page.getByTestId("project-tasks").getByTestId("grouped-row")).toHaveCount(24);
 
   // A row opens its task's page.
-  const first = tasks[0].item;
   await page.locator(`[data-testid="grouped-row"][data-ref="#${first.number}"]`).click();
   await expect(page).toHaveURL(new RegExp(`/b/${board}/i/${first.number}$`));
   await expect(panel).toHaveAttribute("data-item", String(first.number));
   await expect(panel).toHaveAttribute("data-layout", "page");
   await expect(panel.getByTestId("item-title")).toHaveText(first.title);
+
+  await test.step("Open the side panel as a full page", async () => {
+    await panel.press("Escape");
+    await expect(panel).toHaveCount(0);
+    await page.locator(`article.card[data-ref="${board}#${first.number}"]`).press("Space");
+    await expect(panel).toHaveAttribute("data-layout", "peek");
+    await panel.getByRole("button", { name: "Open as full page" }).click();
+    await expect(panel).toHaveAttribute("data-layout", "page");
+  });
 });

@@ -5,7 +5,7 @@ import { createBoardSlugs } from "./boardSlugs";
 import { EventStream, type ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, CROSS_BOARD_DEPENDENCIES_FEATURE, ITEM_DUE_FEATURE, ITEM_FIELDS_FEATURE, MENTIONS_FEATURE, OWNER_ACTIVITY_FEATURE, OWNER_GUARD_FEATURE, RELATIONS_FEATURE, type Agent, type Board, type EventEnvelope, type ItemCard, type ItemKind, type Label, type Position, type StatusCategory, type StatusId } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
-import { attachmentInHash, boardHash, hashQuery, itemHash, parseRoute, settingsHash, withAttachment, withQuery } from "../route";
+import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { itemOpener, type Openable } from "./itemOpener";
@@ -366,6 +366,7 @@ export function BoardView(props: {
       token: props.client.token,
       board: board.id,
       after: cursor,
+      poll: (after, limit, signal) => props.client.rpc("events_after", { after, boards: [board.id], limit, budgeted: true }, signal),
       // Presence frames are global, so one stream per session carries them:
       // the inbox stream, or this one when the session has no inbox.
       presence: presence !== null && props.inbox === null,
@@ -407,7 +408,10 @@ export function BoardView(props: {
     startStream(cursor);
     // Events between the old stream and this snapshot are not replayed: the
     // item panel re-reads its item.
-    if (!first) for (const reload of reloads) reload();
+    if (!first) {
+      for (const reload of reloads) reload();
+      void props.waiting?.feed.load();
+    }
   });
   void controller.load().catch(fail);
 
@@ -510,7 +514,7 @@ export function BoardView(props: {
     slugsSeen.add(slug);
     const shown = parseRoute(location.hash);
     // A project page's tab (`…/activity`, `/tasks`) stays in the address too.
-    const path = open !== null ? settingsHash(slug, open) : item === null ? boardHash(slug, kind) : withAttachment(itemHash(slug, kind, item), attachmentInHash(location.hash)) + (shown?.tab ? `/${shown.tab}` : "");
+    const path = open !== null ? settingsHash(slug, open) : item === null ? boardHash(slug, kind) : itemHash(slug, kind, item, shown?.tab, shown?.attachment);
     const same = shown !== null && slugsSeen.has(shown.slug) && shown.kind === kind && (shown.settings ?? null) === open && (shown.item ?? null) === item;
     if (same) {
       // A route change (Back, Forward, a link) brings the search its address
@@ -1266,6 +1270,7 @@ export function BoardView(props: {
               reloads.add(fn);
               return () => reloads.delete(fn);
             }}
+            streamState={conn}
             close={closeItem}
             layout={opener.layout()}
             walk={opener.walk}

@@ -333,12 +333,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     fresh.clear();
     if (live.length === 0 || after === null) return;
     position = after;
-    const query = live.map((entry) => `board=${encodeURIComponent(entry.id)}`).join("&");
+    const boards = live.map((entry) => entry.id);
+    const query = boards.map((id) => `board=${encodeURIComponent(id)}`).join("&");
     const presenceStream = props.presence !== null && props.inbox === null;
     stream = new EventStream({
       token: props.client.token,
       path: `/api/v1/events?${query}`,
       after,
+      poll: (after, limit, signal) => props.client.rpc("events_after", { after, boards, limit, budgeted: true }, signal),
       presence: presenceStream,
       handlers: {
         ...(presenceStream && props.presence !== null ? props.presence.handlers : {}),
@@ -389,6 +391,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         setLoading((n) => n - 1);
       } else {
         for (const reload of reloads.get(entry) ?? []) reload();
+        void props.waiting?.feed.load();
         // The board's store was replaced: the cards its pages held are gone.
         queueServerReset();
       }

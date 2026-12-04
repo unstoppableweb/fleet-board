@@ -11,6 +11,7 @@ import { Button, IconButton } from "../ui/Button";
 import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
+import type { ConnectionState } from "../api/sse";
 import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type Link, LINK_KINDS, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
@@ -56,7 +57,6 @@ import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
-import { Popover } from "../ui/Popover";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
@@ -143,6 +143,7 @@ export interface ItemPanelProps {
   tap: (fn: (event: EventEnvelope) => void) => () => void;
   /** Subscribes to the board view's reloads (after a reset); returns the unsubscribe. */
   onReload: (fn: () => void) => () => void;
+  streamState?: Accessor<ConnectionState>;
   close: () => void;
   /**
    * How the item shows: `page`, the full task page over the view (a
@@ -730,7 +731,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           middle={crumb()}
           itemRef={itemRef()}
           title={card()?.title ?? ""}
-          hash={itemHash(props.slug(), props.kind, props.number)}
+          kind={props.kind}
           number={props.number}
           siblings={siblings?.() ?? null}
           close={() => props.close()}
@@ -808,6 +809,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   />
                 </Show>
               );
+              const top = [title, waiting];
               const prs = (
                 <Show when={props.pullRequests && c().kind === "task"}>
                   <PullRequestsSection controller={controller} track={track} write={write} />
@@ -893,12 +895,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               // containers as a single column (`display: contents`), so expanding a peek moves no
               // node, and the visual order is the DOM's for Tab and screen readers.
               // `extra`: the project page's gutter sections; `lane`: the activity, which the project page shows in its own tab.
-              const grid = (extra?: JSX.Element, lane?: JSX.Element): JSX.Element => (
+              const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element): JSX.Element => (
                 <div class="page-grid">
-                  <div class="page-top">
-                    {title}
-                    {waiting}
-                  </div>
+                  {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
                     {prs}
@@ -918,7 +917,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 </div>
               );
               return (
-                <Show when={projectPage()} fallback={grid(undefined, activity)}>
+                <Show when={projectPage()} fallback={grid(undefined, activity, <div class="page-top">{top}</div>)}>
                   <ProjectPage
                     panel={props}
                     project={c}
@@ -927,6 +926,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       return controller.statuses();
                     }}
                     grid={grid}
+                    top={top}
                     activity={activity}
                     refreshComments={runLoad}
                   />
@@ -1028,9 +1028,11 @@ const AnsweredQuestions = lazyPanel(() => import("./QuestionSummary").then((m) =
 const AskedQuestions = lazyPanel(() => import("./QuestionSummary").then((m) => m.AskedQuestions), "the questions");
 const SubTasksSection = lazyPanel(() => import("./SubTasks").then((m) => m.default), "the sub-tasks");
 
-/** The inline title editor, loaded the first time Rename is used. */
-const LazyDuePicker = lazyPanel(() => import("./DuePicker").then((m) => m.default), "the date picker");
+// With its popover: the menu kit's chunk loads with it, not with the task. Pointing at or
+// focusing the due button preloads it, so the picker opens at once.
+const LazyDuePopover = lazyPanel(() => import("./DuePicker").then((m) => m.DuePopover), "the date picker");
 const DUE_KEY = "Shift+d";
+/** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");
 
 function Title(p: { card: ItemCard; controller: ItemController; track: () => void; write: Write; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
@@ -1221,6 +1223,49 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       },
     }),
   );
+  // Escape, an outside press or focus leaving the due row cancels a pending open.
+  // Focus returns to the due-date button unless it moved to another control.
+  createEffect(() => {
+    if (!dueOpen()) return;
+    const pending = (): boolean => document.querySelector('[data-testid="due-popover"]') === null;
+    const inRow = (target: EventTarget | null): boolean => target instanceof Node && dueButton?.closest("dd")?.contains(target) === true;
+    const restoreFocus = (): void => {
+      const at = document.activeElement;
+      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape" || !pending()) return;
+      e.preventDefault();
+      setDueOpen(false);
+      restoreFocus();
+    };
+    const onPress = (e: PointerEvent): void => {
+      if (!pending() || inRow(e.target)) return;
+      setDueOpen(false);
+      setTimeout(restoreFocus, 0);
+    };
+    let blurTimer = 0;
+    const onFocusOut = (e: FocusEvent): void => {
+      if (!pending()) return;
+      if (e.relatedTarget instanceof Node && !inRow(e.relatedTarget)) setDueOpen(false);
+      if (e.relatedTarget !== null || !inRow(e.target)) return;
+      clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!pending() || inRow(document.activeElement)) return;
+        setDueOpen(false);
+        restoreFocus();
+      }, 0);
+    };
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPress, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    onCleanup(() => {
+      clearTimeout(blurTimer);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPress, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    });
+  });
   /** The priority select shows the item's priority again (the new one, or the old one after a failure). */
   const syncPriority = (): void => {
     if (priorityPicker) priorityPicker.value = card().priority;
@@ -1474,6 +1519,8 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
               ref={dueButton}
               type="button"
               class="picker-select due-button"
+              onPointerEnter={LazyDuePopover.preload}
+              onFocus={LazyDuePopover.preload}
               data-testid="item-due"
               data-mark={dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done")}
               aria-haspopup="dialog"
@@ -1487,9 +1534,9 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
                 {keyLabel(DUE_KEY)}
               </span>
             </button>
-            <Popover open={dueOpen()} anchor={() => dueButton} onClose={() => setDueOpen(false)} role="dialog" label={dueNoun()} testid="due-popover">
-              <LazyDuePicker value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
-            </Popover>
+            <Show when={dueOpen()}>
+              <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
+            </Show>
           </dd>
         </Show>
         <dt>Labels</dt>
@@ -2177,14 +2224,6 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   );
   const feed = (
     <>
-      <div class="section-head">
-        <h3 id="item-activity-head">
-          Activity{" "}
-          <span class="muted">
-            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
-          </span>
-        </h3>
-      </div>
       <Show when={entries().length > 0} fallback={<Show when={!historyFailed()}><p class="muted">{loaded() ? "No activity yet." : "Loading…"}</p></Show>}>
         <ol class="history feed" data-testid="feed">
           <For each={rows()}>
@@ -2262,9 +2301,18 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       <MentionNotes notes={notes()} />
     </form>
   );
+  const projectPage = (): boolean => p.props.layout === "page" && p.props.kind === "project";
   return (
     <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
-      {p.props.layout === "page" && store.card?.kind === "project" ? [composer, feed] : [feed, composer]}
+      <div class="section-head">
+        <h3 id="item-activity-head">
+          {projectPage() ? "Project activity" : "Activity"}{" "}
+          <span class="muted">
+            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
+          </span>
+        </h3>
+      </div>
+      {projectPage() ? [composer, feed] : [feed, composer]}
     </section>
   );
 }

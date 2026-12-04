@@ -14,15 +14,16 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
 import { replaceAddress, setHash } from "../egress";
-import { describeEvent, readChanges, withoutSubscriberPairs, type Described } from "../history";
+import { withoutSubscriberPairs } from "../history";
+import { relocate } from "../navGuard";
 import { hashQuery, itemHash, parseRoute, withQuery } from "../route";
 import { redactText } from "../safeLinks";
 import { ActivityFeed, eventItemId } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
+import { projectTasksDirty } from "../store/projectTasks";
+import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
-import type { PartContext } from "./Activity";
-import { ActivityEntry } from "./BoardActivity";
 import { minuteNow } from "./clock";
 import { GroupedRows, type RowGroup } from "./GroupedRows";
 import type { ItemPanelProps } from "./ItemPanel";
@@ -34,8 +35,10 @@ export interface ProjectPageProps {
   project: () => ItemCard;
   /** The board's statuses (both kinds, in board order); empty until read. */
   statuses: () => readonly Status[];
-  /** Builds the item panel's page body (a new `.page-grid` each call), with `extra` at the end of its gutter: the Overview. */
+  /** Builds the Overview body, with `extra` at the end of its gutter. */
   grid: (extra: JSX.Element) => JSX.Element;
+  /** The title and waiting controls, shared across tabs. */
+  top: JSX.Element;
   /** The item panel's activity section, shown in the Activity tab. */
   activity: JSX.Element;
   refreshComments: () => void;
@@ -50,12 +53,6 @@ const TABS_ID = "project-tabs";
 
 /** Tasks per `list_items` page. */
 const PAGE = 500;
-/** Events that can change a task row, or which tasks are the project's. */
-const TASK_EVENTS = new Set(["item_created", "item_updated", "owner_changed", "item_moved", "item_claimed", "item_released", "item_deleted", "item_board_changed"]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 
 const dayText = (at: number): string => new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
@@ -68,13 +65,20 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   };
 
   // ---- The tab, in the address -----------------------------------------
+  const route = parseRoute(location.hash);
+  if (props.kind === "task" && route?.kind === "task" && route.item === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
+    createEffect(() => relocate(withQuery(itemHash(route.slug, "project", props.number, undefined, route.attachment), hashQuery(location.hash))));
+    return null;
+  }
   const tabOf = (): string => parseRoute(location.hash)?.tab ?? "overview";
   const [tab, setTab] = createSignal(tabOf());
   const onHash = (): void => void setTab(tabOf());
   window.addEventListener("hashchange", onHash);
   onCleanup(() => window.removeEventListener("hashchange", onHash));
   const choose = (id: string, replace = false): void => {
-    const hash = withQuery(`${itemHash(props.slug(), "project", props.number)}${id === "overview" ? "" : `/${id}`}`, hashQuery(location.hash));
+    const next = id === "activity" || id === "tasks" ? id : undefined;
+    const path = itemHash(props.slug(), "project", props.number, next, parseRoute(location.hash)?.attachment);
+    const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);
     else {
       replaceAddress(history.state, location.search + hash);
@@ -87,26 +91,29 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const [loaded, setLoaded] = createSignal(false);
   const [capped, setCapped] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
-  let alive = true;
-  onCleanup(() => (alive = false));
+  const abort = new AbortController();
   let reading = false;
-  let refresh = false;
+  let dirty = false;
   let soon: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(soon));
+  onCleanup(() => {
+    abort.abort();
+    clearTimeout(soon);
+  });
   const read = async (): Promise<void> => {
     clearTimeout(soon);
     soon = undefined;
     if (reading) {
-      refresh = true;
+      dirty = true;
       return;
     }
+    dirty = false;
     reading = true;
     try {
       const found = new Map<string, ItemCard>();
       let after: string | undefined;
       for (let remaining = PROGRESS_CAP; remaining > 0; remaining -= PAGE) {
-        const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) });
-        if (!alive) return;
+        const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) }, abort.signal);
+        if (abort.signal.aborted) return;
         for (const card of page.items) found.set(card.id, card);
         after = page.next;
         if (after === undefined) break;
@@ -116,15 +123,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       setFailed(false);
       setLoaded(true);
     } catch {
-      if (!alive) return;
+      if (abort.signal.aborted) return;
       setFailed(true);
       setLoaded(true);
     } finally {
       reading = false;
-      if (refresh && alive) {
-        refresh = false;
-        void read();
-      }
+      if (dirty && soon === undefined && !abort.signal.aborted) void read();
     }
   };
   void read();
@@ -135,33 +139,31 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const track = (): void => void tick();
   onCleanup(tasksFeed.subscribe(() => setTick(0)));
   onCleanup(() => tasksFeed.dispose());
+  let activityOpened = false;
   createEffect(() => {
-    if (tab() === "activity") void tasksFeed.reload();
+    if (tab() !== "activity" || activityOpened) return;
+    activityOpened = true;
+    void tasksFeed.reload();
   });
+  createEffect((refreshOnLive: boolean) => {
+    const state = props.streamState?.();
+    if (state !== "live") return refreshOnLive || state === "reconnecting" || state === "offline";
+    if (refreshOnLive && activityOpened) void tasksFeed.reload();
+    return true;
+  }, false);
 
   onCleanup(
     props.tap((event) => {
-      const id = eventItemId(event);
-      if (id === undefined) return;
-      if (id === projectId()) {
+      if (event.item === projectId()) {
         if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") p.refreshComments();
         return;
       }
-      if (!TASK_EVENTS.has(event.kind)) return;
-      const data = isRecord(event.data) ? event.data : {};
-      const card = isRecord(data.item) ? data.item : undefined;
-      const change = readChanges(data)?.find((field) => field.field === "project_id");
-      const left = change?.field === "project_id" && change.from?.id === projectId();
-      const inProject = left || (data.departure !== true && card?.project_id === projectId()) || (event.kind === "item_deleted" && data.project_id === projectId());
-      if (inProject || taskIds().has(id)) soon ??= setTimeout(() => void read(), 250);
+      if (!projectTasksDirty(event, props.boardId, projectId(), taskIds())) return;
+      if (!dirty) soon = setTimeout(() => void read(), 250);
+      dirty = true;
     }),
   );
-  onCleanup(
-    props.onReload(() => {
-      void read();
-      if (tab() === "activity") void tasksFeed.reload();
-    }),
-  );
+  onCleanup(props.onReload(() => void read()));
 
   // ---- Progress and assignees --------------------------------------------
   const statusById = createMemo(() => new Map(p.statuses().map((status) => [status.id, status])));
@@ -245,18 +247,16 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   );
 
   // ---- The Activity tab ---------------------------------------------------
-  const ctx: PartContext = { slug: props.slug, boardId: () => props.boardId, ...(props.boardSlug ? { boardSlug: props.boardSlug } : {}) };
-  const describe = (event: EventEnvelope): Described =>
-    describeEvent(event, { status: (id) => statusById().get(id) }, "project");
   const activityItems = createMemo(() => {
     track();
     return withoutSubscriberPairs(tasksFeed.items);
   });
+  const loadingActivity = (): boolean => (track(), tasksFeed.loading);
   const feedView = (
-    <section class="item-section" aria-labelledby="project-task-activity-head" data-testid="project-activity" data-loaded={(track(), tasksFeed.loaded) ? "true" : "false"}>
+    <section class="item-section" aria-labelledby="project-task-activity-head" aria-busy={loadingActivity()} data-testid="project-activity" data-loaded={(track(), tasksFeed.loaded) ? "true" : "false"}>
       <div class="section-head">
         <h3 id="project-task-activity-head">Tasks' activity</h3>
-        <Button size="sm" disabled={(track(), tasksFeed.loading)} onClick={() => void tasksFeed.reload()}>
+        <Button size="sm" disabled={loadingActivity()} onClick={() => void tasksFeed.reload()}>
           Refresh
         </Button>
       </div>
@@ -269,20 +269,20 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         }
       >
         <ol class="history activity-list">
-          <For each={activityItems()}>{(event) => <ActivityEntry event={event} feed={tasksFeed} track={track} describe={describe} ctx={ctx} boardId={props.boardId} slug={props.slug} now={minuteNow} />}</For>
+          <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} />}</For>
         </ol>
       </Show>
       <Show
         when={(track(), tasksFeed.error !== null)}
         fallback={
           <Show when={(track(), tasksFeed.more)}>
-            <Button variant="secondary" size="sm" class="more" testid="project-activity-more" disabled={(track(), tasksFeed.loading)} onClick={() => void tasksFeed.loadMore()}>
-              {(track(), tasksFeed.loading) ? "Loading…" : "Load more"}
+            <Button variant="secondary" size="sm" class="more" testid="project-activity-more" disabled={loadingActivity()} onClick={() => void tasksFeed.loadMore()}>
+              {loadingActivity() ? "Loading…" : "Older"}
             </Button>
           </Show>
         }
       >
-        <LoadError retry={() => void tasksFeed.retry()} />
+        <LoadError activity retry={() => void tasksFeed.retry()} />
       </Show>
     </section>
   );
@@ -313,6 +313,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   return (
     <div class="project-page" data-testid="project-page" data-tab={tab()}>
+      <div class="project-top">{p.top}</div>
       <div class="project-tabs">
         <Tabs id={TABS_ID} tabs={TABS} value={tab()} onChange={choose} label="Project" testid="project-tabs" />
       </div>
@@ -353,11 +354,48 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   );
 }
 
-/** A failed read, with a Retry. */
-function LoadError(props: { retry: () => void }): JSX.Element {
+function activityVerb(kind: string): string {
+  switch (kind) {
+    case "item_created": return "created";
+    case "comment_added": return "commented";
+    case "item_moved":
+    case "item_board_changed": return "moved";
+    case "attachment_added": return "attached a file";
+    case "item_updated":
+    case "comment_edited": return "edited";
+    default: return "updated";
+  }
+}
+
+function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: () => void; boardId: string; slug: () => string }): JSX.Element {
+  const id = eventItemId(p.event);
+  const item = createMemo(() => {
+    p.track();
+    return id === undefined ? undefined : p.feed.item(id);
+  });
+  createEffect(() => {
+    if (id !== undefined && item() === undefined) p.feed.resolve(id);
+  });
+  const at = p.event.at;
   return (
-    <p class="notice error page-error" role="alert" data-testid="project-load-error">
-      <span>Could not load the project's tasks or activity.</span>
+    <Show when={item()?.gone ? undefined : item()}>
+      {(task) => (
+        <li class="history-entry activity-entry activity-item" data-testid="activity-entry" data-kind={p.event.kind}>
+          <span>{activityVerb(p.event.kind)}</span>
+          <a href={itemHash(task().board === p.boardId ? p.slug() : task().board ?? p.slug(), "task", task().number)}>#{task().number}</a>
+          <span class="spacer" />
+          <time dateTime={new Date(at).toISOString()}>{ago(at, minuteNow())}</time>
+        </li>
+      )}
+    </Show>
+  );
+}
+
+/** A failed read, with a Retry. */
+function LoadError(props: { retry: () => void; activity?: boolean }): JSX.Element {
+  return (
+    <p class="notice error page-error" role="alert" data-testid={props.activity ? "project-activity-error" : "project-load-error"}>
+      <span>{props.activity ? "Could not load the tasks' activity." : "Could not load the project's tasks."}</span>
       <Button variant="secondary" size="sm" onClick={() => props.retry()}>
         Retry
       </Button>
