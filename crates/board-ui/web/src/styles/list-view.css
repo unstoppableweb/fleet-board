@@ -46,5 +46,5 @@
 
 @media (width < 768px) {
   .board-list .grouped-labels { display: none; }
-  .board-list .grouped-toggle, .list-more { min-height: var(--list-row-height); }
+  .board-list .grouped-toggle { min-height: var(--list-row-height); }
 }

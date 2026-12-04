@@ -460,7 +460,7 @@ export function BoardView(props: {
   });
   const changeLayout = (list: boolean): void => {
     const key = viewKey();
-    if (!key) return;
+    if (!key || dragging()) return;
     setListChoice(list);
     writePreference(key, { ...readPreference(key), list });
   };
@@ -598,11 +598,7 @@ export function BoardView(props: {
     // Tracked as a column tracks its cards (`Column.tsx`), so the page's previous and next follow
     // live changes: a task moved, removed, or no longer matching the search.
     order: function* () {
-      const list = listOrder();
-      if (list) {
-        yield* list();
-        return;
-      }
+      if (listKey()) return yield* listOrder()?.() ?? [];
       for (const status of shownStatuses()) {
         view.column(status.id);
         if (filtering() || sortedByActivity()) for (const id of store.columnIds(status.id)) view.card(id);
@@ -946,6 +942,7 @@ export function BoardView(props: {
             const pressed = () => next === !!listKey();
             return (
               <button type="button" class="ui-button" data-size="sm" data-variant={pressed() ? "secondary" : "ghost"}
+                disabled={!!dragging()} aria-disabled={!!dragging()}
                 aria-pressed={pressed()} aria-keyshortcuts={pressed() ? undefined : layoutKey} onClick={() => changeLayout(next)}>
                 {next ? "List" : "Board"}
                 <Show when={!pressed()}><kbd class="ui-button-shortcut" aria-hidden="true">{layoutKey}</kbd></Show>

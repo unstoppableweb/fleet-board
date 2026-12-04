@@ -3,6 +3,7 @@ import type { Status } from "../api/types";
 import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
+import { Button } from "../ui/Button";
 import { registerShortcut } from "../ui/shortcuts";
 import { minuteNow } from "./clock";
 import { HEX, OVERSCAN, type BoardCtx } from "./context";
@@ -25,12 +26,31 @@ export default function ListView(props: {
   const [selected, setSelected] = createSignal<string>();
   const [viewport, setViewport] = createSignal({ top: 0, height: 0 });
   let scroll!: HTMLDivElement;
+  let layout: Element | null | undefined;
+  let rowFocus: HTMLElement | undefined;
+  let focusEpoch = 0;
   const refresh = (): void => { setViewport({ top: scroll.scrollTop, height: scroll.clientHeight }); };
   onMount(() => {
+    layout = scroll.closest(".app")?.querySelector(".view-toggle");
     const observer = new ResizeObserver(refresh);
     observer.observe(scroll);
     if (scroll.firstElementChild) observer.observe(scroll.firstElementChild);
-    onCleanup(() => observer.disconnect());
+    const focusIn = ({ target }: FocusEvent): void => {
+      focusEpoch += 1;
+      rowFocus = target instanceof HTMLElement && target.matches("[data-task]") && scroll.contains(target) ? target : undefined;
+    };
+    const focusOut = ({ target }: FocusEvent): void => {
+      if (target !== rowFocus) return;
+      const at = focusEpoch;
+      queueMicrotask(() => { if (at === focusEpoch && document.activeElement !== target) rowFocus = undefined; });
+    };
+    document.addEventListener("focusin", focusIn);
+    scroll.addEventListener("focusout", focusOut);
+    onCleanup(() => {
+      observer.disconnect();
+      document.removeEventListener("focusin", focusIn);
+      scroll.removeEventListener("focusout", focusOut);
+    });
   });
 
   const groups = mapArray(props.statuses, (status): RowGroup<string> => {
@@ -65,22 +85,51 @@ export default function ListView(props: {
     for (const size of sizes()) size();
     refresh();
   });
+  const rowElement = (id: string): HTMLElement | null => scroll.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`);
   const focusRow = (id: string): void => {
     setSelected(id);
-    queueMicrotask(() => scroll.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`)?.focus());
+    const at = focusEpoch;
+    queueMicrotask(() => { if (at === focusEpoch && scroll.isConnected) rowElement(id)?.focus(); });
   };
-  ctx.keepRowFocus = (id) => {
-    const at = Array.from(order()).indexOf(id);
-    return () => {
-      if (!scroll.isConnected) return;
-      const ids = Array.from(order());
-      const target = ids.includes(id) ? id : ids[Math.max(0, Math.min(at, ids.length - 1))];
-      if (target !== undefined) return focusRow(target);
+  let previous: { id: string; group: string; rows: readonly string[] } | undefined;
+  const reconcileRowFocus = (leaving = false): void => {
+    const id = selected();
+    let target: () => HTMLElement | null | undefined;
+    if (leaving) {
+      target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    } else {
+      if (id === undefined) { previous = undefined; return; }
+      ctx.view.card(id);
       const status = ctx.store.card(id)?.status_id;
-      if (status !== undefined) scroll.querySelector<HTMLElement>(`[data-status="${CSS.escape(status)}"] .grouped-toggle`)?.focus();
-    };
+      const shown = expanded();
+      const group = shown.find((entry) => entry.id === status);
+      const rows = group?.rows;
+      if (group !== undefined && rows?.includes(id)) {
+        previous = { id, group: group.id, rows: rows.slice() };
+        target = () => rowElement(id);
+      } else {
+        const before = previous?.id === id ? previous : undefined;
+        const source = shown.find((entry) => entry.id === before?.group);
+        const survivors = source && new Set(source.rows);
+        const index = before?.rows.indexOf(id) ?? -1;
+        const next = before && survivors && (before.rows.find((row, at) => at > index && survivors.has(row)) ??
+          before.rows.findLast((row, at) => at < index && survivors.has(row)));
+        const header = before === undefined ? undefined : `[data-status="${CSS.escape(before.group)}"] .grouped-toggle`;
+        target = next !== undefined ? () => rowElement(next) : () => (header && scroll.querySelector<HTMLElement>(header)) || scroll;
+        setSelected(next);
+      }
+    }
+    const active = document.activeElement;
+    if (rowFocus === undefined || (active !== document.body && !(leaving && active === rowFocus))) return;
+    const at = focusEpoch;
+    queueMicrotask(() => {
+      if (at !== focusEpoch || document.activeElement !== document.body || !document.hasFocus()) return;
+      const element = target();
+      if (element?.isConnected) element.focus();
+    });
   };
-  onCleanup(() => { delete ctx.keepRowFocus; });
+  createEffect(() => reconcileRowFocus());
+  onCleanup(() => reconcileRowFocus(true));
   const move = (direction: number): void => {
     const ids = Array.from(order());
     const current = ids.indexOf(selected() ?? "");
@@ -104,7 +153,7 @@ export default function ListView(props: {
   }
 
   return (
-    <div class="board-list" ref={scroll} onScroll={refresh} style={{ "--list-row-height": `${ROW_HEIGHT}px` }}>
+    <div class="board-list" role="region" aria-label={ctx.kind === "project" ? "Project list" : "Task list"} tabIndex={-1} ref={scroll} onScroll={refresh} style={{ "--list-row-height": `${ROW_HEIGHT}px` }}>
       <GroupedRows
         testid="list-view"
         groups={groups()}
@@ -167,11 +216,20 @@ export default function ListView(props: {
           const paging = () => { ctx.view.column(group.id); return ctx.store.hasMore(group.id); };
           const loading = () => { ctx.view.column(group.id); return ctx.store.isLoading(group.id); };
           const failed = () => { ctx.view.column(group.id); return ctx.store.pageError(group.id); };
+          const stale = () => { ctx.view.column(group.id); return ctx.store.isStale(group.id); };
+          const [reloading, setReloading] = createSignal(false);
+          const retry = (): void => {
+            if (!stale()) { void ctx.controller.loadMore(group.id, true); return; }
+            setReloading(true);
+            void ctx.controller.load().catch(() => ctx.notify("Could not refresh the board.")).finally(() => setReloading(false));
+          };
           return (
-            <Show when={paging()}>
-              <button type="button" class="tool list-more" disabled={loading()} onClick={() => void ctx.controller.loadMore(group.id, true)}>
-                {loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
-              </button>
+            <Show when={stale() || paging()}>
+              <Show when={!stale() || failed()} fallback={<span class="muted" role="status">{loading() ? "Refreshing…" : "Retrying refresh…"}</span>}>
+                <Button size="sm" variant="ghost" class="list-more" disabled={loading() || reloading()} onClick={retry}>
+                  {reloading() ? "Refreshing…" : loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
+                </Button>
+              </Show>
             </Show>
           );
         }}
