@@ -11796,6 +11796,7 @@ async fn mcp_reply_after_revocation_answers_401() -> TestResult {
     let (held, release) = gate.hold_next_guard();
     let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
     tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let auth = h.board.authenticate(&h.token).await?;
     // Arrange: a revocation.
     let (rotate, release_change) = pending_change(&h, false).await?;
     let (at_read, release_read) = gate.hold_next_credential_read();
@@ -11805,11 +11806,17 @@ async fn mcp_reply_after_revocation_answers_401() -> TestResult {
         .send(())
         .map_err(|()| "the change stopped waiting")?;
     rotated_token(&tokio::time::timeout(Duration::from_secs(10), rotate).await??)?;
+    let reads_before = board_daemon::test_support::refusal_reads(&auth);
     // Act: the reply reaches its last check.
     release_read
         .send(())
         .map_err(|()| "the check did not wait")?;
     let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert_eq!(
+        board_daemon::test_support::refusal_reads(&auth) - reads_before,
+        1,
+        "the last credential check reads the revocation flag once"
+    );
     assert!(
         reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
         "the reply after the confirmed revocation: {}",

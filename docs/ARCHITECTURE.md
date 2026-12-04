@@ -2281,11 +2281,11 @@ generation right before they send:
   The request guard runs it after its own awaits (the unread count),
   with no await after it and no wait at the credential lock: it checks the
   unknown count, the revocation flag, the credential's expiry and
-  `started`. A change that is pending or became unknown is the retryable
-  pending-change `unavailable` (HTTP 503) at once, also for a reply whose
-  result was ready: `/mcp` never waits for a credential change. The client
-  keeps its token and sends the request again after a short backoff. A confirmed revocation or an expiry is `unauthorized` (HTTP 401
-  with the `WWW-Authenticate` challenge). A changed generation is the
+  `started`. A pending or unknown change gets the retryable `unavailable`
+  (HTTP 503) only if no higher answer applies. For that 503, the client
+  keeps its token and resends the request after a short backoff. A confirmed
+  revocation or an expiry is `unauthorized` (HTTP 401 with the
+  `WWW-Authenticate` challenge). A changed generation is the
   retryable `unavailable` for a read and the read-first `unavailable` for a
   keyed replay. The answers come in the order of the RPC reply's last
   check, with the expiry next to the confirmed revocation: a confirmed
