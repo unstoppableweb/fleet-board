@@ -13,24 +13,26 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = { dropMessage: false, hideDoneSubtasks: false };
 
-function storage(): Storage | null {
+export function readPreference(key: string): Record<string, unknown> {
   try {
-    return globalThis.localStorage ?? null;
+    return JSON.parse(localStorage.getItem(key) ?? "{}") ?? {};
   } catch {
-    return null;
+    return {};
+  }
+}
+
+export function writePreference(key: string, value: object): boolean {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
   }
 }
 
 export function readSettings(): Settings {
-  try {
-    const raw = storage()?.getItem(KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
-    const parsed: unknown = JSON.parse(raw);
-    const record = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-    return { dropMessage: record.dropMessage === true, hideDoneSubtasks: record.hideDoneSubtasks === true };
-  } catch {
-    return { ...DEFAULT_SETTINGS };
-  }
+  const record = readPreference(KEY);
+  return { dropMessage: record.dropMessage === true, hideDoneSubtasks: record.hideDoneSubtasks === true };
 }
 
 /**
@@ -39,34 +41,6 @@ export function readSettings(): Settings {
  * for this tab only).
  */
 export function writeSettings(patch: Partial<Settings>): boolean {
-  try {
-    const store = storage();
-    if (!store) return false;
-    const settings = { ...readSettings(), ...patch };
-    store.setItem(KEY, JSON.stringify({ dropMessage: settings.dropMessage, hideDoneSubtasks: settings.hideDoneSubtasks }));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-interface BoardViewSettings {
-  list?: boolean;
-  closed?: string[];
-}
-
-export function readBoardView(id: string): BoardViewSettings {
-  try {
-    return JSON.parse(storage()?.getItem(`board.view.${id}`) ?? "{}") ?? {};
-  } catch {
-    return {};
-  }
-}
-
-export function writeBoardView(id: string, patch: BoardViewSettings): void {
-  try {
-    storage()?.setItem(`board.view.${id}`, JSON.stringify({ ...readBoardView(id), ...patch }));
-  } catch {
-    return;
-  }
+  const { dropMessage, hideDoneSubtasks } = { ...readSettings(), ...patch };
+  return writePreference(KEY, { dropMessage, hideDoneSubtasks });
 }

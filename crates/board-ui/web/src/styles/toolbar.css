@@ -17,7 +17,7 @@
   overflow: hidden;
 }
 
-.kind-toggle :is(a, button) {
+.kind-toggle a {
   display: inline-flex;
   align-items: center;
   min-height: 26px;
@@ -27,29 +27,14 @@
   text-decoration: none;
 }
 
-.kind-toggle button {
-  border: 0;
-  background: none;
-  font-family: inherit;
-  cursor: pointer;
-}
-
-.kind-toggle > * + * {
+.kind-toggle a + a {
   border-left: 1px solid var(--line-primary);
 }
 
-.kind-toggle button:hover {
-  background: var(--overlay-hover);
-}
-
-.kind-toggle :is([aria-current="page"], [aria-pressed="true"]) {
+.kind-toggle a[aria-current="page"] {
   background: var(--chip-bg);
   color: var(--fg-primary);
   font-weight: var(--font-weight-bold);
-}
-
-@media (width < 768px) {
-  .kind-toggle button { min-height: 44px; }
 }
 
 .filter {
@@ -102,14 +87,10 @@
 
 .tool:focus-visible,
 .primary:focus-visible,
-.kind-toggle :is(a, button):focus-visible,
+.kind-toggle a:focus-visible,
 .filter select:focus-visible {
   outline: 2px solid var(--line-focus);
   outline-offset: 1px;
-}
-
-.kind-toggle button:focus-visible {
-  outline-offset: -2px;
 }
 
 .version {
@@ -216,6 +197,11 @@
 
   .toolbar > * {
     flex: none;
+  }
+
+  .view-toggle button {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

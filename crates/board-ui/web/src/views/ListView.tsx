@@ -1,7 +1,8 @@
 import { createEffect, createMemo, createSignal, For, mapArray, onCleanup, onMount, Show, type JSX } from "solid-js";
-import type { ItemCard, Status } from "../api/types";
+import type { Status } from "../api/types";
+import { itemHash, withQuery } from "../route";
 import { redactText } from "../safeLinks";
-import { readBoardView, writeBoardView } from "../settings";
+import { readPreference, writePreference } from "../settings";
 import { registerShortcut } from "../ui/shortcuts";
 import { minuteNow } from "./clock";
 import { HEX, OVERSCAN, type BoardCtx } from "./context";
@@ -12,14 +13,14 @@ const ROW_HEIGHT = 44;
 
 export default function ListView(props: {
   ctx: BoardCtx;
-  boardId: string;
+  viewKey: string;
   statuses: () => readonly Status[];
-  href: (card: ItemCard) => string;
-  open: (card: ItemCard) => void;
+  query: () => string;
+  open: (number: number) => void;
   keyboard: () => boolean;
 }): JSX.Element {
-  const { ctx } = props;
-  const saved = readBoardView(props.boardId).closed;
+  const { ctx, viewKey } = props;
+  const saved = readPreference(viewKey).closed;
   const [closed, setClosed] = createSignal<ReadonlySet<string>>(new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []));
   const [selected, setSelected] = createSignal<string>();
   const [viewport, setViewport] = createSignal({ top: 0, height: 0 });
@@ -91,10 +92,10 @@ export default function ListView(props: {
         card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
         label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
         now={minuteNow}
-        href={props.href}
-        open={props.open}
+        href={(card) => withQuery(itemHash(ctx.slug(), ctx.kind, card.number), props.query())}
+        open={(card) => props.open(card.number)}
         closed={closed()}
-        onToggle={(next) => { setClosed(next); writeBoardView(props.boardId, { closed: [...next] }); }}
+        onToggle={(next) => { setClosed(next); writePreference(viewKey, { ...readPreference(viewKey), closed: [...next] }); }}
         onSelect={(card) => setSelected(card.id)}
         window={(group, render) => {
           const [list, setList] = createSignal<HTMLUListElement>();

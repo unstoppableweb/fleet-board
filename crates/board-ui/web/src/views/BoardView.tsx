@@ -10,7 +10,7 @@ import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers
 import { SearchField } from "../ui/SearchField";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
-import { readBoardView, readSettings, writeBoardView, writeSettings, type Settings } from "../settings";
+import { readPreference, readSettings, writePreference, writeSettings, type Settings } from "../settings";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { bridge } from "./bridge";
@@ -445,22 +445,25 @@ export function BoardView(props: {
     view.board();
     return store.board();
   });
-  const boardId = createMemo(() => board()?.id);
-  const [listChoice, setListChoice] = createSignal<boolean>();
-  const list = createMemo(() => {
-    const id = boardId();
-    return listChoice() ?? (id !== undefined && readBoardView(id).list === true);
-  });
-  const changeLayout = (next: boolean): void => {
-    const id = boardId();
-    if (id === undefined) return;
-    setListChoice(next);
-    writeBoardView(id, { list: next });
-  };
   const deleted = createMemo(() => {
     view.board();
     return store.boardDeleted;
   });
+  const viewKey = createMemo(() => {
+    const id = board()?.id;
+    return id && !deleted() ? `board.view.${id}` : undefined;
+  });
+  const [listChoice, setListChoice] = createSignal<boolean>();
+  const listKey = createMemo(() => {
+    const key = viewKey();
+    return key && (listChoice() ?? (readPreference(key).list === true)) ? key : undefined;
+  });
+  const changeLayout = (list: boolean): void => {
+    const key = viewKey();
+    if (!key) return;
+    setListChoice(list);
+    writePreference(key, { ...readPreference(key), list });
+  };
   const instructionsStale = createMemo(() => {
     view.board();
     return store.instructionsStale();
@@ -605,8 +608,8 @@ export function BoardView(props: {
   });
   const pageOpen = opener.pageOpen;
   const openItem = (number: number): void => opener.open(openable(number));
-  const layoutAvailable = (): boolean => boardId() !== undefined && !deleted() && !openerBusy() && props.item() === null && dragging() === null;
-  onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!list()) }));
+  const layoutAvailable = (): boolean => !!viewKey() && !openerBusy() && props.item() === null && dragging() === null;
+  onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listKey()) }));
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ id: "search.open", key: "Mod+k", scope: "global", label: "Quick open", whileTyping: true, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
@@ -743,7 +746,7 @@ export function BoardView(props: {
       ids: (status) => ctx.ids(status),
       statuses: () => shownStatuses().map((s) => s.id),
       // Moves need membership: a known non-member joins first.
-      canDrag: (task) => !list() && !store.isPending(task) && store.member !== false,
+      canDrag: (task) => !listKey() && !store.isPending(task) && store.member !== false,
       drop,
       label: (task) => {
         const card = store.card(task);
@@ -931,12 +934,17 @@ export function BoardView(props: {
             Projects
           </a>
         </nav>
-        <Show when={boardId() && !deleted()}>
-          <div class="kind-toggle" role="group" aria-label="Board layout" data-testid="view-toggle">
-            <button type="button" aria-pressed={!list()} aria-keyshortcuts={list() ? "V" : undefined} onClick={() => changeLayout(false)}>Board</button>
-            <button type="button" aria-pressed={list()} aria-keyshortcuts={list() ? undefined : "V"} onClick={() => changeLayout(true)}>List</button>
-          </div>
-        </Show>
+        <div class="view-toggle" hidden={!viewKey()} role="group" aria-label="Board layout" data-testid="view-toggle">
+          {[false, true].map((next) => {
+            const pressed = () => next === !!listKey();
+            return (
+              <button type="button" class="ui-button" data-size="sm" data-variant={pressed() ? "secondary" : "ghost"}
+                aria-pressed={pressed()} aria-keyshortcuts={pressed() ? undefined : "V"} onClick={() => changeLayout(next)}>
+                {next ? "List" : "Board"}
+              </button>
+            );
+          })}
+        </div>
         <div class="board-search">
           <SearchField
             label={kind === "project" ? "Search projects" : "Search tasks"}
@@ -1111,17 +1119,8 @@ export function BoardView(props: {
         inert={pageOpen()}
       >
         <Show when={!deleted()}>
-          <Show when={list() ? boardId() : undefined} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
-            {(id) => (
-              <ListView
-                ctx={ctx}
-                boardId={id}
-                statuses={shownStatuses}
-                href={(card) => withQuery(itemHash(slug(), kind, card.number), query())}
-                open={(card) => openItem(card.number)}
-                keyboard={layoutAvailable}
-              />
-            )}
+          <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
+            {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} query={query} open={openItem} keyboard={layoutAvailable} />}
           </Show>
         </Show>
       </main>
