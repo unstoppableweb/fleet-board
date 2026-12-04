@@ -2764,6 +2764,15 @@ async fn stats_reads_every_board_like_facet_counts() -> TestResult {
         2,
     )
     .await?;
+    // The agent that a task waits on joins the board of that task, so the
+    // reader is not the one that waits.
+    named_actor(
+        concrete.as_ref(),
+        "stats-asker",
+        board_core::AgentKind::Agent,
+        3,
+    )
+    .await?;
     for slug in ["one", "two"] {
         board
             .dispatch(
@@ -2785,7 +2794,7 @@ async fn stats_reads_every_board_like_facet_counts() -> TestResult {
     board
         .dispatch(
             request(json!({"method":"set_waiting","params":{
-                "item":"two#1","agent":"stats-reader","question":"Which one?"
+                "item":"two#1","agent":"stats-asker","question":"Which one?"
             }}))?,
             &owner,
         )
@@ -2808,6 +2817,20 @@ async fn stats_reads_every_board_like_facet_counts() -> TestResult {
     let named = |slug: &str| json!({"key":"boards","value":[slug]});
 
     // The reader belongs to neither board and sees both, in both reads.
+    let memberships = store
+        .list_boards(
+            board_core::PageRequest {
+                limit: 50,
+                after: None,
+            },
+            reader.id(),
+        )
+        .await?;
+    assert!(
+        memberships.items.is_empty(),
+        "the reader is a member of a board: {:?}",
+        memberships.items
+    );
     let counts = board.dispatch(facets(every.clone())?, &reader).await?;
     assert_eq!(counts["total"], json!(4), "{counts}");
     let result = board.dispatch(stats(every)?, &reader).await?;

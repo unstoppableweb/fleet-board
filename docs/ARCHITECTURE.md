@@ -3033,7 +3033,7 @@ One database file `$BOARD_HOME/board.db`.
   as a copy already delivered (§5 "Comment deletes"). A backend test pauses
   the writer to queue an edit and a delete into one window and checks the cut
   (`a_comment_delete_never_shares_a_writer_batch_with_an_edit`).
-- **Reads** run on a small pool of read-only connections (default 4) via
+- **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
 - **Compaction after deletes** (§5 "The compaction after a
