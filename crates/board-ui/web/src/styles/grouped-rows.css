@@ -94,7 +94,7 @@
 /* Refs, owners and dates keep their width; the title gives way first. */
 .grouped-ref {
   flex: none;
-  min-width: 64px;
+  min-width: 5ch;
   color: var(--fg-tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

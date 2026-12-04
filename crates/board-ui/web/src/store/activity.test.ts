@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
 import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
-import { ACTIVITY_PAGE, ActivityFeed, admits } from "./activity";
+import { ACTIVITY_PAGE, ActivityFeed, admits, mergeFeeds } from "./activity";
 
 const store = "dbs_a";
 
@@ -34,6 +34,39 @@ function page(items: EventEnvelope[], cursorSeq: number, next?: string): Paged<E
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 const seqs = (feed: ActivityFeed): number[] => feed.items.map((e) => e.seq);
+
+describe("mergeFeeds", () => {
+  it("orders each seq once and pages from the oldest raw event, even on a fully filtered page", async () => {
+    const { rpc, calls } = fakeRpc();
+    const tasks = new ActivityFeed(rpc, "brd_b", { project: "prj_1" });
+    const project = new ActivityFeed(rpc, "brd_b", { item: "prj_1" });
+    const feeds = [tasks, project];
+    const first = feeds.map((feed) => feed.load());
+    calls[0]?.resolve(page([event(40, "item_updated"), event(27, "item_moved"), event(15, "item_counters")], 40, "tasks-1"));
+    calls[1]?.resolve(page([event(37, "item_counters"), event(30, "item_counters")], 40, "project-1"));
+    await Promise.all(first);
+    expect(mergeFeeds(feeds).items.map((entry) => entry.seq)).toEqual([40]);
+    expect(mergeFeeds(feeds).next).toEqual([project]);
+
+    const olderProject = project.loadMore();
+    calls[2]?.resolve(page([event(27, "item_moved"), event(20, "item_updated"), event(10, "item_counters")], 40, "project-2"));
+    await olderProject;
+    expect(mergeFeeds(feeds).items.map((entry) => entry.seq)).toEqual([40, 27, 20]);
+    expect(mergeFeeds(feeds).next).toEqual([tasks]);
+
+    const olderTasks = tasks.loadMore();
+    calls[3]?.resolve(page([event(9, "item_created")], 40));
+    await olderTasks;
+    expect(mergeFeeds(feeds).items.map((entry) => entry.seq)).toEqual([40, 27, 20]);
+    expect(mergeFeeds(feeds).next).toEqual([project]);
+
+    const oldestProject = project.loadMore();
+    calls[4]?.resolve(page([event(6, "item_created")], 40));
+    await oldestProject;
+    expect(mergeFeeds(feeds).items.map((entry) => entry.seq)).toEqual([40, 27, 20, 9, 6]);
+    expect(mergeFeeds(feeds).next).toEqual([]);
+  });
+});
 
 describe("admits", () => {
   it("takes item-scoped events, never counters, filtered by kind group", () => {

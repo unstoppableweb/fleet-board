@@ -928,6 +928,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     }}
                     grid={grid}
                     activity={activity}
+                    refreshComments={runLoad}
                   />
                 </Show>
               );
@@ -1555,7 +1556,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
             )}
           </Show>
         </dd>
-        <dt>{p.lead?.() ? "Members" : "Subscribers"}</dt>
+        <dt>Subscribers</dt>
         <dd class="subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
           <For each={subscribers()}>
             {(id) => (
@@ -2174,8 +2175,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       return store.description;
     }} frozen={frozen} viewKind={p.props.kind} agent={p.agent} presence={p.props.presence ?? null} />
   );
-  return (
-    <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
+  const feed = (
+    <>
       <div class="section-head">
         <h3 id="item-activity-head">
           Activity{" "}
@@ -2222,41 +2223,48 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       <Show when={commentsFailed()}>
         <PageError what="comments" testid="comments-error" retry={() => void p.controller.loadMoreComments()} busy={commentsPaging() || frozen()} />
       </Show>
-      <form class="comment-form" data-testid="comment-form" onSubmit={post} ref={(el) => countEdits((form = el))}>
-        {/* The rich input: `@` picks a member as a chip, stored as `@handle`. */}
-        <LazyRichInput
-          value={body()}
-          onInput={setBody}
-          directory={p.directory}
-          waitingOn={waitingOn}
-          label="Comment (markdown)"
-          placeholder="Write a comment"
-          testid="comment-text"
-          size="comment"
-          // Read-only while posting: text typed then would be cleared with the posted draft.
-          readOnly={busy()}
-          // A file pasted or dropped in the box (an image on the clipboard) joins the comment's attachments.
-          onFiles={p.attach ? (chosen) => !(busy() || frozen()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
-          onKeyDown={(e) => {
-            // Ctrl or Cmd+Enter posts, as in the quick reply.
-            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-              e.preventDefault();
-              form?.requestSubmit();
-            }
-          }}
-        />
-        <div class="editor-actions">
-          <Show when={p.attach}>
-            <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
-          </Show>
-          <span class="spacer" />
-          <CommentSize text={body()} />
-          <Button variant="primary" size="sm" type="submit" testid="comment-post" disabled={busy() || frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
-            {busy() ? "Posting…" : "Post"}
-          </Button>
-        </div>
-        <MentionNotes notes={notes()} />
-      </form>
+    </>
+  );
+  const composer = (
+    <form class="comment-form" data-testid="comment-form" onSubmit={post} ref={(el) => countEdits((form = el))}>
+      {/* The rich input: `@` picks a member as a chip, stored as `@handle`. */}
+      <LazyRichInput
+        value={body()}
+        onInput={setBody}
+        directory={p.directory}
+        waitingOn={waitingOn}
+        label="Comment (markdown)"
+        placeholder="Write a comment"
+        testid="comment-text"
+        size="comment"
+        // Read-only while posting: text typed then would be cleared with the posted draft.
+        readOnly={busy()}
+        // A file pasted or dropped in the box (an image on the clipboard) joins the comment's attachments.
+        onFiles={p.attach ? (chosen) => !(busy() || frozen()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
+        onKeyDown={(e) => {
+          // Ctrl or Cmd+Enter posts, as in the quick reply.
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            form?.requestSubmit();
+          }
+        }}
+      />
+      <div class="editor-actions">
+        <Show when={p.attach}>
+          <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
+        </Show>
+        <span class="spacer" />
+        <CommentSize text={body()} />
+        <Button variant="primary" size="sm" type="submit" testid="comment-post" disabled={busy() || frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
+          {busy() ? "Posting…" : "Post"}
+        </Button>
+      </div>
+      <MentionNotes notes={notes()} />
+    </form>
+  );
+  return (
+    <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
+      {p.props.layout === "page" && store.card?.kind === "project" ? [composer, feed] : [feed, composer]}
     </section>
   );
 }

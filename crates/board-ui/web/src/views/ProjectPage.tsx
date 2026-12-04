@@ -2,24 +2,22 @@
 // chunk of its own): the Overview, Activity and Tasks tabs, the tab in the
 // address (`…/projects/i/<n>/activity`, `/tasks`). Overview is the item's
 // page body with two gutter sections, Progress (counts and a burndown) and
-// Assignees; Activity is the project's and its tasks' activity by month,
-// over the item's comment box; Tasks is the project's tasks by status. The
+// Assignees; Activity shows the project's comment threads and the activity
+// by month; Tasks is the project's tasks by status. The
 // tasks are read once (`list_items { project }`, at most `PROGRESS_CAP`) and
 // again after a change to one of them, as the Sub-tasks block does.
 //
 // Everything project-only lives here, so the item panel (a typical task
 // open) carries only the loader and its two slots: the page body is built
 // by the panel (`grid`, with this chunk's sections at the end of its
-// gutter), and the panel's Activity section is shown in the Activity tab
-// after the project's feed, with only its comment box visible
-// (project-page.css).
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
-import type { EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
-import { setHash } from "../egress";
-import { describeEvent, withoutSubscriberPairs, type Described } from "../history";
+// gutter), and the panel's comment section is shown before the activity list.
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import type { EventEnvelope, ItemCard, Label, PageToken, Status, StatusCategory } from "../api/types";
+import { replaceAddress, setHash } from "../egress";
+import { describeEvent, readChanges, withoutSubscriberPairs, type Described } from "../history";
 import { hashQuery, itemHash, parseRoute, withQuery } from "../route";
 import { redactText } from "../safeLinks";
-import { ActivityFeed, eventItemId, mergeFeeds } from "../store/activity";
+import { ACTIVITY_PAGE, ActivityFeed, admits, eventItemId, mergeFeeds } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
 import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
@@ -38,8 +36,9 @@ export interface ProjectPageProps {
   statuses: () => readonly Status[];
   /** Builds the item panel's page body (a new `.page-grid` each call), with `extra` at the end of its gutter: the Overview. */
   grid: (extra: JSX.Element) => JSX.Element;
-  /** The item panel's Activity section (its comment box), shown in the Activity tab. */
+  /** The item panel's composer and comment threads, shown in the Activity tab. */
   activity: JSX.Element;
+  refreshComments: () => void;
 }
 
 const TABS: readonly Tab[] = [
@@ -74,9 +73,14 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const onHash = (): void => void setTab(tabOf());
   window.addEventListener("hashchange", onHash);
   onCleanup(() => window.removeEventListener("hashchange", onHash));
-  // A new history entry per tab (Back returns to the last one); the search stays.
-  // The tab's address: the project's own for Overview, else `…/activity` or `…/tasks` (route.ts parses it).
-  const choose = (id: string): void => setHash(withQuery(`${itemHash(props.slug(), "project", props.number)}${id === "overview" ? "" : `/${id}`}`, hashQuery(location.hash)));
+  const choose = (id: string, replace = false): void => {
+    const hash = withQuery(`${itemHash(props.slug(), "project", props.number)}${id === "overview" ? "" : `/${id}`}`, hashQuery(location.hash));
+    if (!replace) setHash(hash);
+    else {
+      replaceAddress(history.state, location.search + hash);
+      onHash();
+    }
+  };
 
   // ---- The project's tasks ---------------------------------------------
   const [tasks, setTasks] = createSignal<ItemCard[]>([]);
@@ -85,48 +89,57 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const [failed, setFailed] = createSignal(false);
   let alive = true;
   onCleanup(() => (alive = false));
-  let reading = 0;
+  let reading = false;
+  let refresh = false;
+  let soon: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(soon));
   const read = async (): Promise<void> => {
-    const ticket = (reading += 1);
+    clearTimeout(soon);
+    soon = undefined;
+    if (reading) {
+      refresh = true;
+      return;
+    }
+    reading = true;
     try {
       const found: ItemCard[] = [];
       let after: string | undefined;
       let more = false;
       while (found.length < PROGRESS_CAP) {
         const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, PROGRESS_CAP - found.length), ...(after === undefined ? {} : { after }) });
+        if (!alive) return;
         found.push(...page.items);
         more = page.next !== undefined;
         if (!more) break;
         after = page.next;
       }
-      if (!alive || ticket !== reading) return;
       setTasks(found);
       setCapped(more);
       setFailed(false);
       setLoaded(true);
     } catch {
-      if (!alive || ticket !== reading) return;
+      if (!alive) return;
       setFailed(true);
       setLoaded(true);
+    } finally {
+      reading = false;
+      if (refresh && alive) {
+        refresh = false;
+        void read();
+      }
     }
   };
   void read();
   const taskIds = createMemo(() => new Set(tasks().map((task) => task.id)));
-  /** An event about the project or one of its tasks (now, or before the change). */
-  const ours = (event: EventEnvelope): boolean => {
-    const id = eventItemId(event);
-    const card = isRecord(event.data) && isRecord(event.data.item) ? event.data.item : null;
-    return id === projectId() || card?.project_id === projectId() || (id !== undefined && taskIds().has(id));
-  };
-  // One read per burst of events (a bulk move touches many tasks).
-  let soon: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(soon));
 
   // ---- The Activity tab's feeds (read the first time the tab shows) ------
-  // `activity { project }` holds the tasks' events only, so the project's own (its comments) come
-  // from `activity { item }`; the two page on their own and show as one list (`mergeFeeds`).
-  const tasksFeed = new ActivityFeed(props.rpc, props.boardId, { project: projectId() });
-  const itemFeed = new ActivityFeed(props.rpc, props.boardId, { item: projectId() });
+  const invalidatedComments = new Map<string, number>();
+  const tasksFeed = new ActivityFeed(props.rpc, props.boardId, { project: projectId() }, (event) => {
+    const data = isRecord(event.data) ? event.data : undefined;
+    const comment = data?.comment ?? data?.root;
+    return !isRecord(comment) || typeof comment.id !== "string" || event.seq >= (invalidatedComments.get(comment.id) ?? 0);
+  });
+  const itemFeed = new ActivityFeed(props.rpc, props.boardId, { item: projectId() }, (event) => !event.kind.startsWith("comment_") && !event.kind.startsWith("thread_"));
   const feeds = [tasksFeed, itemFeed];
   /** The feed that holds an event (and learned the names of the item it is about). */
   const feedOf = (event: EventEnvelope): ActivityFeed => (eventItemId(event) === projectId() ? itemFeed : tasksFeed);
@@ -143,18 +156,77 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     for (const feed of feeds) void feed.load();
   });
 
+  let activityRead = new AbortController();
+  let pendingActivity: { first: number; last: number } | undefined;
+  let checkingActivity = false;
+  let activityTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => {
+    clearTimeout(activityTimer);
+    activityRead.abort();
+  });
+  const checkActivity = async (): Promise<void> => {
+    activityTimer = undefined;
+    if (pendingActivity === undefined) return;
+    const { first, last } = pendingActivity;
+    pendingActivity = undefined;
+    const signal = activityRead.signal;
+    checkingActivity = true;
+    try {
+      let after: PageToken | undefined;
+      do {
+        const page = await props.rpc("activity", { project: projectId(), limit: ACTIVITY_PAGE, after }, signal);
+        if (signal.aborted) return;
+        batch(() => {
+          for (const event of page.items) if (event.seq >= first && event.seq <= last) tasksFeed.applyEvent(event);
+        });
+        if ((page.items.at(-1)?.seq ?? first) <= first) break;
+        after = page.next;
+      } while (after !== undefined);
+    } catch {
+      if (!signal.aborted) void tasksFeed.reload();
+    } finally {
+      checkingActivity = false;
+      scheduleActivity();
+    }
+  };
+  const scheduleActivity = (): void => {
+    if (alive && pendingActivity !== undefined && !checkingActivity) activityTimer ??= setTimeout(() => void checkActivity(), 250);
+  };
+
   onCleanup(
     props.tap((event) => {
-      if (!ours(event)) return;
-      if (feedStarted) feedOf(event).applyEvent(event);
-      if (TASK_EVENTS.has(event.kind) && eventItemId(event) !== projectId()) {
-        clearTimeout(soon);
-        soon = setTimeout(() => void read(), 250);
+      const id = eventItemId(event);
+      if (id === undefined) return;
+      const invalidatesComment = event.kind === "comment_deleted" || event.kind === "comment_revisions_purged";
+      if (id === projectId()) {
+        if (invalidatesComment) p.refreshComments();
+        if (feedStarted) itemFeed.applyEvent(event);
+        return;
+      }
+      const data = isRecord(event.data) ? event.data : {};
+      const card = isRecord(data.item) ? data.item : undefined;
+      const change = readChanges(data)?.find((field) => field.field === "project_id");
+      const left = change?.field === "project_id" && change.from?.id === projectId();
+      const inProject = left || (data.departure !== true && card?.project_id === projectId()) || (event.kind === "item_deleted" && data.project_id === projectId());
+      if (TASK_EVENTS.has(event.kind) && (inProject || taskIds().has(id))) soon ??= setTimeout(() => void read(), 250);
+      if (!feedStarted) return;
+      if (invalidatesComment && typeof data.comment_id === "string") {
+        invalidatedComments.set(data.comment_id, event.seq);
+        tasksFeed.prune();
+      }
+      if (inProject) tasksFeed.applyEvent(event);
+      else if (admits(event, []) && (card === undefined || (change === undefined && Array.isArray(data.fields) && data.fields.includes("project_id")))) {
+        pendingActivity = { first: pendingActivity?.first ?? event.seq, last: event.seq };
+        scheduleActivity();
       }
     }),
   );
   onCleanup(
     props.onReload(() => {
+      activityRead.abort();
+      activityRead = new AbortController();
+      pendingActivity = undefined;
+      invalidatedComments.clear();
       void read();
       if (feedStarted) for (const feed of feeds) void feed.reload();
     }),
@@ -168,8 +240,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const owners = createMemo(() => ownerCounts(progressTasks()));
   const series = createMemo((): DayPoint[] => {
     const project = p.project();
-    // To the target date, or to today without one (the wire has no start date: the project's creation is the start).
-    const end = (project.due === undefined ? undefined : dateDay(project.due)) ?? minuteNow();
+    const end = Math.max(minuteNow(), dateDay(project.due ?? "") ?? 0);
     return daySeries(progressTasks(), project.created_at, end);
   });
 
@@ -186,25 +257,25 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         <h3 id="project-progress-head">Progress</h3>
       </div>
       <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
-        <dl class="progress-counts">
-          <div>
-            <dt class="progress-key" data-series="scope">
-              Scope
-            </dt>
-            <dd data-testid="progress-scope">{loaded() ? counts().scope : "…"}</dd>
-          </div>
-          <div>
-            <dt>Started</dt>
-            <dd data-testid="progress-started">{loaded() ? counts().started : "…"}</dd>
-          </div>
-          <div>
-            <dt class="progress-key" data-series="completed">
-              Completed
-            </dt>
-            <dd data-testid="progress-completed">{loaded() ? counts().completed : "…"}</dd>
-          </div>
-        </dl>
-        <Show when={loaded()}>
+        <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
+          <dl class="progress-counts">
+            <div>
+              <dt class="progress-key" data-series="scope">
+                Scope
+              </dt>
+              <dd data-testid="progress-scope">{counts().scope}</dd>
+            </div>
+            <div>
+              <dt>Started</dt>
+              <dd data-testid="progress-started">{counts().started}</dd>
+            </div>
+            <div>
+              <dt class="progress-key" data-series="completed">
+                Completed
+              </dt>
+              <dd data-testid="progress-completed">{counts().completed}</dd>
+            </div>
+          </dl>
           <Burndown points={series()} />
         </Show>
         <Show when={capped()}>
@@ -221,20 +292,22 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       <div class="section-head">
         <h3 id="project-assignees-head">Assignees</h3>
       </div>
-      <Show when={loaded() && !failed()}>
-        <Show when={owners().length > 0} fallback={<p class="muted">No tasks yet.</p>}>
-          <ul class="assignee-list">
-            <For each={owners()}>
-              {(row) => (
-                <li>
-                  <button type="button" class="assignee-row" data-testid="assignee-row" data-agent={row.id ?? "none"} onClick={() => showOwner(row.id)}>
-                    <span class="assignee-name">{row.id === null ? "No owner" : redactText(`@${row.name}`)}</span>
-                    <span class="assignee-count">{row.count}</span>
-                  </button>
-                </li>
-              )}
-            </For>
-          </ul>
+      <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
+        <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
+          <Show when={owners().length > 0} fallback={<p class="muted">No tasks yet.</p>}>
+            <ul class="assignee-list">
+              <For each={owners()}>
+                {(row) => (
+                  <li>
+                    <button type="button" class="assignee-row" data-testid="assignee-row" data-agent={row.id ?? "none"} onClick={() => showOwner(row.id)}>
+                      <span class="assignee-name">{row.id === null ? "No owner" : redactText(`@${row.name}`)}</span>
+                      <span class="assignee-count">{row.count}</span>
+                    </button>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
         </Show>
       </Show>
     </section>
@@ -267,7 +340,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       <Show
         when={feedsLoaded() && months().size > 0}
         fallback={
-          <Show when={!feedsFailed()}>
+          <Show when={!feedsFailed() && (!feedsLoaded() || merged().next.length === 0)}>
             <p class="muted">{feedsLoaded() ? "No activity yet." : "Loading…"}</p>
           </Show>
         }
@@ -306,6 +379,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   // ---- The Tasks tab --------------------------------------------------------
   const groups = createMemo((): RowGroup[] => {
+    if (tab() !== "tasks") return [];
     const wanted = owner();
     const byStatus = new Map<string, ItemCard[]>();
     for (const card of tasks()) {
@@ -341,8 +415,8 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         )}
       </div>
       <div role="tabpanel" id={tabIds(TABS_ID, "activity").panel} aria-labelledby={tabIds(TABS_ID, "activity").tab} hidden={tab() !== "activity"} class="project-panel" data-testid="project-activity-tab">
-        {feedView}
         {p.activity}
+        {feedView}
       </div>
       <div role="tabpanel" id={tabIds(TABS_ID, "tasks").panel} aria-labelledby={tabIds(TABS_ID, "tasks").tab} hidden={tab() !== "tasks"} class="project-panel" data-testid="project-tasks">
         <Show when={owner()}>
@@ -355,10 +429,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
             </p>
           )}
         </Show>
-        <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
-          <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
-            <Show when={groups().length > 0} fallback={<p class="muted">No tasks.</p>}>
-              <GroupedRows groups={groups()} slug={props.slug} href={(card) => itemHash(props.slug(), "task", card.number)} label={label} now={minuteNow} testid="project-task-list" />
+        <Show when={tab() === "tasks"}>
+          <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
+            <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
+              <Show when={groups().length > 0} fallback={<p class="muted">No tasks.</p>}>
+                <GroupedRows groups={groups()} href={(card) => itemHash(props.slug(), "task", card.number)} label={label} now={minuteNow} testid="project-task-list" />
+              </Show>
             </Show>
           </Show>
         </Show>
@@ -398,18 +474,22 @@ function Burndown(props: { points: readonly DayPoint[] }): JSX.Element {
   const summary = (): string => {
     const a = first();
     const b = end();
-    return a === undefined || b === undefined ? "No progress yet" : `From ${dayText(a.day)} to ${dayText(b.day)}: scope ${a.scope} to ${b.scope} tasks, completed ${a.completed} to ${b.completed}`;
+    if (a === undefined || b === undefined) return "No progress yet";
+    if (a === b) return `${dayText(a.day)}: scope ${a.scope} tasks, completed ${a.completed}`;
+    return `From ${dayText(a.day)} to ${dayText(b.day)}: scope ${a.scope} to ${b.scope} tasks, completed ${a.completed} to ${b.completed}`;
   };
   return (
-    <figure class="burndown" data-testid="burndown" data-points={props.points.length}>
-      <svg class="burndown-chart" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label={summary()}>
-        <polyline class="burndown-scope" data-testid="burndown-scope" points={line((p) => p.scope)} fill="none" vector-effect="non-scaling-stroke" />
-        <polyline class="burndown-completed" data-testid="burndown-completed" points={line((p) => p.completed)} fill="none" vector-effect="non-scaling-stroke" />
-      </svg>
-      <figcaption class="burndown-axis">
-        <span>{first() === undefined ? "" : dayText((first() as DayPoint).day)}</span>
-        <span>{end() === undefined ? "" : dayText((end() as DayPoint).day)}</span>
-      </figcaption>
-    </figure>
+    <Show when={props.points.length > 1} fallback={<p class="muted">{summary()}</p>}>
+      <figure class="burndown" data-testid="burndown" data-points={props.points.length}>
+        <svg class="burndown-chart" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label={summary()}>
+          <polyline class="burndown-scope" data-testid="burndown-scope" points={line((p) => p.scope)} fill="none" vector-effect="non-scaling-stroke" />
+          <polyline class="burndown-completed" data-testid="burndown-completed" points={line((p) => p.completed)} fill="none" vector-effect="non-scaling-stroke" />
+        </svg>
+        <figcaption class="burndown-axis">
+          <span>{first() === undefined ? "" : dayText((first() as DayPoint).day)}</span>
+          <span>{end() === undefined ? "" : dayText((end() as DayPoint).day)}</span>
+        </figcaption>
+      </figure>
+    </Show>
   );
 }

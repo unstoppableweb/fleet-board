@@ -81,7 +81,7 @@ export function dateDay(date: string): number | undefined {
 /**
  * The day series from `start`'s day to `end`'s day, both included (`end`
  * before `start` gives the one day of `start`): the project's created_at to
- * its target date, or to today without one.
+ * its target date or today, whichever is later.
  */
 export function daySeries(tasks: readonly ProgressTask[], start: number, end: number): DayPoint[] {
   const first = dayStart(start);

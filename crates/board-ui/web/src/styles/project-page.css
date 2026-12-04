@@ -7,7 +7,7 @@
 .project-tabs {
   display: flex;
   width: 100%;
-  max-width: 1240px;
+  max-width: 760px;
   margin: 0 auto;
   padding: var(--space-item) var(--space-group) 0;
   box-sizing: border-box;
@@ -69,7 +69,7 @@
 }
 
 /* The series' key: a short line in the series' color before its name. */
-.progress-key::before {
+.progress-counts dt::before {
   content: "";
   display: inline-block;
   width: 10px;
@@ -185,6 +185,10 @@
   font-weight: var(--font-weight-medium);
 }
 
+.project-panel > .item-section > .feed > :not(.comment) {
+  display: none;
+}
+
 /* Narrow: the tabs and tab panels take the phone's gutters. */
 @media (max-width: 600px) {
   .project-tabs {
@@ -194,11 +198,4 @@
   .project-panel {
     padding: var(--space-group) var(--space-item);
   }
-}
-
-/* The Activity tab shows the project's feed, then the item panel's Activity section with only
-   its comment box: its heading and the item's own feed (the project's events, which the
-   project's feed holds too) stay mounted for the peek but hidden here. */
-.project-panel > .item-section > :not(.comment-form) {
-  display: none;
 }

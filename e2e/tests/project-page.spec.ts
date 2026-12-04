@@ -33,18 +33,23 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(assignees.last()).toHaveAttribute("data-agent", "none");
   await expect(assignees.last()).toContainText("3");
 
-  // Activity: its own address; the project's and its tasks' activity with the comments, over the comment box.
+  // Activity: the project's comment threads and task activity have separate rows.
   await page.getByRole("tab", { name: "Activity" }).click();
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/activity$`));
   await expect(projectPage).toHaveAttribute("data-tab", "activity");
   const feed = page.getByTestId("project-activity");
   await expect(feed).toHaveAttribute("data-loaded", "true");
-  await expect(feed.getByTestId("activity-comment")).toHaveCount(3);
-  await expect(page.getByTestId("project-activity-tab").getByTestId("comment-form")).toBeVisible();
+  await expect(feed.getByTestId("activity-comment")).toHaveCount(1);
+  const activity = page.getByTestId("project-activity-tab");
+  await expect(activity.getByTestId("comment")).toHaveCount(2);
+  await expect(activity.getByTestId("comment").first()).toBeVisible();
+  await expect(activity.getByTestId("comment-form")).toBeVisible();
 
   // Tasks, by the arrow key: its own address, which a reload keeps; the groups in board order with their counts.
+  const historyLength = await page.evaluate(() => history.length);
   await page.keyboard.press("ArrowRight");
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/tasks$`));
+  expect(await page.evaluate(() => history.length)).toBe(historyLength);
   await page.reload();
   await expect(projectPage).toHaveAttribute("data-tab", "tasks", { timeout: 15_000 });
   await expect(page).toHaveURL(new RegExp(`/projects/i/${project.item.number}/tasks$`));
@@ -62,7 +67,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
 
   // A row opens its task's page.
   const first = tasks[0].item;
-  await page.locator(`[data-testid="grouped-row"][data-ref="${board}#${first.number}"]`).click();
+  await page.locator(`[data-testid="grouped-row"][data-ref="#${first.number}"]`).click();
   await expect(page).toHaveURL(new RegExp(`/b/${board}/i/${first.number}$`));
   await expect(panel).toHaveAttribute("data-item", String(first.number));
   await expect(panel).toHaveAttribute("data-layout", "page");

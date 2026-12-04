@@ -97,6 +97,7 @@ export function admits(event: EventEnvelope, kinds: readonly ActivityKind[]): bo
 export class ActivityFeed {
   items: EventEnvelope[] = [];
   next: PageToken | undefined;
+  boundary = Number.POSITIVE_INFINITY;
   /** Whether the first page of the current epoch is in. */
   loaded = false;
   loading = false;
@@ -123,6 +124,7 @@ export class ActivityFeed {
     private readonly board: string,
     /** Another scope than the board: a project's tasks (`{ project }`) or one item (`{ item }`). */
     private readonly scope?: { project: string } | { item: string },
+    private readonly visible: (event: EventEnvelope) => boolean = () => true,
   ) {}
 
   subscribe(fn: () => void): () => void {
@@ -171,6 +173,7 @@ export class ActivityFeed {
     this.items = [];
     this.seqs.clear();
     this.next = undefined;
+    this.boundary = Number.POSITIVE_INFINITY;
     this.loaded = false;
     this.mark = -1;
     this.held = [];
@@ -208,10 +211,11 @@ export class ActivityFeed {
       }
       for (const event of page.items) {
         this.learn(event);
-        if (this.seqs.has(event.seq) || NOT_ACTIVITY.has(event.kind) || isSubscriberEcho(event)) continue;
+        if (this.seqs.has(event.seq) || NOT_ACTIVITY.has(event.kind) || isSubscriberEcho(event) || !this.visible(event)) continue;
         this.seqs.add(event.seq);
         this.items.push(event);
       }
+      this.boundary = page.items.at(-1)?.seq ?? this.boundary;
       this.next = page.next;
       this.loaded = true;
       if (first) {
@@ -251,12 +255,19 @@ export class ActivityFeed {
       return;
     }
     if (this.storeId !== null && cursorStoreId(event.cursor) !== this.storeId) return;
-    if (event.seq <= this.mark || this.seqs.has(event.seq) || !admits(event, this.filter)) return;
+    if (event.seq <= this.mark || this.seqs.has(event.seq) || !admits(event, this.filter) || !this.visible(event)) return;
     this.seqs.add(event.seq);
     // Newest first; the stream is ordered, so usually the front.
     let index = 0;
     while (index < this.items.length && (this.items[index] as EventEnvelope).seq > event.seq) index += 1;
     this.items.splice(index, 0, event);
+    this.notify();
+  }
+
+  prune(): void {
+    const items = this.items.filter(this.visible);
+    if (items.length === this.items.length) return;
+    this.items = items;
     this.notify();
   }
 
@@ -317,11 +328,11 @@ export class ActivityFeed {
 /**
  * Several feeds as one list, newest first, each event once (by seq). A feed
  * with more pages hides what lies below, so the list stops at the highest
- * of those feeds' oldest rows; `next` is the feeds whose next page moves
+ * of those feeds' raw page boundaries; `next` is the feeds whose next page moves
  * that line (only they need "Load more").
  */
 export function mergeFeeds(feeds: readonly ActivityFeed[]): { items: EventEnvelope[]; next: ActivityFeed[] } {
-  const floor = (feed: ActivityFeed): number => (feed.more ? (feed.items.at(-1)?.seq ?? Number.POSITIVE_INFINITY) : Number.NEGATIVE_INFINITY);
+  const floor = (feed: ActivityFeed): number => (feed.more ? feed.boundary : Number.NEGATIVE_INFINITY);
   const line = Math.max(...feeds.map(floor));
   const bySeq = new Map<number, EventEnvelope>();
   for (const feed of feeds) for (const event of feed.items) if (event.seq >= line && !bySeq.has(event.seq)) bySeq.set(event.seq, event);

@@ -24,8 +24,6 @@ export interface RowGroup {
 
 export function GroupedRows(props: {
   groups: readonly RowGroup[];
-  /** The board's slug (the rows' refs). */
-  slug: () => string;
   href: (card: ItemCard) => string;
   label: (id: string) => Label | undefined;
   now: () => number;
@@ -42,7 +40,7 @@ export function GroupedRows(props: {
     <div class="grouped-list" data-testid={props.testid}>
       <For each={props.groups}>
         {(group) => (
-          <section class="grouped" data-testid="grouped-group" data-status={group.name} aria-label={redactText(group.name)}>
+          <section class="grouped" data-testid="grouped-group" data-status={group.id} aria-label={redactText(group.name)}>
             <h3 class="grouped-head">
               <button type="button" class="grouped-toggle" data-testid="grouped-toggle" aria-expanded={!closed().has(group.id)} onClick={() => toggle(group.id)}>
                 <span class="grouped-chevron">
@@ -60,10 +58,8 @@ export function GroupedRows(props: {
                 <For each={group.rows}>
                   {(card) => (
                     <li>
-                      <a class="grouped-row" href={props.href(card)} data-testid="grouped-row" data-ref={`${props.slug()}#${card.number}`}>
-                        <span class="grouped-ref">
-                          {props.slug()}#{card.number}
-                        </span>
+                      <a class="grouped-row" href={props.href(card)} data-testid="grouped-row" data-ref={`#${card.number}`}>
+                        <span class="grouped-ref">#{card.number}</span>
                         <StatusGlyph category={group.category} color={group.color} label={redactText(group.name)} />
                         <span class="grouped-title">{redactText(card.title)}</span>
                         <span class="grouped-labels">
