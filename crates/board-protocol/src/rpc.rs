@@ -73,7 +73,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 96] = [
+pub const METHOD_NAMES: [&str; 97] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -118,6 +118,7 @@ pub const METHOD_NAMES: [&str; 96] = [
     "parse_filter",
     "query_items",
     "facet_counts",
+    "stats",
     "get_board_view",
     "update_item",
     "move_item",
@@ -1159,6 +1160,40 @@ pub struct FacetCountsParams {
 /// The result of `facet_counts`: `{values: [{key, name?, count}], total,
 /// hidden_by_filters, truncated?, cursor}`.
 pub type FacetCountsResult = board_core::filter::FacetCounts;
+
+/// Parameters for `stats` (feature `stats`): day series of item counts and
+/// activity over a date range, for the items that match the filters now.
+/// Every filter uses the item's CURRENT board, project and owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsParams {
+    /// Only these boards (ids or slugs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardRef>,
+    /// Every board. Exactly one of `boards` and `all_boards` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_boards: bool,
+    /// Only tasks in one of these projects (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ItemRef>,
+    /// Only items that one of these agents owns (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<AgentLookup>,
+    /// Tasks (the default) or projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    /// The first day of the range, in the caller's offset.
+    pub from: board_core::DueDate,
+    /// The last day of the range (at most 180 days in all).
+    pub to: board_core::DueDate,
+    /// The caller's offset from UTC in minutes, east positive (-840 to 840;
+    /// default 0). A day starts at midnight in this offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_offset_min: Option<i32>,
+}
+
+/// The result of `stats`: `{days: [{day, created, completed, scope, done,
+/// comments, status_changes}], waits_open_now, truncated?, cursor}`.
+pub type StatsResult = board_core::Stats;
 
 /// Parameters for `get_board_view`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -2904,6 +2939,7 @@ method!(
     FacetCountsParams,
     FacetCountsResult
 );
+method!(StatsMethod, "stats", false, StatsParams, StatsResult);
 method!(
     GetBoardViewMethod,
     "get_board_view",
@@ -3344,6 +3380,8 @@ pub enum RequestBody {
     QueryItems(QueryItemsParams),
     /// Count the cards for each value of one property, under the other filters.
     FacetCounts(FacetCountsParams),
+    /// Day series of item counts and activity over a date range.
+    Stats(StatsParams),
     /// Read a board's columns and label catalog.
     GetBoardView(GetBoardViewParams),
     /// Update item fields.
@@ -3498,6 +3536,7 @@ impl RequestBody {
             Self::ParseFilter(_) => "parse_filter",
             Self::QueryItems(_) => "query_items",
             Self::FacetCounts(_) => "facet_counts",
+            Self::Stats(_) => "stats",
             Self::GetBoardView(_) => "get_board_view",
             Self::UpdateItem(_) => "update_item",
             Self::MoveItem(_) => "move_item",

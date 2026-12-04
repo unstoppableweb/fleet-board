@@ -3066,6 +3066,7 @@ impl Board {
             // Boxed: the query's future stays out of the dispatch future's size.
             RequestBody::QueryItems(params) => Box::pin(self.query_items(ctx, params)).await,
             RequestBody::FacetCounts(params) => Box::pin(self.facet_counts(ctx, params)).await,
+            RequestBody::Stats(params) => Box::pin(self.stats(params)).await,
             RequestBody::GetBoardView(params) => {
                 let board = self
                     .store
@@ -4298,6 +4299,57 @@ impl Board {
                     shape.log_scoped_stop(&error);
                     map_scoped_error(error)
                 })?,
+        )
+    }
+
+    /// `stats`: checks the request, then one store read. The store resolves
+    /// the boards, projects and owners inside that read, under its permit
+    /// and its deadline.
+    async fn stats(&self, params: rpc::StatsParams) -> Result<Value, ApiError> {
+        if params.all_boards != params.boards.is_empty() {
+            return Err(ApiError::invalid_request(
+                "stats: send either boards or all_boards",
+            ));
+        }
+        if params.boards.len() > limits::MAX_UNIFIED_BOARDS {
+            return Err(ApiError::invalid_request(format!(
+                "boards: at most {}",
+                limits::MAX_UNIFIED_BOARDS
+            )));
+        }
+        for (name, count) in [
+            ("projects", params.projects.len()),
+            ("owners", params.owners.len()),
+        ] {
+            if count > limits::STATS_MAX_FILTER_VALUES {
+                return Err(ApiError::invalid_request(format!(
+                    "{name}: at most {}",
+                    limits::STATS_MAX_FILTER_VALUES
+                )));
+            }
+        }
+        let days = params.to.days() - params.from.days() + 1;
+        if !(1..=limits::STATS_MAX_DAYS).contains(&days) {
+            return Err(ApiError::invalid_request(format!(
+                "stats: to must be on or after from, and the range at most {} days",
+                limits::STATS_MAX_DAYS
+            )));
+        }
+        value(
+            &self
+                .store
+                .stats(board_store::StatsQuery {
+                    boards: (!params.all_boards).then_some(params.boards),
+                    projects: params.projects,
+                    owners: params.owners,
+                    kind: params.kind.unwrap_or(ItemKind::Task),
+                    from: params.from,
+                    days,
+                    tz_offset_min: params.tz_offset_min.unwrap_or(0),
+                    max_events: limits::STATS_MAX_EVENTS,
+                })
+                .await
+                .map_err(map_store_error)?,
         )
     }
 
