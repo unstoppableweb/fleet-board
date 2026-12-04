@@ -3772,7 +3772,7 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         Ok((count, timeout))
     })
     .await?;
-    assert_eq!(readers, vec![(200_000, 5_000); 4]);
+    assert_eq!(readers, vec![(200_000, 5_000); 5]);
 
     // With the production budget, the same pages run to their end.
     test_support::set_query_budget(
@@ -5014,7 +5014,7 @@ async fn query_budget_ends_a_late_lock_wait_at_the_deadline() -> TestResult {
             .map_err(|e| StoreError::Internal(e.to_string()))
     })
     .await?;
-    assert_eq!(readers, vec![5_000; 4]);
+    assert_eq!(readers, vec![5_000; 5]);
     Ok(())
 }
 
@@ -9276,7 +9276,8 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
 
     // Back to version 38: the documented 40 → 39 and 39 → 38 downgrades,
     // read from ARCHITECTURE (no `due` column or indexes).
-    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
     Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
     Connection::open(&path)?.execute_batch(&runbook_39_to_38()?)?;
@@ -11778,7 +11779,8 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
     };
     // Back to version 39: the documented 40 → 39 downgrade, read from
     // ARCHITECTURE.
-    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
     Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
     assert_eq!(
@@ -11946,9 +11948,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
-    // Back to version 41 first: the documented 42 → 41 (delivery lanes)
-    // downgrade, read from ARCHITECTURE.
-    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     // The documented 41 → 40 downgrade, read from ARCHITECTURE. The step
     // refuses unless the store is at exactly 41: a store above 41 must run
     // the steps above it first. `execute_batch` stops at the first error,
@@ -11993,6 +11993,8 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         .ok_or("The step refuses a store at 42 that has an extra schema object.")?;
     assert_eq!(user_version(&extra)?, 42);
     assert_eq!(index_count(&extra)?, 1);
+    // The 42 → 41 step runs before 41 → 40.
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     // Back to version 40 from exactly 41. The step leaves no temporary
     // table, so the next step can run on the same connection.
     assert_eq!(user_version(&path)?, 41, "run the steps above 41 first");
@@ -12061,15 +12063,15 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     Ok(())
 }
 
-/// Version 41 to 42 adds `deliveries.lane` and the lane-aware live head
+/// Version 42 to 43 adds `deliveries.lane` and the lane-aware live head
 /// index. Existing rows become `immediate`, the store id and the cursor stay.
-/// The documented 42 → 41 step releases a pending digest row at once and
+/// The documented 43 → 42 step releases a pending digest row at once and
 /// removes the column; its guard refuses a database that is not at version
-/// 42. The schema-41 database it leaves keeps `0041`'s index.
+/// 43. The schema-42 database it leaves keeps `0041`'s index.
 #[tokio::test(flavor = "multi_thread")]
-async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestResult {
+async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("v41-delivery-lanes.db");
+    let path = dir.path().join("v42-delivery-lanes.db");
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let agent = actor.id().ok_or("the test actor is an agent")?;
@@ -12152,28 +12154,28 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         )
     };
 
-    // The guard refuses a copy of the store that is not at version 42 in
+    // The guard refuses a copy of the store that is not at version 43 in
     // the operator's sqlite3 shell, its error
     // says to run the steps above it first, and nothing changes: not the
     // version, the schema or the data.
-    let above = dir.path().join("above-42.db");
+    let above = dir.path().join("above-43.db");
     Connection::open(&path)?.execute(
         "VACUUM INTO ?1",
         [above.to_str().ok_or("a temporary path that is not UTF-8")?],
     )?;
-    Connection::open(&above)?.pragma_update(None, "user_version", 43)?;
-    refused_42_to_41(
+    Connection::open(&above)?.pragma_update(None, "user_version", 44)?;
+    refused_43_to_42(
         &above,
-        "this step needs user_version 42: run the steps above it first",
+        "this step needs user_version 43: run the steps above it first",
     )?;
-    assert_eq!(version(&above)?, 43);
+    assert_eq!(version(&above)?, 44);
     assert!(has_lane(&above)?);
     assert_eq!(index_count(&above, "deliveries_live_head_lane")?, 1);
     assert_eq!(index_count(&above, "deliveries_live_head")?, 0);
     assert_eq!(digest_row(&above)?, ("digest".to_owned(), 9_000_000));
 
     // The guard also refuses while a frozen digest
-    // batch is live, since a schema-41 binary would retry its payload without
+    // batch is live, since a schema-42 binary would retry its payload without
     // `lane` under the same key. Nothing changes; once the batch is gone the
     // step runs.
     let freeze = |state: &str, key: Option<&str>| -> Result<usize, rusqlite::Error> {
@@ -12184,8 +12186,8 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     };
     for state in ["pending", "retrying", "in_flight"] {
         freeze(state, Some("batch_frozen_digest"))?;
-        refused_42_to_41(&path, "wait_for_the_live_frozen_digest_batches")?;
-        assert_eq!(version(&path)?, 42);
+        refused_43_to_42(&path, "wait_for_the_live_frozen_digest_batches")?;
+        assert_eq!(version(&path)?, 43);
         assert!(has_lane(&path)?);
         assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
         assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
@@ -12193,7 +12195,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     freeze("pending", None)?;
 
     // The guard also refuses while a live frozen batch
-    // of either lane holds a `role_changed` notice, since a schema-41 binary
+    // of either lane holds a `role_changed` notice, since a schema-42 binary
     // reads its topic as unknown and would resend another body under the
     // same key. Here a frozen immediate batch holds one; nothing changes.
     // Once the batch is gone the step runs.
@@ -12218,8 +12220,8 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     };
     let before = row(&path)?;
     assert_eq!(before.0, "in_flight");
-    refused_42_to_41(&path, "wait_for_the_live_batches_with_role_changed_notices")?;
-    assert_eq!(version(&path)?, 42);
+    refused_43_to_42(&path, "wait_for_the_live_batches_with_role_changed_notices")?;
+    assert_eq!(version(&path)?, 43);
     assert!(has_lane(&path)?);
     assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
     assert_eq!(row(&path)?, before);
@@ -12230,7 +12232,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     )?;
 
     // The guard also refuses while an agent has
-    // non-default `delivery_prefs`, which a schema-41 binary drops. Nothing
+    // non-default `delivery_prefs`, which a schema-42 binary drops. Nothing
     // changes; once the agent resets them the step runs. A topic list alone
     // (digests off) is non-default too.
     let prefs = |digest_topics: Vec<board_core::Topic>| board_core::AgentPatch {
@@ -12260,8 +12262,8 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         }
     };
     set_prefs(vec![board_core::Topic::Comment]).await?;
-    refused_42_to_41(&path, "reset_the_agents_delivery_prefs_first")?;
-    assert_eq!(version(&path)?, 42);
+    refused_43_to_42(&path, "reset_the_agents_delivery_prefs_first")?;
+    assert_eq!(version(&path)?, 43);
     assert!(has_lane(&path)?);
     assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
     set_prefs(vec![]).await?;
@@ -12273,7 +12275,9 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     let behind = dir.path().join("frozen-behind-digest.db");
     Connection::open(&path)?.execute(
         "VACUUM INTO ?1",
-        [behind.to_str().ok_or("a temporary path that is not UTF-8")?],
+        [behind
+            .to_str()
+            .ok_or("a temporary path that is not UTF-8")?],
     )?;
     {
         let connection = Connection::open(&behind)?;
@@ -12307,12 +12311,13 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             .await?;
         store.close().await?;
     }
-    let queue = |path: &std::path::Path| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
-        Connection::open(path)?
-            .prepare("SELECT lane,state,batch_key FROM deliveries ORDER BY seq")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect()
-    };
+    let queue =
+        |path: &std::path::Path| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
+            Connection::open(path)?
+                .prepare("SELECT lane,state,batch_key FROM deliveries ORDER BY seq")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        };
     let before = queue(&behind)?;
     assert_eq!(
         before,
@@ -12326,8 +12331,11 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             ("immediate".to_owned(), "pending".to_owned(), None),
         ]
     );
-    refused_42_to_41(&behind, "wait_for_the_frozen_batches_behind_older_pending_rows")?;
-    assert_eq!(version(&behind)?, 42);
+    refused_43_to_42(
+        &behind,
+        "wait_for_the_frozen_batches_behind_older_pending_rows",
+    )?;
+    assert_eq!(version(&behind)?, 43);
     assert!(has_lane(&behind)?);
     assert_eq!(queue(&behind)?, before);
 
@@ -12341,7 +12349,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
 
     // A frozen immediate batch that is retrying with
     // an open interval (one a degrade of the digest lane left open) keeps its
-    // key and payload, and the step closes its interval, since schema 41
+    // key and payload, and the step closes its interval, since schema 42
     // would charge the whole wait to its retry budget.
     let frozen_row = |path: &std::path::Path| -> Result<
         (String, String, String, i64, Option<i64>),
@@ -12360,8 +12368,8 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     let open = frozen_row(&path)?;
     assert_eq!(open.4, Some(37));
 
-    // Back to version 41: the documented 42 → 41 step, read from ARCHITECTURE.
-    run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+    // The documented 43 → 42 step removes lanes and keeps the 0042 migration.
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     assert_eq!(
         frozen_row(&path)?,
         (open.0, open.1, open.2, open.3, None),
@@ -12371,7 +12379,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,failing_ms=0 WHERE message_id=?",
         [&role],
     )?;
-    assert_eq!(version(&path)?, 41);
+    assert_eq!(version(&path)?, 42);
     assert!(!has_lane(&path)?);
     assert_eq!(index_count(&path, "items_waiting_since")?, 1, "0041 stays");
     assert_eq!(index_count(&path, "deliveries_live_head")?, 1);
@@ -12396,6 +12404,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     assert_eq!(batch.payload.lane, None);
     upgraded.close().await?;
     assert_eq!(version(&path)?, SCHEMA_VERSION);
+    assert!(dir.path().join("v42-delivery-lanes.db.pre-43.bak").exists());
     assert!(has_lane(&path)?);
     assert_eq!(index_count(&path, "deliveries_live_head")?, 0);
     assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
@@ -12408,7 +12417,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     };
     assert_eq!(lanes, ["immediate"]);
 
-    // A database at version 41 that already has the
+    // A database at version 42 that already has the
     // `lane` column (a partial manual change) but not the lane index gets
     // the index on open, which every claim needs by name, and loses the old
     // head index.
@@ -12418,7 +12427,7 @@ async fn v41_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             "DROP INDEX deliveries_live_head_lane;
              CREATE INDEX deliveries_live_head ON deliveries(channel_id,seq) WHERE state IN ('pending','retrying','in_flight');",
         )?;
-        connection.pragma_update(None, "user_version", 41)?;
+        connection.pragma_update(None, "user_version", 42)?;
     }
     SqliteStore::open(&path)?.close().await?;
     assert_eq!(version(&path)?, SCHEMA_VERSION);
@@ -12618,22 +12627,22 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
-/// The 42 → 41 step (delivery lanes), which runs before 41 → 40.
-fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
-    runbook_step("  -- 42 → 41: release digest rows and remove the delivery lane.")
+/// The 43 → 42 step (delivery lanes), which runs before 42 → 41.
+fn runbook_43_to_42() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 43 → 42: release digest rows and remove the delivery lane.")
 }
 
-/// Runs the 42 → 41 step as the operator's `sqlite3` shell does and checks
+/// Runs the 43 → 42 step as the operator's `sqlite3` shell does and checks
 /// that its guard refuses it with the named constraint.
-fn refused_42_to_41(
+fn refused_43_to_42(
     path: &std::path::Path,
     constraint: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let step = runbook_42_to_41()?;
+    let step = runbook_43_to_42()?;
     for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
         let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
             .err()
-            .ok_or_else(|| format!("the guard refuses the 42 → 41 step: {session:?}"))?;
+            .ok_or_else(|| format!("the guard refuses the 43 → 42 step: {session:?}"))?;
         assert!(
             error.to_string().contains(constraint),
             "refused, but not by {constraint}: {error}"
@@ -12645,6 +12654,201 @@ fn refused_42_to_41(
 /// The 41 → 40 step (the waiting order index), which runs before 40 → 39.
 fn runbook_41_to_40() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 41 → 40: drop the 0041 waiting order index.")
+}
+
+/// The 42 → 41 step, which runs before 41 → 40.
+fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 42 → 41: only version-41 inbox kinds; set the version back.")
+}
+
+/// Version 41 to 42 changes only the version, and keeps the data, the store
+/// id and the cursor. The documented 42 → 41 step only sets the version
+/// back; its guard refuses a database that is not at version 42, or that
+/// holds an inbox kind outside the version-41 set, and leaves it unchanged.
+/// A store newer than the binary is refused at start, as a version-41
+/// binary refuses a version-42 store.
+#[tokio::test(flavor = "multi_thread")]
+async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_store_id() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v41-inbox-kinds.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let store_id = store.store_id();
+    store
+        .send_message(
+            &WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp(10),
+                idempotency: None,
+                surface: None,
+            },
+            board_store::SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: board_core::MessageBody::parse("kept through the downgrade")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?;
+    let head = store.head().await?;
+    let start = Cursor::start(store_id);
+    let kept = store.inbox_after(agent, &start, 10).await?;
+    assert_eq!(kept.len(), 1);
+    store.close().await?;
+    let connection = Connection::open(&path)?;
+    let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
+    };
+    let kinds = |connection: &Connection| -> Result<Vec<String>, rusqlite::Error> {
+        connection
+            .prepare("SELECT kind FROM inbox_events WHERE recipient=? ORDER BY seq")?
+            .query_map([agent.to_string()], |row| row.get(0))?
+            .collect()
+    };
+    // Each refusal names its own check, so the operator knows what to do.
+    let version_refusal = "CHECK constraint failed: downgrade 42 to 41 needs user_version 42";
+    let kind_refusal = "CHECK constraint failed: inbox holds a kind that version 41 cannot read";
+    let refusal = |connection: &Connection| -> Result<String, Box<dyn std::error::Error>> {
+        match connection.execute_batch(&runbook_42_to_41()?) {
+            Ok(()) => Err("the 42 → 41 step ran".into()),
+            Err(error) => Ok(error.to_string()),
+        }
+    };
+    assert_eq!(user_version(&path)?, 43);
+    // The guard refuses a database above version 42: its newer downgrade
+    // steps run first.
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(version_refusal), "{refused}");
+    assert!(!refused.contains(kind_refusal), "{refused}");
+    drop(connection);
+    assert_eq!(user_version(&path)?, 43, "the refused step changed nothing");
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        kinds(&connection)?,
+        ["message_received"],
+        "the refused step changed nothing"
+    );
+    // The step refuses a store above 42.
+    connection.execute_batch("PRAGMA ignore_check_constraints=ON;")?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(version_refusal), "{refused}");
+    drop(connection);
+    assert_eq!(user_version(&path)?, 43, "the refused step changed nothing");
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    assert_eq!(user_version(&path)?, 42);
+    // The step refuses a store at 42 that has an extra schema object.
+    let extra = dir.path().join("extra-42.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [extra.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    let extra_connection = Connection::open(&extra)?;
+    extra_connection.execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
+    refusal(&extra_connection)?;
+    drop(extra_connection);
+    assert_eq!(
+        user_version(&extra)?,
+        42,
+        "the refused step changed nothing"
+    );
+    let connection = Connection::open(&path)?;
+    // The guard refuses a database below version 42.
+    connection.execute_batch("PRAGMA user_version=40;")?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(version_refusal), "{refused}");
+    assert!(!refused.contains(kind_refusal), "{refused}");
+    drop(connection);
+    assert_eq!(user_version(&path)?, 40, "the refused step changed nothing");
+    let connection = Connection::open(&path)?;
+    connection.execute_batch("PRAGMA user_version=42;")?;
+    // An inbox kind from after version 41 that a version-41 binary cannot
+    // replay: the guard refuses, and the store keeps its version and every
+    // row.
+    connection.execute(
+        "INSERT INTO inbox_events(recipient,seq,tag,at,kind,data) \
+         SELECT recipient,2,tag,at,'a_later_kind',data FROM inbox_events \
+         WHERE recipient=? AND seq=1",
+        [agent.to_string()],
+    )?;
+    let refused = refusal(&connection)?;
+    assert!(refused.contains(kind_refusal), "{refused}");
+    assert!(!refused.contains(version_refusal), "{refused}");
+    drop(connection);
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        kinds(&connection)?,
+        ["message_received", "a_later_kind"],
+        "the refused step changed nothing"
+    );
+    assert_eq!(user_version(&path)?, 42, "the refused step changed nothing");
+    connection.execute("DELETE FROM inbox_events WHERE kind='a_later_kind'", [])?;
+    // Back to version 41: the documented 42 → 41 step, read from
+    // ARCHITECTURE.
+    connection.execute_batch(&runbook_42_to_41()?)?;
+    assert_eq!(kinds(&connection)?, ["message_received"]);
+    let guard_tables: u32 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_temp_master WHERE name LIKE 'downgrade_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        guard_tables, 0,
+        "the step drops its guard tables before COMMIT"
+    );
+    drop(connection);
+    assert_eq!(user_version(&path)?, 41);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    assert_eq!(upgraded.inbox_after(agent, &start, 10).await?, kept);
+    upgraded.close().await?;
+    assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+    assert!(dir.path().join("v41-inbox-kinds.db.pre-42.bak").exists());
+    // The runbook has one backup rule that cannot go stale: restore the
+    // newest `pre-*.bak` (the most recent upgrade's), after a version check.
+    let doc = std::fs::read_to_string(format!(
+        "{}/../../docs/ARCHITECTURE.md",
+        env!("CARGO_MANIFEST_DIR")
+    ))?;
+    let prose = doc
+        .split("**42 → 41 downgrade (inbox event kinds).**")
+        .nth(1)
+        .and_then(|rest| rest.split("```sql").next())
+        .ok_or("the runbook has no 42 → 41 step")?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for text in [
+        "the newest `board.db.pre-*.bak` by modification time",
+        "`ls -t \"$BOARD_HOME\"/board.db.pre-*.bak | head -1`",
+        "Before the restore, check its version with `sqlite3 <file> 'PRAGMA user_version;'`",
+        "version 1 or 2 is the legacy archive, which no binary migrates",
+        "fix forward or restore a `board backup` copy",
+        "`sqlite3 -init /dev/null -batch -bail \"$BOARD_HOME/board.db\" < downgrade-42-to-41.sql`",
+        "never paste it into an interactive `sqlite3` prompt",
+    ] {
+        assert!(prose.contains(text), "the runbook says {text:?}: {prose}");
+    }
+    for stale in ["start version", "first opened"] {
+        assert!(
+            !prose.to_lowercase().contains(stale),
+            "the runbook has no per-start-version list: {prose}"
+        );
+    }
+
+    // A store newer than the binary is refused at start.
+    Connection::open(&path)?.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+    let refused = SqliteStore::open(&path);
+    assert!(
+        matches!(&refused, Err(StoreError::Unavailable(text)) if text.contains("newer than this binary")),
+        "{refused:?}"
+    );
+    Ok(())
 }
 
 /// The 38 → 37 downgrade runs only before any comment-history data exists:
@@ -12716,9 +12920,10 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
                 .await?;
         }
         store.close().await?;
-        // The runbook steps down newest first: 42 → 41, 41 → 40, 40 → 39,
-        // then 39 → 38 (due dates), before 38 → 37.
-        run_in_sqlite3_shell(&path, &runbook_42_to_41()?)?;
+        // The runbook steps down newest first: 43 → 42, 42 → 41, 41 → 40,
+        // 40 → 39, then 39 → 38 (due dates), before 38 → 37.
+        run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+        Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
         Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
         Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
         Connection::open(&path)?.execute_batch(&runbook_39_to_38()?)?;

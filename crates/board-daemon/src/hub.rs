@@ -1186,6 +1186,9 @@ mod tests {
         ) -> StoreResult<board_core::filter::FacetCounts> {
             unimplemented!("not used by EventHub tests")
         }
+        async fn stats(&self, _query: board_store::StatsQuery) -> StoreResult<board_core::Stats> {
+            unimplemented!("not used by EventHub tests")
+        }
         async fn query_items_in_scope(
             &self,
             _scope: board_store::CatalogQuery,

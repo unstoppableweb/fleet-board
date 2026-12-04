@@ -124,6 +124,8 @@ pub use group::{
     facet_counts_contract, grouped_paging_change_contract, grouped_scope_snapshot_contract,
     query_groups_contract,
 };
+mod stats;
+pub use stats::stats_contract;
 mod title_search;
 pub use title_search::title_search_contract;
 mod regressions;
@@ -2357,6 +2359,7 @@ where
     Box::pin(filter_catalog_contract(factory().await)).await?;
     Box::pin(query_groups_contract(factory().await)).await?;
     Box::pin(facet_counts_contract(factory().await)).await?;
+    Box::pin(stats_contract(factory().await)).await?;
     Box::pin(grouped_paging_change_contract(factory().await)).await?;
     Box::pin(title_search_contract(factory().await)).await?;
     board_status_contract(factory().await).await?;
@@ -2559,6 +2562,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::facet_counts_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn stats_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::stats_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

@@ -1008,7 +1008,11 @@ pub async fn delivery_lanes_failure_contract(store: Arc<dyn Store>) -> CaseResul
     store
         .test_delivery_succeeded(lanes.id()?, &channel_id, Timestamp(recovered))
         .await?;
-    assert!(store.renew_delivery(&busy, Timestamp(recovered + 1)).await?);
+    assert!(
+        store
+            .renew_delivery(&busy, Timestamp(recovered + 1))
+            .await?
+    );
     store
         .finish_delivery(
             &busy,

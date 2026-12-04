@@ -130,6 +130,13 @@
   justify-content: center;
 }
 
+/* The icon primitive's base rule (as in ui/popover.css), which the panel no longer gets
+   through the popover's chunk: the due picker's popover loads only when it opens. */
+.ui-icon {
+  flex: none;
+  display: block;
+}
+
 .chip-x .ui-icon {
   width: 12px;
   height: 12px;

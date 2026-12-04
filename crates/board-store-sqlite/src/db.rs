@@ -45,9 +45,13 @@ const QUERY_OWNER_RANK_INDEX_SCHEMA_VERSION: u32 = 40;
 /// Migration 0041 indexes one agent's waits in the waiting order, so a page
 /// of that order seeks to its token.
 const WAITING_ORDER_INDEX_SCHEMA_VERSION: u32 = 41;
-/// Migration 0042 adds the delivery lane of each outbox row and a lane-aware
+/// Migration 0042 changes nothing but the version: binaries from it on skip a
+/// stored inbox event of a kind they do not know; a binary before it stops
+/// its inbox replay at such a row, so it refuses the store instead.
+const INBOX_EVENT_KINDS_SCHEMA_VERSION: u32 = 42;
+/// Migration 0043 adds the delivery lane of each outbox row and a lane-aware
 /// live head index.
-const DELIVERY_LANES_SCHEMA_VERSION: u32 = 42;
+const DELIVERY_LANES_SCHEMA_VERSION: u32 = 43;
 
 /// Latest SQLite schema version understood by this backend.
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = DELIVERY_LANES_SCHEMA_VERSION;
@@ -968,9 +972,15 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", WAITING_ORDER_INDEX_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < INBOX_EVENT_KINDS_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0042_inbox_event_kinds.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", INBOX_EVENT_KINDS_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     if from < DELIVERY_LANES_SCHEMA_VERSION {
         // As for `0039`: a database that already has the column (one an
-        // older test stepped down without the 42 → 41 step) keeps it.
+        // older test stepped down without the 43 → 42 step) keeps it.
         let present: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deliveries') WHERE name='lane')",
@@ -987,7 +997,7 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
             )
             .map_err(error)?;
         } else {
-            conn.execute_batch(include_str!("../migrations/0042_delivery_lanes.sql"))
+            conn.execute_batch(include_str!("../migrations/0043_delivery_lanes.sql"))
                 .map_err(error)?;
         }
         conn.pragma_update(None, "user_version", DELIVERY_LANES_SCHEMA_VERSION)

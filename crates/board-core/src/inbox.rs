@@ -330,8 +330,18 @@ pub enum MessageRemovalReason {
 }
 
 /// A change to one agent's private inbox stream.
+///
+/// The derive (`remote = "Self"`) gives the wire form of the known kinds;
+/// the trait impls below use it, and decode a kind that this build does
+/// not know as [`InboxEventBody::Unknown`] (serde's `other` rejects such a
+/// kind's `data` object in this adjacently tagged form).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+#[serde(
+    remote = "Self",
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case"
+)]
 pub enum InboxEventBody {
     /// A batch exhausted retries or was permanently refused.
     DeliveryFailed {
@@ -366,6 +376,42 @@ pub enum InboxEventBody {
         /// Why the rows were removed.
         reason: MessageRemovalReason,
     },
+    /// A stored event of a kind that this build does not know (a newer
+    /// boardd wrote it). Readers skip it and move their cursor past it, so
+    /// the stream does not stop at the row. Never written and never sent on
+    /// the wire.
+    Unknown,
+}
+
+/// The kinds that this build decodes; any other is `Unknown`.
+const INBOX_KINDS: [&str; 5] = [
+    "message_received",
+    "messages_read",
+    "messages_removed",
+    "delivery_failed",
+    "hook_acknowledged",
+];
+
+impl Serialize for InboxEventBody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The derived (remote) form: unchanged for every known kind.
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InboxEventBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Tagged {
+            kind: String,
+            #[serde(default)]
+            data: serde_json::Value,
+        }
+        let Tagged { kind, data } = Tagged::deserialize(deserializer)?;
+        Self::decode(&kind, data)
+            .map(|body| body.unwrap_or(Self::Unknown))
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl InboxEventBody {
@@ -377,19 +423,13 @@ impl InboxEventBody {
             Self::MessageReceived { .. } => "message_received",
             Self::MessagesRead { .. } => "messages_read",
             Self::MessagesRemoved { .. } => "messages_removed",
+            Self::Unknown => "unknown",
         }
     }
 
     /// Decodes a known event payload, returning `None` for future kinds.
     pub fn decode(kind: &str, data: serde_json::Value) -> Result<Option<Self>, serde_json::Error> {
-        if !matches!(
-            kind,
-            "message_received"
-                | "messages_read"
-                | "messages_removed"
-                | "delivery_failed"
-                | "hook_acknowledged"
-        ) {
+        if !INBOX_KINDS.contains(&kind) {
             return Ok(None);
         }
         let mut map = serde_json::Map::with_capacity(2);
@@ -398,7 +438,8 @@ impl InboxEventBody {
             serde_json::Value::String(kind.to_owned()),
         );
         map.insert("data".to_owned(), data);
-        serde_json::from_value(serde_json::Value::Object(map)).map(Some)
+        // The derived (remote) form, not the trait impl that calls this.
+        Self::deserialize(serde_json::Value::Object(map)).map(Some)
     }
 }
 
