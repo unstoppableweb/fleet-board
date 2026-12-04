@@ -204,7 +204,8 @@ impl ToolSpec {
     }
 }
 
-/// Arguments of `board_agent_update`: the caller's own display name only.
+/// Arguments of `board_agent_update`: the caller's own display name and
+/// delivery preferences only.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AgentUpdateArgs {
@@ -216,6 +217,11 @@ pub(crate) struct AgentUpdateArgs {
         reason = "absent leaves the name; null clears it"
     )]
     pub(crate) display_name: Option<Option<String>>,
+    /// Delivery lanes and digests: `digest_secs` (0 = off, else 60 to
+    /// 86400), `immediate_topics`, `digest_topics`; each present field
+    /// replaces that field. A preference never drops a notice.
+    #[serde(default)]
+    pub(crate) delivery_prefs: Option<board_core::DeliveryPrefsPatch>,
 }
 
 /// Arguments of `board_inbox_wait`: the `board inbox wait` filters.
@@ -614,9 +620,9 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             toolset: Agents,
             kind: Kind::AgentUpdate,
             destructive: false,
-            description: "Change your own display name (null clears it).",
+            description: "Change your own display name (null clears it) or delivery preferences (lanes and digests).",
             required: &[],
-            gated: &[],
+            gated: &[("delivery_prefs", board_protocol::feature::DELIVERY_LANES)],
             gated_any: &[],
             schema: schema_for::<AgentUpdateArgs>,
             validate: validate_as::<AgentUpdateArgs>,
@@ -662,10 +668,10 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// structured-waits fix-forward (#110) made it refuse a missing wait id and
 /// escape the Markdown it generates. `release_board_alias` (#101) waits for
 /// a change that places it in `board_admin`; its parameters have no JSON
-/// Schema yet. `facet_counts` waits for a later
-/// change that names its toolset; `query_items` and `parse_filter` are the
+/// Schema yet. `facet_counts` and `stats` wait for a later
+/// change that names their toolset; `query_items` and `parse_filter` are the
 /// tools `board_item_query` and `board_filter_parse`.
-pub const NOT_YET_EXPOSED: [&str; 2] = ["release_board_alias", "facet_counts"];
+pub const NOT_YET_EXPOSED: [&str; 3] = ["release_board_alias", "facet_counts", "stats"];
 
 /// The tool names a server lists for `toolsets` against `manifest`.
 pub fn tool_names(toolsets: Toolsets, manifest: &Manifest) -> Vec<&'static str> {

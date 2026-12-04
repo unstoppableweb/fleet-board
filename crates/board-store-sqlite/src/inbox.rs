@@ -360,9 +360,10 @@ fn regular_unread(conn: &Connection, agent: AgentId) -> Result<u64> {
 }
 
 fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
-    // Shadow mode: record the classifier's answer with the
-    // message; delivery timing does not read it. An overflow aggregate
-    // folds many actors' notices, so the last fold's actor does not count.
+    // Delivery lanes: record the classifier's answer with the message; the
+    // outbox row's lane comes from it and the recipient's preferences. An
+    // overflow aggregate folds many actors' notices, so the last fold's
+    // actor does not count.
     let human = message.kind == MessageKind::Notification
         && message.topic != Some(Topic::Overflow)
         && actor_is_human(m)?;
@@ -398,7 +399,7 @@ fn insert(m: &mut Mutation<'_>, message: &mut Message) -> Result<()> {
             params![db::integer(head.seq.0)?, message.id.to_string()],
         )
         .map_err(db::error)?;
-    crate::delivery::enqueue(m, message)
+    crate::delivery::enqueue(m, message, human)
 }
 
 pub(crate) fn read(m: &mut Mutation<'_>, ids: Vec<MessageId>) -> Result<Vec<Message>> {
@@ -737,6 +738,7 @@ pub(crate) fn notify_event(
             | EventBody::MemberJoined { auto: true, .. }
             | EventBody::MemberJoined { admin: true, .. }
             | EventBody::MemberLeft { admin: true, .. }
+            | EventBody::MemberRoleChanged { .. }
             | EventBody::CommentAdded { .. }
             | EventBody::ItemCreated { .. }
             | EventBody::ItemBoardChanged { .. }
@@ -959,6 +961,9 @@ pub(crate) fn notify_event(
         agent, admin: true, ..
     } = &event.body
     {
+        candidates.insert(agent.id);
+    }
+    if let EventBody::MemberRoleChanged { agent, .. } = &event.body {
         candidates.insert(agent.id);
     }
     candidates.extend(mention_recipients.keys().copied());

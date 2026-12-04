@@ -5,9 +5,9 @@ use crate::{
 };
 use board_core::{
     Agent, AgentId, AgentName, AgentRef, DeliveryChannel, DeliveryChannelRegistration,
-    DeliveryChannelState, DeliveryFailure, DeliveryFailureReason, DeliveryPayload, DeliveryResult,
-    EventBody, InboxEventBody, ItemChange, LastDelivery, Message, MessageBody, MessageId,
-    MessageKind, MessageRef, MessageSubject, Seq, Timestamp, Topic,
+    DeliveryChannelState, DeliveryFailure, DeliveryFailureReason, DeliveryLane, DeliveryPayload,
+    DeliveryPrefs, DeliveryResult, EventBody, InboxEventBody, ItemChange, LastDelivery, Message,
+    MessageBody, MessageId, MessageKind, MessageRef, MessageSubject, Seq, Timestamp, Topic,
 };
 use board_store::{
     BATCH_FAILING_LIMIT_MS, CHANNEL_PROBE_INTERVAL_MS, DeliveryBatch, DeliveryOutcome,
@@ -22,10 +22,12 @@ pub(crate) struct ProbeClaim {
     pub(crate) channel: DeliveryChannel,
     pub(crate) session: String,
 }
-// Visit one indexed live head per channel, rather than scanning every queued
-// message. A future retry or an in-flight head blocks later arrivals. `?1`
-// is the exclusion snapshot as a JSON array of channel ids.
-const DUE_HEADS: &str = "FROM delivery_channels c JOIN agents a ON a.id=c.agent JOIN deliveries d ON d.seq=(SELECT seq FROM deliveries head WHERE head.channel_id=c.id AND head.state IN ('pending','retrying','in_flight') ORDER BY head.seq LIMIT 1) WHERE c.active=1 AND c.state!='degraded' AND a.state='active' AND d.state IN ('pending','retrying') AND c.id NOT IN (SELECT value FROM json_each(?1))";
+// Visit one indexed live head per channel and lane, rather than scanning
+// every queued message. A future retry or an in-flight head blocks later
+// arrivals of its own lane only: an immediate row is never behind a digest
+// row. `?1` is the exclusion snapshot as a JSON array of channel ids: it
+// drops every lane head of an excluded channel.
+const DUE_HEADS: &str = "FROM delivery_channels c JOIN agents a ON a.id=c.agent JOIN (SELECT 'immediate' AS lane UNION ALL SELECT 'digest') l JOIN deliveries d ON d.seq=(SELECT seq FROM deliveries head WHERE head.channel_id=c.id AND head.lane=l.lane AND head.state IN ('pending','retrying','in_flight') ORDER BY head.seq LIMIT 1) WHERE c.active=1 AND c.state!='degraded' AND a.state='active' AND d.state IN ('pending','retrying') AND c.id NOT IN (SELECT value FROM json_each(?1))";
 
 pub(crate) fn recover(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -81,10 +83,28 @@ pub(crate) fn replace(
         })
         .collect()
 }
-pub(crate) fn enqueue(m: &Mutation<'_>, message: &Message) -> Result<()> {
-    // Shadow mode: the classification is logged and
-    // stored, and every row still goes into the channel's one lane. Only
-    // enum names are logged: no text, no ids.
+/// Enqueues `message` on each active channel of its recipient, in the lane
+/// the recipient's preferences give it. The lane is fixed
+/// here: a later preference change applies to new rows only. `human` is true
+/// when a human's request wrote the message.
+pub(crate) fn enqueue(m: &Mutation<'_>, message: &Message, human: bool) -> Result<()> {
+    let prefs: Option<String> = m
+        .conn
+        .query_row(
+            "SELECT json_extract(data,'$.delivery_prefs') FROM agents WHERE id=?",
+            [message.recipient.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db::error)?
+        .flatten();
+    let prefs: DeliveryPrefs = prefs
+        .as_deref()
+        .map(db::decode)
+        .transpose()?
+        .unwrap_or_default();
+    let lane = prefs.lane(message, human);
+    // Only enum names are logged: no text, no ids.
     tracing::debug!(
         topic = message.topic.map_or("direct", Topic::as_str),
         role = message
@@ -93,17 +113,28 @@ pub(crate) fn enqueue(m: &Mutation<'_>, message: &Message) -> Result<()> {
         urgency = message
             .urgency
             .map_or("unknown", board_core::Urgency::as_str),
+        lane = lane.as_str(),
         "delivery.classified"
     );
-    m.conn.execute("INSERT INTO deliveries(channel_id,message_id,created_at,next_at) SELECT c.id,?,?,? FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.agent=? AND c.active=1 AND a.state='active'",params![message.id.to_string(),m.ctx.now.0,m.ctx.now.0,message.recipient.to_string()]).map_err(db::error)?;
-    // A quiet channel holds each new row until `quiet_secs` after it was
-    // created. Only a channel's head decides when its next batch is frozen
+    // A digest row waits for the recipient's next digest time.
+    let digest = lane == DeliveryLane::Digest;
+    let due = if digest {
+        prefs.next_digest_at(message.recipient, m.ctx.now)
+    } else {
+        m.ctx.now
+    };
+    m.conn.execute("INSERT INTO deliveries(channel_id,message_id,created_at,next_at,lane) SELECT c.id,?,?,?,? FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.agent=? AND c.active=1 AND a.state='active'",params![message.id.to_string(),m.ctx.now.0,due.0,lane.as_str(),message.recipient.to_string()]).map_err(db::error)?;
+    // A quiet channel holds each new immediate row until `quiet_secs` after
+    // it was created. Only a lane's head decides when its next batch is frozen
     // (and that freezes every row behind it), so the batch is due a fixed
     // window after its first message: later arrivals join it without
     // extending it, a steady stream is still delivered once per window, and
     // when the head is read and cancelled the next row keeps its own window
-    // instead of becoming due at once. The registration count is bounded and
-    // the new row is found by its channel and message.
+    // instead of becoming due at once. The window bounds a digest row too:
+    // it waits for the first digest time at or after the window's end, so
+    // the administrator's quiet window holds for every push. The
+    // registration count is bounded and the new row is found by
+    // its channel and message.
     let channels = {
         let mut statement = m
             .conn
@@ -121,15 +152,21 @@ pub(crate) fn enqueue(m: &Mutation<'_>, message: &Message) -> Result<()> {
         if quiet_secs == 0 {
             continue;
         }
-        let due = m
-            .ctx
-            .now
-            .0
-            .saturating_add(i64::from(quiet_secs).saturating_mul(1_000));
+        let quiet_until = Timestamp(
+            m.ctx
+                .now
+                .0
+                .saturating_add(i64::from(quiet_secs).saturating_mul(1_000)),
+        );
+        let due = if digest {
+            prefs.digest_due_at(message.recipient, m.ctx.now, quiet_until)
+        } else {
+            quiet_until
+        };
         m.conn
             .execute(
                 "UPDATE deliveries SET next_at=? WHERE channel_id=? AND message_id=? AND state='pending'",
-                params![due, channel, message.id.to_string()],
+                params![due.0, channel, message.id.to_string()],
             )
             .map_err(db::error)?;
     }
@@ -319,7 +356,14 @@ fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()
     Ok(())
 }
 /// The largest number of unread messages one delivery batch freezes.
-const MAX_BATCH: usize = 100;
+const MAX_BATCH: i64 = 100;
+/// The first `?3` live rows of a channel's lane (`?1`, `?2`) in `seq` order,
+/// each with its message when unread. The lane's live head index gives them
+/// in order, so the `LIMIT` ends the scan: a new batch reads a bounded prefix
+/// of its lane, however long the lane is.
+const LANE_PREFIX: &str = "SELECT d.seq,d.state,d.next_at,m.data FROM deliveries d INDEXED BY deliveries_live_head_lane LEFT JOIN messages m ON m.id=d.message_id AND m.read_at IS NULL WHERE d.channel_id=?1 AND d.lane=?2 AND d.state IN ('pending','retrying','in_flight') ORDER BY d.seq LIMIT ?3";
+/// Freezes the pending rows of that prefix through `seq` `?4` as batch `?1`.
+const LANE_ASSIGN: &str = "UPDATE deliveries INDEXED BY deliveries_live_head_lane SET batch_key=?1 WHERE channel_id=?2 AND lane=?3 AND state IN ('pending','retrying','in_flight') AND seq<=?4 AND state='pending'";
 
 /// Active batch keys none of whose members is still unread, decided once per
 /// batch (one pass over the batch rows, each joined to its message by id)
@@ -492,9 +536,35 @@ fn set_health(
         )?;
     }
     if old == DeliveryChannelState::Degraded && state == DeliveryChannelState::Ok {
+        // The degraded wait never counts toward a retry budget: each retrying
+        // batch of the channel opens a new interval at its next claim, however
+        // it came to be retrying during the degrade (it was in backoff when the
+        // other lane degraded the channel, its lease expired, or it failed
+        // after the degrade). A batch still in flight was claimed before the
+        // degrade, which kept the degrade time in its `next_at`: its interval
+        // start moves later by the degraded wait, so its own outcome charges
+        // the time before the degrade and after the recovery only.
+        m.conn
+            .execute(
+                "UPDATE deliveries SET interval_at=CASE state WHEN 'retrying' THEN NULL ELSE interval_at+?1-next_at END WHERE channel_id=?2 AND state IN ('retrying','in_flight')",
+                params![m.ctx.now.0, id],
+            )
+            .map_err(db::error)?;
         let rearmed = rearm_unread(m, &agent, &channel)?;
         notify_recovered(m, &agent, &channel, rearmed)?;
     } else if old != DeliveryChannelState::Degraded && state == DeliveryChannelState::Degraded {
+        // A batch of the channel in flight now (the other lane's) was claimed
+        // before the degrade. The degrade charges it nothing: only its own
+        // outcome does. Its `next_at` (not read while in flight) keeps the
+        // degrade time, so a retry recorded during the degrade charges its
+        // interval up to the degrade only, and the recovery moves its
+        // interval start later by the degraded wait.
+        m.conn
+            .execute(
+                "UPDATE deliveries SET next_at=?1 WHERE channel_id=?2 AND state='in_flight'",
+                params![m.ctx.now.0, id],
+            )
+            .map_err(db::error)?;
         notify_degraded(m, &agent, &channel)?;
     }
     Ok(())
@@ -620,7 +690,9 @@ fn rearm_unread(m: &Mutation<'_>, owner: &Agent, channel: &DeliveryChannel) -> R
     let quiet_ms = i64::from(channel.registration.quiet_secs()).saturating_mul(1_000);
     let next_at = m.ctx.now.0.saturating_add(quiet_ms);
     for message_id in &message_ids {
-        m.conn.execute("INSERT INTO deliveries(channel_id,message_id,state,created_at,next_at,batch_key,batch_data,attempt,started_at,finished_at,failing_ms,interval_at,waits) VALUES(?,?,'pending',?,?,NULL,NULL,0,NULL,NULL,0,NULL,0) ON CONFLICT(channel_id,message_id) DO UPDATE SET state='pending',created_at=excluded.created_at,next_at=excluded.next_at,batch_key=NULL,batch_data=NULL,attempt=0,started_at=NULL,finished_at=NULL,failing_ms=0,interval_at=NULL,waits=0 WHERE deliveries.state NOT IN ('pending','retrying','in_flight')",params![channel.id,message_id,m.ctx.now.0,next_at]).map_err(db::error)?;
+        // A re-armed message is late already, so it goes in the immediate
+        // lane whatever its first lane was.
+        m.conn.execute("INSERT INTO deliveries(channel_id,message_id,state,created_at,next_at,batch_key,batch_data,attempt,started_at,finished_at,failing_ms,interval_at,waits,lane) VALUES(?,?,'pending',?,?,NULL,NULL,0,NULL,NULL,0,NULL,0,'immediate') ON CONFLICT(channel_id,message_id) DO UPDATE SET state='pending',created_at=excluded.created_at,next_at=excluded.next_at,batch_key=NULL,batch_data=NULL,attempt=0,started_at=NULL,finished_at=NULL,failing_ms=0,interval_at=NULL,waits=0,lane='immediate' WHERE deliveries.state NOT IN ('pending','retrying','in_flight')",params![channel.id,message_id,m.ctx.now.0,next_at]).map_err(db::error)?;
     }
     u64::try_from(message_ids.len()).map_err(db::invalid)
 }
@@ -866,16 +938,16 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
     // Stale cancellations normally happen at their originating mutation. This
     // also handles recovery from older binaries and incomplete legacy rows.
     let sql = format!(
-        "SELECT d.channel_id,d.batch_key {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
+        "SELECT d.channel_id,d.batch_key,d.lane {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
     );
-    let candidate: Option<(String, Option<String>)> = m
+    let candidate: Option<(String, Option<String>, String)> = m
         .conn
         .query_row(&sql, params![excluded, m.ctx.now.0], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()
         .map_err(db::error)?;
-    let Some((id, key)) = candidate else {
+    let Some((id, key, lane)) = candidate else {
         return Ok(None);
     };
     let mut batch = if let Some(key) = key {
@@ -899,20 +971,53 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
             )
             .map_err(db::error)?;
         let agent: Agent = db::one(m.conn, "agents", agent.parse::<AgentId>()?, "agent")?;
-        // A batch freezes at most MAX_BATCH unread messages, oldest first, so
-        // its payload and every per-batch query stay bounded; the rest wait
-        // for the next batch, and `unread` still carries the full count.
-        let messages: Vec<Message> = db::rows(
-            m.conn,
-            &format!(
-                "SELECT m.data FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE d.channel_id=? AND d.state='pending' AND m.read_at IS NULL ORDER BY d.seq LIMIT {MAX_BATCH}"
-            ),
-            vec![id.clone().into()],
-        )?;
-        if messages.is_empty() {
+        // A batch freezes at most MAX_BATCH unread messages of its lane,
+        // oldest first, from the lane's bounded prefix, so its payload and
+        // every per-batch query stay bounded; the rest wait for the next
+        // batch, and `unread` still carries the full count. A batch never
+        // mixes lanes. The immediate lane sweeps the pending rows behind its
+        // due head, as before lanes, up to the first row that a batch holds.
+        // The digest lane takes only its due prefix: it stops at the first
+        // unread row that is not due, so a row never goes out before an older
+        // one.
+        let digest = lane == DeliveryLane::Digest.as_str();
+        let mut messages: Vec<Message> = Vec::new();
+        let mut last = None;
+        {
+            let mut statement = m.conn.prepare(LANE_PREFIX).map_err(db::error)?;
+            let rows = statement
+                .query_map(params![id, lane, MAX_BATCH], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .map_err(db::error)?;
+            for row in rows {
+                let (seq, state, next_at, data) = row.map_err(db::error)?;
+                // A batch of this lane holds the row already: stop there, so
+                // a row that a recovery re-armed in front of a frozen batch
+                // never takes newer rows out before it.
+                if state != "pending" {
+                    break;
+                }
+                // Read: `cancel_stale` cancels it.
+                let Some(data) = data else {
+                    continue;
+                };
+                if digest && next_at > m.ctx.now.0 {
+                    break;
+                }
+                messages.push(db::decode(&data)?);
+                last = Some(seq);
+            }
+        }
+        let Some(last) = last else {
             cancel_stale(m.conn, m.ctx.now, excluded)?;
             return Ok(None);
-        }
+        };
         let mut payload = DeliveryPayload::from_messages(
             AgentRef::from(&agent),
             &messages,
@@ -921,20 +1026,12 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         );
         enrich_payload(m.conn, &mut payload)?;
         payload.session = agent.harness_ref.clone().unwrap_or_default();
+        // Only a digest batch names its lane: an immediate payload stays
+        // byte for byte what it was before lanes.
+        payload.lane = digest.then_some(DeliveryLane::Digest);
         let key = format!("batch_{}", MessageId::new());
-        let last: i64 = m
-            .conn
-            .query_row(
-                &format!("SELECT MAX(seq) FROM (SELECT d.seq FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE d.channel_id=? AND d.state='pending' AND m.read_at IS NULL ORDER BY d.seq LIMIT {MAX_BATCH})"),
-                [&id],
-                |r| r.get(0),
-            )
-            .map_err(db::error)?;
         m.conn
-            .execute(
-                "UPDATE deliveries SET batch_key=? WHERE channel_id=? AND state='pending' AND seq<=?",
-                params![key, id, last],
-            )
+            .execute(LANE_ASSIGN, params![key, id, lane, last])
             .map_err(db::error)?;
         DeliveryBatch {
             key,
@@ -966,8 +1063,76 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
     m.conn.execute("UPDATE deliveries SET batch_data=? WHERE seq=(SELECT MIN(seq) FROM deliveries WHERE batch_key=?)",params![db::encode(&batch)?,batch.key]).map_err(db::error)?;
     Ok(Some(batch))
 }
+/// After a `digest_secs` change, moves each pending digest row of the agent
+/// that no batch holds to its due time under `prefs` when that is earlier,
+/// never later; the lane stays. The due time keeps the quiet window of the
+/// row's channel from the row's creation. One statement per channel moves
+/// only the rows whose due time is earlier, inside SQLite: no row is loaded
+/// into memory.
+pub(crate) fn lower_digest_rows(
+    conn: &Connection,
+    agent: AgentId,
+    prefs: &DeliveryPrefs,
+    now: Timestamp,
+) -> Result<()> {
+    // `DeliveryPrefs::digest_due_at` in SQL, for the row's quiet bound
+    // (`created_at` plus `?2` ms): the next digest time after now (`?3`,
+    // now when digests are off) when the bound is not later; else the first
+    // digest time (`?3` plus whole periods of `?4` ms) at or after the
+    // bound, or the bound itself when digests are off.
+    const DUE: &str = "CASE WHEN created_at+?2<=?3 THEN ?3 WHEN ?4=0 THEN created_at+?2 ELSE ?3+((created_at+?2-?3+?4-1)/?4)*?4 END";
+    let first = prefs.digest_due_at(agent, now, Timestamp(i64::MIN));
+    let period = i64::from(prefs.digest_secs).saturating_mul(1_000);
+    let channels: Vec<(String, i64)> = {
+        let mut statement = conn
+            .prepare("SELECT id,COALESCE(json_extract(data,'$.quiet_secs'),0) FROM delivery_channels WHERE agent=?")
+            .map_err(db::error)?;
+        let rows = statement
+            .query_map([agent.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db::error)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(db::error)?
+    };
+    let mut update = conn
+        .prepare(&format!("UPDATE deliveries INDEXED BY deliveries_live_head_lane SET next_at={DUE} WHERE channel_id=?1 AND lane='digest' AND state IN ('pending','retrying','in_flight') AND state='pending' AND batch_key IS NULL AND {DUE}<next_at"))
+        .map_err(db::error)?;
+    for (channel, quiet_secs) in channels {
+        update
+            .execute(params![
+                channel,
+                quiet_secs.saturating_mul(1_000),
+                first.0,
+                period
+            ])
+            .map_err(db::error)?;
+    }
+    Ok(())
+}
 pub(crate) fn renew(m: &mut Mutation<'_>, batch: &DeliveryBatch) -> Result<bool> {
     if !current(m.conn, batch)? {
+        return Ok(false);
+    }
+    // A batch claimed before its channel degraded (in the other lane) does
+    // not start: it goes back to retrying with its frozen key, members and
+    // failing budget, as a reclaimed lease does, and runs after the recovery.
+    // The renew closes its interval and charges nothing, as a wait does: the
+    // degraded wait does not count toward the retry budget, also when the
+    // renew runs late. The next claim opens a new interval.
+    let degraded: bool = m
+        .conn
+        .query_row(
+            "SELECT state='degraded' FROM delivery_channels WHERE id=?",
+            [&batch.channel.id],
+            |r| r.get(0),
+        )
+        .map_err(db::error)?;
+    if degraded {
+        m.conn
+            .execute(
+                "UPDATE deliveries SET state='retrying',next_at=?1,started_at=NULL,interval_at=NULL WHERE batch_key=?2 AND attempt=?3 AND state='in_flight'",
+                params![m.ctx.now.0, batch.key, batch.attempt],
+            )
+            .map_err(db::error)?;
         return Ok(false);
     }
     m.conn
@@ -990,12 +1155,19 @@ pub(crate) fn finish(
     if !current(m.conn, batch)? {
         return Ok(());
     }
-    let (failing_ms, interval_at, waits): (u64, Option<i64>, u64) = m
+    let (failing_ms, interval_at, waits, degraded_at): (u64, Option<i64>, u64, i64) = m
         .conn
         .query_row(
-            "SELECT failing_ms,interval_at,waits FROM deliveries WHERE batch_key=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
+            "SELECT failing_ms,interval_at,waits,next_at FROM deliveries WHERE batch_key=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
             params![batch.key, batch.attempt],
-            |row| Ok((db::unsigned(row, 0)?, row.get(1)?, db::unsigned(row, 2)?)),
+            |row| {
+                Ok((
+                    db::unsigned(row, 0)?,
+                    row.get(1)?,
+                    db::unsigned(row, 2)?,
+                    row.get(3)?,
+                ))
+            },
         )
         .optional()
         .map_err(db::error)?
@@ -1008,9 +1180,25 @@ pub(crate) fn finish(
             |row| row.get(0),
         )
         .map_err(db::error)?;
+    let (dead, degraded): (u32, bool) = m
+        .conn
+        .query_row(
+            "SELECT consecutive_dead,state='degraded' FROM delivery_channels WHERE id=?",
+            [&batch.channel.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db::error)?;
+    // A result recorded during the degrade charges the interval up to the
+    // degrade at most (the degrade kept its time in `next_at`), whatever
+    // order the daemon runs it in.
+    let interval_end = if degraded {
+        m.ctx.now.0.min(degraded_at)
+    } else {
+        m.ctx.now.0
+    };
     let interval_start = interval_at.unwrap_or(started_at);
     let interval_ms =
-        u64::try_from(m.ctx.now.0.saturating_sub(interval_start).max(0)).map_err(db::invalid)?;
+        u64::try_from(interval_end.saturating_sub(interval_start).max(0)).map_err(db::invalid)?;
     let (outcome, failing_ms, waits) = match outcome {
         DeliveryOutcome::Retry { next_at } => {
             let failing_ms = failing_ms.saturating_add(interval_ms);
@@ -1048,17 +1236,46 @@ pub(crate) fn finish(
         }
         DeliveryOutcome::Dead => ("dead", m.ctx.now),
     };
-    m.conn.execute("UPDATE deliveries SET state=?,next_at=?,finished_at=?,started_at=NULL,failing_ms=?,interval_at=?,waits=? WHERE batch_key=? AND state='in_flight' AND attempt=?",params![state,next.0,if state=="retrying"{None}else{Some(m.ctx.now.0)},db::integer(failing_ms)?,m.ctx.now.0,db::integer(waits)?,batch.key,batch.attempt]).map_err(db::error)?;
-    let dead: u32 = m
-        .conn
-        .query_row(
-            "SELECT consecutive_dead FROM delivery_channels WHERE id=?",
-            [&batch.channel.id],
-            |r| r.get(0),
-        )
-        .map_err(db::error)?;
+    // A batch that goes back to retrying during the degrade closes its
+    // interval, as a degraded renew does; the next claim opens a new one.
+    let interval_at = (!(degraded && state == "retrying")).then_some(m.ctx.now.0);
+    m.conn.execute("UPDATE deliveries SET state=?,next_at=?,finished_at=?,started_at=NULL,failing_ms=?,interval_at=?,waits=? WHERE batch_key=? AND state='in_flight' AND attempt=?",params![state,next.0,if state=="retrying"{None}else{Some(m.ctx.now.0)},db::integer(failing_ms)?,interval_at,db::integer(waits)?,batch.key,batch.attempt]).map_err(db::error)?;
+    // The process may have run: tell the agent in this transaction that a
+    // later attempt can deliver the same messages again.
+    if !matches!(outcome, DeliveryOutcome::Delivered)
+        && failure.as_ref().is_some_and(|failure| {
+            failure.reason == board_core::DeliveryFailureReason::MaybeStarted
+        })
+    {
+        crate::inbox::emit(
+            m,
+            batch.agent.id,
+            InboxEventBody::DeliveryMaybeStarted {
+                channel: batch.channel.id.clone(),
+                batch: batch.key.clone(),
+                attempt: batch.attempt,
+                message_ids: batch.payload.message_ids.clone(),
+            },
+        )?;
+    }
     let error = failure.map_or(LastError::Keep, LastError::Set);
+    // A degraded channel claims no batch, so a batch that finishes while the
+    // channel is degraded was claimed before the degrade (in the other
+    // lane). Only a probe or the local administrator clears a degrade, so
+    // its success or retry keeps the channel degraded.
     match outcome {
+        DeliveryOutcome::Delivered | DeliveryOutcome::Retry { .. } if degraded => {
+            let last =
+                matches!(outcome, DeliveryOutcome::Delivered).then_some(DeliveryResult::Delivered);
+            set_health(
+                m,
+                &batch.channel.id,
+                DeliveryChannelState::Degraded,
+                dead,
+                error,
+                last,
+            )?;
+        }
         DeliveryOutcome::Delivered => {
             set_health(
                 m,
@@ -1097,7 +1314,7 @@ pub(crate) fn finish(
             set_health(
                 m,
                 &batch.channel.id,
-                if dead >= 3 {
+                if degraded || dead >= 3 {
                     DeliveryChannelState::Degraded
                 } else {
                     DeliveryChannelState::Retrying

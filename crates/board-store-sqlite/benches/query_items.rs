@@ -408,6 +408,8 @@ enum Work {
         query: FilterQuery,
         property: Grouping,
     },
+    /// One `stats` read.
+    Stats(board_store::StatsQuery),
 }
 
 /// One measured shape: its name and its store call.
@@ -449,6 +451,10 @@ async fn run(store: &Arc<dyn Store>, shape: &Shape) -> BenchResult<Option<usize>
             .facet_counts(query.clone(), property.clone())
             .await
             .map(|counts| counts.values.len()),
+        Work::Stats(query) => store
+            .stats(query.clone())
+            .await
+            .map(|stats| stats.days.len()),
     };
     match size {
         Ok(size) => Ok(Some(size)),
@@ -1101,6 +1107,21 @@ fn main() -> BenchResult {
                     query: query(&[], &high, QueryOrder::Unified),
                     property: Grouping::Status,
                 },
+            },
+            // Every fixture event is on the first day, so the walk reads
+            // the event cap (or all events, when there are fewer).
+            Shape {
+                name: "stats all boards, 180 days".into(),
+                work: Work::Stats(board_store::StatsQuery {
+                    boards: None,
+                    projects: Vec::new(),
+                    owners: Vec::new(),
+                    kind: ItemKind::Task,
+                    from: board_core::DueDate::from_days(0)?,
+                    days: board_core::limits::STATS_MAX_DAYS,
+                    tz_offset_min: 0,
+                    max_events: board_core::limits::STATS_MAX_EVENTS,
+                }),
             },
         ]);
         println!(

@@ -1,6 +1,7 @@
 //! SQLite persistence: a bounded single-writer queue, transactional outbox,
-//! group commit, and four read-only snapshot connections ([`READERS`]), of
-//! which `query_items` pages can hold at most two ([`QUERY_READERS`]).
+//! group commit, and five read-only snapshot connections ([`READERS`]), of
+//! which `query_items` pages can hold at most two ([`QUERY_READERS`]) and
+//! `stats` reads one ([`STATS_READERS`]).
 
 mod attachments;
 mod budget;
@@ -13,6 +14,7 @@ mod item_redaction;
 mod operations;
 mod queries;
 mod query;
+mod stats;
 pub mod token_pass;
 
 use board_core::{Cursor, Event, StoreId, Timestamp};
@@ -35,12 +37,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 pub const SCHEMA_VERSION: u32 = db::CURRENT_SCHEMA_VERSION;
 
 /// The read connections of the pool.
-const READERS: usize = 4;
+const READERS: usize = 5;
 
 /// The read connections that budgeted pages (`query_items`) can hold at one
 /// time. The other connections stay free for the other reads: the board
 /// view, `get_item` and the inbox always get a connection.
 const QUERY_READERS: usize = 2;
+
+/// The read connections that `stats` reads can hold at one time. They never
+/// take a [`QUERY_READERS`] permit, so a long `stats` read leaves the
+/// `query_items` capacity as it is.
+const STATS_READERS: usize = 1;
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 type Work = Box<dyn FnOnce(&Connection) -> Result<Outcome> + Send>;
@@ -61,10 +68,11 @@ struct Job {
 #[doc(hidden)]
 pub type CommitProbe = Arc<dyn Fn(&[serde_json::Value], &[Arc<board_core::Event>]) + Send + Sync>;
 
-/// Where the writer finds the test's commit probe (`test-support` only).
+/// Where the writer finds the test's commit probe, and whether it drops
+/// the feed copies of the next batch (`test-support` only).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
-struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>);
+struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>, Arc<AtomicBool>);
 
 #[cfg(feature = "test-support")]
 impl CommitProbeSlot {
@@ -82,6 +90,13 @@ impl CommitProbeSlot {
             probe(&values, &events);
         }
     }
+
+    /// Whether the writer leaves the feed copies of this batch out
+    /// (`test_support::drop_next_feed_batch`): the events are in the log,
+    /// and a feed reader sees a gap.
+    fn drops_feed_batch(&self) -> bool {
+        self.1.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// Without `test-support` the writer has no commit probe: nothing to look
@@ -95,6 +110,11 @@ impl CommitProbeSlot {
     fn observe<'a>(&self, outcomes: impl Iterator<Item = &'a Outcome> + Clone) {
         let _ = self;
         drop(outcomes);
+    }
+
+    fn drops_feed_batch(&self) -> bool {
+        let _ = self;
+        false
     }
 }
 
@@ -148,6 +168,8 @@ pub struct SqliteStore {
     permits: Arc<Semaphore>,
     /// A budgeted page holds one of these and one of `permits`.
     query_permits: Arc<Semaphore>,
+    /// A `stats` read holds one of these and one of `permits`.
+    stats_permits: Arc<Semaphore>,
     /// The time budget of one `query_items` page, in milliseconds
     /// ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]; tests can change it).
     query_budget_ms: AtomicU64,
@@ -166,6 +188,11 @@ pub struct SqliteStore {
     /// (`test_support::set_unread_delay`). Built only with `test-support`.
     #[cfg(feature = "test-support")]
     unread_delay_ms: AtomicU64,
+    /// An error that the next budgeted event read returns instead of
+    /// reading (`test_support::fail_next_events_after_budgeted`). Built only
+    /// with `test-support`.
+    #[cfg(feature = "test-support")]
+    pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
@@ -287,6 +314,7 @@ impl SqliteStore {
             readers: Arc::new(Mutex::new(readers)),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
+            stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
             query_budget_ms: AtomicU64::new(board_core::limits::QUERY_PAGE_BUDGET_MS),
             query_small_set_cap: AtomicUsize::new(board_core::limits::QUERY_SMALL_SET_CAP),
             #[cfg(feature = "test-support")]
@@ -295,6 +323,8 @@ impl SqliteStore {
             commit_probe,
             #[cfg(feature = "test-support")]
             unread_delay_ms: AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            next_events_after_error: Mutex::new(None),
             redaction,
             #[cfg(feature = "test-support")]
             compaction,
@@ -344,6 +374,25 @@ impl SqliteStore {
             .wait(Arc::clone(&self.query_permits).acquire_owned())
             .await?;
         self.lease(deadline, Some(query_permit), f).await
+    }
+
+    /// A read with the `stats` time budget
+    /// ([`board_core::limits::STATS_BUDGET_MS`]), on a `stats` permit. As
+    /// for [`Self::read_budgeted`], the deadline starts before the waits.
+    async fn read_stats<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection, StoreId, &budget::Deadline) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let budget = Duration::from_millis(board_core::limits::STATS_BUDGET_MS);
+        #[cfg(feature = "test-support")]
+        let probe = self.query_probe.get()?;
+        #[cfg(not(feature = "test-support"))]
+        let probe = None;
+        let deadline = budget::Deadline::start(budget, probe);
+        let stats_permit = deadline
+            .wait(Arc::clone(&self.stats_permits).acquire_owned())
+            .await?;
+        self.lease(deadline, Some(stats_permit), f).await
     }
 
     /// The cap of the small-set path of a `query_items` page.
@@ -683,6 +732,11 @@ fn writer_loop(
                         .iter()
                         .filter_map(|(_, result)| result.as_ref().ok()),
                 );
+                let drop_feed = replies.iter().any(|(_, result)| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|outcome| !outcome.events.is_empty())
+                }) && commit_probe.drops_feed_batch();
                 // Exact for each job of the batch: only this thread raises
                 // `started`, and a redacting job runs alone in its batch.
                 let generation = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
@@ -692,7 +746,7 @@ fn writer_loop(
                         for event in &outcome.inbox_events {
                             let _ = inbox_feed.send(Arc::clone(event));
                         }
-                        for event in &outcome.events {
+                        for event in outcome.events.iter().filter(|_| !drop_feed) {
                             let _ = feed.send(Arc::clone(event));
                         }
                     }
@@ -1196,6 +1250,16 @@ pub mod test_support {
         }
     }
 
+    /// Leaves the feed copies of the next committed batch with events out
+    /// of the store feed. The events are in the log, and the next batch is
+    /// published again, so a feed reader sees a gap.
+    pub fn drop_next_feed_batch(store: &crate::SqliteStore) {
+        store
+            .commit_probe
+            .1
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Moves the compaction's clock forward by `offset` from the real time,
     /// so a test reaches the interval without sleeping.
     /// The writer sees it at its next idle pass, at most a second later or
@@ -1430,6 +1494,18 @@ pub mod test_support {
         store
             .unread_delay_ms
             .store(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Makes the next budgeted event read (`events_after_budgeted`) return
+    /// `error` instead of reading, once. A test drives a task wait into a
+    /// `snapshot_required` this way.
+    pub fn fail_next_events_after_budgeted(
+        store: &crate::SqliteStore,
+        error: board_store::StoreError,
+    ) {
+        if let Ok(mut next) = store.next_events_after_error.lock() {
+            *next = Some(error);
+        }
     }
 
     /// The open receivers of the store's event feed. A task wait that

@@ -609,7 +609,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// A change of `last_error` emits `agent_updated` in the same transaction.
     /// A `Dead` outcome with an `unauthorized_caller` failure degrades the
     /// channel at once (only the operator can fix it), so a later recovery
-    /// re-arms the refused batch's unread messages.
+    /// re-arms the refused batch's unread messages. A `Retry` or `Dead`
+    /// outcome with a `maybe_started` failure also emits the private inbox
+    /// event `delivery_maybe_started` with the attempt.
     async fn finish_delivery_with_failure(
         &self,
         batch: &DeliveryBatch,
@@ -621,7 +623,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn delivery_is_current(&self, batch: &DeliveryBatch) -> Result<bool, StoreError>;
     /// Starts the attempt's lease clock over (the worker may have waited for
     /// its channel since the claim) if the lease is still current; `false`
-    /// when it was reclaimed, finished or cancelled meanwhile.
+    /// when it was reclaimed, finished or cancelled meanwhile. On a channel
+    /// that degraded since the claim it starts no attempt: the batch goes
+    /// back to retrying with its key, members and failing budget, and runs
+    /// after the recovery; `false`.
     async fn renew_delivery(
         &self,
         batch: &DeliveryBatch,
@@ -1257,6 +1262,31 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         query: FilterQuery,
         property: board_core::filter::Grouping,
     ) -> Result<board_core::filter::FacetCounts, StoreError>;
+    /// The day series of the `stats` read ([`StatsQuery`]), from one
+    /// snapshot, with the time budget [`board_core::limits::STATS_BUDGET_MS`].
+    /// At most one `stats` read runs at a time, and it never takes a
+    /// [`Store::query_items`] permit: a second read waits for the first
+    /// until its own budget ends, then fails as `QueryBusy`.
+    ///
+    /// - `created` and `completed` count the items whose current
+    ///   `created_at` and `completed_at` are in the day; `scope` and `done`
+    ///   count them by the end of the day.
+    /// - `comments` counts `comment_added` events, and `status_changes`
+    ///   counts `item_moved` events whose status changed, by the event's
+    ///   own `at`. The read walks the events from the first one at or after
+    ///   `start` minus [`board_core::limits::STATS_SLACK_MS`] to the first
+    ///   one at or after the end plus that slack. When that is more than
+    ///   `max_events` events, it walks the first `max_events` of them and
+    ///   says so in `truncated`.
+    /// - Every count uses the item's current board, project, owner and kind.
+    /// - The store resolves `boards`, `projects` and `owners` inside the read,
+    ///   under its permit and its deadline. An unknown reference is
+    ///   `NotFound`, and a project reference that names a task is `Invalid`.
+    ///   The caller limits how many references it sends.
+    ///
+    /// `days` is 1 to [`board_core::limits::STATS_MAX_DAYS`] and
+    /// `tz_offset_min` is -840 to 840; another value is `Invalid`.
+    async fn stats(&self, query: StatsQuery) -> Result<board_core::Stats, StoreError>;
     /// Reads the catalog of `scope`, gives it to `resolve`, then runs the
     /// [`FilterQuery`] that `resolve` returns, as [`Store::query_items`]
     /// does. One read transaction holds all three steps:
@@ -1993,6 +2023,29 @@ impl GroupQuery {
         }
         Ok(())
     }
+}
+
+/// The input of [`Store::stats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatsQuery {
+    /// Only items on these boards; `None` is every board.
+    pub boards: Option<Vec<BoardRef>>,
+    /// When not empty, only tasks in one of these projects.
+    pub projects: Vec<ItemRef>,
+    /// When not empty, only items that one of these agents owns.
+    pub owners: Vec<AgentLookup>,
+    /// Tasks or projects.
+    pub kind: ItemKind,
+    /// The first day, in the caller's offset.
+    pub from: board_core::DueDate,
+    /// The number of days, each 24 hours from the start of `from`.
+    pub days: i64,
+    /// The caller's offset from UTC, in minutes (east is positive):
+    /// `from` starts at its UTC midnight minus this offset.
+    pub tz_offset_min: i32,
+    /// Most events the read walks
+    /// ([`board_core::limits::STATS_MAX_EVENTS`] for the daemon).
+    pub max_events: u64,
 }
 
 /// The scope of a filter catalog read ([`Store::filter_catalog`]).
