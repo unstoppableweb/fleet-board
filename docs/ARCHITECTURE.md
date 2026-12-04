@@ -1796,7 +1796,11 @@ board or inbox state:
   are bookkeeping too; the agent's `delivery_prefs` that decide them are
   agent state, and their change writes `agent_updated`. What an agent can act on is evented: a dead batch writes
   `delivery_failed` on its private stream, in the transaction that marks it
-  dead, and a channel's health (`ok`, `retrying`, `degraded`) is part of the
+  dead; an attempt whose process may have started (reason `maybe_started`,
+  §8.5) writes `delivery_maybe_started` with the attempt number, in the
+  transaction that records the channel's `last_error`, because a later
+  attempt may deliver the same messages again; and a
+  channel's health (`ok`, `retrying`, `degraded`) is part of the
   agent read.
 
 ### Envelope
@@ -1916,6 +1920,9 @@ activity and is never reused:
   subject, ref, created_at);
 - `messages_read`: ids, so every session of the same agent stays in step;
 - `delivery_failed`: a channel and the message ids (§8.5);
+- `delivery_maybe_started`: a channel, the batch, the attempt and the
+  message ids, when an attempt's process may have started (§8.5; feature
+  `delivery.maybe_started`);
 - `hook_acknowledged`: a hook session's new position (`ack_inbox_hook`, §8.5);
 - `messages_removed`: the ids of messages that no longer exist, with a
   `reason`: `expired` (retention) or `superseded` (an overflow digest
@@ -2375,6 +2382,10 @@ generation right before they send:
   retry can send the whole payload again, so the session can get the
   prompt a second time. This is a known window; a follow-up change closes
   it.
+
+- **Fleet repoint settlement.** The worker confirms the reap of the current
+  session lookup before it starts the pending lookup, and confirms the reap
+  of the pending lookup before it settles the repoint or sends a payload.
 
 So, except for the known open paths below, nothing that boardd hands to a
 socket, a pipe or a relay after a delete commits holds the removed text,
@@ -5005,14 +5016,34 @@ pending | retrying → cancelled
 ```
 
 - **Worker.** A pool of 8 workers runs at most one delivery in flight per
-  channel, oldest first, so the order is preserved.
+  channel, oldest first, so the order is preserved. The scheduler (the
+  worker loop) owns one state per channel: `Available`, `Running` (a job of
+  the channel runs: a batch, a `test_delivery` probe or a recovery probe)
+  or `Held` (a child of an ended job is not reaped yet, see "The reap
+  barrier"). One admission gate reserves the channel (`Running`) before it
+  starts any job of it, for batch claims, `test_delivery` and scheduled
+  or nudged recovery; a channel that is `Running` or `Held` is not
+  admitted, and no job ever waits for another job of its channel inside a
+  slot. A batch of such a channel is not claimed, a `test_delivery`
+  probe answers busy (the retryable `unavailable` error, "the
+  channel is busy; retry later"; no new wire value), and a recovery probe
+  waits for its next interval. One cap, 64, bounds all outstanding
+  reservations (`Running` and `Held` together); at the cap no new one is
+  made (fail closed, logged once as `delivery.reservation_cap`) until a
+  job ends or a reap is confirmed. The slots allow at most 14 `Running`
+  reservations, so the cap is reached only with held channels.
+  Each pass joins all ready reaps, recovery probes, manual probes and
+  deliveries, in that order, before claiming; claims precede manual probes.
 - **Exclusion snapshot.** `claim_delivery` and `next_delivery_due` take a
   set of channel ids that the worker cannot admit now. The store skips
   those channels, in every delivery lane, for fresh, retrying and
   reclaimed rows alike: it does not
   return or lease their batches, and their due times do not wake the
   worker. Their rows stay as they are and come back when a later snapshot
-  leaves the channel out. The worker passes an empty snapshot today.
+  leaves the channel out. The worker passes every channel that is
+  `Running` or `Held`. At the reservation cap every channel is excluded:
+  the worker then neither claims nor asks for the next due row, and waits
+  for a job or a reap to end (or for maintenance).
 - **Coalescing.** When a delivery starts, the channel's pending rows, up to
   the 100 oldest unread messages, are frozen into one batch, with one
   idempotency key and one payload, kept across its retries (the payload's
@@ -5020,8 +5051,12 @@ pending | retrying → cancelled
   next batch. The cap bounds the payload and every per-batch query.
 - **Probes.** `test_delivery` runs in its own two worker slots, never in the
   delivery slots, and waits at most 140 s; a probe that could not finish
-  before its requester stops waiting does not run, and a queued probe
-  re-checks its requester's credential when it starts.
+  before its requester stops waiting does not run (its whole attempt,
+  timeout + 2 s, and `REAP_BOUND` after it must fit). A queued probe checks
+  its requester's credential when it starts, then checks the remaining time
+  and whether the caller still waits just before the transport. A probe of
+  a busy channel answers busy as soon as it takes a probe slot, and never
+  waits for its channel.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
@@ -5034,6 +5069,72 @@ pending | retrying → cancelled
   records a retry that exhausts it as dead. A dead batch emits
   `delivery_failed` on the agent's inbox stream and leaves the messages
   unread.
+- **An attempt that may have started**. When an error comes after the
+  process started (a pipe set-up error, a stdin write error
+  or a wait error), the program may have run and may have delivered. The
+  attempt fails with reason `maybe_started` and is retried with the usual
+  backoff: a second delivery is inside the at-least-once contract. The
+  order makes a retry never overlap the first run: before the attempt
+  returns, the worker kills the process group (the pin guard), then kills
+  the child through its own handle, then reaps it; only then does the
+  worker record the retry. The store writes the channel's `last_error`
+  (`maybe_started`) and the private event `delivery_maybe_started`
+  (`channel`, `batch`, `attempt`, `message_ids`) in one transaction, so the
+  agent sees that the same messages may arrive again (feature
+  `delivery.maybe_started`). Only an attempt that the worker stopped and
+  reaped is marked this way; a reclaimed batch follows the reclaim rule.
+- **The reap barrier**. The worker's
+  backstop (the channel's timeout, the drain grace and a margin) wraps the
+  whole attempt, also the stop that kills and reaps a child. Each attempt
+  runs in a reap scope (a tokio task-local). The scope records whether a
+  delivery child was spawned, and every reap that a dropped child started:
+  a child whose attempt is cut (dropped) before its reap is killed (std's
+  `Child::kill`, one pid; a failed kill is logged as
+  `delivery.cleanup_failed`) and reaped by an async task that joins the
+  scope; there is no blocking wait. The attempt's future is dropped inside
+  the scope. After the attempt, normally or cut by the backstop, the worker
+  waits for every reap in the scope before it records any outcome, for at
+  most `REAP_BOUND` (10 s: the child got SIGKILL before its reap started,
+  so a reap takes at most one SIGCHLD or one 100 ms tick; only a process
+  stuck in uninterruptible I/O takes longer). A cut after a child was
+  spawned records `maybe_started`, not `timeout`; a cut before any spawn
+  stays `timeout`. Past the bound the worker logs `delivery.reap_overdue`
+  (the channel id only), records nothing (no retry, no failure) and leaves
+  the batch in flight: the store's reclaim of the expired lease decides its
+  outcome, by the reclaim rule. The reap task keeps running. If boardd's process ends during the wait, nothing is
+  recorded either; a graceful stop joins the worker's tasks, so the
+  barrier runs to its end or its bound as above. A recovery or
+  `test_delivery` probe past the bound follows the same rule: it logs
+  `delivery.reap_overdue` and records nothing on the channel (no failure, no
+  health change, no recovery); `test_delivery`
+  answers `retrying` with no `failure`, so it claims neither a delivery
+  nor a stopped run. Past the bound, for a batch and for both probes, the
+  job hands the remaining reaps to the scheduler, which moves the channel
+  from `Running` to `Held` and polls the reaps (no bound: each child got
+  SIGKILL; the scheduler retains each completion and polls it in its wait,
+  so each confirmed reap wakes the worker). The channel is `Available` again
+  only when each reap is confirmed: the child's own pid was reaped, or a
+  read gave `ECHILD` for it (a definite loss of ownership); any other wait
+  error is read again. A reap or a job that panicked, was cancelled or
+  ended in an unknown state keeps the channel `Held` for the life of the
+  process (fail closed, logged as `delivery.reap_unresolved`, the channel
+  id only), also if the channel is deleted. So no batch and no probe of
+  that channel starts while a child of an earlier attempt is not reaped;
+  the channel is admitted again only after the reap.
+  Each fleet repoint lookup runs in its own reap scope under the lookup
+  timeout, drain grace and a margin. An overdue reap leaves the channel
+  `Held` and the repoint pending, with no settlement or send. Delivery and
+  probe transports run in their own attempt scopes; the process-group pin
+  has its own clean-up (below).
+  The barrier is process-local: at startup, boardd decides the outcome of
+  each batch in flight by the reclaim rule. A
+  graceful stop stops claiming and joins only the active jobs, which are
+  bounded because none waits for a channel; it does not join the reaps of
+  `Held` channels, which end with the process.
+- **Delivery status.** The `delivery.status` feature announces the optional
+  `daemon_status` fields `delivery_held` (channels now held) and
+  `delivery_unresolved` (failed or cancelled reaps since daemon startup).
+  These process-local counts start at zero and do not produce store events.
 - **Degraded channels.** Three consecutive dead batches (or one batch
   refused as `unauthorized_caller`, see Failure reasons) mark the channel
   `degraded` (shown with its next probe by `board agent show`) and pause
@@ -5080,9 +5181,11 @@ pending | retrying → cancelled
   restarts with one. `board daemon status` and `board agent test-delivery`
   report the path in use.
 - **Failure reasons**. Each failed attempt has a reason:
-  `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed`,
-  `fleet_not_found`, `http_status`, `network` or `refused` (unknown values
-  read as `unknown`). The worker gives it with the exit code or HTTP status.
+  `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
+  program did not start), `maybe_started` (it may have started; it was
+  stopped and reaped before the retry), `fleet_not_found`,
+  `http_status`, `network` or `refused` (unknown values read as
+  `unknown`). The worker gives it with the exit code or HTTP status.
   **No stderr text is stored** (the orchestrator's decision on #100, after
   four review runs each found a secret that a redactor kept): free text
   cannot be told apart from a secret or from message text a process echoes.
@@ -5225,11 +5328,43 @@ pending | retrying → cancelled
     only after the group signal, and reaps the pin only after that. If the
     pin cannot start (`delivery.group_unpinned`), the child runs in a new
     group of its own and no group signal is sent: the child's own handle
-    kills the direct child (`start_kill` on a timeout). If the child cannot
-    join the pin's group, the worker ends the pin with no group signal and
-    fails the attempt (`delivery.spawn_failed`) without a second spawn,
-    because a spawn error can come after the OS started the program; the
-    worker retries the delivery later.
+    kills the direct child. If the child cannot start, the worker ends the
+    pin with no group signal and fails the attempt (`spawn_failed`) without
+    a second spawn; the worker retries the delivery later.
+
+    **The worker owns the child from its spawn to its reap**. It starts the
+    child with `std::process::Command` (`process_group` of the pin, or a new
+    group), holds the std `Child` at
+    all times, and only then converts the pipes for tokio. Any error after
+    the std spawn
+    is `maybe_started` (above): the group kill, the child's own kill
+    (std's `Child::kill`, one pid, and std sends nothing after its own
+    reap), then the reap, which waits at most `REAP_BOUND`. A cancelled
+    attempt does the same in its drop, and gives the killed child to an
+    async reap in the attempt's reap scope, which the worker waits for (the
+    reap barrier, above). The worker's
+    waiter reaps only the child's own pid: it registers a SIGCHLD listener,
+    then calls `try_wait` (`waitpid` on that pid), then waits for the next
+    SIGCHLD or a tick of at most 100 ms and calls `try_wait` again. If the
+    listener cannot register, the tick alone paces the `try_wait` calls. It never
+    calls `waitpid(-1)`, `waitpid(0)` or a wait on a negative pid. If a read
+    says the pid is not its unreaped child any more (`ECHILD`), it forgets
+    the child and never signals it.
+
+    **A std spawn error means that no program runs**, on Linux and on macOS
+    (Rust 1.99.0, `library/std/src/sys/process/unix/unix.rs`). std starts a
+    child in one of two ways:
+    1. fork and exec: the child reports an exec or `setpgid` error over a
+       close-on-exec pipe (a socket pair on Linux) and exits; std waits for
+       (reaps) that child before `spawn` returns the error. A child whose
+       exec succeeded closes the pipe, and std returns the child.
+    2. `posix_spawn` (used on macOS, and on Linux with glibc 2.24 or later
+       or musl when no option needs the fork path; the group is set with
+       `POSIX_SPAWN_SETPGROUP`): `posix_spawnp` itself returns the exec
+       error, with no child. std uses `posix_spawn` only on the platforms
+       where that call reports exec errors (`ENOENT`) itself.
+    So `spawn_failed` is safe to retry with no kill, and everything after a
+    successful std spawn is `maybe_started`.
 - **Signals:** every signal that fleet-board's code sends
   to a recorded or computed pid goes through one checked type,
   `board_core::SignalPid` (an id greater than 1 that fits `pid_t`). The
@@ -5245,7 +5380,7 @@ pending | retrying → cancelled
   a socket that never answers), and the lifecycle tests signal their
   retained, unreaped child by its own id, after checking that
   `daemon.json` names it. A signal through a child's own handle (tokio
-  `start_kill`, Node `ChildProcess.kill`) needs no pid. So `kill(0)`,
+  `start_kill`, std `Child::kill`, Node `ChildProcess.kill`) needs no pid. So `kill(0)`,
   `kill(-1)`, `kill(1)` and a negative group cannot be sent. The e2e harness
   stops the daemon it spawned through the child's own handle (global setup's
   returned teardown); `e2e/global-teardown.ts` only asks for a shutdown and

@@ -74,6 +74,7 @@ pub struct Board {
     pub(crate) delivery:
         Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::delivery::Probe>>>,
     pub(crate) delivery_nudges: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentId>>>,
+    pub(crate) delivery_counts: Arc<crate::delivery::DeliveryCounts>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
@@ -405,6 +406,7 @@ impl Board {
             identities: Arc::new(Mutex::new(HashMap::new())),
             delivery: Arc::new(std::sync::OnceLock::new()),
             delivery_nudges: Arc::new(std::sync::OnceLock::new()),
+            delivery_counts: Arc::default(),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
             mcp_http: false,
@@ -4502,6 +4504,7 @@ impl Board {
     }
 
     async fn daemon_status(&self) -> Result<Value, ApiError> {
+        let (held, unresolved) = self.delivery_counts.snapshot();
         value(&DaemonStatus {
             version: self.meta.version.clone(),
             build: self.meta.build.clone(),
@@ -4511,6 +4514,8 @@ impl Board {
             cursor: self.store.head().await.map_err(map_store_error)?,
             http_url: self.meta.http_url.clone(),
             subscribers: self.hub.subscribers(),
+            delivery_held: Some(held),
+            delivery_unresolved: Some(unresolved),
             fleet_bin: self.meta.fleet_bin.clone(),
         })
     }

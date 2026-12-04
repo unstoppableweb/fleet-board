@@ -471,12 +471,27 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       },
       "kind": "delivery_failed"
     },
+    "delivery_maybe_started": {
+      "data": {
+        "attempt": 2,
+        "batch": "batch-test",
+        "channel": "chn-test",
+        "message_ids": [
+          "msg_00000000000000000000000004"
+        ]
+      },
+      "kind": "delivery_maybe_started"
+    },
     "hook_acknowledged": {
       "data": {
         "session": "session-123",
         "through": 1
       },
       "kind": "hook_acknowledged"
+    },
+    "maybe_started_failure": {
+      "at": 1800000000123,
+      "reason": "maybe_started"
     }
   },
   "duplicate_status": {
@@ -4540,6 +4555,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "result": {
         "build": "test-build",
         "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "delivery_held": 1,
+        "delivery_unresolved": 1,
         "fleet_bin": "/usr/local/bin/fleet",
         "http_url": "http://127.0.0.1:4740",
         "pid": 1234,
@@ -7536,6 +7553,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "messages_read",
         "messages_removed",
         "delivery_failed",
+        "delivery_maybe_started",
         "hook_acknowledged",
         "presence",
         "presence_resync"
@@ -7589,6 +7607,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment.reactions",
         "comment.if_version",
         "delivery.urgency",
+        "delivery.maybe_started",
+        "delivery.status",
         "inbox.more",
         "item.due",
         "query.due",

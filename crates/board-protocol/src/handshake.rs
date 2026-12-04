@@ -7,11 +7,12 @@ use board_core::{Agent, Cursor, EventKind, StoreId};
 use crate::rpc::METHOD_NAMES;
 
 /// Private inbox-stream event kinds announced in the manifest.
-pub const INBOX_EVENT_KINDS: [&str; 5] = [
+pub const INBOX_EVENT_KINDS: [&str; 6] = [
     "message_received",
     "messages_read",
     "messages_removed",
     "delivery_failed",
+    "delivery_maybe_started",
     "hook_acknowledged",
 ];
 
@@ -148,6 +149,12 @@ pub mod feature {
     /// finished batch) for the local administrator, the agent itself and an
     /// agent that shares a board with it.
     pub const DELIVERY_SUMMARY: &str = "delivery.summary";
+    /// The failure reason `maybe_started` (the process may have started; it
+    /// was stopped and reaped before the retry) and the private inbox event
+    /// `delivery_maybe_started` with the attempt.
+    pub const DELIVERY_MAYBE_STARTED: &str = "delivery.maybe_started";
+    /// Daemon status reports held delivery channels and unresolved reaps.
+    pub const DELIVERY_STATUS: &str = "delivery.status";
     /// `inbox_after` counts only known events toward its limit, returns the
     /// cursor of the last row it read (also on an empty batch) and sets
     /// `more` when more rows may follow.
@@ -413,6 +420,8 @@ impl Manifest {
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
                 feature::DELIVERY_URGENCY,
+                feature::DELIVERY_MAYBE_STARTED,
+                feature::DELIVERY_STATUS,
                 feature::INBOX_MORE,
                 feature::ITEM_DUE,
                 feature::QUERY_DUE,
