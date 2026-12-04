@@ -7,7 +7,7 @@ export interface BoardRoute {
   slug: string;
   /** The board-local number of the item whose detail panel is open, if any. */
   item?: number;
-  /** The attachment previewed over that item's panel (`…/i/<number>/a/<att_…>`), if any. */
+  /** The attachment previewed over that item's panel (`…/i/<number>[/<tab>]/a/<att_…>`), if any. */
   attachment?: string;
   /**
    * The board's settings page (`#/b/<slug>/settings[/<section>]`, over the
@@ -77,9 +77,9 @@ const pathOf = (hash: string): string => {
 /** The board view a hash names (with an open item), or null for the board picker. */
 export function parseRoute(rawHash: string): BoardRoute | null {
   const hash = pathOf(rawHash);
-  const match = /^#\/b\/([^/?&#]+)(?:(\/settings)(?:\/([a-z]{1,32}))?|(\/projects)?(?:\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64})|\/(activity|tasks))?)?)\/?$/.exec(hash);
+  const match = /^#\/b\/([^/?&#]+)(?:(\/settings)(?:\/([a-z]{1,32}))?|(\/projects)?(?:\/i\/([1-9][0-9]{0,15})(?:\/(activity|tasks))?(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?)\/?$/.exec(hash);
   // Only a project page has tabs.
-  if (!match?.[1] || (match[7] !== undefined && !match[4])) return null;
+  if (!match?.[1] || (match[6] !== undefined && !match[4])) return null;
   try {
     // A slug is lowercase letters, digits and `-`, which redaction never
     // changes; an unknown slug that holds a token reaches no link (gate G3).
@@ -88,8 +88,8 @@ export function parseRoute(rawHash: string): BoardRoute | null {
     const item = match[5] === undefined ? undefined : Number(match[5]);
     if (item !== undefined && Number.isSafeInteger(item)) {
       route.item = item;
-      if (match[6]) route.attachment = match[6];
-      if (match[7]) route.tab = match[7] as ProjectTab;
+      if (match[6]) route.tab = match[6] as ProjectTab;
+      if (match[7]) route.attachment = match[7];
     }
     return route;
   } catch {
@@ -150,12 +150,11 @@ export function parseUnifiedRoute(rawHash: string): UnifiedRoute | null {
 }
 
 
-const ATTACHMENT_SUFFIX = /\/a\/(att_[0-9A-Za-z]{1,64})\/?$/;
+const ITEM_SUFFIX = /(\/i\/[1-9][0-9]{0,15}|\/projects\/i\/[1-9][0-9]{0,15}\/(?:activity|tasks))(?:\/a\/(att_[0-9A-Za-z]{1,64}))?\/?$/;
 
-/** The attachment a board or unified item address previews (`…/i/<number>/a/<att_…>`), or null. */
+/** The attachment a board or unified item address previews, or null. */
 export function attachmentInHash(rawHash: string): string | null {
-  const hash = pathOf(rawHash);
-  return /\/i\/[1-9][0-9]{0,15}\/a\/att_/.test(hash) ? (ATTACHMENT_SUFFIX.exec(hash)?.[1] ?? null) : null;
+  return ITEM_SUFFIX.exec(pathOf(rawHash))?.[2] ?? null;
 }
 
 /**
@@ -167,7 +166,8 @@ export function withAttachment(rawHash: string, attachment: string | null): stri
   // The search (`?q=`) follows the path and is kept as it is.
   const hash = pathOf(rawHash);
   const search = rawHash.slice(hash.length);
-  if (!/\/i\/[1-9][0-9]{0,15}(?:\/a\/att_[0-9A-Za-z]{1,64})?\/?$/.test(hash)) return rawHash;
-  const bare = hash.replace(ATTACHMENT_SUFFIX, "").replace(/\/$/, "");
+  const match = ITEM_SUFFIX.exec(hash);
+  if (!match?.[1]) return rawHash;
+  const bare = hash.slice(0, match.index) + match[1];
   return (attachment === null ? bare : `${bare}/a/${attachment}`) + search;
 }
