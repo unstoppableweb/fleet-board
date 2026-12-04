@@ -5,7 +5,7 @@ import { createBoardSlugs } from "./boardSlugs";
 import { EventStream, type ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, CROSS_BOARD_DEPENDENCIES_FEATURE, ITEM_DUE_FEATURE, ITEM_FIELDS_FEATURE, MENTIONS_FEATURE, OWNER_ACTIVITY_FEATURE, OWNER_GUARD_FEATURE, RELATIONS_FEATURE, type Agent, type Board, type EventEnvelope, type ItemCard, type ItemKind, type Label, type Position, type StatusCategory, type StatusId } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
-import { attachmentInHash, boardHash, hashQuery, itemHash, parseRoute, settingsHash, withAttachment, withQuery } from "../route";
+import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { itemOpener, type Openable } from "./itemOpener";
@@ -494,13 +494,14 @@ export function BoardView(props: {
     const open = section();
     // An attachment previewed over the item (`…/a/<att_…>`) stays in the address,
     // and so does the search (`?q=`), so a filtered board is linkable.
-    const path = open !== null ? settingsHash(slug, open) : item === null ? boardHash(slug, kind) : withAttachment(itemHash(slug, kind, item), attachmentInHash(location.hash));
     // Only an address naming what this view shows (under any slug this board
     // had while mounted) is respelled: one that is ahead of it (a navigation
     // whose hashchange is still to come, such as Back) is App's to route,
     // never overwritten. `parseRoute` ignores the search.
     slugsSeen.add(slug);
     const shown = parseRoute(location.hash);
+    // A project page's tab (`…/activity`, `/tasks`) stays in the address too.
+    const path = open !== null ? settingsHash(slug, open) : item === null ? boardHash(slug, kind) : itemHash(slug, kind, item, shown?.tab, shown?.attachment);
     const same = shown !== null && slugsSeen.has(shown.slug) && shown.kind === kind && (shown.settings ?? null) === open && (shown.item ?? null) === item;
     if (same) {
       // A route change (Back, Forward, a link) brings the search its address
@@ -1236,6 +1237,7 @@ export function BoardView(props: {
               reloads.add(fn);
               return () => reloads.delete(fn);
             }}
+            streamState={conn}
             close={closeItem}
             layout={opener.layout()}
             walk={opener.walk}

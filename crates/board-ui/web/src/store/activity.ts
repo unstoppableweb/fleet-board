@@ -11,10 +11,9 @@
 //   settings, membership, roles), after the first page's cursor that the
 //   filter admits is prepended once (deduplicated by seq); older pages
 //   append;
-// - items named by events without a card (comments) or by deleted items
-//   resolve from the cards seen in the feed, else one `get_item` per id; a
-//   reload (after a board reset) forgets them all, including lookups still
-//   in flight, and learns them again from what it reads afterwards.
+// - references come from event cards and tombstones by seq, or from a
+//   `get_item` lookup when unknown; failed lookups can be retried. A reload
+//   forgets references and lookups, including those still in flight.
 import { hasLevelChange, hasMentionChange, isSubscriberEcho } from "../history";
 import { itemHash } from "../route";
 import { cursorSeq, cursorStoreId, type ActivityKind, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
@@ -111,7 +110,7 @@ export class ActivityFeed {
   private heldOverflow = false;
   private disposed = false;
   private readonly infos = new Map<string, ItemInfo & { seq: number }>();
-  private readonly lookups = new Map<string, Promise<void>>();
+  private readonly lookups = new Map<string, "pending" | "failed">();
   /** Bumped by a reload: a lookup answered for an older generation is dropped. */
   private generation = 0;
   private readonly listeners = new Set<() => void>();
@@ -121,6 +120,8 @@ export class ActivityFeed {
     private readonly rpc: Rpc,
     /** The board's `brd_…` id (or slug). */
     private readonly board: string,
+    /** The project whose task activity to read instead of the board's activity. */
+    private readonly scope?: { project: string },
   ) {}
 
   subscribe(fn: () => void): () => void {
@@ -195,7 +196,7 @@ export class ActivityFeed {
     try {
       const page = await this.rpc(
         "activity",
-        { board: this.board, limit: ACTIVITY_PAGE, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
+        { ...(this.scope ?? { board: this.board }), limit: ACTIVITY_PAGE, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
         this.abort.signal,
       );
       if (epoch !== this.epoch) return;
@@ -263,27 +264,44 @@ export class ActivityFeed {
     return this.infos.get(id);
   }
 
-  /** Looks an unknown item up once (`get_item`); a missing one is marked gone. */
-  resolve(id: string): void {
-    if (this.disposed || this.infos.has(id) || this.lookups.has(id)) return;
+  lookupFailed(id: string): boolean {
+    return this.lookups.get(id) === "failed";
+  }
+
+  /** Looks up an unknown item (`get_item`); a missing one is marked gone. */
+  resolve(id: string, retry = false): void {
+    const state = this.lookups.get(id);
+    if (this.disposed || this.infos.has(id) || state === "pending" || (state === "failed" && !retry)) return;
     const generation = this.generation;
-    const lookup = this.rpc("get_item", { item: id }, this.abort.signal).then(
+    this.lookups.set(id, "pending");
+    if (state === "failed") this.notify();
+    void this.rpc("get_item", { item: id }, this.abort.signal).then(
       (result) => {
-        if (generation !== this.generation) return;
+        if (this.disposed || generation !== this.generation) return;
+        this.lookups.delete(id);
         const item = result.item;
         this.remember(id, { number: item.number, title: item.title, kind: item.kind, board: item.board_id }, -1);
       },
       (error: unknown) => {
-        if (generation !== this.generation) return;
-        if (isRecord(error) && error.code === "not_found") this.remember(id, { number: 0, title: "", kind: id.startsWith("prj_") ? "project" : "task", gone: true }, -1);
-        else this.lookups.delete(id);
+        if (this.disposed || generation !== this.generation) return;
+        if (isRecord(error) && error.code === "not_found") {
+          this.lookups.delete(id);
+          this.rememberGone(id, -1);
+        } else {
+          this.lookups.set(id, "failed");
+          this.notify();
+        }
       },
     );
-    this.lookups.set(id, lookup);
   }
 
-  /** Remembers the card an event carries (the newest by seq). */
+  /** Remembers event cards and deletions by seq. */
   private learn(event: EventEnvelope): void {
+    if (event.kind === "item_deleted") {
+      const id = eventItemId(event);
+      if (id !== undefined) this.rememberGone(id, event.seq);
+      return;
+    }
     const data = isRecord(event.data) ? event.data : {};
     const card = isRecord(data.item) ? data.item : null;
     if (card && typeof card.id === "string" && typeof card.number === "number" && typeof card.title === "string") {
@@ -297,8 +315,12 @@ export class ActivityFeed {
     }
   }
 
+  private rememberGone(id: string, seq: number): void {
+    this.remember(id, { number: 0, title: "", kind: id.startsWith("prj_") ? "project" : "task", gone: true }, seq);
+  }
+
   private remember(id: string, info: ItemInfo, seq: number): void {
-    // A card from an event wins over an older one and over a lookup; a lookup only fills a gap.
+    // An event wins over older events and lookups; a lookup only fills a gap.
     const held = this.infos.get(id);
     if (held !== undefined && (seq < 0 || held.seq >= seq)) return;
     this.infos.set(id, { ...info, seq });
