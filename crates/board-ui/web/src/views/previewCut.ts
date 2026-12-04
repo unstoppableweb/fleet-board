@@ -3,7 +3,7 @@
 // (markdown.test.ts) reach it without a DOM.
 import { TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachments";
 import { cutTokenStart } from "../cutToken";
-import { decodedView, redactTracked, type View } from "../safeLinks";
+import { decodedView, mayRedact, redactEdits, redactTracked, type View } from "../safeLinks";
 
 /**
  * Bytes read past the preview's cap, and the characters then withheld from
@@ -86,7 +86,10 @@ export function withheldTail(text: string, kind: PreviewKind): string {
   const redactedOpen = redacted === text ? open : openToken(redacted);
   const end = Math.min(text.length - PREVIEW_WITHHELD, open ?? Infinity);
   const cut = Math.max(0, Math.min(TEXT_PREVIEW_MAX, mapOffset(Math.max(0, end)), redacted.length - PREVIEW_WITHHELD, redactedOpen ?? Infinity));
-  const at = (cut === redacted.length ? redactedOpen : openToken(redacted.slice(0, cut))) ?? cut;
+  const probed = (cut === redacted.length ? redactedOpen : openToken(redacted.slice(0, cut))) ?? cut;
+  // Cut the preview at a span boundary of the redacted text.
+  const span = mayRedact(redacted) ? redactEdits(redacted, null, true).find((e) => e.start < probed && probed < e.start + e.removed) : undefined;
+  const at = span?.start ?? probed;
   if (kind !== "markdown") return redacted.slice(0, at);
   // Markdown with its line endings unified to LF after the redaction (the renderer reads CRLF and CR as LF).
   const shown = redacted.slice(0, at).replace(/\r\n?/g, "\n");

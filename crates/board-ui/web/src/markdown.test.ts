@@ -2597,6 +2597,18 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
       expect.soft(leaks(shown), kind).toBe(false);
       expect.soft(shown.length, kind).toBeLessThanOrEqual(bodyStart);
     }
+    // The cut at the cap stays at a span boundary.
+    const body = seededBody(0x418, 44);
+    const outer = `${escaped}${body}${PREFIX.slice(0, 3)}_${seededBody(0x419, 5)}`;
+    const fill = TEXT_PREVIEW_MAX - (1 + PREFIX.length + 1 + outer.length);
+    const text = `${"x".repeat(fill)} ${PREFIX}${seededBody(0x501)}${outer} done\n${"y".repeat(4000)}`;
+    const page = (value: string): string => redactTracked(value, true).text;
+    const whole = page(page(text));
+    for (const kind of ["text", "markdown"] as const) {
+      const visible = page(withheldTail(capped(text), kind));
+      expect.soft(visible.includes(body.slice(0, 20)), `${kind}: at the cap`).toBe(false);
+      expect.soft(whole.startsWith(visible), `${kind}: at the cap`).toBe(true);
+    }
   }, LINEAR_TIMEOUT_MS);
 
   it("caps the preview and reads an unchanged full read once", () => {
