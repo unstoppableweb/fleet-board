@@ -5,11 +5,14 @@ pub mod board;
 pub mod hub;
 pub mod run;
 pub mod signal;
+pub mod startup_handoff;
 
 pub use attachments::{
     AttachmentLimits, AttachmentService, AttachmentUploaded, CollectionStats, UploadRequest,
 };
-pub use board::{Authenticated, Board, CredentialLock, DaemonMeta, map_store_error};
+pub use board::{
+    Authenticated, Board, CredentialLock, DaemonMeta, map_store_error, store_error_class,
+};
 pub use hub::{EventHub, HubItem};
 
 mod inbox_hub;

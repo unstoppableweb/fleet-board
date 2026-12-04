@@ -1285,10 +1285,14 @@ the daemon and the client can be built in parallel.
   from before the run-dir lock, so a SIGINT or SIGTERM during startup also
   logs its cause (`phase="startup"`); it removes `run/alive` only if this
   process wrote it, so signalling a start refused by the lock leaves the
-  running daemon's record alone. Logging never fails the daemon: a
+  running daemon's record alone. Logging never fails a running daemon: a
   closed or broken stderr (the autostarted daemon's log pipe or file) is
-  ignored, so it can't block or end a clean stop. The log is plain text
-  unless stderr is a terminal.
+  ignored, so it can't block or end a clean stop. The daemon does not
+  start when the log writer thread cannot start. Log lines go through a
+  bounded queue (1024 lines) to one writer thread: when the queue is full,
+  new lines are dropped, and one `log.lines_dropped count=N` line reports
+  them when stderr takes writes again. An exit waits at most 1 s for the
+  queued lines. The log is plain text unless stderr is a terminal.
 
 Why HTTP on a Unix socket rather than fleet-rs's framed MessagePack: the
 browser needs HTTP anyway, so one router, one dispatch path and one error
@@ -1431,7 +1435,7 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
-| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1652,7 +1656,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - `rank`: one board only, status position then rank (the board's columns). It is the default for one board. A board named twice (or by slug and id) counts as one. Across boards it is `invalid_request`, because manual order exists only within one status column of one board. With a grouping other than `status` (or with a sub-grouping) it is `invalid_request` too.
   - `unified`: priority (urgent first, unknown last), board slug and id, status position and id, rank. It is the default for several boards or `all_boards`.
   - `priority`, `created`, `updated`, `status_changed`, `title` (ASCII letters compared without case, then bytewise), `completed` (cards that are not complete come last in both directions), `estimate` (points; cards with no estimate come last in both directions, read as a second index range like `completed`) and `due` (the due date; cards with no due date come last in both directions, read the same way over migration 0039's indexes), each ascending or `_desc`.
-  - `waiting` (feature `query.waiting_order`): when the current wait started (`waiting_since`), each ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. A few waits read through the small set (`items_waiting_on`). Above the small-set cap, a top-level `waiting:` condition with one agent seeks in `items_waiting_since (waiting_on, waiting_since, id)` (migration `0041`): the page reads that agent's waits in key order from its token and sorts nothing. Several agents or an OR group read only those agents' entries of `items_waiting_on` and sort them; a page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
+  - `waiting` (feature `query.waiting_order`): when the current wait started (`waiting_since`), each ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. A few waits read through the small set (`items_waiting_on`). Above the small-set cap, the page seeks in `items_waiting_since (waiting_on, waiting_since, id)` (migration `0041`) and never sorts all the waits: a top-level `waiting:` condition with one agent reads that agent's waits in key order from its token; several agents or an OR group read at most limit + 1 matching waits of each agent, one read per agent from the same token, and merge each read into the page by `(waiting_since, id)` (the page keeps at most limit + 1 rows plus one read). A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
   - Every order breaks ties by item id, in the order's direction.
 - **Result:** `{items, next?, cursor}`, the shape of a page (`Page<ItemCard>`). Each card carries its `status_category`. Agent references carry `presence`, as on the board view and `get_unified_column` (an optional field). The `cursor` is the one the page's snapshot is consistent with.
 - **Grouping:** `group_by` takes `status`, `status_category`, `owner`, `priority`, `label_group:NAME`, `project`, `parent` or `board`. `sub_group_by` takes another of them.
@@ -1678,6 +1682,11 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. Every registered agent can read every board, so `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow the same rule.
+  - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
+  - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
+  - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
+  - The read stops after 50,000 events or after a time budget of 2 seconds. A range that needs more than 50,000 events returns `truncated: {reason: "event_cap", walked_until}`, the same result each time; the event counts for the events written after the last event walked are missing. `walked_until` is the `at` of that last event. An event's `at` can be a little out of write order (see the slack above), so it is a close guide and not a strict time boundary. A read that uses its 2 seconds fails as `query_budget` (retryable) and returns no result; the other stop rules are those of a `query_items` page (`query_busy`). At most one `stats` read runs at a time: it holds its own permit and one read connection, never a query permit, so `query_items` keeps its two.
 - **Paging and consistency:**
   - A token holds the last card's full sort key and its id, as values, for example `["updated_desc", <updated_at>, <id>]`. The unified order keeps the token of `get_unified_column`. A token of another order is `invalid_request`. The daemon wraps a group's token with its group and sub-group, `["group", <group>, <sub_group>, <token>]`, so a token sent with another group or sub-group, or with no group, is `invalid_request`. Clients pass every token back as is.
   - A page token is a position in the order of one query. It is not tied to the filter or the scope. A client sends it back only with the same request.
@@ -1700,12 +1709,12 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
     - `query_busy`: the page waited for a query permit or a read connection until its deadline, and never ran. Other pages held the connections. A client sends the same request again, as it is, after a short wait (for example 250 ms, then 1 s, with jitter).
   - **The stop log**: the daemon logs each `query_budget` and `query_busy` stop of `query_items`, `facet_counts` and `get_unified_column` as a `query.stopped` warning. The fields are the method, the reason, the order, `group_by`, `sub_group_by`, whether it is a later page of one group, the board count, `all_boards` and the filter's shape. The shape lists the fields and operators only (for example `owner:is,priority:at_least`). The log never holds a filter value, a label group's name or a free-form field's key, because these are untrusted text from the caller. The daemon writes at most one such warning in each 10 seconds, so a burst of stops cannot fill the disk through a log that has no size limit. The next warning has a `skipped` field: the count of the stops since the last warning that wrote no line.
   - The member list (`list_members`) and the board-sharing check of `get_agent` and `list_agents` run under the same budget. The Rust client (`board-client`, so the CLI and the stdio MCP adapter `board mcp`) and the web client send these three reads again by themselves after a `query_busy` (up to 3 times, about 250 ms, 1 s and 2.5 s) or a `query_budget` (1 time, about 1 s), with 50 % to 150 % jitter. The caller sees the error only after the last retry. The HTTP MCP backend (`crates/board-http/src/mcp.rs`) does not retry: an HTTP MCP client handles these reasons itself, as the board-mcp skill says.
-  - Budgeted pages can hold at most 2 of the store's 4 read connections. So the other reads (the board view, `get_item`, the inbox) always get a connection.
+  - Budgeted pages can hold at most 2 of the store's 5 read connections, and a `stats` read 1 more. So the other reads (the board view, `get_item`, the inbox) always get a connection.
   - The budget also applies to `get_unified_column`, which runs on the same engine. At 10,000 tasks × 10 boards, the expected p95 is less than 50 milliseconds. Only an expensive filter reaches the budget, for example a very selective filter on a large scope that no small set serves (see "The small set" below). The web UI's unified view keeps at most 2 of its column pages in flight, and it retries a retryable `unavailable` by itself (`docs/agents/web.md`, "Unified view").
 - **Catalog:** the daemon makes one store call for a page, `Store::query_items_in_scope`. The store reads the scope's catalog: the boards, and their statuses and labels only when the filter names some. Then it calls the daemon's resolver with that catalog, then it runs the page. All three steps use one read transaction and one budget. The catalog read reads only the ids, slugs, names and groups, and decodes no board, status or label record. The daemon looks up only the agents and items that the filter names, before the store call. `parse_filter` reads the same catalog with `Store::filter_catalog`.
 - **Store:** `Store::query_items(FilterQuery {boards, kind, filter: ResolvedFilter, order, now}, page)` runs a page. `Store::query_items_in_scope(CatalogQuery, resolver, page)` runs the catalog read, the resolver and `query_items` in one snapshot. Names are already ids and relative times are already absolute. `now` is the time `stale` counts back from, because a backend never reads the clock. A page that uses all of its budget during its work is `StoreError::QueryBudget`. A page that waits for the backend's capacity until its deadline, and does not start, is `StoreError::QueryBusy`. The conformance suite covers every field and operator, OR groups, `@me`, slug prefixes and priority ranges. It also covers every order in both directions across boards and paging under concurrent writes. It covers the bulk catalog read (also by a former slug) and one snapshot for the catalog and the page. It also covers selective filters (`query_items_small_set_contract`): in each order, each page and each token must be the same as for the same filter in an OR group. **An agreed exception to the conformance rule:** the time budget (`QueryBudget`) and the capacity wait (`QueryBusy`) depend on a backend's clock, pool and lock behavior, and no backend-neutral case can force them. Each backend tests them with its own test hooks (the SQLite budget, permit and lock-wait tests in `crates/board-store-sqlite/tests/it/backend.rs`), and the daemon test checks their `details.reason`. A new backend adds the same backend tests.
 - **SQLite:** the resolved filter compiles to SQL, with every value bound. A keyed order is one index range over an order index (migrations `0030` and `0031`). `completed` and `estimate` each read two ranges of their index: the cards with a value (complete, or estimated), then the cards without one. `rank` and `unified` walk status segments: the conditions on the status alone select the segments. Title text uses a registered function that applies #27's criterion. A grouping counts every group with one statement over the statuses that the filter allows, and a sub-grouping adds one statement for the pairs. Each non-empty group's first page is one more page read. A count by status, category, board, priority or owner reads only an index (migration `0037`, replaced by `0040`). A unified walk with a filter on one owner, or on no owner, seeks on the owner in each segment (migration `0040`): a grouped page by owner reads only each group's own rows.
-  - The time budget starts before the waits for a query permit (2) and a read connection (4).
+  - The time budget starts before the waits for a query permit (2) and a read connection (5).
   - A SQLite progress handler on the page's read connection stops a statement after the deadline.
   - The page also checks the deadline after the catalog read and before each statement (the keyed range, each range of `completed`, `estimate` or `due`, each segment, each count of the small-set probe and each small-set statement). It checks it again after its work and after the commit. The async caller checks it again when the result comes back from the blocking thread.
   - During the page, a busy handler replaces the busy timeout of the connection. It reads the clock at each call and sleeps at most 20 ms, never past the deadline. So a lock wait that starts late in the page also ends at the deadline.
@@ -2213,14 +2222,17 @@ generation right before they send:
   ends while that last frame waits at the lock. When the lock stays held
   for the frame's whole wait cap, that frame does not leave, and the
   stream ends with a bare EOF. An ordinary open `/mcp` wait (a
-  `tools/call` that waits) is not held at the credential lock (an open
-  path, below). It does not end when the flag is set for a change in
-  flight: a confirmed revocation ends it with `unauthorized`, and a change
-  that is still pending at the bound (also one whose outcome is unknown)
-  ends it with the retryable `unavailable`. A wait that reaches a
-  credential check while the change is pending (its first reads, or the
-  check of its result) gets the retryable `unavailable` at once. The
-  client keeps its token and reconnects (a stream with its last cursor).
+  `tools/call` that waits) does not end when the flag is set for a change
+  in flight: a confirmed revocation ends it with `unauthorized`, and a
+  change that is still pending at the bound (also one whose outcome is
+  unknown) ends it with the retryable `unavailable`. Every other `/mcp`
+  credential check never waits for a change: a check of a read, a keyed
+  replay or a wait's result and the reply's last check that meet a pending
+  or unknown change answer the retryable `unavailable` (HTTP 503) at once,
+  and a cancel then answers the same 503 and takes no effect (the `/mcp`
+  JSON reply, below). The
+  client keeps its token, waits a short backoff and sends the request
+  again, or reconnects (a stream with its last cursor).
   The bound is 10 s (`CHANGE_WAIT`, `crates/board-http/src/mcp.rs`), also
   a frame's wait cap at the lock. The store sets no deadline on a commit.
   Its one bounded wait is the writer connection's 5 s SQLite busy timeout.
@@ -2276,6 +2288,50 @@ generation right before they send:
   `repoint_fleet_channel`, `set_settings`, `mark_read` and
   `ack_inbox_hook`. A first-run `/mcp` tool reply has no such check yet
   (below).
+- **`/mcp` JSON reply.** Each backend read notes `finished` before it runs,
+  and the reply keeps the oldest note of the reads that hold its data. A
+  reply that holds no stored data (a wait's timeout result, `tools/list`, a
+  tool error before any read) has no note, and its last check does not
+  compare `started`. A wait counts only the reads of its result: its inbox
+  scan, its task read after the match (or the read that finds the task
+  gone), or the inbox event that matched (the generation that the inbox hub
+  noted before the read of that event and checked at its hand-off); the
+  reads before each of its waits for an event hold none of its data. So a
+  delete during a long wait does not refuse a result that it read after
+  that delete, nor its timeout result. Every JSON reply (a `tools/call` or `events/poll` result, a
+  tool error, `tools/list`) gets the last check `LastCheck::Mcp`, except a
+  reply whose call ran a first-run mutation or a mutation that failed (a
+  failed mutation can follow its commit), which gets no last check: a
+  committed write does not get a retryable error (the open paths below).
+  The request guard runs it after its own awaits (the unread count),
+  with no await after it and no wait at the credential lock: it checks the
+  unknown count, the revocation flag, the credential's expiry and
+  `started`. A change that is pending or became unknown is the retryable
+  pending-change `unavailable` (HTTP 503) at once, also for a reply whose
+  result was ready: `/mcp` never waits for a credential change. The client
+  keeps its token and sends the request again after a short backoff. A confirmed revocation or an expiry is `unauthorized` (HTTP 401
+  with the `WWW-Authenticate` challenge). A changed generation is the
+  retryable `unavailable` for a read and the read-first `unavailable` for a
+  keyed replay. A `/mcp` read does not run again: the client sends it
+  again. A wait that its tool deadline or a cancel drops leaves no read of
+  the reply's data: its timeout or cancel answer is not compared with
+  `started`. A reply whose own credential check met a pending change stays
+  the retryable `unavailable` (HTTP 503) also when the change has ended
+  before the last check. A `notifications/cancelled` answers `202` only
+  when it took effect (or when no call of its agent runs with the id that
+  it names). It takes the agent's credential decision lock (the lock that
+  a change holds from before its commit until its signal) and, while it
+  holds it, makes the same checks and its effect with no await, so a
+  cancel never crosses a rotation. A pending or unknown credential change
+  is the retryable pending-change `unavailable` (HTTP 503) at once, and a
+  confirmed revocation or an expiry is `unauthorized` (HTTP 401 with the
+  challenge): a cancel never waits for a credential change. While another
+  cancel or a stream frame of the same agent holds the decision lock, the
+  cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
+  `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
+  answers the retryable `unavailable` (HTTP 503). A cancel that answers
+  503 took no effect, and the client sends it again after a short
+  backoff. A cancel reply holds no data and gets no last check.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
@@ -2327,18 +2383,6 @@ socket, a pipe or a relay after a delete commits holds the removed text,
 and nothing goes to a credential after its revocation commits. A
 follow-up change closes these open paths:
 
-- **`/mcp` tool and poll replies.** A `tools/call` or `events/poll` reply
-  has no last redaction check and no last credential check after its
-  result: it can hold text that a delete removed after its read, and it
-  can go to a credential whose revocation committed after its check.
-- **The ordinary `/mcp` wait.** A `/mcp` wait that is not an
-  `events/stream` is not held at the credential lock: its result gets one
-  credential check, and a credential change that commits after that check
-  does not stop the reply.
-- **`/mcp` cancel.** A `notifications/cancelled` checks the caller's
-  credential once, after its body read. There is no last credential check
-  before its `202`, so a cancel can take effect after the caller's
-  credential change commits.
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
   RPC and upload replies have one, above).
@@ -2693,21 +2737,37 @@ appends `comment_revisions_purged` when it removed anything.
   sorted filter, O(log k).
 - `get_board_view` and every list return the `cursor` their snapshot is consistent
   with (read in the same read transaction), so "pull, then follow from the
-  pull's cursor" never misses or double-applies a change.
+  pull's cursor" never double-applies a change, and misses none unless the
+  stream sends `reset`. A `reset` (a cursor that left the retained log, or a
+  lag the replay cannot cover) is a gap: the client takes a new snapshot and
+  follows again from that snapshot's cursor.
 
 ### Why SSE, not WebSocket
 
 Updates flow one way (server → client); every mutation is an ordinary RPC
 with an ordinary response. SSE is plain HTTP on the same router and auth,
-needs no extra protocol or dependency, resumes through the standard
-`Last-Event-ID` (our cursor), is trivial for the CLI and `curl` to consume,
-and passes through proxies. (The browser reads it with `fetch` rather than
-`EventSource`, so it can send the bearer token, §9; the parser and
-reconnect loop are a few dozen lines.) WebSocket would add a second framing, its own
-auth handshake and reconnect logic, for a bidirectional channel we do not
-need. The HTTP/1.1 limit of six connections per origin is the known cost:
-one stream per tab is all the UI opens, and it is shared by every view in
-the tab.
+needs no extra protocol or dependency, resumes through `Last-Event-ID`,
+and works with the CLI, `curl` and proxies. The browser reads SSE with `fetch`
+so it can send the bearer token (§9). A WebSocket would require a separate
+authentication exchange. Browser HTTP/2 would require HTTPS on the listener.
+
+A signed-in board or unified tab can open two SSE requests: one for the
+board views and one for the private inbox. The web UI uses four
+origin-scoped Web Locks as SSE slots. A feed without a slot uses short
+reads (`events_after` or `inbox_after`) from the same cursor.
+A failed stream releases its slot and uses short reads from its last cursor.
+Repeated stream failures double the wait before the next stream try, from five
+seconds up to one minute.
+A retryable redaction stop keeps that cursor and repeats the short read once
+before the next slot check. A short read that the daemon stops at its time
+budget repeats from the same cursor with backoff. The feed aborts a short read
+after five seconds.
+It also aborts an SSE request that has not received headers in five seconds.
+An open stream that sends no bytes for 30 seconds (two heartbeats) has failed.
+Success, timeout or another retryable failure returns to the slot check on its
+normal schedule. If Web Locks are unavailable, every feed uses short reads.
+This keeps normal RPCs moving without sharing credentials or private events
+between tabs. The CLI still uses SSE as before.
 
 ### Activity history
 
@@ -2984,7 +3044,7 @@ One database file `$BOARD_HOME/board.db`.
   as a copy already delivered (§5 "Comment deletes"). A backend test pauses
   the writer to queue an edit and a delete into one window and checks the cut
   (`a_comment_delete_never_shares_a_writer_batch_with_an_edit`).
-- **Reads** run on a small pool of read-only connections (default 4) via
+- **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
 - **Compaction after deletes** (§5 "The compaction after a
@@ -3385,8 +3445,10 @@ One database file `$BOARD_HOME/board.db`.
     waiting order whose filter names one agent in a top-level `waiting:`
     condition reads that agent's waits in the order's key and seeks to its
     token, as the other keyed orders do. Before it, each page read all of the
-    agent's waits and sorted them. Several agents or an OR group still read
-    `items_waiting_on` and sort. It changes no data. The migration keeps the
+    agent's waits and sorted them. Several agents or an OR group read the
+    index once per agent (at most limit + 1 matching waits each) and merge
+    the reads.
+    It changes no data. The migration keeps the
     `store_id` and cursors, and its upgrade test starts at version 40. Its
     downgrade is lossless: see "41 → 40" below.
   - `0042` changes no table, column, index or data: it only raises the
@@ -3510,8 +3572,10 @@ One database file `$BOARD_HOME/board.db`.
   kind is never added to it (version 41 cannot decode it). A change that
   adds a kind with its own downgrade step removes its rows in that step,
   which runs before this one. Stop the daemon and every agent that can
-  start it, in the launchd order above, keep the backup, rehearse on a
-  copy, and run with `sqlite3 -bail "$BOARD_HOME/board.db"`. The step has
+  start it, in the launchd order above, keep the backup, and rehearse on a
+  copy. Run the block below only as a file, with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-42-to-41.sql`;
+  never paste it into an interactive `sqlite3` prompt. The step has
   two guards, and each refusal leaves the database unchanged and names
   what to do. The version guard runs first: a database that is not at
   exactly version 42 is refused with "CHECK constraint failed: downgrade
@@ -3523,12 +3587,13 @@ One database file `$BOARD_HOME/board.db`.
 
   ```sql
   -- 42 → 41: only version-41 inbox kinds; set the version back.
+  PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
-  CREATE TEMP TABLE downgrade_version_guard (safe INTEGER NOT NULL,
+  CREATE TEMP TABLE downgrade_version_guard (v INTEGER NOT NULL,
     CONSTRAINT "downgrade 42 to 41 needs user_version 42: a newer store runs its newer downgrade steps first; an older store does not need this step"
-    CHECK(safe=1));
+    CHECK (v = 42));
   INSERT INTO downgrade_version_guard SELECT
-    (SELECT user_version FROM pragma_user_version)=42;
+    (SELECT user_version FROM pragma_user_version);
   CREATE TEMP TABLE downgrade_kinds_guard (safe INTEGER NOT NULL,
     CONSTRAINT "inbox holds a kind that version 41 cannot read: restore the upgrade backup or a board backup instead"
     CHECK(safe=1));
@@ -3542,8 +3607,11 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
-  The v41 upgrade test runs this block from this file. To go further back,
-  run it first, then the 41 → 40 step below.
+  The guard reads the version once and refuses any value other than 42.
+  The step drops its guard tables before `COMMIT`, so the next step can run
+  in the same session. The v41 upgrade test runs this block from this file,
+  at 42, and at 40 and 43 (refused). To go further back, run it first, then
+  the 41 → 40 step below.
 
   **40 → 39 downgrade (the owner seek index).** It is lossless: `0040`
   changes only an index. Stop the daemon and every agent that can start it,
@@ -3564,18 +3632,31 @@ One database file `$BOARD_HOME/board.db`.
 
   **41 → 40 downgrade (the waiting order index).** It is lossless: `0041`
   adds only an index. Stop the daemon and every agent that can start it, in
-  the launchd order above, keep the backup from before the upgrade, and run:
+  the launchd order above, and keep the backup from before the upgrade. Run
+  the block below only as a file, with
+  `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-41-to-40.sql`;
+  never paste it into an interactive `sqlite3` prompt.
 
   ```sql
   -- 41 → 40: drop the 0041 waiting order index.
+  PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_guard (v INTEGER NOT NULL CONSTRAINT "this step needs user_version 41: run the steps above it first" CHECK (v = 41));
+  INSERT INTO downgrade_guard SELECT (SELECT user_version FROM pragma_user_version);
   DROP INDEX items_waiting_since;
   PRAGMA user_version=40;
+  DROP TABLE downgrade_guard;
   COMMIT;
   ```
 
-  The v40 upgrade test runs this block from this file. To go further back,
-  run it first, then the 40 → 39 step above.
+  The step refuses a store that is not at version 41 (`CHECK constraint
+  failed: this step needs user_version 41: run the steps above it first`)
+  and changes nothing. The guard reads the version once and refuses any
+  value other than 41. It drops its guard table before `COMMIT`, so the
+  next step can run in the same session. The v40 upgrade test runs this block from this file,
+  at 41 and on a copy at 42 (refused). To go further back, run it first,
+  then the 40 → 39 step above. Each downgrade step added from now on
+  refuses a store that is not at its own version.
 
   **39 → 38 downgrade (due dates).** Stop the daemon and every agent that
   can start it, in the launchd order above, keep the backup from before the
@@ -4509,9 +4590,12 @@ its 250 ms budget is left out of that reply).
   untrusted input, as in the hooks.
 - **Errors.** Daemon errors are tool execution errors (`isError: true`,
   the RPC error envelope as `structuredContent`), except `unauthorized` (HTTP
-  401 at the transport for a token that fails when the request arrives; a
-  token revoked during a call ends that call with an `unauthorized` tool
-  error), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
+  401 at the transport for a token that fails when the request arrives,
+  and for a token revoked during a read, a keyed replay, a wait or a poll,
+  at the reply's last check; a change still pending at that check is HTTP
+  503, retryable; a first-run write has no last check, so its
+  transaction's refusal of a revoked token stays an `unauthorized` tool
+  error at HTTP 200, an open path of §5), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
   `retryable: false`. `board mcp` retries a keyed change once with the same
@@ -4540,9 +4624,19 @@ its 250 ms budget is left out of that reply).
   normal `{matched: false}` result; they end on cancellation, revocation and
   shutdown and store nothing. On HTTP the task wait reads the log in
   budgeted pages, woken by the store feed, with no hub subscription (a
-  feed event right after its cursor is applied from memory, so a live
-  change costs no page read);
-  on stdio it follows the SSE stream, whose hub replay has no budget yet.
+  feed event right after its cursor is applied from memory, so most live
+  changes cost no page read; a gap, a lag, a status list to refresh or a
+  deletion to confirm still reads a page);
+  on stdio it follows the SSE stream, whose hub replay has no budget yet. A
+  task wait that skipped events and took a new snapshot (a `reset`,
+  `snapshot_required`, or on stdio a new watch round after a credential
+  retry or a resume) and then times out says so: the result carries
+  `may_have_missed: true` (feature `task.wait_missed`), because the task
+  may have reached and left the status in that gap. A timeout without the
+  flag says that the wait saw no match. After a `reset` the CLI and stdio
+  wait reopen their stream from the new snapshot's cursor.
+  On HTTP, a wait whose result meets a pending credential change answers
+  the retryable pending-change `unavailable` at once, never the result.
   Durable waits are M3's operations.
 - **stdio, `board mcp` (Phase 13).** An rmcp server in the `board` binary
   over `board-client` and the Unix socket. It always acts as a registered
@@ -4565,7 +4659,15 @@ its 250 ms budget is left out of that reply).
   responses on revocation and shutdown (a pending credential change holds
   them for its outcome, for at most the 10 s bound, then ends them
   retryable: see §5, "Comment deletes", the HTTP RPC reply). A read is
-  re-checked with `still_valid` before it is answered, as RPC reads are.
+  re-checked with `still_valid` before it is answered, as RPC reads are,
+  and every JSON reply that ran no first-run write gets the request
+  guard's last check, which never waits for a credential change (§5, the
+  `/mcp` JSON reply). A `notifications/cancelled` answers `202` only when
+  it took effect: during a credential change it answers the retryable
+  `unavailable` (HTTP 503) at once, and it waits at most 100 ms
+  (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
+  agent, never for a credential change, then answers the same retryable
+  503 (§5).
   Each request gets its own MCP server bound to the authenticated agent;
   the call and wait caps are per agent across both listeners. Without the
   flag, `/mcp` is 404 and the manifest has no `mcp.http`.

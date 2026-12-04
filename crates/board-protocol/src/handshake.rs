@@ -205,6 +205,9 @@ pub mod feature {
     /// one of its orders, keyset-paged, optionally grouped; `facet_counts`
     /// counts them by the values of one property.
     pub const QUERY: &str = "query";
+    /// `stats` gives day series of item counts and activity over a date
+    /// range (at most 180 days), with board, project and owner filters.
+    pub const STATS: &str = "stats";
     /// Events and comments record the client surface of their write
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
@@ -234,6 +237,13 @@ pub mod feature {
     /// wait started), valid only with a `waiting:` condition that names
     /// agents.
     pub const QUERY_WAITING_ORDER: &str = "query.waiting_order";
+    /// A task wait that times out after it skipped events (a `reset` of its
+    /// event stream, `snapshot_required`, or on stdio a new watch round after
+    /// a credential retry or a resume) says so: the MCP
+    /// `board_task_wait` result and `board task wait --json` carry the
+    /// optional `may_have_missed: true`, because the task may have entered
+    /// and left the status in that gap. A plain timeout has no such field.
+    pub const TASK_WAIT_MISSED: &str = "task.wait_missed";
     /// MCP over Streamable HTTP at `/mcp` (`boardd --mcp-http`; ADR 0002).
     /// Announced only by a daemon that serves it.
     pub const MCP_HTTP: &str = "mcp.http";
@@ -408,6 +418,8 @@ impl Manifest {
                 feature::TEXT_TOKEN_GUARD,
                 feature::QUERY_WAITING_ORDER,
                 feature::WAIT_IDENTITY,
+                feature::TASK_WAIT_MISSED,
+                feature::STATS,
             ]
             .into_iter()
             .map(str::to_owned)

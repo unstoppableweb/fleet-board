@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
 import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
 import { ACTIVITY_PAGE, ActivityFeed, admits } from "./activity";
+import { projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
 
@@ -34,6 +35,39 @@ function page(items: EventEnvelope[], cursorSeq: number, next?: string): Paged<E
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 const seqs = (feed: ActivityFeed): number[] => feed.items.map((e) => e.seq);
+
+describe("project task activity", () => {
+  it("shows each event once across pages and replaces the list when reopened", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, "brd_b", { project: "prj_1" });
+    const open = feed.reload();
+    expect(calls[0]?.params).toEqual({ project: "prj_1", limit: ACTIVITY_PAGE });
+    calls[0]?.resolve(page([event(3, "item_updated")], 3, "older"));
+    await open;
+
+    const older = feed.loadMore();
+    expect(calls[1]?.params).toEqual({ project: "prj_1", limit: ACTIVITY_PAGE, after: "older" });
+    calls[1]?.resolve(page([event(3, "item_updated"), event(2, "item_created")], 3));
+    await older;
+    expect(seqs(feed)).toEqual([3, 2]);
+
+    const reopen = feed.reload();
+    expect(calls[2]?.params).toEqual({ project: "prj_1", limit: ACTIVITY_PAGE });
+    calls[2]?.resolve(page([event(4, "item_moved"), event(3, "item_updated")], 4));
+    await reopen;
+    expect(seqs(feed)).toEqual([4, 3]);
+  });
+});
+
+it("marks project task scans dirty for task changes and local board reorders", () => {
+  const dirty = (entry: EventEnvelope): boolean => projectTasksDirty(entry, "brd_b", "prj_1", new Set(["tsk_1"]));
+  expect(dirty(event(1, "item_updated"))).toBe(true);
+  expect(dirty(event(2, "item_updated", "tsk_2"))).toBe(false);
+  expect(dirty(event(3, "comment_deleted"))).toBe(false);
+  expect(dirty({ ...event(4, "statuses_reordered"), item: undefined })).toBe(true);
+  expect(dirty({ ...event(5, "column_reranked"), item: undefined })).toBe(true);
+  expect(dirty({ ...event(6, "column_reranked"), item: undefined, board: "brd_other" })).toBe(false);
+});
 
 describe("admits", () => {
   it("takes item-scoped events, never counters, filtered by kind group", () => {

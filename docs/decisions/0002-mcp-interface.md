@@ -181,6 +181,8 @@ lists these methods:
   change names its toolset. (`query_items` and `parse_filter` are tools
   since the query-engine gate opened: `board_item_query` in `core`,
   `board_filter_parse` in `items`.)
+- `stats`. The Statistics page's day series; a later change names its
+  toolset.
 
 ### Results
 
@@ -198,14 +200,18 @@ lists these methods:
 
 `board_inbox_wait` and `board_task_wait`:
 
-- hold one subscription: board-client's resumable stream on stdio; the
-  daemon's `EventHub` or inbox stream on HTTP;
+- hold one subscription: board-client's resumable stream on stdio; on
+  HTTP, the agent's inbox stream for the inbox wait, and for the task wait
+  budgeted pages of the log woken by the store feed (no hub subscription);
 - take `timeout_secs`, default 50, maximum 300;
 - return `{matched: true, message | item, cursor}`, or
   `{matched: false, reason: "timeout"}` as a **normal result**, never an
   error (the CLI's exit 0 on timeout); a `board_task_wait` whose item is
   deleted returns `{matched: false, reason: "item_deleted"}` (the CLI's
-  exit 5);
+  exit 5); a `board_task_wait` that times out after it skipped events and
+  took a new snapshot (a `reset`, `snapshot_required`, or on stdio a new
+  watch round after a credential retry or a resume) adds the optional
+  `may_have_missed: true` (feature `task.wait_missed`);
 - on HTTP (M1b), answer with one JSON response when the wait ends, with no
   keep-alive. **Changed from the first draft** (an SSE response with
   keep-alive comments every 15 s): in stateless mode, rmcp 3.10 sends the
@@ -219,22 +225,28 @@ lists these methods:
 - on HTTP, check the credential again before a match is returned, so a
   match and a revocation that are ready together answer `unauthorized`;
 - end on a client disconnect, on `notifications/cancelled`, on the
-  credential's revocation (a final `unauthorized` tool error) and on daemon
-  shutdown. Nothing is stored, so nothing needs cleaning up.
+  credential's revocation (`unauthorized`: on HTTP the reply's last check
+  makes it a 401) and on daemon shutdown. Nothing is stored, so nothing needs cleaning up.
+- on HTTP, answer a `notifications/cancelled` with `202` only when it took
+  effect: during a credential change it is the retryable `unavailable`
+  (HTTP 503) at once; it waits at most 100 ms for another cancel or stream
+  frame of the same agent, never for a credential change, and past that
+  bound it is the same retryable 503. The client sends it again after a
+  short backoff.
 
 ## Errors
 
 | Daemon `ErrorCode` | MCP surface |
 |---|---|
 | `invalid_request`, `forbidden`, `not_found`, `conflict` (with `details.reason`), `snapshot_required`, `rate_limited`, `timeout`, `unavailable` | **Tool execution error:** `isError: true`, `structuredContent: {error: {code, message, details?, retryable}}`, text `"<code>: <message>"`. The body is the RPC error envelope, so a model can re-read, retry with its key, or pick another task. |
-| `unauthorized` | HTTP: a token that fails at the transport (missing, malformed, invalid, rotated or disabled when the request arrives) gets **401**, before JSON-RPC, with `WWW-Authenticate: Bearer realm="fleet-board"`. A token that is revoked **during** a call ends that call with an `unauthorized` tool execution error (HTTP 200, `isError: true`), as an open wait does; the next request gets 401. stdio: a tool execution error, after one re-read of the credential file. |
+| `unauthorized` | HTTP: a token that fails at the transport (missing, malformed, invalid, rotated or disabled when the request arrives) gets **401**, before JSON-RPC, with `WWW-Authenticate: Bearer realm="fleet-board"`. A token that is revoked **during** a read, a keyed replay, a wait or a poll gets **401** with the challenge at the reply's last check in the request guard (a credential change still pending or unknown at that check is HTTP 503, retryable, at once: `/mcp` never waits for a credential change, and the client sends the request again after a short backoff). A first-run write gets no last check: its transaction refuses a revoked token, and the reply is an `unauthorized` tool execution error at HTTP 200. The next request gets 401. stdio: a tool execution error, after one re-read of the credential file. |
 | `unsupported` (the method is absent from the manifest) | The tool is not listed. Called anyway: JSON-RPC **`-32602`** "Unknown tool". |
 | `internal` | JSON-RPC **`-32603`**. |
 | Arguments that do not decode into the params type, or that name a field the tool's schema does not have | Tool execution error, `invalid_request`, naming the field (the spec treats input validation as an execution error). An unknown field is refused, not ignored. |
 | A malformed `CallToolRequest`, a header mismatch, an unsupported MCP version | rmcp's protocol errors, as rmcp classifies them (a `tools/call` whose params do not decode is `-32601` in rmcp 3.10); `-32020` with HTTP 400; HTTP 400 for the version. |
 | Tasks (M3): a missing client capability; an unknown **or foreign** `taskId` | `-32021`; `-32602` (one answer for both, so there is no existence oracle). |
 | Events (M2): an unknown event name; a missing subscription target; the stream or poll cap; an invalid or foreign cursor or an argument over a limit | `-32023` (`data.kind`: `event`, `board`, `item` or `agent`); `-32025` (`data.limit`, `retryable: true`); `-32602`. Provisional codes, pinned with the draft commit. |
-| Events (M2): a daemon error | `data` keeps the daemon's code (`reason`), `retryable` and `details`, redacted. `forbidden` and `unauthorized` (a token revoked during the poll) are `-32024` Forbidden; `invalid_request` and `not_found` are `-32602`; `rate_limited`, and `unavailable` with `details.reason` `query_busy` or `query_budget`, are `-32025`; others are `-32603`. |
+| Events (M2): a daemon error | `data` keeps the daemon's code (`reason`), `retryable` and `details`, redacted. `forbidden` and `unauthorized` (a token revoked during the poll on stdio; on HTTP the reply's last check makes it a 401) are `-32024` Forbidden; `invalid_request` and `not_found` are `-32602`; `rate_limited`, and `unavailable` with `details.reason` `query_busy` or `query_budget`, are `-32025`; others are `-32603`. |
 
 `retryable` is the daemon's own `ApiError.retryable`, passed through
 unchanged, with one exception. When the response to a change sent without
@@ -312,8 +324,9 @@ of every `token` field in `details`, with `<redacted>`.
 - **One server per request.** Each `/mcp` request gets its own MCP server,
   bound to the agent that `guard` authenticated. The call and wait caps are
   per agent and shared by both listeners. The inline waits run in the
-  daemon: they follow the event hub (by the task's stable id) and the
-  agent's inbox stream, and they read state through `Board::dispatch` as
+  daemon: the task wait reads the log in budgeted pages woken by the store
+  feed (by the task's stable id), the inbox wait follows the agent's inbox
+  stream, and they read state through `Board::dispatch` as
   the agent, so the daemon's access checks decide what they see.
 - **With the flag off**, `/mcp` is 404 on both listeners and the manifest has
   no `mcp.http`. A body over the cap is 413. A 401 carries
@@ -605,13 +618,17 @@ comments, so no hand-rolled JSON-RPC layer is needed.
       it holds no hub subscription. A feed event right after its cursor is
       applied from memory (only ids, the board, the kind and status names,
       never message text); a gap, a lag, a status list or a deletion to
-      read falls back to a budgeted page read. A budget stop is logged and the wait
-      reads again within its deadline; a cursor that left the retained
-      range takes a new snapshot.
+      read falls back to a budgeted page read. A gap is checked before
+      the event's relevance. A budget stop is logged and the wait reads
+      again after a backoff cut to the time left, so a short wait still
+      reads again before its deadline; a cursor that left the retained
+      range takes a new snapshot. A failed page read logs a fixed error
+      class, never the store's text.
     - The hub replay that SSE `/api/v1/events` uses is not budgeted, so the
       stdio task wait (`board mcp`) and `board task wait`, which follow that
       stream, catch up outside the query budget; a follow-up budgets that
-      replay.
+      replay. After a `reset` they take a new snapshot and follow again
+      from its cursor, and a timeout then says `may_have_missed: true`.
 - `snapshot_required` becomes `truncated: true` and the head cursor, never a
   silent skip. Listening never marks anything read. No `events/subscribe`
   (webhooks) in M1–M3.

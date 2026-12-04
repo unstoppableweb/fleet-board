@@ -98,6 +98,8 @@ pub enum Step {
     /// Before each statement of the small-set read (one, or two for
     /// `completed` and `estimate`).
     SmallSet,
+    /// Before each statement of a `stats` read.
+    Stats,
     /// After the page's work: its statements and its card decode.
     End,
     /// After the commit, before the result goes back to the caller.

@@ -3568,6 +3568,7 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     .clone()
                     .context("authenticated agent missing")?,
             };
+            let all = channel.is_none();
             let ids = match channel {
                 Some(id) => vec![id],
                 None => profile
@@ -3580,13 +3581,37 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 return Err(ApiError::invalid_request("agent has no delivery channels").into());
             }
             let mut results = Vec::new();
+            let mut errors = Vec::new();
+            let mut exit = 0;
             for channel in ids {
-                let result = client
+                let result = match client
                     .test_delivery(board_protocol::delivery::TestDeliveryParams {
                         agent: target.clone(),
-                        channel,
+                        channel: channel.clone(),
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(result) => result,
+                    // Without `--channel`, a channel's error is reported and
+                    // the probe goes on; the exit code is the first error's.
+                    Err(ClientError::Api(error)) if all => {
+                        if exit == 0 {
+                            let source = anyhow::Error::new(ClientError::Api(error.clone()));
+                            exit = error_exit_code(&source, &error, "agent", false) as u8;
+                        }
+                        if !app.json {
+                            let code = serde_json::to_value(error.code)?;
+                            println!(
+                                "{channel} error {}: {}",
+                                code.as_str().unwrap_or("unknown"),
+                                output::safe_text(&error.message)
+                            );
+                        }
+                        errors.push(json!({"channel": channel, "error": error}));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if !app.json {
                     let outcome = serde_json::to_value(result.outcome)?;
                     let outcome = outcome.as_str().unwrap_or("unknown");
@@ -3617,9 +3642,13 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 results.push(result);
             }
             if app.json {
-                println!("{}", serde_json::to_string(&json!({"results":results}))?);
+                let mut value = json!({"results":results});
+                if !errors.is_empty() {
+                    value["errors"] = json!(errors);
+                }
+                println!("{}", serde_json::to_string(&value)?);
             }
-            return Ok(0);
+            return Ok(exit);
         }
         Agent::RotateToken {
             agent,

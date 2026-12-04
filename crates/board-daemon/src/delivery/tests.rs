@@ -18,9 +18,25 @@ fn agent() -> AgentRef {
 fn registration(value: serde_json::Value) -> DeliveryChannelRegistration {
     serde_json::from_value(value).unwrap()
 }
+/// Writes an executable stub script. The test process never holds the stub
+/// open for write: a child writes it to a temporary name in the same directory
+/// and the test renames it, so no forked child of a test can keep it busy.
 async fn script(path: &Path, source: &str) -> TestResult {
-    tokio::fs::write(path, source).await?;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".writing");
+    let mut writer = tokio::process::Command::new("/bin/sh")
+        .args(["-c", r#"umask 077; cat > "$1" && chmod 700 "$1""#, "sh"])
+        .arg(&temp)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdin = writer.stdin.take().ok_or("the writer has no stdin")?;
+    stdin.write_all(source.as_bytes()).await?;
+    drop(stdin);
+    let status = writer.wait().await?;
+    if !status.success() {
+        return Err(format!("the stub writer failed: {status}").into());
+    }
+    tokio::fs::rename(&temp, path).await?;
     Ok(())
 }
 
@@ -3460,7 +3476,7 @@ async fn busy_probes_count_toward_the_per_pass_probe_drain() -> TestResult {
         &store,
         &transports(dir.path()),
         &mut reservations,
-        &mut queue,
+        std::iter::from_fn(|| queue.try_recv().ok()),
         &mut VecDeque::new(),
         &mut tasks,
         &stop,
@@ -4036,6 +4052,82 @@ impl HeldCase {
         assert_eq!(result.failure, None, "an overdue probe claims no failure");
         Ok(())
     }
+
+    /// Starts the worker, makes the held channel `Held`, sends it a message,
+    /// and returns once the worker pauses before its wait at a quiet pass:
+    /// the held batch is due, and its channel stays out of claims. The
+    /// steps recorded until the pause are dropped.
+    async fn paused(&self, dir: &Path) -> TestResult<Paused> {
+        let (mut seams, release, _held) = overdue_reap_seams();
+        let gap = process::Gap::default();
+        seams.gap = Some(Arc::clone(&gap));
+        let (reaped_sender, reaped) = tokio::sync::mpsc::unbounded_channel();
+        seams.reaped = Some(reaped_sender);
+        let (steps_sender, steps) = std::sync::mpsc::channel();
+        seams.steps = Some(steps_sender);
+        let (task, probes, shutdown) = self.worker(dir, seams);
+        self.hold(dir, &probes).await?;
+        let (paused, at_gap) = oneshot::channel();
+        let (go, resume) = oneshot::channel();
+        *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+        self.send(&self.held, &self.held_ctx).await?;
+        tokio::time::timeout(Duration::from_secs(30), at_gap).await??;
+        assert!(
+            !dir.join("h-delivered").exists(),
+            "the held channel's batch is never claimed while held"
+        );
+        steps.try_iter().for_each(drop);
+        Ok(Paused {
+            task,
+            probes,
+            shutdown,
+            release,
+            reaped,
+            steps,
+            go,
+        })
+    }
+}
+
+/// A worker paused before its wait ([`HeldCase::paused`]).
+struct Paused {
+    task: tokio::task::JoinHandle<()>,
+    probes: mpsc::Sender<Probe>,
+    shutdown: watch::Sender<bool>,
+    /// Lets the held reap go.
+    release: tokio::sync::watch::Sender<bool>,
+    /// One message when the held reap has ended.
+    reaped: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// The scheduler's steps since the pause.
+    steps: std::sync::mpsc::Receiver<&'static str>,
+    /// Resumes the worker.
+    go: oneshot::Sender<()>,
+}
+
+impl Paused {
+    /// Lets the held reap go and waits until the reap seam confirms it.
+    async fn reap(&mut self) -> TestResult {
+        self.release.send(true)?;
+        tokio::time::timeout(Duration::from_secs(10), self.reaped.recv())
+            .await?
+            .ok_or("the reap seam sent no acknowledgement")?;
+        Ok(())
+    }
+
+    /// Resumes the worker.
+    fn resume(&mut self) -> TestResult {
+        let (go, _) = oneshot::channel();
+        std::mem::replace(&mut self.go, go)
+            .send(())
+            .map_err(|()| "the worker left the gap".into())
+    }
+
+    /// Shuts the worker down and waits for it to end.
+    async fn stop(self) -> TestResult {
+        self.shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), self.task).await??;
+        Ok(())
+    }
 }
 
 /// The scheduler publishes `Held` when the job ends, before its next
@@ -4311,28 +4403,16 @@ async fn a_waiting_probe_does_not_start_after_shutdown() -> TestResult {
 /// reservation cap: the reap completion is retained and polled in the wait,
 /// so the held channel's batch is delivered promptly. A seam pauses the
 /// worker once before its wait, at a quiet pass with the held batch due; the
-/// test releases the reap during the pause. No sleep orders the steps.
+/// test releases the reap during the pause and resumes the worker only after
+/// the reap seam acknowledges the ended reap. No sleep orders the steps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confirmed_reap_resumes_claims_with_no_other_wake() -> TestResult {
     let dir = tempfile::tempdir()?;
     let case = HeldCase::new(dir.path()).await?;
-    let (mut seams, release, _held) = overdue_reap_seams();
-    let gap = process::Gap::default();
-    seams.gap = Some(Arc::clone(&gap));
-    let (task, probes, shutdown) = case.worker(dir.path(), seams);
-    case.hold(dir.path(), &probes).await?;
-    let (paused, at_gap) = oneshot::channel();
-    let (go, resume) = oneshot::channel();
-    *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
-    case.send(&case.held, &case.held_ctx).await?;
-    tokio::time::timeout(Duration::from_secs(30), at_gap).await??;
-    assert!(
-        !dir.path().join("h-delivered").exists(),
-        "the held channel's batch was claimed while held"
-    );
+    let mut paused = case.paused(dir.path()).await?;
     tokio::fs::remove_file(dir.path().join("hang")).await?;
-    release.send(true)?;
-    go.send(()).map_err(|()| "the worker left the gap")?;
+    paused.reap().await?;
+    paused.resume()?;
     let released = tokio::time::Instant::now();
     let path = dir.path().join("h-delivered");
     while !tokio::fs::try_exists(&path).await? {
@@ -4345,8 +4425,84 @@ async fn a_confirmed_reap_resumes_claims_with_no_other_wake() -> TestResult {
         recorded_process_gone(&dir.path().join("h.pid")).await?,
         "the held child is reaped"
     );
-    shutdown.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(10), task).await??;
-    drop(probes);
-    Ok(())
+    paused.stop().await
+}
+
+/// When a reap frees a channel with a due batch, the next pass claims the
+/// batch before it takes a queued probe of that channel: each probe queued
+/// meanwhile is answered busy, and the batch is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freed_channel_runs_its_due_batch_before_queued_probes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let mut paused = case.paused(dir.path()).await?;
+    tokio::fs::remove_file(dir.path().join("hang")).await?;
+    let mut answers = Vec::new();
+    for _ in 0..PROBE_SLOTS {
+        let (probe, answer) = HeldCase::probe(&case.held);
+        paused.probes.send(probe).await?;
+        answers.push(answer);
+    }
+    paused.reap().await?;
+    paused.resume()?;
+    for answer in answers {
+        let error = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await??
+            .err()
+            .ok_or("the due batch runs before a probe of its channel")?;
+        assert_eq!(error.message, busy().message, "{error:?}");
+    }
+    wait_for_file(&dir.path().join("h-delivered")).await?;
+    paused.stop().await
+}
+
+/// One scheduler pass takes at most `PROBE_SLOTS` manual probes, busy
+/// answers included, and only after its claims. A probe that the wait
+/// takes counts toward the next pass: with three probes of a held channel
+/// queued, the steps after the wake are the claims, two probes, the next
+/// pass's claims, then the third probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_taken_by_the_wait_counts_toward_the_next_pass() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let mut paused = case.paused(dir.path()).await?;
+    let mut answers = Vec::new();
+    for _ in 0..=PROBE_SLOTS {
+        let (probe, answer) = HeldCase::probe(&case.held);
+        paused.probes.send(probe).await?;
+        answers.push(answer);
+    }
+    paused.resume()?;
+    for answer in answers {
+        let error = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await??
+            .err()
+            .ok_or("a probe of the held channel never runs")?;
+        assert_eq!(error.message, busy().message, "{error:?}");
+    }
+    let steps = paused.steps.try_iter().collect::<Vec<_>>();
+    let mut taken = 0;
+    for step in &steps {
+        if *step == "claims" {
+            taken = 0;
+        } else {
+            taken += 1;
+            assert!(
+                taken <= PROBE_SLOTS,
+                "one pass takes at most {PROBE_SLOTS} probes: {steps:?}"
+            );
+        }
+    }
+    assert_eq!(
+        steps.first(),
+        Some(&"claims"),
+        "a pass takes probes only after its claims: {steps:?}"
+    );
+    assert_eq!(
+        steps.iter().filter(|step| **step == "probe").count(),
+        PROBE_SLOTS + 1,
+        "{steps:?}"
+    );
+    paused.reap().await?;
+    paused.stop().await
 }

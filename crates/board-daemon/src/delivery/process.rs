@@ -186,6 +186,11 @@ pub(super) struct Seams {
     /// When set, the worker pauses once in its maintenance await, at a pass
     /// where a waiting manual probe can start.
     pub(super) maintenance: Option<Gap>,
+    /// Gets one message when the reap of a dropped child has ended.
+    pub(super) reaped: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// Gets the scheduler's steps in order: `claims` at the claim step of
+    /// each pass, and `probe` for each manual probe counted in its budget.
+    pub(super) steps: Option<std::sync::mpsc::Sender<&'static str>>,
 }
 
 /// A pause of the worker (tests): the worker takes the pair at the pass the
@@ -677,6 +682,10 @@ impl Drop for OwnChild {
             #[cfg(not(test))]
             let faults = 0;
             let _ = reap(&mut Some(child), faults).await;
+            #[cfg(test)]
+            if let Some(reaped) = seams.reaped {
+                let _ = reaped.send(());
+            }
         });
         // Outside a scope the task runs on its own.
         let _ = REAP_SCOPE.try_with(move |scope| scope.state().reaps.push(task));
@@ -831,7 +840,7 @@ pub(super) async fn run_with_pipes(
     let mut stdout_task = tokio::spawn(capture(stdout, OUTPUT_CAP));
     let mut stderr_task = tokio::spawn(capture(stderr, STDERR_CAP));
     // The redaction check runs after the start, right before each write to
-    // stdin (#202). A stale payload is not written further: stdin closes,
+    // stdin. A stale payload is not written further: stdin closes,
     // and `settle` decides the outcome once the child is reaped. The exit is
     // our own child's waiter.
     let (exited, feed) = drive(stdin, input, attempt.child.wait(), deadline.as_mut()).await;
@@ -888,6 +897,6 @@ pub(super) async fn run_with_pipes(
         attempt.stop().await;
     }
     // Only now, with the child gone: a payload that went stale before its
-    // first byte is `Stale`, also after a timeout (#202).
+    // first byte is `Stale`, also after a timeout.
     settle(feed, result)
 }
