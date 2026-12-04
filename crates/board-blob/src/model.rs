@@ -1,4 +1,4 @@
-use std::{any::Any, fmt, pin::Pin, str::FromStr, time::Duration};
+use std::{any::Any, fmt, pin::Pin, str::FromStr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use board_core::StoreId;
@@ -215,9 +215,41 @@ impl fmt::Debug for Staged {
     }
 }
 
+/// Operations bound to one open blob root.
+#[async_trait]
+pub trait PinnedBlobRoot: Send + Sync + fmt::Debug + 'static {
+    /// Reads the canonical store identity from this root.
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError>;
+
+    /// Records the identity if absent or confirms the same identity.
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError>;
+
+    /// Deletes a blob in this root. Deleting a missing key succeeds.
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
+
+    /// Deletes blobs in this root and returns the number removed.
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError>;
+
+    /// Returns a key-sorted page in this root after `after`.
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError>;
+
+    /// Returns blob metadata in this root without reading its contents.
+    async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError>;
+
+    /// Makes staged bytes readable in this root under their content key.
+    async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError>;
+}
+
 /// Backend-neutral interface for storing attachment blobs.
 #[async_trait]
 pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
+    /// Opens a root for operations that must use the same root.
+    async fn pin_root(&self) -> Result<Arc<dyn PinnedBlobRoot>, BlobError> {
+        Err(BlobError::Unavailable(
+            "blob storage does not support an open root".to_owned(),
+        ))
+    }
+
     /// Streams a body into a private staging area and computes its digest.
     ///
     /// The operation reads no more than one byte beyond `max_bytes`; when

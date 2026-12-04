@@ -7,7 +7,7 @@
 use std::{
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt, symlink},
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -26,6 +26,106 @@ fn key(digest: &str) -> BlobKey {
     format!("sha256/{digest}").parse().expect("valid test key")
 }
 
+fn blob_path(root: &Path, key: &BlobKey) -> PathBuf {
+    root.join("sha256")
+        .join(&key.as_str()[7..9])
+        .join(&key.as_str()[7..])
+}
+
+async fn publish_bytes(store: &dyn BlobStore, mut bytes: &[u8]) -> Result<BlobKey, BlobError> {
+    let staged = store.stage(&mut bytes, 1024).await?;
+    Ok(store.publish(staged).await?.key)
+}
+
+#[tokio::test]
+async fn pin_operations_use_the_open_root() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let detached = directory.path().join("detached");
+    let other_root = directory.path().join("other");
+    let store = open_store(&root).await?;
+    let other_store = open_store(&other_root).await?;
+    let owner = StoreId::new();
+    let other_owner = StoreId::new();
+    other_store.write_store_id(other_owner).await?;
+    let other_bytes = b"other root object";
+    let mut keys = Vec::new();
+    for bytes in [b"one", b"two", b"six"] {
+        let blob = publish_bytes(&store, bytes).await?;
+        assert_eq!(publish_bytes(&other_store, bytes).await?, blob);
+        fs::write(blob_path(&other_root, &blob), other_bytes)?;
+        keys.push(blob);
+    }
+    publish_bytes(&other_store, b"other root entry").await?;
+    let stage = store.stage(&mut b"staged object".as_slice(), 1024).await?;
+    let stage_name = fs::read_dir(root.join("staging"))?
+        .next()
+        .ok_or("staging entry is absent")??
+        .file_name();
+    fs::write(other_root.join("staging").join(&stage_name), other_bytes)?;
+
+    let pin = store.pin_root().await?;
+    fs::rename(&root, &detached)?;
+    fs::rename(&other_root, &root)?;
+    assert_eq!(pin.read_store_id().await?, None);
+    pin.write_store_id(owner).await?;
+    assert_eq!(pin.read_store_id().await?, Some(owner));
+    pin.write_store_id(owner).await?;
+    assert!(matches!(
+        pin.write_store_id(other_owner).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    let mut expected = keys.clone();
+    expected.sort_unstable();
+    let page = pin.list(None, 1).await?;
+    assert_eq!(page.as_slice(), &expected[..1]);
+    assert_eq!(pin.list(page.last(), 20).await?.as_slice(), &expected[1..]);
+    assert_eq!(pin.stat(&keys[0]).await?.size, 3);
+
+    let published = pin.publish(stage).await?;
+    assert_eq!(
+        fs::read(blob_path(&detached, &published.key))?,
+        b"staged object"
+    );
+    assert!(!blob_path(&root, &published.key).exists());
+    assert_eq!(
+        fs::read(root.join("staging").join(stage_name))?,
+        other_bytes
+    );
+
+    pin.delete(&keys[0]).await?;
+    assert_eq!(pin.delete_many(&keys[1..2]).await?, 1);
+    let link_key = key(&"f".repeat(64));
+    fs::create_dir_all(detached.join("sha256/ff"))?;
+    let link = blob_path(&detached, &link_key);
+    symlink(blob_path(&root, &keys[2]), &link)?;
+    assert!(matches!(
+        pin.delete_many(std::slice::from_ref(&link_key)).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    assert!(matches!(
+        pin.delete(&link_key).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    pin.delete(&keys[2]).await?;
+    assert_eq!(pin.list(None, 20).await?, vec![published.key]);
+
+    for blob in &keys {
+        assert!(!blob_path(&detached, blob).exists());
+        assert_eq!(fs::read(blob_path(&root, blob))?, other_bytes);
+    }
+    assert!(fs::symlink_metadata(link)?.file_type().is_symlink());
+    assert_eq!(
+        fs::read(detached.join("store_id"))?,
+        owner.to_string().as_bytes()
+    );
+    assert_eq!(
+        fs::read(root.join("store_id"))?,
+        other_owner.to_string().as_bytes()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn refuses_symlinked_root_and_required_directories() {
     let directory = tempfile::tempdir().expect("temporary directory");
@@ -37,6 +137,12 @@ async fn refuses_symlinked_root_and_required_directories() {
         open_store(&linked_root).await,
         Err(BlobError::Corrupt(_))
     ));
+
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await.expect("open blob store");
+    fs::rename(&root, directory.path().join("detached")).expect("move blob root");
+    symlink(&real, &root).expect("create root symlink");
+    assert!(matches!(store.pin_root().await, Err(BlobError::Corrupt(_))));
 
     for child in ["staging", "sha256"] {
         let root = directory.path().join(format!("root-{child}"));
@@ -63,6 +169,15 @@ async fn refuses_symlinked_shard_and_symlink_objects() {
     symlink(target, root.join("sha256").join("ab")).expect("create shard symlink");
     assert!(matches!(
         store.stat(&object_key).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    let pin = store.pin_root().await.expect("open blob root");
+    assert!(matches!(
+        pin.stat(&object_key).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    assert!(matches!(
+        pin.delete(&object_key).await,
         Err(BlobError::Corrupt(_))
     ));
 
@@ -245,6 +360,10 @@ async fn store_id_requires_an_open_root() {
 
     assert!(store.read_store_id().await.is_err());
     assert!(store.write_store_id(StoreId::new()).await.is_err());
+    assert!(matches!(
+        store.pin_root().await,
+        Err(BlobError::Unavailable(_))
+    ));
     assert!(!root.exists());
 }
 

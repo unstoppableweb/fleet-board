@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read as _, Write as _},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -11,9 +11,10 @@ use std::{
 use async_trait::async_trait;
 use board_core::StoreId;
 use nix::{
+    dir::Dir,
     errno::Errno,
-    fcntl::{AtFlags, OFlag, openat},
-    sys::stat::Mode,
+    fcntl::{AtFlags, OFlag, openat, renameat},
+    sys::stat::{Mode, SFlag, fstatat, mkdirat},
     unistd::{UnlinkatFlags, linkat, unlinkat},
 };
 use sha2::{Digest, Sha256};
@@ -21,7 +22,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use crate::{
-    BlobError, BlobKey, BlobObject, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore, Staged,
+    BlobError, BlobKey, BlobObject, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore,
+    PinnedBlobRoot, Staged,
     model::{copy_destination, copy_to_dir_streaming},
 };
 
@@ -49,6 +51,17 @@ impl LocalBlobStore {
 
 #[async_trait]
 impl BlobStore for LocalBlobStore {
+    async fn pin_root(&self) -> Result<Arc<dyn PinnedBlobRoot>, BlobError> {
+        let root = self.root.clone();
+        let directory = tokio::task::spawn_blocking(move || open_required_root(&root))
+            .await
+            .map_err(|error| BlobError::Internal(error.to_string()))??;
+        Ok(Arc::new(LocalPinnedRoot {
+            directory: Arc::new(directory),
+            publish_lock: Arc::clone(&self.publish_lock),
+        }))
+    }
+
     async fn stage(
         &self,
         body: &mut (dyn AsyncRead + Send + Unpin),
@@ -103,17 +116,11 @@ impl BlobStore for LocalBlobStore {
     }
 
     async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
-        let (size, sha256, cleanup) = staged.into_backend::<LocalStage>()?;
-        let key = BlobKey::from_sha256_hex(&sha256)?;
         let root = self.root.clone();
         let lock = Arc::clone(&self.publish_lock);
-        // The mutex is acquired inside the blocking closure so no lock guard
-        // crosses an await point.
         tokio::task::spawn_blocking(move || {
-            let _guard = lock
-                .lock()
-                .map_err(|_| BlobError::Internal("publish lock poisoned".to_owned()))?;
-            publish_blocking(&root, key, size, sha256, *cleanup)
+            ensure_private_dir(&root)?;
+            publish_at(&open_root(&root)?, &lock, staged)
         })
         .await
         .map_err(|error| BlobError::Internal(error.to_string()))?
@@ -138,37 +145,45 @@ impl BlobStore for LocalBlobStore {
     async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
         let root = self.root.clone();
         let key = key.clone();
-        tokio::task::spawn_blocking(move || {
-            let (file, size) = open_object(&root, &key)?;
-            let modified = file.metadata().map_err(map_io)?.modified().ok();
-            Ok(BlobStat { size, modified })
-        })
-        .await
-        .map_err(|error| BlobError::Internal(error.to_string()))?
+        tokio::task::spawn_blocking(move || stat_at(&open_root(&root)?, &key))
+            .await
+            .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         let root = self.root.clone();
         let key = key.clone();
-        tokio::task::spawn_blocking(move || delete_blocking(&root, &key))
-            .await
-            .map_err(|error| BlobError::Internal(error.to_string()))?
+        tokio::task::spawn_blocking(move || match open_root(&root) {
+            Ok(root) => delete_at(&root, &key),
+            Err(BlobError::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        })
+        .await
+        .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
         let root = self.root.clone();
         let keys = keys.to_vec();
-        tokio::task::spawn_blocking(move || delete_many_blocking(&root, &keys))
-            .await
-            .map_err(|error| BlobError::Internal(error.to_string()))?
+        tokio::task::spawn_blocking(move || match open_root(&root) {
+            Ok(root) => delete_many_at(&root, &keys),
+            Err(BlobError::NotFound) => Ok(0),
+            Err(error) => Err(error),
+        })
+        .await
+        .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
         let root = self.root.clone();
         let after = after.cloned();
-        tokio::task::spawn_blocking(move || list_blocking(&root, after.as_ref(), limit))
-            .await
-            .map_err(|error| BlobError::Internal(error.to_string()))?
+        tokio::task::spawn_blocking(move || match open_root(&root) {
+            Ok(root) => list_at(&root, after.as_ref(), limit),
+            Err(BlobError::NotFound) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        })
+        .await
+        .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
     async fn space(&self) -> Result<Option<BlobSpace>, BlobError> {
@@ -198,14 +213,14 @@ impl BlobStore for LocalBlobStore {
 
     async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || read_store_id_at(&open_marker_root(&root)?))
+        tokio::task::spawn_blocking(move || read_store_id_at(&open_required_root(&root)?))
             .await
             .map_err(|error| BlobError::Internal(error.to_string()))?
     }
 
     async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || write_store_id_at(&open_marker_root(&root)?, id))
+        tokio::task::spawn_blocking(move || write_store_id_at(&open_required_root(&root)?, id))
             .await
             .map_err(|error| BlobError::Internal(error.to_string()))?
     }
@@ -231,15 +246,75 @@ impl BlobStore for LocalBlobStore {
 }
 
 #[derive(Debug)]
+struct LocalPinnedRoot {
+    directory: Arc<File>,
+    publish_lock: Arc<Mutex<()>>,
+}
+
+impl LocalPinnedRoot {
+    async fn run<ResultType: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&File) -> Result<ResultType, BlobError> + Send + 'static,
+    ) -> Result<ResultType, BlobError> {
+        let directory = Arc::clone(&self.directory);
+        tokio::task::spawn_blocking(move || operation(&directory))
+            .await
+            .map_err(|error| BlobError::Internal(error.to_string()))?
+    }
+}
+
+#[async_trait]
+impl PinnedBlobRoot for LocalPinnedRoot {
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
+        self.run(read_store_id_at).await
+    }
+
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
+        self.run(move |root| write_store_id_at(root, id)).await
+    }
+
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        let key = key.clone();
+        self.run(move |root| delete_at(root, &key)).await
+    }
+
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
+        let keys = keys.to_vec();
+        self.run(move |root| delete_many_at(root, &keys)).await
+    }
+
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+        let after = after.cloned();
+        self.run(move |root| list_at(root, after.as_ref(), limit))
+            .await
+    }
+
+    async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
+        let key = key.clone();
+        self.run(move |root| stat_at(root, &key)).await
+    }
+
+    async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
+        let lock = Arc::clone(&self.publish_lock);
+        self.run(move |root| publish_at(root, &lock, staged)).await
+    }
+}
+
+#[derive(Debug)]
 struct LocalStage {
-    path: PathBuf,
+    directory: File,
+    name: String,
 }
 
 impl Drop for LocalStage {
     fn drop(&mut self) {
         // Synchronous unlink is intentional: this guard also runs when an
         // async stage future is cancelled and cannot await Tokio filesystem IO.
-        let _ = fs::remove_file(&self.path);
+        let _ = unlinkat(
+            &self.directory,
+            self.name.as_str(),
+            UnlinkatFlags::NoRemoveDir,
+        );
     }
 }
 
@@ -317,17 +392,20 @@ fn clear_staging(staging: &Path) -> Result<(), BlobError> {
 
 fn create_stage_file(root: &Path) -> Result<(File, LocalStage), BlobError> {
     ensure_private_dir(root)?;
-    let staging = root.join("staging");
-    ensure_private_dir(&staging)?;
+    let (directory, _) = ensure_dir_at(&open_root(root)?, "staging")?;
+    let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
     for _ in 0..16 {
         let id: [u8; 16] = rand::random();
-        let path = staging.join(lower_hex(&id));
-        let mut options = OpenOptions::new();
-        options.write(true).read(true).create_new(true).mode(0o600);
-        match options.open(&path) {
-            Ok(file) => return Ok((file, LocalStage { path })),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(map_io(error)),
+        let name = lower_hex(&id);
+        match openat(
+            &directory,
+            name.as_str(),
+            flags,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        ) {
+            Ok(fd) => return Ok((File::from(fd), LocalStage { directory, name })),
+            Err(Errno::EEXIST) => {}
+            Err(error) => return Err(map_io(error.into())),
         }
     }
     Err(BlobError::Unavailable(
@@ -338,14 +416,45 @@ fn create_stage_file(root: &Path) -> Result<(File, LocalStage), BlobError> {
 const STORE_ID_MARKER: &str = "store_id";
 const STORE_ID_MAX_BYTES: usize = 128;
 
-fn open_marker_root(root: &Path) -> Result<File, BlobError> {
+fn open_root(root: &Path) -> Result<File, BlobError> {
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
         .open(root)
-        .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        .map_err(map_directory_open)?;
     verify_private_dir(root, &directory.metadata().map_err(map_io)?)?;
     Ok(directory)
+}
+
+fn open_required_root(root: &Path) -> Result<File, BlobError> {
+    open_root(root).map_err(|error| match error {
+        BlobError::NotFound => BlobError::Unavailable("blob root cannot be opened".to_owned()),
+        other => other,
+    })
+}
+
+fn open_dir_at(parent: &File, name: &str) -> Result<File, BlobError> {
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let directory = File::from(
+        openat(parent, name, flags, Mode::empty())
+            .map_err(|error| map_directory_open(error.into()))?,
+    );
+    verify_private_dir(Path::new(name), &directory.metadata().map_err(map_io)?)?;
+    Ok(directory)
+}
+
+fn ensure_dir_at(parent: &File, name: &str) -> Result<(File, bool), BlobError> {
+    match open_dir_at(parent, name) {
+        Ok(directory) => return Ok((directory, false)),
+        Err(BlobError::NotFound) => {}
+        Err(error) => return Err(error),
+    }
+    let created = match mkdirat(parent, name, Mode::S_IRWXU) {
+        Ok(()) => true,
+        Err(Errno::EEXIST) => false,
+        Err(error) => return Err(map_io(error.into())),
+    };
+    Ok((open_dir_at(parent, name)?, created))
 }
 
 fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
@@ -428,39 +537,40 @@ pub(crate) fn install_store_id(root: &File, id: StoreId) -> Result<bool, BlobErr
     ))
 }
 
-fn publish_blocking(
-    root: &Path,
-    key: BlobKey,
-    size: u64,
-    sha256: String,
-    staged: LocalStage,
-) -> Result<BlobRef, BlobError> {
-    ensure_private_dir(root)?;
-    let objects = root.join("sha256");
-    ensure_private_dir(&objects)?;
-    let shard = objects.join(&key.digest_hex()[..2]);
-    if ensure_private_dir_with_created(&shard)? {
-        sync_directory(&objects)?;
+fn publish_at(root: &File, lock: &Mutex<()>, staged: Staged) -> Result<BlobRef, BlobError> {
+    let (size, sha256, staged) = staged.into_backend::<LocalStage>()?;
+    let key = BlobKey::from_sha256_hex(&sha256)?;
+    let _guard = lock
+        .lock()
+        .map_err(|_| BlobError::Internal("publish lock poisoned".to_owned()))?;
+    let (objects, _) = ensure_dir_at(root, "sha256")?;
+    let (shard, created) = ensure_dir_at(&objects, &key.digest_hex()[..2])?;
+    if created {
+        objects.sync_all().map_err(map_io)?;
     }
-    let destination = shard.join(key.digest_hex());
-    fs::rename(&staged.path, &destination).map_err(map_io)?;
-    sync_directory(&shard)?;
-    drop(staged);
+    renameat(
+        &staged.directory,
+        staged.name.as_str(),
+        &shard,
+        key.digest_hex(),
+    )
+    .map_err(|error| map_io(error.into()))?;
+    shard.sync_all().map_err(map_io)?;
     Ok(BlobRef { key, size, sha256 })
 }
 
 fn open_object(root: &Path, key: &BlobKey) -> Result<(File, u64), BlobError> {
-    ensure_existing_private_dir(root)?;
-    let objects = root.join("sha256");
-    ensure_existing_private_dir(&objects)?;
-    let shard = objects.join(&key.digest_hex()[..2]);
-    ensure_existing_private_dir(&shard)?;
-    let path = shard.join(key.digest_hex());
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-    let file = options.open(&path).map_err(map_object_open_io)?;
+    open_object_at(&open_root(root)?, key)
+}
+
+fn open_object_at(root: &File, key: &BlobKey) -> Result<(File, u64), BlobError> {
+    let objects = open_dir_at(root, "sha256")?;
+    let shard = open_dir_at(&objects, &key.digest_hex()[..2])?;
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = File::from(
+        openat(&shard, key.digest_hex(), flags, Mode::empty())
+            .map_err(|error| map_object_open_io(error.into()))?,
+    );
     let metadata = file.metadata().map_err(map_io)?;
     if !metadata.is_file() {
         return Err(BlobError::Corrupt(
@@ -470,218 +580,164 @@ fn open_object(root: &Path, key: &BlobKey) -> Result<(File, u64), BlobError> {
     Ok((file, metadata.len()))
 }
 
+fn stat_at(root: &File, key: &BlobKey) -> Result<BlobStat, BlobError> {
+    let (file, size) = open_object_at(root, key)?;
+    let modified = file.metadata().map_err(map_io)?.modified().ok();
+    Ok(BlobStat { size, modified })
+}
+
 fn ensure_existing_private_dir(path: &Path) -> Result<(), BlobError> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            BlobError::NotFound
-        } else {
-            map_io(error)
-        }
-    })?;
-    verify_private_dir(path, &metadata)
+    verify_private_dir(path, &fs::symlink_metadata(path).map_err(map_io)?)
 }
 
-fn delete_blocking(root: &Path, key: &BlobKey) -> Result<(), BlobError> {
-    ensure_existing_private_dir(root).or_else(|error| match error {
-        BlobError::NotFound => Ok(()),
-        other => Err(other),
-    })?;
-    let objects = root.join("sha256");
-    ensure_existing_private_dir(&objects).or_else(|error| match error {
-        BlobError::NotFound => Ok(()),
-        other => Err(other),
-    })?;
-    let shard = objects.join(&key.digest_hex()[..2]);
-    ensure_existing_private_dir(&shard).or_else(|error| match error {
-        BlobError::NotFound => Ok(()),
-        other => Err(other),
-    })?;
-    let path = shard.join(key.digest_hex());
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            fs::remove_file(path).map_err(map_io)?;
-            sync_directory(&shard)
-        }
-        Ok(_) => Err(BlobError::Corrupt(
+fn check_regular_at<Name: nix::NixPath + ?Sized>(
+    directory: &File,
+    name: &Name,
+) -> Result<(), BlobError> {
+    let metadata = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|error| map_io(error.into()))?;
+    if SFlag::from_bits_truncate(metadata.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+        return Err(BlobError::Corrupt(
             "blob object is not a regular file".to_owned(),
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(map_io(error)),
+        ));
+    }
+    Ok(())
+}
+
+fn delete_leaf_at(shard: &File, digest: &str) -> Result<bool, BlobError> {
+    match check_regular_at(shard, digest) {
+        Ok(()) => {
+            unlinkat(shard, digest, UnlinkatFlags::NoRemoveDir)
+                .map_err(|error| map_io(error.into()))?;
+            Ok(true)
+        }
+        Err(BlobError::NotFound) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
-fn delete_many_blocking(root: &Path, keys: &[BlobKey]) -> Result<u64, BlobError> {
-    let objects = root.join("sha256");
-    for directory in [root, objects.as_path()] {
-        match ensure_existing_private_dir(directory) {
-            Ok(()) => {}
-            Err(BlobError::NotFound) => return Ok(0),
-            Err(error) => return Err(error),
-        }
+fn delete_at(root: &File, key: &BlobKey) -> Result<(), BlobError> {
+    let shard = match open_dir_at(root, "sha256")
+        .and_then(|objects| open_dir_at(&objects, &key.digest_hex()[..2]))
+    {
+        Ok(shard) => shard,
+        Err(BlobError::NotFound) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if delete_leaf_at(&shard, key.digest_hex())? {
+        shard.sync_all().map_err(map_io)?;
     }
+    Ok(())
+}
 
-    let mut touched_shards = BTreeSet::new();
+fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
+    let objects = match open_dir_at(root, "sha256") {
+        Ok(objects) => objects,
+        Err(BlobError::NotFound) => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut groups = BTreeMap::<&str, Vec<&str>>::new();
+    for key in keys {
+        groups
+            .entry(&key.digest_hex()[..2])
+            .or_default()
+            .push(key.digest_hex());
+    }
     let mut removed = 0_u64;
     let mut first_error = None;
-    for key in keys {
-        let shard = objects.join(&key.digest_hex()[..2]);
-        match ensure_existing_private_dir(&shard) {
-            Ok(()) => {}
+    for (name, digests) in groups {
+        let shard = match open_dir_at(&objects, name) {
+            Ok(shard) => shard,
             Err(BlobError::NotFound) => continue,
             Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+                first_error.get_or_insert(error);
                 continue;
             }
-        }
-        let path = shard.join(key.digest_hex());
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_file() => match fs::remove_file(&path) {
-                Ok(()) => {
+        };
+        let mut touched = false;
+        for digest in digests {
+            match delete_leaf_at(&shard, digest) {
+                Ok(true) => {
                     removed = removed.saturating_add(1);
-                    touched_shards.insert(shard);
+                    touched = true;
                 }
+                Ok(false) => {}
                 Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(map_io(error));
-                    }
-                }
-            },
-            Ok(_) => {
-                if first_error.is_none() {
-                    first_error = Some(BlobError::Corrupt(
-                        "blob object is not a regular file".to_owned(),
-                    ));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(map_io(error));
+                    first_error.get_or_insert(error);
                 }
             }
         }
-    }
-
-    for shard in touched_shards {
-        if let Err(error) = sync_directory(&shard)
-            && first_error.is_none()
-        {
-            first_error = Some(error);
+        if touched && let Err(error) = shard.sync_all().map_err(map_io) {
+            first_error.get_or_insert(error);
         }
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(removed),
-    }
+    first_error.map_or(Ok(removed), Err)
 }
 
-fn list_blocking(
-    root: &Path,
-    after: Option<&BlobKey>,
-    limit: u32,
-) -> Result<Vec<BlobKey>, BlobError> {
-    match ensure_existing_private_dir(root) {
-        Ok(()) => {}
+fn list_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+    let objects = match open_dir_at(root, "sha256") {
+        Ok(objects) => objects,
         Err(BlobError::NotFound) => return Ok(Vec::new()),
         Err(error) => return Err(error),
-    }
-    let objects = root.join("sha256");
-    match ensure_existing_private_dir(&objects) {
-        Ok(()) => {}
-        Err(BlobError::NotFound) => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    }
-
-    // Shards are visited in key order, skipping those before `after`, and the
-    // walk stops once a whole shard has filled the page, so a page reads
-    // only the shards it returns from rather than the whole tree.
+    };
+    let mut stream = Dir::from_fd(objects.try_clone().map_err(map_io)?.into())
+        .map_err(|error| map_io(error.into()))?;
+    let first_shard = after.map(|key| &key.digest_hex()[..2]);
     let mut shards = BTreeSet::new();
-    for shard_entry in fs::read_dir(&objects).map_err(map_io)? {
-        let shard_entry = shard_entry.map_err(map_io)?;
-        let shard_path = shard_entry.path();
-        let shard_name = shard_entry.file_name();
-        let Some(shard) = shard_name.to_str() else {
-            warn_unexpected_entry(&shard_path);
-            continue;
-        };
-        if shard.len() != 2 || !is_lower_hex(shard) {
-            warn_unexpected_entry(&shard_path);
+    for entry in stream.iter() {
+        let entry = entry.map_err(|error| map_io(error.into()))?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        let shard_metadata = match fs::symlink_metadata(&shard_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                warn_unexpected_entry(&shard_path);
-                continue;
+        match name.to_str() {
+            Ok(name) if name.len() == 2 && is_lower_hex(name) => {
+                if first_shard.is_none_or(|first| name >= first) {
+                    shards.insert(name.to_owned());
+                }
             }
-            Err(error) => return Err(map_io(error)),
-        };
-        if !shard_metadata.file_type().is_dir()
-            || shard_metadata.uid() != nix::unistd::geteuid().as_raw()
-        {
-            warn_unexpected_entry(&shard_path);
-            continue;
+            _ => warn_unexpected_entry(name),
         }
-        shards.insert(shard.to_owned());
     }
-    let first_shard = after.map(|after| after.digest_hex()[..2].to_owned());
     let limit = limit as usize;
     let mut keys = BTreeSet::new();
-    for shard in shards {
-        if first_shard
-            .as_deref()
-            .is_some_and(|first| shard.as_str() < first)
-        {
-            continue;
-        }
+    for name in shards {
         if keys.len() >= limit {
             break;
         }
-        let shard_path = objects.join(&shard);
-        let shard_meta = match fs::symlink_metadata(&shard_path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                warn_unexpected_entry(&shard_path);
+        let shard = match open_dir_at(&objects, &name) {
+            Ok(shard) => shard,
+            Err(BlobError::NotFound | BlobError::Corrupt(_)) => {
+                warn_unexpected_entry(&name);
                 continue;
             }
-            Err(error) => return Err(map_io(error)),
+            Err(error) => return Err(error),
         };
-        if !shard_meta.file_type().is_dir() || shard_meta.uid() != nix::unistd::geteuid().as_raw() {
-            warn_unexpected_entry(&shard_path);
-            continue;
-        }
-        for object_entry in fs::read_dir(&shard_path).map_err(map_io)? {
-            let object_entry = object_entry.map_err(map_io)?;
-            let object_path = object_entry.path();
-            let object_meta = match fs::symlink_metadata(&object_path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    warn_unexpected_entry(&object_path);
-                    continue;
+        let mut stream = Dir::from_fd(shard.try_clone().map_err(map_io)?.into())
+            .map_err(|error| map_io(error.into()))?;
+        for entry in stream.iter() {
+            let entry = entry.map_err(|error| map_io(error.into()))?;
+            let leaf = entry.file_name();
+            if matches!(leaf.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let Ok(digest) = leaf.to_str() else {
+                warn_unexpected_entry(leaf);
+                continue;
+            };
+            if !digest.starts_with(&name) || digest.len() != 64 || !is_lower_hex(digest) {
+                warn_unexpected_entry(leaf);
+                continue;
+            }
+            match check_regular_at(&shard, leaf) {
+                Ok(()) => {
+                    let key = BlobKey::from_sha256_hex(digest)?;
+                    if after.is_none_or(|after| key > *after) {
+                        keys.insert(key);
+                    }
                 }
-                Err(error) => return Err(map_io(error)),
-            };
-            if !object_meta.file_type().is_file() {
-                warn_unexpected_entry(&object_path);
-                continue;
-            }
-            let object_name = object_entry.file_name();
-            let Some(digest) = object_name.to_str() else {
-                warn_unexpected_entry(&object_path);
-                continue;
-            };
-            if digest.len() != 64 || !is_lower_hex(digest) || !digest.starts_with(&shard) {
-                warn_unexpected_entry(&object_path);
-                continue;
-            }
-            let Ok(key) = BlobKey::from_sha256_hex(digest) else {
-                warn_unexpected_entry(&object_path);
-                continue;
-            };
-            if after.is_none_or(|after| key > *after) {
-                keys.insert(key);
+                Err(BlobError::NotFound | BlobError::Corrupt(_)) => warn_unexpected_entry(leaf),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -755,8 +811,8 @@ fn verify_copy_sha256(path: &Path, key: &BlobKey, expected_size: u64) -> Result<
     Ok(())
 }
 
-fn warn_unexpected_entry(path: &Path) {
-    tracing::warn!(entry = %path.display(), "blob.list.unexpected_entry");
+fn warn_unexpected_entry<Entry: std::fmt::Debug + ?Sized>(entry: &Entry) {
+    tracing::warn!(?entry, "blob.list.unexpected_entry");
 }
 
 fn hard_link_unsupported(error: &io::Error) -> bool {
@@ -767,10 +823,13 @@ fn hard_link_unsupported(error: &io::Error) -> bool {
         })
 }
 
-fn sync_directory(path: &Path) -> Result<(), BlobError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(map_io)
+fn map_directory_open(error: io::Error) -> BlobError {
+    match error.raw_os_error() {
+        Some(nix::libc::ENOTDIR | nix::libc::ELOOP) => {
+            BlobError::Corrupt("blob directory is not valid".to_owned())
+        }
+        _ => map_io(error),
+    }
 }
 
 fn map_object_open_io(error: io::Error) -> BlobError {

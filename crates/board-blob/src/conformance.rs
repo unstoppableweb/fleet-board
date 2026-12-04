@@ -176,6 +176,67 @@ pub async fn store_id_contract(store: Arc<dyn BlobStore>) -> Result<(), BlobErro
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn default_backend_refuses_pin() {
+    use crate::{BlobObject, BlobRef, BlobStat, Staged};
+
+    #[derive(Debug)]
+    struct Unpinned;
+
+    #[async_trait::async_trait]
+    impl BlobStore for Unpinned {
+        async fn stage(
+            &self,
+            _body: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            _max_bytes: u64,
+        ) -> Result<Staged, BlobError> {
+            unreachable!()
+        }
+
+        async fn publish(&self, _staged: Staged) -> Result<BlobRef, BlobError> {
+            unreachable!()
+        }
+
+        async fn discard(&self, _staged: Staged) {
+            unreachable!()
+        }
+
+        async fn get(&self, _key: &BlobKey) -> Result<BlobObject, BlobError> {
+            unreachable!()
+        }
+
+        async fn stat(&self, _key: &BlobKey) -> Result<BlobStat, BlobError> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _key: &BlobKey) -> Result<(), BlobError> {
+            unreachable!()
+        }
+
+        async fn list(
+            &self,
+            _after: Option<&BlobKey>,
+            _limit: u32,
+        ) -> Result<Vec<BlobKey>, BlobError> {
+            unreachable!()
+        }
+
+        async fn presign_get(
+            &self,
+            _key: &BlobKey,
+            _ttl: std::time::Duration,
+        ) -> Result<Option<url::Url>, BlobError> {
+            unreachable!()
+        }
+    }
+
+    assert!(matches!(
+        Unpinned.pin_root().await,
+        Err(BlobError::Unavailable(_))
+    ));
+}
+
+#[cfg(test)]
 #[test]
 fn store_id_refuses_read_errors() {
     use std::io;
