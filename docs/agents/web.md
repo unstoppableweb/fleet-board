@@ -458,10 +458,10 @@ load them. `ItemPanel` 39,780 B -> **35,488 B**. New chunks: `Dependencies`
 2,631 B, `ItemFields` 2,325 B and `capped` 2,291 B (the item picker, the
 combobox and `capped.tsx`, shared by Relations and Dependencies). Relations
 loads `capped` on a typical open, and `TokenNote` now loads with the Fields
-section only. The shell imports the menu kit (`ui/Menu`) only for the
-chunk graph. Without it, the bundler splits `Popover` out of the `Menu`
-chunk, and each preload list in the entry names one more file (+35 B on
-the first load). First load 69,581 B -> 69,585 B: the difference comes
+section only. The shell then imported the menu kit (`ui/Menu`) only for
+the chunk graph (until the lazy due picker below). Without it, the bundler
+splits `Popover` out of the `Menu` chunk, and each preload list in the
+entry names one more file (+35 B on the first load). First load 69,581 B -> 69,585 B: the difference comes
 from the hashed chunk names in the entry's preload lists, and with the
 hashes masked the entry is 4 B smaller. Total 254,275 B -> **257,189 B**.
 The typical task open 161,251 B -> **158,646 B** (25 files on both).
@@ -503,6 +503,20 @@ files). `ItemPanel` 35,854 B -> **35,493 B**; `Relations` 4,105 B ->
 4,637 B; `capped` 2,297 B -> 408 B (`capped.tsx` only); new chunks
 `ItemPicker` 2,082 B and `QuestionSummary` 842 B (+ its 733 B stylesheet).
 First load 70,255 B -> 70,247 B. Total 260,262 B -> 261,438 B.
+
+Lazy due picker (the UI budget plan, measured against main at 86f53856): the
+menu kit (`ui/Menu`, `ui/Popover`, `menuFilter.ts` and their stylesheets)
+leaves the task open. The due picker's popover (`DuePopover`) moves into
+the lazy `DuePicker` chunk, and `DependenciesShell.tsx` no longer imports
+`ui/Menu`. The Relations, Dependencies and due pickers load the kit with
+their own chunk, and their buttons start that load on pointer-enter or
+focus (`lazyPanel`'s `preload` for the due button), so a picker opens with
+no "Loading …" frame. `item-detail.css` carries the icon primitive's base
+rule (`.ui-icon`), which the panel got from `popover.css` before.
+`Popover` is now a chunk of its own (the due picker needs only it). The
+typical task open 163,175 B -> **156,222 B** (-6,953 B; 21 files). First
+load 75,016 B -> 75,098 B; `ItemPanel` 36,177 B -> 36,217 B; total
+274,944 B -> 276,090 B.
 
 History of the first load: about 34 KB before the item panel; 50 KB with
 it (phase 9); 54 KB with pull-request references; 61 KB with activity
