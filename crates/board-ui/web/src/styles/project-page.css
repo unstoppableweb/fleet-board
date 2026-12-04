@@ -33,6 +33,14 @@
   margin-bottom: var(--space-group);
 }
 
+.project-panel .activity-item > a {
+  flex: none;
+}
+
+.project-panel .activity-item > .history-actor {
+  overflow-wrap: anywhere;
+}
+
 .project-filter {
   display: flex;
   align-items: center;
