@@ -1,7 +1,7 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { gzipSync } from "node:zlib";
-import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
+import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
 import { adminRpc, SEED, type Credential } from "../rpc";
 
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
@@ -744,7 +744,7 @@ test("a parent pick undone before its event arrives is still sent", async ({ pag
   const created = await createTask(state, board, "Child");
   const ref = `${board}#${created.item.number}`;
   // The stream is held: the answers come, the item's events do not.
-  const stream = await gapStream(page);
+  const stream = await holdBoardStream(page);
   await openItemQuiet(page, state, board, created.item.number);
   const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
   await itemPanel(page).getByTestId("parent-edit").click();
@@ -1296,23 +1296,6 @@ test("an inbox message about an item opens that item's detail panel on its board
 // which resets the board view; RPCs are held or failed to open the windows
 // the panel must handle. No route logs a header or a body.
 
-/** Holds the board's first event stream connection until `end()`, which answers 410 (a reset); later connections pass. */
-async function gapStream(page: Page): Promise<{ end: () => void }> {
-  let end: () => void = () => undefined;
-  const ended = new Promise<void>((resolve) => (end = resolve));
-  let first = true;
-  await page.route(
-    (url) => url.pathname === "/api/v1/events",
-    async (route) => {
-      if (!first) return route.continue();
-      first = false;
-      await ended;
-      await route.fulfill({ status: 410, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "snapshot_required", message: "cursor expired", retryable: true } }) });
-    },
-  );
-  return { end };
-}
-
 /** Opens a board's item without waiting for its stream (it may be held). */
 async function openItemQuiet(page: Page, state: E2EState, board: string, number: number): Promise<void> {
   await authorize(page, state);
@@ -1342,7 +1325,7 @@ test("after a stream gap and reset, the panel re-reads the item and pages commen
   await joinBoard(state, board, agent);
   const created = await createTask(state, board, "Through the gap", { status: "Backlog" });
   const ref = `${board}#${created.item.number}`;
-  const gap = await gapStream(page);
+  const gap = await holdBoardStream(page);
   await openItemQuiet(page, state, board, created.item.number);
   const panel = itemPanel(page);
   await expect(panel.locator('[data-testid="history-entry"]')).toHaveCount(1);
@@ -1418,8 +1401,8 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
     .filter((e) => e.kind === "comment_added")
     .map((e) => e.data.comment?.body ?? "");
   expect(firstPage.length).toBeLessThan(105);
-  const gap = await gapStream(page);
   const reload = await holdReload(page, created.item.id, { title: "Many comments (restored)" });
+  const gap = await holdBoardStream(page);
   await openItemQuiet(page, state, board, created.item.number);
   const panel = itemPanel(page);
   const more = panel.locator('[data-testid="feed-more"]');
