@@ -1198,6 +1198,7 @@ fn requests() -> Vec<Request> {
             since: Some(ActivitySince::Cursor(cursor())),
             limit: Some(50),
             after: Some(PageToken("history-next".to_owned())),
+            newest_first: true,
         })),
         request(RequestBody::Activity(ActivityParams {
             board: Some(board_ref()),
@@ -1234,6 +1235,7 @@ fn requests() -> Vec<Request> {
             item: item_ref(),
             limit: Some(20),
             after: Some(PageToken("comments-next".to_owned())),
+            newest_first: true,
         })),
         request(RequestBody::ListThread(ListThreadParams {
             root: comment_id(),

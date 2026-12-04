@@ -2838,7 +2838,7 @@ when the claim also steals, and the previous owner remains recorded.
 `set_owner.message` is stored on `owner_changed`. The previous-owner agent
 refs and current owner in the event card preserve their display names.
 
-**Reads.** `item_history {item, since?, limit?, after?}` remains oldest first.
+**Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments.
 `activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
 exactly one scope and returns newest first. Both return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
