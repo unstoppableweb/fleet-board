@@ -1337,13 +1337,14 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
                 .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_COMMENT)))
         })
         .transpose()?;
-    let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)?;
+    let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)
+        .ok_or_else(|| ApiError::malformed_request(Some(HEADER_X_BOARD_ATTACHMENT_NAME)))?;
     let content_type = optional_header(headers, header::CONTENT_TYPE.as_str())?.map(str::to_owned);
     let content_length = optional_header(headers, header::CONTENT_LENGTH.as_str())?
         .map(|value| {
-            value.parse::<u64>().map_err(|_| {
-                ApiError::invalid_request("Content-Length must be an unsigned byte count")
-            })
+            value
+                .parse::<u64>()
+                .map_err(|_| ApiError::malformed_request(Some(header::CONTENT_LENGTH.as_str())))
         })
         .transpose()?;
     let idempotency_key = optional_header(headers, HEADER_X_BOARD_IDEMPOTENCY_KEY)?
@@ -1376,40 +1377,32 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
 }
 
 fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
-    optional_header(headers, name)?
-        .ok_or_else(|| ApiError::invalid_request(format!("missing required {name} header")))
+    optional_header(headers, name)?.ok_or_else(|| ApiError::malformed_request(Some(name)))
 }
 
 fn optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ApiError> {
     let values = headers.get_all(name).iter().collect::<Vec<_>>();
     if values.len() > 1 {
-        return Err(ApiError::invalid_request(format!(
-            "{name} header must not appear more than once"
-        )));
+        return Err(ApiError::malformed_request(Some(name)));
     }
     values
         .first()
         .map(|value| {
-            value.to_str().map_err(|_| {
-                ApiError::invalid_request(format!("{name} header must be valid ASCII"))
-            })
+            value
+                .to_str()
+                .map_err(|_| ApiError::malformed_request(Some(name)))
         })
         .transpose()
 }
 
-fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
+fn percent_decode_utf8(encoded: &str) -> Option<String> {
     let input = encoded.as_bytes();
     let mut output = Vec::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
         if input[index] == b'%' {
-            let high = input.get(index + 1).and_then(|byte| hex_nibble(*byte));
-            let low = input.get(index + 2).and_then(|byte| hex_nibble(*byte));
-            let (Some(high), Some(low)) = (high, low) else {
-                return Err(ApiError::malformed_request(Some(
-                    HEADER_X_BOARD_ATTACHMENT_NAME,
-                )));
-            };
+            let high = hex_nibble(*input.get(index + 1)?)?;
+            let low = hex_nibble(*input.get(index + 2)?)?;
             output.push(high << 4 | low);
             index += 3;
         } else {
@@ -1417,8 +1410,7 @@ fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
             index += 1;
         }
     }
-    String::from_utf8(output)
-        .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_ATTACHMENT_NAME)))
+    String::from_utf8(output).ok()
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -1683,9 +1675,15 @@ async fn inbox_events(
     let Some(auth) = identity.0 else {
         return api_error(ApiError::unauthorized("an agent token is required"));
     };
+    if uri
+        .query()
+        .is_some_and(|query| query.contains('%') && percent_decode_utf8(query).is_none())
+    {
+        return api_error(ApiError::malformed_request(None));
+    }
     let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
         Ok(p) => p.0,
-        Err(_) => return api_error(ApiError::invalid_request("invalid inbox query")),
+        Err(_) => return api_error(ApiError::malformed_request(None)),
     };
     let presence_opt_in = params
         .iter()

@@ -421,10 +421,7 @@ impl ToolSpec {
             .iter()
             .find(|name| arguments.get(**name).is_none_or(Value::is_null))
         {
-            return Err(ApiError::invalid_request(format!(
-                "missing argument `{missing}` for {}: it is required",
-                self.name
-            )));
+            return Err(ApiError::malformed_request(Some(missing)));
         }
         if let Some(schema) = SCHEMAS.get(self.name)
             && let Some(holder) = unknown_field(&Value::Object(arguments.clone()), schema, "")

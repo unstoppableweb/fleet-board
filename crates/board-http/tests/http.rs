@@ -15,7 +15,7 @@ use board_core::{
 };
 use board_daemon::{AttachmentLimits, Board, DaemonMeta};
 use board_http::Listeners;
-use board_protocol::{ApiError, EventEnvelope, Welcome, sse::SseParser};
+use board_protocol::{EventEnvelope, Welcome, sse::SseParser};
 use board_store::{EventFilter, WriteCtx};
 use board_store_sqlite::SqliteStore;
 use futures::stream;
@@ -29,6 +29,7 @@ use tokio::{
     net::{TcpStream, UnixStream},
     task::JoinHandle,
 };
+use tower::ServiceExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1404,6 +1405,13 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
     let bad_owner = format!("{marker}!!");
     let bad_escape = format!("{marker}%zz");
     let bad_utf8 = format!("{marker}%FF");
+    let mut non_ascii = marker.as_bytes().to_vec();
+    non_ascii.push(0xff);
+    let mut upload_non_ascii = upload(&[("X-Board-Item", &item)])?;
+    upload_non_ascii.1.headers_mut().insert(
+        "x-board-attachment-name",
+        http::HeaderValue::from_bytes(&non_ascii)?,
+    );
     let mut http_rows = vec![
         (
             "rpc syntax",
@@ -1432,6 +1440,21 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             "rpc method",
             rpc(false, json!({"method":marker,"params":{}}).to_string())?,
             Refusal::Method,
+        ),
+        (
+            "upload missing item",
+            upload(&[])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload duplicate item",
+            upload(&[("X-Board-Item", &item), ("X-Board-Item", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload non-ASCII name",
+            upload_non_ascii,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
         ),
         (
             "upload item",
@@ -1477,6 +1500,14 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             ])?,
             Refusal::Api(400, Some("X-Board-Attachment-Name")),
         ),
+        (
+            "inbox query",
+            (
+                false,
+                get(&format!("/api/v1/inbox/events?after={bad_escape}"))?,
+            ),
+            Refusal::Api(400, None),
+        ),
     ];
     for (param, value) in [
         ("board", format!("{marker}!")),
@@ -1514,6 +1545,26 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         replies.push((label, status, bytes, body, refusal));
     }
+    let (_, mut bad_length) = upload(&[("X-Board-Item", &item)])?;
+    bad_length
+        .headers_mut()
+        .insert(http::header::CONTENT_LENGTH, marker.parse()?);
+    bad_length
+        .headers_mut()
+        .insert(http::header::AUTHORIZATION, h.bearer.parse()?);
+    let response = board_http::router(Arc::clone(&h.board), board_http::Transport::Unix)
+        .oneshot(bad_length.map(axum::body::Body::new))
+        .await?;
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    replies.push((
+        "upload content length",
+        status,
+        bytes,
+        body,
+        Refusal::Api(400, Some("content-length")),
+    ));
     let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
     let poll = |params: Value| mcp_events(1, "events/poll", &params);
     let malformed_call = |arguments: &str| {
@@ -1537,6 +1588,15 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             Refusal::Tool(None),
         ),
         (
+            "mcp missing required argument",
+            mcp_call(
+                1,
+                "board_item_query",
+                &json!({"all_boards":true,marker.as_str():1}),
+            ),
+            Refusal::Tool(Some("filter")),
+        ),
+        (
             "mcp map key",
             tool(json!({"board":"web","kind":"task","title":"t","fields":{marker.as_str():1}})),
             Refusal::Tool(Some("fields")),
@@ -1554,7 +1614,7 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
         (
             "events params",
             poll(json!({"name":"fleet_board.board_event","maxEvents":marker})),
-            Refusal::JsonRpc(None),
+            Refusal::JsonRpc(Some("maxEvents")),
         ),
         (
             "mcp call params",
@@ -1572,7 +1632,34 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             refusal,
         ));
     }
-    let fixed_message = ApiError::malformed_request(None).message;
+    for (label, path) in [
+        (
+            "mcp duplicate toolsets",
+            format!("/mcp?toolsets=core&toolsets={marker}"),
+        ),
+        (
+            "mcp invalid toolsets",
+            format!("/mcp?toolsets=core,{marker}"),
+        ),
+    ] {
+        let reply = h
+            .mcp_send(McpRequest {
+                path: &path,
+                token: Some(&h.token),
+                message: Some(&mcp_list(1)),
+                ..McpRequest::default()
+            })
+            .await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            Refusal::Api(400, Some("toolsets")),
+        ));
+    }
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
     let token_body = &GUARD_BODY.as_bytes()[..20];
     // Every row runs; a failure names each wrong row and check, never a body.
     let mut wrong = Vec::new();
@@ -1604,6 +1691,9 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             Refusal::Method => {
                 if status != 501 || body["error"]["code"] != "unsupported" {
                     wrong.push(format!("{label}: status {status}"));
+                }
+                if body["error"]["message"] != "unsupported method" {
+                    wrong.push(format!("{label}: message"));
                 }
                 continue;
             }
@@ -1646,7 +1736,7 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
         if !code {
             wrong.push(format!("{label}: code"));
         }
-        if error["message"] != fixed_message.as_str() {
+        if error["message"] != fixed_message {
             wrong.push(format!("{label}: message"));
         }
         if details["reason"] != "malformed_request" {

@@ -319,19 +319,27 @@ fn mcp_stdio_smoke() -> Result<()> {
     // A rejected argument gets a fixed text: no part of the input (built at
     // run time) comes back, only the schema field.
     let marker = format!("decode-marker-{}", std::process::id());
-    let rejected = mcp.call(
-        "board_item_create",
-        json!({ "board": "web", "kind": "task", "title": "t", "fields": marker }),
+    let rejected = mcp.request(
+        "tools/call",
+        json!({ "name": "board_item_create", "arguments": {
+            "board": "web", "kind": "task", "title": "t", "fields": marker,
+        }}),
     )?;
+    assert!(!rejected.to_string().contains(&marker), "the reply text");
+    let error = &rejected["result"]["structuredContent"]["error"];
     assert!(
-        !rejected.to_string().contains(&marker),
-        "the reply holds the rejected input"
+        rejected["result"]["isError"] == true,
+        "isError matches: false"
     );
-    let error = &rejected["structuredContent"]["error"];
-    assert_eq!(rejected["isError"], true);
-    assert_eq!(error["code"], "invalid_request");
-    assert_eq!(error["details"]["reason"], "malformed_request");
-    assert_eq!(error["details"]["field"], "fields");
+    assert!(error["code"] == "invalid_request", "code matches: false");
+    assert!(
+        error["details"]["reason"] == "malformed_request",
+        "details.reason matches: false"
+    );
+    assert!(
+        error["details"]["field"] == "fields",
+        "details.field matches: false"
+    );
 
     let stale = mcp.call(
         "board_item_move",
@@ -383,28 +391,69 @@ fn mcp_stdio_smoke() -> Result<()> {
     // Arguments are checked against the schema: an unknown field is refused
     // (the wire params would ignore it) and a bad value names its field. The
     // unknown name is caller text: the field is the object that holds it.
-    for (arguments, tool, field) in [
-        (json!({ "surprise": 1 }), "board_whoami", None),
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
+    for (label, arguments, tool, field) in [
         (
+            "unknown field",
+            json!({ "surprise": 1 }),
+            "board_whoami",
+            None,
+        ),
+        (
+            "unknown nested field",
             json!({ "item": item, "to": { "status": "done", "bogus": true } }),
             "board_item_move",
             Some("to"),
         ),
         (
+            "wrong field type",
             json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
             "board_item_move",
             Some("if_version"),
         ),
+        (
+            "missing required argument",
+            json!({ "all_boards": true, marker.as_str(): 1 }),
+            "board_item_query",
+            Some("filter"),
+        ),
+        (
+            "null required argument",
+            json!({ "all_boards": true, "filter": null, marker.as_str(): 1 }),
+            "board_item_query",
+            Some("filter"),
+        ),
     ] {
-        let refused = mcp.call(tool, arguments)?;
-        let error = &refused["structuredContent"]["error"];
-        assert_eq!(error["code"], "invalid_request");
-        assert_eq!(error["details"]["reason"], "malformed_request");
-        assert_eq!(error["details"]["field"].as_str(), field);
+        let refused = mcp.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )?;
+        let result = &refused["result"];
+        let error = &result["structuredContent"]["error"];
+        assert!(result["isError"] == true, "{label}: isError matches: false");
+        assert!(
+            error["code"] == "invalid_request",
+            "{label}: code matches: false"
+        );
+        assert!(
+            error["message"] == fixed_message,
+            "{label}: message matches: false"
+        );
+        assert!(
+            error["details"]["reason"] == "malformed_request",
+            "{label}: details.reason matches: false"
+        );
+        assert!(
+            error["details"]["field"].as_str() == field,
+            "{label}: details.field matches: false"
+        );
         let text = refused.to_string();
         assert!(
-            !text.contains("surprise") && !text.contains("bogus") && !text.contains("two"),
-            "{tool}: the reply holds the rejected input"
+            !["surprise", "bogus", "two", marker.as_str()]
+                .iter()
+                .any(|value| text.contains(*value)),
+            "{label}: the reply text"
         );
     }
 

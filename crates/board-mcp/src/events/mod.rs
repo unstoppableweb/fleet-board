@@ -24,10 +24,12 @@ use board_protocol::rpc::{
 use board_protocol::{ApiError, ErrorCode as ApiCode, EventEnvelope, Manifest};
 use rmcp::ErrorData;
 use rmcp::model::ErrorCode;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::backend::{Backend, LogWatch};
+use crate::tools::{schema_for, schema_path};
 use catalog::{InboxFilter, Parsed, Subscription};
 pub(crate) use cursor::EventCursor;
 use cursor::{Stream, Targets};
@@ -164,7 +166,7 @@ pub(crate) fn list() -> Value {
 
 /// `events/poll` and `events/stream` params (the draft's shape; unknown
 /// fields are ignored).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct PollParams {
     name: String,
@@ -193,8 +195,11 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(params: Option<Value>) -> Result<Self, ErrorData> {
-        let params: PollParams =
-            serde_json::from_value(params.unwrap_or(Value::Null)).map_err(|_| malformed(None))?;
+        let params: PollParams = serde_path_to_error::deserialize(params.unwrap_or(Value::Null))
+            .map_err(|error| {
+                let field = schema_path(error.path(), schema_for::<PollParams>().as_value());
+                malformed(field.as_deref())
+            })?;
         let parsed = Subscription::parse(&params.name, params.arguments)?
             .ok_or_else(|| unknown_event(&params.name))?;
         let limit = match params.max_events {

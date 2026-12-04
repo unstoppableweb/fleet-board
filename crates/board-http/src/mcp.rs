@@ -936,7 +936,7 @@ fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key == "toolsets" {
             if found.is_some() {
-                return Err(ApiError::invalid_request("give toolsets once"));
+                return Err(ApiError::malformed_request(Some("toolsets")));
             }
             found = Some(value.replace("%2C", ",").replace("%2c", ","));
         }
@@ -944,11 +944,9 @@ fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
     match found {
         None => Ok(Toolsets::default()),
         // The error never repeats the value: a query can carry anything.
-        Some(list) => list.parse::<Toolsets>().map_err(|_| {
-            ApiError::invalid_request(
-                "toolsets: give a comma-separated list of core, items, board_admin, agents or all",
-            )
-        }),
+        Some(list) => list
+            .parse::<Toolsets>()
+            .map_err(|_| ApiError::malformed_request(Some("toolsets"))),
     }
 }
 

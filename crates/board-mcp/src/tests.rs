@@ -239,7 +239,10 @@ fn answer_wait_requires_wait() {
     }] {
         let error = spec.check(missing.as_object().unwrap()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidRequest);
-        assert!(error.message.contains("`wait`"), "{}", error.message);
+        assert!(
+            error.details == Some(json!({ "reason": "malformed_request", "field": "wait" })),
+            "details match: false"
+        );
     }
     let mut given = answer;
     given["wait"] = json!("wqt_00000000000000000000000000");
