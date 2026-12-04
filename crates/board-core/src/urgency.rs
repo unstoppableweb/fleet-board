@@ -446,16 +446,30 @@ impl DeliveryPrefsPatch {
     /// The preferences after this patch, with each list sorted and without
     /// duplicates, validated.
     pub fn apply(self, prefs: &DeliveryPrefs) -> Result<DeliveryPrefs, CoreError> {
-        let list = |patch: Option<Vec<Topic>>, old: &[Topic]| {
+        let list = |field, patch: Option<Vec<Topic>>, old: &[Topic]| {
+            if patch
+                .as_ref()
+                .is_some_and(|topics| topics.len() > PREF_TOPICS_MAX)
+            {
+                return Err(CoreError::invalid(field, "at most 32 topics"));
+            }
             let mut topics = patch.unwrap_or_else(|| old.to_vec());
             topics.sort_unstable();
             topics.dedup();
-            topics
+            Ok(topics)
         };
         let prefs = DeliveryPrefs {
             digest_secs: self.digest_secs.unwrap_or(prefs.digest_secs),
-            immediate_topics: list(self.immediate_topics, &prefs.immediate_topics),
-            digest_topics: list(self.digest_topics, &prefs.digest_topics),
+            immediate_topics: list(
+                "delivery_prefs.immediate_topics",
+                self.immediate_topics,
+                &prefs.immediate_topics,
+            )?,
+            digest_topics: list(
+                "delivery_prefs.digest_topics",
+                self.digest_topics,
+                &prefs.digest_topics,
+            )?,
         };
         prefs.validate()?;
         Ok(prefs)
@@ -1087,5 +1101,45 @@ mod tests {
         assert_eq!(merged.immediate_topics, vec![Topic::Comment, Topic::Status]);
         assert_eq!(merged.digest_secs, 600);
         assert_eq!(merged.digest_topics, on.digest_topics);
+    }
+
+    #[test]
+    fn delivery_prefs_patch_limits_supplied_topic_lists() {
+        let known: Vec<_> = TOPICS
+            .into_iter()
+            .filter(|topic| *topic != Topic::Unknown)
+            .collect();
+        let defaults = DeliveryPrefs::default();
+        let accepted = DeliveryPrefsPatch {
+            immediate_topics: Some(known.clone()),
+            ..Default::default()
+        }
+        .apply(&defaults)
+        .unwrap();
+        assert_eq!(accepted.immediate_topics.len(), known.len());
+
+        let mut mixed = known;
+        mixed.resize(33, Topic::Comment);
+        for (field, patch) in [
+            (
+                "delivery_prefs.immediate_topics",
+                DeliveryPrefsPatch {
+                    immediate_topics: Some(vec![Topic::Comment; 33]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "delivery_prefs.digest_topics",
+                DeliveryPrefsPatch {
+                    digest_topics: Some(mixed),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert!(
+                patch.apply(&defaults) == Err(CoreError::invalid(field, "at most 32 topics")),
+                "field={field}: limit_error=false"
+            );
+        }
     }
 }

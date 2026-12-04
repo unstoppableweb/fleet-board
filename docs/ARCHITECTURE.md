@@ -3473,10 +3473,10 @@ One database file `$BOARD_HOME/board.db`.
     at version 43, and refuses while a frozen digest batch is live, while
     a live frozen batch of either lane holds a `role_changed` notice,
     while a pending row that no batch holds is older than a live frozen
-    batch of its channel and while an agent has non-default
-    `delivery_prefs`. It releases the pending digest rows at once, closes
-    the retry interval of the retrying and in-flight rows and drops the
-    column: see "43 → 42" below.
+    batch of its channel, while an agent has non-default `delivery_prefs`
+    and while a `role_changed` notice is unread. It releases the pending
+    digest rows at once, closes the retry interval of the retrying and
+    in-flight rows and drops the column: see "43 → 42" below.
     `CURRENT_SCHEMA_VERSION = 43` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
@@ -3564,18 +3564,21 @@ One database file `$BOARD_HOME/board.db`.
   later, only as a file, with
   `sqlite3 -init /dev/null -batch -bail "$BOARD_HOME/board.db" < downgrade-43-to-42.sql`;
   never paste it into an interactive `sqlite3` prompt. The step runs with
-  `PRAGMA ignore_check_constraints=OFF`. The guard reads
-  the version once and refuses a store that is not at exactly version 43
+  `PRAGMA ignore_check_constraints=OFF`. The version guard runs first and
+  does not depend on the schema. It reads the version once and refuses a
+  store that is not at exactly version 43
   (`CHECK constraint failed: this step needs user_version 43: run the
-  steps above it first`). A store above 43 needs the newer downgrade steps
-  first, newest first; then run this step. Each refusal below has its
+  steps above it first`). Running the step again at version 42 gives the
+  same refusal. A store above 43 needs the newer downgrade steps first,
+  newest first; then run this step. Each refusal below has its
   own named constraint, so the error says which one stopped the step. The
   block's `.bail on` line makes the shell stop at the guard's error even
   without `-bail`: the shell then closes the connection, which rolls back the transaction, so a refused
-  database keeps its version, schema and data. The step drops its guard
-  table before `COMMIT`, so the next step can run in the same session. The guard also refuses the
-  step while a frozen digest batch is live (a `digest` row with a batch key
-  that is pending, retrying or in flight): a schema-42 binary would retry
+  database keeps its version, schema and data. The step drops both guard
+  tables before `COMMIT`, so the next step can run in the same session. The
+  guard also refuses the step while a frozen digest batch is live (a
+  `digest` row with a batch key that is pending, retrying or in flight): a
+  schema-42 binary would retry
   its payload without `lane` under the same idempotency key, so a receiver
   that ties the key to the body could refuse it. The guard also refuses the
   step while a live frozen batch of either lane holds a `role_changed`
@@ -3619,6 +3622,10 @@ One database file `$BOARD_HOME/board.db`.
   first (`board agent show <agent> --json`) and set them again after an
   upgrade back to 43.
 
+  The guard also refuses the step while a `role_changed` notice is unread.
+  Start the daemon. As the recipient, mark the notices read
+  (`board inbox mark-read <msg>...`). Stop the daemon and run the step.
+
   A schema-42 binary has one queue per
   channel, so the step makes every pending digest row that is not in a
   frozen batch due at once (it is delivered early, never lost); frozen
@@ -3627,17 +3634,16 @@ One database file `$BOARD_HOME/board.db`.
   in-flight row: a degrade of the digest lane can leave an interval open
   on a frozen immediate batch, and schema 42 would charge all the time
   since then, the degraded wait included, to the batch's retry budget. The
-  next claim opens a new interval. A schema-42 binary reads a
-  `role_changed` notice's topic as unknown.
+  next claim opens a new interval.
 
   ```sql
   -- 43 → 42: release digest rows and remove the delivery lane.
   PRAGMA ignore_check_constraints=OFF;
   .bail on
   BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (v INTEGER NOT NULL CONSTRAINT "this step needs user_version 43: run the steps above it first" CHECK (v = 43));
+  INSERT INTO downgrade_version_guard SELECT (SELECT user_version FROM pragma_user_version);
   CREATE TEMP TABLE downgrade_guard (
-    v INTEGER NOT NULL
-      CONSTRAINT "this step needs user_version 43: run the steps above it first" CHECK (v = 43),
     no_digest_batch INTEGER NOT NULL
       CONSTRAINT wait_for_the_live_frozen_digest_batches CHECK(no_digest_batch=1),
     no_role_changed INTEGER NOT NULL
@@ -3645,9 +3651,10 @@ One database file `$BOARD_HOME/board.db`.
     no_prefs INTEGER NOT NULL
       CONSTRAINT reset_the_agents_delivery_prefs_first CHECK(no_prefs=1),
     in_order INTEGER NOT NULL
-      CONSTRAINT wait_for_the_frozen_batches_behind_older_pending_rows CHECK(in_order=1));
+      CONSTRAINT wait_for_the_frozen_batches_behind_older_pending_rows CHECK(in_order=1),
+    no_unread_role_changed INTEGER NOT NULL
+      CONSTRAINT read_the_role_changed_notices_first CHECK(no_unread_role_changed=1));
   INSERT INTO downgrade_guard SELECT
-    (SELECT user_version FROM pragma_user_version),
     NOT EXISTS (
       SELECT 1 FROM deliveries WHERE lane='digest' AND batch_key IS NOT NULL
         AND state IN ('pending','retrying','in_flight')),
@@ -3662,13 +3669,15 @@ One database file `$BOARD_HOME/board.db`.
     NOT EXISTS (
       SELECT 1 FROM deliveries p JOIN deliveries f ON f.channel_id=p.channel_id
       WHERE p.state='pending' AND p.batch_key IS NULL AND p.seq<f.seq
-        AND f.batch_key IS NOT NULL AND f.state IN ('pending','retrying','in_flight'));
+        AND f.batch_key IS NOT NULL AND f.state IN ('pending','retrying','in_flight')),
+    NOT EXISTS (SELECT 1 FROM messages WHERE topic='role_changed' AND read_at IS NULL);
   UPDATE deliveries SET next_at=0 WHERE lane='digest' AND state='pending' AND batch_key IS NULL;
   UPDATE deliveries SET interval_at=NULL WHERE state IN ('retrying','in_flight') AND interval_at IS NOT NULL;
   DROP INDEX deliveries_live_head_lane;
   CREATE INDEX deliveries_live_head ON deliveries(channel_id,seq) WHERE state IN ('pending','retrying','in_flight');
   ALTER TABLE deliveries DROP COLUMN lane;
   PRAGMA user_version=42;
+  DROP TABLE downgrade_version_guard;
   DROP TABLE downgrade_guard;
   COMMIT;
   ```

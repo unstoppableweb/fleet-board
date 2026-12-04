@@ -12198,13 +12198,19 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     // of either lane holds a `role_changed` notice, since a schema-42 binary
     // reads its topic as unknown and would resend another body under the
     // same key. Here a frozen immediate batch holds one; nothing changes.
-    // Once the batch is gone the step runs.
-    let role = sent[0].to_string();
+    let notices = dir.path().join("role-changed.db");
     Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [notices
+            .to_str()
+            .ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    let role = sent[0].to_string();
+    Connection::open(&notices)?.execute(
         "UPDATE messages SET topic='role_changed',data=json_set(data,'$.topic','role_changed') WHERE id=?",
         [&role],
     )?;
-    let frozen = SqliteStore::open(&path)?;
+    let frozen = SqliteStore::open(&notices)?;
     let batch = frozen
         .claim_delivery(Timestamp(35), &board_store::ChannelExclusion::new())
         .await?
@@ -12218,18 +12224,54 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
     };
-    let before = row(&path)?;
+    let before = row(&notices)?;
     assert_eq!(before.0, "in_flight");
-    refused_43_to_42(&path, "wait_for_the_live_batches_with_role_changed_notices")?;
-    assert_eq!(version(&path)?, 43);
-    assert!(has_lane(&path)?);
-    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
-    assert_eq!(row(&path)?, before);
-    assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
-    Connection::open(&path)?.execute(
+    refused_43_to_42(
+        &notices,
+        "wait_for_the_live_batches_with_role_changed_notices",
+    )?;
+    assert_eq!(version(&notices)?, 43);
+    assert!(has_lane(&notices)?);
+    assert_eq!(index_count(&notices, "deliveries_live_head_lane")?, 1);
+    assert!(row(&notices)? == before, "frozen_row_unchanged=false");
+    assert_eq!(digest_row(&notices)?, ("digest".to_owned(), 9_000_000));
+    Connection::open(&notices)?.execute(
         "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,started_at=NULL,interval_at=NULL,failing_ms=0 WHERE message_id=?",
         [&role],
     )?;
+    let notice_read_at = || -> Result<Option<i64>, rusqlite::Error> {
+        Connection::open(&notices)?.query_row(
+            "SELECT read_at FROM messages WHERE id=? AND topic='role_changed'",
+            [&role],
+            |row| row.get(0),
+        )
+    };
+    assert_eq!(notice_read_at()?, None);
+    refused_43_to_42(&notices, "read_the_role_changed_notices_first")?;
+    assert_eq!(version(&notices)?, 43);
+    assert!(has_lane(&notices)?);
+    assert_eq!(index_count(&notices, "deliveries_live_head_lane")?, 1);
+    assert_eq!(digest_row(&notices)?, ("digest".to_owned(), 9_000_000));
+    assert_eq!(notice_read_at()?, None);
+
+    let recipient_store = SqliteStore::open(&notices)?;
+    let marked = recipient_store
+        .mark_read(
+            &WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp(36),
+                idempotency: None,
+                surface: None,
+            },
+            Some(vec![sent[0]]),
+        )
+        .await?;
+    assert!(marked.value == [sent[0]], "notice_marked_read=false");
+    recipient_store.close().await?;
+    run_in_sqlite3_shell(&notices, &runbook_43_to_42()?)?;
+    assert_eq!(version(&notices)?, 42);
+    assert!(!has_lane(&notices)?);
+    assert_eq!(notice_read_at()?, Some(36));
 
     // The guard also refuses while an agent has
     // non-default `delivery_prefs`, which a schema-42 binary drops. Nothing
@@ -12370,26 +12412,38 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
 
     // The documented 43 → 42 step removes lanes and keeps the 0042 migration.
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    let closed = (open.0, open.1, open.2, open.3, None);
     assert_eq!(
         frozen_row(&path)?,
-        (open.0, open.1, open.2, open.3, None),
+        closed,
         "the step closes the interval and keeps the batch"
     );
-    Connection::open(&path)?.execute(
-        "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,failing_ms=0 WHERE message_id=?",
-        [&role],
-    )?;
     assert_eq!(version(&path)?, 42);
     assert!(!has_lane(&path)?);
     assert_eq!(index_count(&path, "items_waiting_since")?, 1, "0041 stays");
     assert_eq!(index_count(&path, "deliveries_live_head")?, 1);
     assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 0);
-    let released: i64 = Connection::open(&path)?.query_row(
-        "SELECT next_at FROM deliveries WHERE message_id=?",
-        [sent[1].to_string()],
-        |row| row.get(0),
+    let released = || -> Result<i64, rusqlite::Error> {
+        Connection::open(&path)?.query_row(
+            "SELECT next_at FROM deliveries WHERE message_id=?",
+            [sent[1].to_string()],
+            |row| row.get(0),
+        )
+    };
+    assert_eq!(released()?, 0, "digest_row_due=false");
+    refused_43_to_42(
+        &path,
+        "this step needs user_version 43: run the steps above it first",
     )?;
-    assert_eq!(released, 0, "the digest row is due at once");
+    assert_eq!(version(&path)?, 42);
+    assert!(!has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 1);
+    assert!(frozen_row(&path)? == closed, "frozen_row_unchanged=false");
+    assert_eq!(released()?, 0, "digest_row_unchanged=false");
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,failing_ms=0 WHERE message_id=?",
+        [&role],
+    )?;
 
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
@@ -12642,10 +12696,10 @@ fn refused_43_to_42(
     for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
         let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
             .err()
-            .ok_or_else(|| format!("the guard refuses the 43 → 42 step: {session:?}"))?;
+            .ok_or_else(|| format!("constraint={constraint}: refused=false"))?;
         assert!(
             error.to_string().contains(constraint),
-            "refused, but not by {constraint}: {error}"
+            "constraint={constraint}: matched=false"
         );
     }
     Ok(())

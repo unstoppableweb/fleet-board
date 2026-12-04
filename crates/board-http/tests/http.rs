@@ -2273,6 +2273,10 @@ async fn agent_access_matrix_on_both_listeners() -> TestResult {
                     json!({"method":"update_agent","params":{"agent":"second","harness_ref":null}}),
                     admin || token == &Some(second),
                 ),
+                (
+                    json!({"method":"update_agent","params":{"agent":"second","delivery_prefs":{"digest_secs":1800}}}),
+                    admin || token == &Some(second),
+                ),
             ] {
                 let (status, _) = h.rpc_as(tcp, *token, request.clone()).await?;
                 let expected = if allowed {
@@ -2283,9 +2287,11 @@ async fn agent_access_matrix_on_both_listeners() -> TestResult {
                     StatusCode::UNAUTHORIZED
                 };
                 assert_eq!(
-                    status, expected,
-                    "tcp={tcp} method={} authenticated={authenticated}: unexpected status",
-                    request["method"]
+                    status,
+                    expected,
+                    "tcp={tcp} method={} authenticated={authenticated} delivery_prefs={}",
+                    request["method"],
+                    request["params"].get("delivery_prefs").is_some()
                 );
             }
             let (status,_)=h.rpc_as(tcp,*token,json!({"method":"register_agent","params":{"name":if tcp {"tcp-register"} else {"uds-register"}}})).await?;
