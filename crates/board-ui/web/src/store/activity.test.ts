@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
 import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
 import { ACTIVITY_PAGE, ActivityFeed, admits } from "./activity";
+import { projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
 
@@ -56,6 +57,16 @@ describe("project task activity", () => {
     await reopen;
     expect(seqs(feed)).toEqual([4, 3]);
   });
+});
+
+it("marks project task scans dirty for task changes and local board reorders", () => {
+  const dirty = (entry: EventEnvelope): boolean => projectTasksDirty(entry, "brd_b", "prj_1", new Set(["tsk_1"]));
+  expect(dirty(event(1, "item_updated"))).toBe(true);
+  expect(dirty(event(2, "item_updated", "tsk_2"))).toBe(false);
+  expect(dirty(event(3, "comment_deleted"))).toBe(false);
+  expect(dirty({ ...event(4, "statuses_reordered"), item: undefined })).toBe(true);
+  expect(dirty({ ...event(5, "column_reranked"), item: undefined })).toBe(true);
+  expect(dirty({ ...event(6, "column_reranked"), item: undefined, board: "brd_other" })).toBe(false);
 });
 
 describe("admits", () => {

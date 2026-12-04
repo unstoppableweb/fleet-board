@@ -1237,6 +1237,7 @@ export function BoardView(props: {
               reloads.add(fn);
               return () => reloads.delete(fn);
             }}
+            streamState={conn}
             close={closeItem}
             layout={opener.layout()}
             walk={opener.walk}

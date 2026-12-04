@@ -26,8 +26,8 @@ function excerpt(body: string): string {
   return flat.length > EXCERPT ? `${flat.slice(0, EXCERPT - 1)}…` : flat;
 }
 
-/** One entry of an activity list: the item it is about, the change, a comment's or question's excerpt (the board activity panel and the project page's Activity tab). */
-export function ActivityEntry(p: {
+/** One entry of the board activity list: the item, the change and a comment or question excerpt. */
+function ActivityEntry(p: {
   event: EventEnvelope;
   feed: ActivityFeed;
   /** Read to track the feed's changes. */

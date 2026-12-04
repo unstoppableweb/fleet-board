@@ -35,6 +35,10 @@
   display: none;
 }
 
+.project-panel > .item-section > .comment-form {
+  margin-bottom: var(--space-group);
+}
+
 .project-filter {
   display: flex;
   align-items: center;

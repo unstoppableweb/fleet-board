@@ -11,6 +11,7 @@ import { Button, IconButton } from "../ui/Button";
 import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
+import type { ConnectionState } from "../api/sse";
 import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type Link, LINK_KINDS, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
@@ -142,6 +143,7 @@ export interface ItemPanelProps {
   tap: (fn: (event: EventEnvelope) => void) => () => void;
   /** Subscribes to the board view's reloads (after a reset); returns the unsubscribe. */
   onReload: (fn: () => void) => () => void;
+  streamState?: Accessor<ConnectionState>;
   close: () => void;
   /**
    * How the item shows: `page`, the full task page over the view (a

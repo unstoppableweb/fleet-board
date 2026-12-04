@@ -14,15 +14,16 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
 import { replaceAddress, setHash } from "../egress";
-import { describeEvent, readChanges, withoutSubscriberPairs, type Described } from "../history";
+import { withoutSubscriberPairs } from "../history";
+import { relocate } from "../navGuard";
 import { hashQuery, itemHash, parseRoute, withQuery } from "../route";
 import { redactText } from "../safeLinks";
 import { ActivityFeed, eventItemId } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
+import { projectTasksDirty } from "../store/projectTasks";
+import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
-import type { PartContext } from "./Activity";
-import { ActivityEntry } from "./BoardActivity";
 import { minuteNow } from "./clock";
 import { GroupedRows, type RowGroup } from "./GroupedRows";
 import type { ItemPanelProps } from "./ItemPanel";
@@ -52,13 +53,6 @@ const TABS_ID = "project-tabs";
 
 /** Tasks per `list_items` page. */
 const PAGE = 500;
-/** Events that can change a task row, or which tasks are the project's. */
-const TASK_EVENTS = new Set(["item_created", "item_updated", "owner_changed", "item_moved", "item_claimed", "item_released", "item_deleted", "item_board_changed"]);
-const ACTIVITY_RELOAD_EVENTS = new Set(["item_deleted", "comment_deleted", "comment_revisions_purged", "attachment_removed"]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
 
 const dayText = (at: number): string => new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
@@ -71,6 +65,11 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   };
 
   // ---- The tab, in the address -----------------------------------------
+  const route = parseRoute(location.hash);
+  if (props.kind === "task" && route?.kind === "task" && route.item === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
+    createEffect(() => relocate(withQuery(itemHash(route.slug, "project", props.number, undefined, route.attachment), hashQuery(location.hash))));
+    return null;
+  }
   const tabOf = (): string => parseRoute(location.hash)?.tab ?? "overview";
   const [tab, setTab] = createSignal(tabOf());
   const onHash = (): void => void setTab(tabOf());
@@ -92,26 +91,29 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const [loaded, setLoaded] = createSignal(false);
   const [capped, setCapped] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
-  let alive = true;
-  onCleanup(() => (alive = false));
+  const abort = new AbortController();
   let reading = false;
-  let refresh = false;
+  let dirty = false;
   let soon: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(soon));
+  onCleanup(() => {
+    abort.abort();
+    clearTimeout(soon);
+  });
   const read = async (): Promise<void> => {
     clearTimeout(soon);
     soon = undefined;
     if (reading) {
-      refresh = true;
+      dirty = true;
       return;
     }
+    dirty = false;
     reading = true;
     try {
       const found = new Map<string, ItemCard>();
       let after: string | undefined;
       for (let remaining = PROGRESS_CAP; remaining > 0; remaining -= PAGE) {
-        const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) });
-        if (!alive || refresh) return;
+        const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) }, abort.signal);
+        if (abort.signal.aborted) return;
         for (const card of page.items) found.set(card.id, card);
         after = page.next;
         if (after === undefined) break;
@@ -121,15 +123,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       setFailed(false);
       setLoaded(true);
     } catch {
-      if (!alive || refresh) return;
+      if (abort.signal.aborted) return;
       setFailed(true);
       setLoaded(true);
     } finally {
       reading = false;
-      if (refresh && alive) {
-        refresh = false;
-        void read();
-      }
+      if (dirty && soon === undefined && !abort.signal.aborted) void read();
     }
   };
   void read();
@@ -146,35 +145,22 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     activityOpened = true;
     void tasksFeed.reload();
   });
+  createEffect((refreshOnLive: boolean) => {
+    const state = props.streamState?.();
+    if (state !== "live") return refreshOnLive || state === "reconnecting" || state === "offline";
+    if (refreshOnLive && activityOpened) void tasksFeed.reload();
+    return true;
+  }, false);
 
   onCleanup(
     props.tap((event) => {
-      if (event.kind === "statuses_reordered") {
-        if (reading && event.board === props.boardId) refresh = true;
-        return;
-      }
-      const id = eventItemId(event);
-      if (id === undefined) return;
-      if (id === projectId()) {
+      if (event.item === projectId()) {
         if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") p.refreshComments();
         return;
       }
-      const taskChanged = TASK_EVENTS.has(event.kind);
-      const activityChanged = activityOpened && ACTIVITY_RELOAD_EVENTS.has(event.kind);
-      if (!taskChanged && !activityChanged) return;
-      const data = isRecord(event.data) ? event.data : {};
-      const card = isRecord(data.item) ? data.item : undefined;
-      const change = readChanges(data)?.find((field) => field.field === "project_id");
-      const left = change?.field === "project_id" && change.from?.id === projectId();
-      const inProject = left || (data.departure !== true && card?.project_id === projectId()) || (event.kind === "item_deleted" && data.project_id === projectId()) || taskIds().has(id);
-      if (taskChanged && inProject) soon ??= setTimeout(() => void read(), 250);
-      if (!activityChanged) return;
-      if (inProject || tasksFeed.items.some((row) => eventItemId(row) === id)) void tasksFeed.reload();
-      else if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") {
-        void props.rpc("get_item", { item: id }).then(({ item }) => {
-          if (alive && item.project_id === projectId()) void tasksFeed.reload();
-        }, () => undefined);
-      }
+      if (!projectTasksDirty(event, props.boardId, projectId(), taskIds())) return;
+      if (!dirty) soon = setTimeout(() => void read(), 250);
+      dirty = true;
     }),
   );
   onCleanup(props.onReload(() => void read()));
@@ -261,9 +247,6 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   );
 
   // ---- The Activity tab ---------------------------------------------------
-  const ctx: PartContext = { slug: props.slug, boardId: () => props.boardId, ...(props.boardSlug ? { boardSlug: props.boardSlug } : {}) };
-  const describe = (event: EventEnvelope): Described =>
-    describeEvent(event, { status: (id) => statusById().get(id) }, "project");
   const activityItems = createMemo(() => {
     track();
     return withoutSubscriberPairs(tasksFeed.items);
@@ -286,7 +269,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         }
       >
         <ol class="history activity-list">
-          <For each={activityItems()}>{(event) => <ActivityEntry event={event} feed={tasksFeed} track={track} describe={describe} ctx={ctx} boardId={props.boardId} slug={props.slug} now={minuteNow} />}</For>
+          <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} />}</For>
         </ol>
       </Show>
       <Show
@@ -368,6 +351,43 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         </Show>
       </div>
     </div>
+  );
+}
+
+function activityVerb(kind: string): string {
+  switch (kind) {
+    case "item_created": return "created";
+    case "comment_added": return "commented";
+    case "item_moved":
+    case "item_board_changed": return "moved";
+    case "attachment_added": return "attached a file";
+    case "item_updated":
+    case "comment_edited": return "edited";
+    default: return "updated";
+  }
+}
+
+function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: () => void; boardId: string; slug: () => string }): JSX.Element {
+  const id = eventItemId(p.event);
+  const item = createMemo(() => {
+    p.track();
+    return id === undefined ? undefined : p.feed.item(id);
+  });
+  createEffect(() => {
+    if (id !== undefined && item() === undefined) p.feed.resolve(id);
+  });
+  const at = p.event.at;
+  return (
+    <Show when={item()?.gone ? undefined : item()}>
+      {(task) => (
+        <li class="history-entry activity-entry activity-item" data-testid="activity-entry" data-kind={p.event.kind}>
+          <span>{activityVerb(p.event.kind)}</span>
+          <a href={itemHash(task().board === p.boardId ? p.slug() : task().board ?? p.slug(), "task", task().number)}>#{task().number}</a>
+          <span class="spacer" />
+          <time dateTime={new Date(at).toISOString()}>{ago(at, minuteNow())}</time>
+        </li>
+      )}
+    </Show>
   );
 }
 
