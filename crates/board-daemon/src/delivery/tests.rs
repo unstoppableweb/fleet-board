@@ -5750,6 +5750,58 @@ async fn a_closed_incoming_probe_holds_no_waiting_place() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_of_closed_requests_does_not_hold_a_pass() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow = case.slow(dir.path(), "slow-waiter", 83).await?;
+    let (live, live_answer) = HeldCase::probe(&slow);
+    let transports = transports(dir.path());
+    let (incoming_open, stop_incoming) = oneshot::channel::<()>();
+    let mut pass = tokio::spawn(async move {
+        let produced = std::sync::atomic::AtomicUsize::new(0);
+        let incoming = std::iter::repeat_with(|| {
+            produced.fetch_add(1, Ordering::Relaxed);
+            let (probe, answer) = manual_probe(exec_channel("closed"));
+            drop(answer);
+            probe
+        })
+        .take_while(|_| !incoming_open.is_closed());
+        let mut reservations = Reservations::new(Arc::default());
+        let mut waiting = VecDeque::from([live]);
+        let mut tasks = Jobs::new();
+        drain_probes(
+            &case.store,
+            &transports,
+            &mut reservations,
+            incoming,
+            &mut waiting,
+            &mut tasks,
+            &inactive_shutdown(),
+            &Disables::default(),
+        )
+        .await;
+        (produced.into_inner(), tasks)
+    });
+    let finished = tokio::time::timeout(Duration::from_secs(30), &mut pass).await;
+    drop(stop_incoming);
+    let (result, within_deadline) = match finished {
+        Ok(result) => (result, Ok(())),
+        Err(elapsed) => (pass.await, Err(elapsed)),
+    };
+    let (produced, mut tasks) = result?;
+    let started = tasks.len();
+    tokio::fs::write(dir.path().join("slow-waiter-go"), "").await?;
+    while let Some(ended) = tasks.join_next().await {
+        assert!(ended?.is_none());
+    }
+    within_deadline?;
+    assert_eq!(produced, PROBES_INSPECTED_PER_PASS);
+    assert_eq!(started, 1);
+    assert_eq!(live_answer.await??.outcome, TestDeliveryOutcome::Delivered);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_late_waiting_probe_holds_no_place_and_gets_the_retrying_answer() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -5759,6 +5811,51 @@ async fn a_late_waiting_probe_holds_no_place_and_gets_the_retrying_answer() -> T
         let (mut late, mut answer) = HeldCase::probe(&case.other);
         late.deadline = tokio::time::Instant::now();
         drain_nearly_full_probe_queue(&case.store, &transports, late, queued).await;
+        assert_eq!(answer.try_recv()??.outcome, TestDeliveryOutcome::Retrying);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_waiter_is_not_answered_busy_or_started() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = empty_store(dir.path()).await?;
+    let transports = transports(dir.path());
+    let mut reservations = Reservations::new(Arc::default());
+    let mut jobs = Jobs::new();
+    reservations.start(&mut jobs, "running".to_owned(), running_job());
+    for (channel, with_live) in [("running", false), ("free", false), ("free", true)] {
+        let (mut probe, mut answer) = manual_probe(exec_channel(channel));
+        probe.deadline = tokio::time::Instant::now();
+        let mut waiting = VecDeque::from([probe]);
+        let (live, _live_answer) = manual_probe(exec_channel("live"));
+        if with_live {
+            waiting.push_back(live);
+        }
+        let mut probe_tasks = Jobs::new();
+        let mut late = start_probes(
+            &store,
+            &transports,
+            &mut reservations,
+            &mut waiting,
+            &mut probe_tasks,
+            &Disables::default(),
+            &inactive_shutdown(),
+        );
+        assert_eq!(late.len(), 1);
+        assert!(matches!(
+            answer.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(probe_tasks.len(), usize::from(with_live));
+        assert_eq!(
+            reservations.channels.get("running"),
+            Some(&Reservation::Running)
+        );
+        assert!(!reservations.busy("free"));
+        assert_eq!(reservations.busy("live"), with_live);
+        let probe = late.pop().ok_or("the late waiter is returned")?;
+        answer_late(&store, probe).await;
         assert_eq!(answer.try_recv()??.outcome, TestDeliveryOutcome::Retrying);
     }
     Ok(())
@@ -5935,8 +6032,11 @@ async fn a_pass_never_serves_more_than_two_nudges_whichever_arm_woke_it() -> Tes
     let dir = tempfile::tempdir()?;
     let case = HeldCase::new(dir.path()).await?;
     let third = case.slow(dir.path(), "third-channel", 83).await?;
-    let (nudges, nudge_receiver) = mpsc::channel(3);
-    for agent in [&case.held, &case.other, &third] {
+    let fourth = case.slow(dir.path(), "fourth-channel", 84).await?;
+    let fifth = case.slow(dir.path(), "fifth-channel", 85).await?;
+    let agents = [&case.held, &case.other, &third, &fourth, &fifth];
+    let (nudges, nudge_receiver) = mpsc::channel(agents.len());
+    for agent in agents {
         case.degrade(agent).await?;
         nudges.send(agent.id).await?;
     }
@@ -5970,9 +6070,10 @@ async fn a_pass_never_serves_more_than_two_nudges_whichever_arm_woke_it() -> Tes
             nudges <= NUDGES_PER_PASS,
             "one pass serves at most {NUDGES_PER_PASS} nudges: {steps:?}"
         );
+        assert!(nudges <= 2, "one pass serves at most two nudges: {steps:?}");
         served += nudges;
     }
-    assert_eq!(served, 3, "the worker serves all three nudges: {steps:?}");
+    assert_eq!(served, 5, "the worker serves all five nudges: {steps:?}");
     Ok(())
 }
 

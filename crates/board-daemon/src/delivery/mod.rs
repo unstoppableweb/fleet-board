@@ -1315,10 +1315,9 @@ fn start_channel_probes(
 }
 
 /// Starts waiting `test_delivery` probes in the free probe slots, in order.
-/// A probe of a busy channel is answered at once ([`busy`]): it never waits
-/// for a slot or for its channel.
-/// A waiting probe whose caller left does not reserve a channel. A probe
-/// whose transport started keeps its reservation until it ends.
+/// Returns probes that cannot finish by their deadlines without starting
+/// them or answering busy. A live probe of a busy channel is
+/// answered at once; a started probe keeps its reservation until it ends.
 fn start_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
@@ -1327,7 +1326,8 @@ fn start_probes(
     tasks: &mut Jobs,
     disables: &Disables,
     shutdown: &watch::Receiver<bool>,
-) {
+) -> Vec<Probe> {
+    let mut late = Vec::new();
     for probe in std::mem::take(waiting) {
         // The shutdown guard is held during a start.
         let stopping = shutdown.borrow();
@@ -1335,7 +1335,8 @@ fn start_probes(
             waiting.clear();
             break;
         }
-        if probe.reply.is_closed() {
+        if too_late(&probe) {
+            late.push(probe);
             continue;
         }
         if reservations.busy(&probe.channel.id) {
@@ -1363,6 +1364,7 @@ fn start_probes(
             waiting.push_back(probe);
         }
     }
+    late
 }
 
 /// Admits one `test_delivery` request from the request queue. A probe of a
@@ -1396,9 +1398,10 @@ async fn drop_late(store: &Arc<dyn Store>, waiting: &mut VecDeque<Probe>) {
     }
 }
 
-/// Admits at most [`PROBE_SLOTS`] live requests per pass, including busy answers
-/// and refusals. Dead or late requests hold no place; a late caller still
-/// waiting gets the retrying answer. No waiting probe starts after shutdown.
+/// Reads at most [`PROBES_INSPECTED_PER_PASS`] requests and admits at most
+/// [`PROBE_SLOTS`] live ones per pass, including busy answers and refusals.
+/// Dead or late requests hold no place; a late caller still waiting gets the
+/// retrying answer. No waiting probe starts after shutdown.
 #[expect(
     clippy::too_many_arguments,
     reason = "probe admission uses both queues, the receiver registry and shutdown"
@@ -1418,19 +1421,19 @@ async fn drain_probes(
     }
     drop_late(store, waiting).await;
     let mut admitted = 0;
-    for probe in incoming {
+    for (offset, probe) in incoming.enumerate() {
+        let inspected = offset + 1;
         if too_late(&probe) {
             answer_late(store, probe).await;
-            continue;
+        } else {
+            admit(reservations, waiting, probe);
+            admitted += 1;
         }
-        admit(reservations, waiting, probe);
-        admitted += 1;
-        if admitted == PROBE_SLOTS {
+        if admitted == PROBE_SLOTS || inspected == PROBES_INSPECTED_PER_PASS {
             break;
         }
     }
-    drop_late(store, waiting).await;
-    start_probes(
+    let late = start_probes(
         store,
         transports,
         reservations,
@@ -1439,6 +1442,9 @@ async fn drain_probes(
         disables,
         shutdown,
     );
+    for probe in late {
+        answer_late(store, probe).await;
+    }
 }
 
 /// The test pause in the maintenance await: taken once, at a pass where a
@@ -1463,6 +1469,8 @@ const DELIVERY_SLOTS: usize = 8;
 /// Concurrent `test_delivery` probes. Probes have their own slots, so no
 /// number of probes can hold back outbox deliveries.
 const PROBE_SLOTS: usize = 2;
+/// A pass reads at most this many probe requests, live or not.
+const PROBES_INSPECTED_PER_PASS: usize = 8;
 /// A pass serves at most this many ready recovery nudges, as it admits at
 /// most [`PROBE_SLOTS`] manual requests.
 const NUDGES_PER_PASS: usize = 2;

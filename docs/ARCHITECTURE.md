@@ -2417,8 +2417,8 @@ generation right before they send:
   store call returns. The worker waits until no disable of the receiver is
   pending and notes the epoch before it reads the agent's state and
   `expires_at`. A batch reuses that expiry and notes the epoch again
-  before a retry renews its lease. A probe that has not started when
-  shutdown begins does not start.
+  before a retry renews its lease. When shutdown begins, a delivery or
+  probe that has not begun to send does not send.
   At handoff the check compares the epoch and stops at or after
   `expires_at`, without waiting for the sweep. The sweep raises the epoch
   of a due agent that has a live entry before its store call. After a
@@ -5107,9 +5107,10 @@ pending | retrying → cancelled
   worker is busy" answers a request whatever the state of its channel. A
   waiting probe that cannot finish before its caller deadline holds no
   waiting place; a caller that still waits gets the retrying answer. A pass
-  admits at most two probe requests. A pass sends at most two wake-up
-  nudges. After shutdown is requested no queued or carried probe starts,
-  and the worker closes its request queue.
+  reads at most eight probe requests. A pass admits at most two probe
+  requests. A pass sends at most two wake-up nudges. After shutdown is
+  requested no queued or carried probe starts, and the worker closes its
+  request queue.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
