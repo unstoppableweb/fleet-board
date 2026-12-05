@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::tools::{close_objects, input_object, schema_for};
+use crate::tools::{close_objects, input_object, schema_for, schema_path};
 
 /// Board events, as the board log records them.
 pub(crate) const BOARD_EVENT: &str = "fleet_board.board_event";
@@ -182,16 +182,13 @@ pub(crate) struct Parsed {
     pub(crate) normalized: Value,
 }
 
-fn decode<T: serde::de::DeserializeOwned + Default>(
+fn decode<T: serde::de::DeserializeOwned + Default + JsonSchema>(
     arguments: Option<Value>,
 ) -> Result<T, ErrorData> {
     match arguments {
         None | Some(Value::Null) => Ok(T::default()),
         Some(value) => serde_path_to_error::deserialize(value).map_err(|error| {
-            ErrorData::invalid_params(
-                format!("invalid argument `{}`: {}", error.path(), error.inner()),
-                None,
-            )
+            super::malformed(schema_path(error.path(), schema_for::<T>().as_value()).as_deref())
         }),
     }
 }

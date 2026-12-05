@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { test, expect, type Page } from "@playwright/test";
-import { column, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
+import { column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
 import { E2E_HUMAN, registerAgent } from "../rpc";
 
 const statuses = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -187,6 +187,40 @@ test("captures the task view, project view, join prompt, inbox and dark theme", 
     await darkPage.screenshot({ path: join(output, "inbox-message-dark.png"), animations: "disabled" });
   } finally {
     await darkContext.close();
+  }
+});
+
+test("captures the list view at desktop and phone widths in both themes", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(90_000);
+  const state = readState();
+  const board = await createBoard(state, "list-shots", { name: "Release checklist" });
+  const owner = await newAgent(state, "writer");
+  await joinBoard(state, board, owner);
+  await rpc(state, "create_label", { board, name: "docs" });
+  await createTask(state, board, "Draft the release notes", { status: "Backlog", labels: ["docs"], owner: owner.agent.name });
+  await createTask(state, board, "Update the migration guide for the next release", { status: "Backlog", labels: ["docs"] });
+  await createTask(state, board, "Check the deployment instructions", { status: "Queued" });
+  await createTask(state, board, "Review the upgrade steps", { status: "In Progress" });
+
+  for (const colorScheme of ["light", "dark"] as const) {
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme });
+      try {
+        const page = await context.newPage();
+        await openBoard(page, state, board);
+        await page.getByRole("button", { name: "List", exact: true }).click();
+        const rows = page.getByTestId("list-view").getByRole("row");
+        await expect(rows.first()).toBeVisible();
+        await page.keyboard.press("j");
+        await expect(rows.first()).toHaveAttribute("aria-selected", "true");
+        await page.screenshot({ path: join(output, `board-list-${width}-${colorScheme}.png`), animations: "disabled" });
+      } finally {
+        await context.close();
+      }
+    }
   }
 });
 

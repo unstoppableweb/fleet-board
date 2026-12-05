@@ -198,6 +198,17 @@
   .toolbar > * {
     flex: none;
   }
+
+  .view-toggle button {
+    min-width: 44px;
+    position: relative;
+  }
+
+  .view-toggle button::after {
+    content: "";
+    position: absolute;
+    inset: -30% 0;
+  }
 }
 
 /* A tool button's line icon (it was in attachments.css, which now loads with

@@ -37,6 +37,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
+| `crates/board-ui/web/src/views/ListView.tsx` | lazy board list layout; `GroupedRows` renders rows shared with the project page |
 | `crates/board-ui/web/public/` | the icons, copied as is into `dist/`: `favicon.ico` (16, 32 and 48 px PNG frames), `favicon-32x32.png`, `apple-touch-icon.png` (180 px); see "Icons" under "Bundle budget" |
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
@@ -1751,10 +1752,14 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   nothing), and it also comes before any token that the read ends inside
   (`openToken`, `views/previewCut.ts`: the redactor itself decides, on the
   text's tail with a probe for each length of missing body after it, in a
-  window that each reading counts in its own view, so the cut never
-  shows part of what it would hide, however long the invisible runs or the
-  indentation are; the #148 gate, gate G5), so a token that the
-  read itself cuts is never shown, not even in part (PR #106 gate); Markdown
+  window whose start and end each reading takes from its own view, so the
+  cut never shows part of what it would hide, however long the invisible
+  runs or the indentation are), so a token that the read itself cuts is
+  never shown, not even in part. The text
+  is redacted as it was read, and the cut comes before any token that the
+  read ends inside both as the read reads it (mapped into the redacted
+  text) and as the redacted text reads it; the earlier cut wins. Markdown
+  line endings are unified to LF after the redaction, and Markdown
   is cut right after the last blank line before that point, so no paragraph
   is cut in two: a construct that markup makes (a link, a code span,
   emphasis) never crosses a blank line, so one that would cross the cut,

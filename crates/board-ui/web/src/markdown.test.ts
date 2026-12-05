@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { inlineText, markdownText, MAX_INLINE_DEPTH, MAX_TABLE_CELLS, parseInline, parseMarkdown, redactText, safeHref, shownTarget, type Block, type Inline } from "./markdown";
 import { loadTokenTable, redactEdits, redactTracked } from "./safeLinks";
+import * as safeLinks from "./safeLinks";
 import { countWork } from "./workMeter";
 import tokenShape from "../../../board-core/tests/vectors/token-shape.json?raw";
 
@@ -54,7 +55,7 @@ import { mentionLabel } from "./mentionOutcome";
 import { hiddenNote, projectTokens, tokenMarker } from "./tokenProjection";
 import { contextHref } from "./questions";
 import { resolvedExcerpt } from "./views/threadExcerpt";
-import { withheldTail, PREVIEW_OVERREAD } from "./views/previewCut";
+import { redactShown, withheldTail, PREVIEW_OVERREAD } from "./views/previewCut";
 import { TEXT_PREVIEW_MAX } from "./store/attachments";
 import { titleParts } from "./mentions";
 import { buildVector, GAP, gate2Form, gate2Preview, gateForm, gatePreview, gateTitle, PREFIX, seededBody, type VectorStep } from "./testForms";
@@ -2471,7 +2472,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     for (const [label, text] of [["blanks", blanks], ["hard break", hard]] as const) {
       expect.soft([leaks(redactText(text)), leaks(withheldTail(capped(text), "text")), leaks(withheldTail(capped(text), "markdown"))], `a preview cut, ${label}: whole, text, Markdown`).toEqual([false, false, false]);
     }
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("redacts the whole search value before it is cut to its length limit", () => {
     const value = `${"x".repeat(240)} ${PREFIX}${BODY}`;
@@ -2498,7 +2499,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     expect(read.endsWith(`${amp}#${code.charAt(0)}`), "the read ends inside the reference").toBe(true);
     expect([leaks(redactText(text)), leaks(withheldTail(read, "text")), leaks(withheldTail(read, "markdown"))], "an unfinished revealed reference: whole, text, Markdown").toEqual([false, false, false]);
     expect(withheldTail(read, "text"), "an unfinished revealed reference: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}`);
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("cuts a capped preview before a construct that a later decode step builds on an unfinished one", () => {
     const head = `${PREFIX}${BODY.slice(0, 26)}${GAP.repeat(1000)}`;
@@ -2520,7 +2521,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
       expect.soft(leaks(redactText(text)), `${label}: whole`).toBe(false);
       expect.soft(withheldTail(read, "text"), `${label}: the exact safe prefix`).toBe(`${"x".repeat(fill)} ${PREFIX}`);
     }
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("cuts a capped preview before a token whose body a long run of inline marks splits", () => {
     const head = `${PREFIX}${BODY.slice(0, 26)}`;
@@ -2537,6 +2538,102 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     const fill = TEXT_PREVIEW_MAX - 2000 - words.length;
     const text = `${"x".repeat(fill)} ${words}&#${"0".repeat(5000)}${GAP.codePointAt(0)};after\n`;
     expect(withheldTail(capped(text), "text"), "an unfinished construct: the exact safe prefix").toBe(`${"x".repeat(fill)} ${words}`);
+  });
+
+  it("cuts a capped preview before a token that a blank and an inline mark split from a line break at the read's end", () => {
+    const head = `${PREFIX}${BODY.slice(0, 26)}${GAP.repeat(1000)}`;
+    // The read ends after a blank and an inline mark; the next line holds the rest of the body.
+    const end = " *";
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}${end}`).length;
+    const text = `${"x".repeat(fill)} ${head}${end}\n${BODY.slice(26)} done\n${"y".repeat(4000)}`;
+    const read = capped(text);
+    expect.soft(read.endsWith(end), "a blank and a mark: the read ends after them").toBe(true);
+    expect.soft(leaks(redactTracked(text, true).text), "a blank and a mark: whole").toBe(false);
+    expect.soft(withheldTail(read, "text"), "a blank and a mark: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}`);
+  });
+
+  it("cuts a capped preview before a token that starts inside a complete one, from the read as it is", () => {
+    // A complete token whose last body character, after an invisible
+    // character, starts a second token that the read cuts.
+    const first = seededBody(0x417, 51);
+    const second = `${PREFIX.charAt(0)}${GAP}${PREFIX.slice(1)}`;
+    const head = `${PREFIX}${first}${GAP}${second}${BODY.slice(0, 30)}${GAP.repeat(1000)}`;
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}`).length;
+    const text = `${"x".repeat(fill)} ${head}${GAP.repeat(500)}${BODY.slice(30)} done\n${"y".repeat(4000)}`;
+    const read = capped(text);
+    const whole = redactTracked(text, true).text;
+    expect.soft([leaks(whole), whole.includes(first.slice(0, 20))], "overlapping tokens: whole").toEqual([false, false]);
+    expect.soft(withheldTail(read, "text"), "overlapping tokens: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${GAP}${PREFIX.slice(1)}`);
+  });
+
+  it("cuts a capped preview before a token that stands alone once an earlier token is redacted", () => {
+    // A complete token, then a token whose first letter is an escape: the
+    // redacted text reads the second one as a token, and the page redacts
+    // the cut text again.
+    const first = seededBody(0x501, 52);
+    const escaped = `%${PREFIX.charCodeAt(0).toString(16)}`;
+    const head = `${PREFIX}${first}${escaped}${PREFIX.slice(1)}${BODY.slice(0, 30)}${GAP.repeat(1000)}`;
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}`).length;
+    const text = `${"x".repeat(fill)} ${head}${GAP.repeat(500)}${BODY.slice(30)} done\n${"y".repeat(4000)}`;
+    const page = (shown: string): string => redactTracked(shown, true).text;
+    expect.soft(leaks(page(page(text))), "a token alone after a redaction: whole").toBe(false);
+    // The whole text keeps the same display rule as the cut text.
+    expect.soft(leaks(redactShown(text, true)), "the whole text").toBe(false);
+    expect.soft(page(withheldTail(capped(text), "text")), "a token alone after a redaction: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${escaped}${PREFIX.slice(1)}`);
+  }, LINEAR_TIMEOUT_MS);
+
+  it("uses the redacted read's bounds for the preview cut", () => {
+    const read = capped(`${"x".repeat(TEXT_PREVIEW_MAX - 100)} ${GAP.repeat(150)} ${PREFIX}${BODY} ${"y".repeat(2000)}`);
+    const shown = withheldTail(read, "text");
+    expect.soft(shown.length).toBeLessThanOrEqual(redactTracked(read, true).text.length - 768);
+    expect(leaks(shown)).toBe(false);
+  }, LINEAR_TIMEOUT_MS);
+
+  it("cuts the preview at a token boundary", () => {
+    const before = `${"x".repeat(TEXT_PREVIEW_MAX - 40)}\n\n${PREFIX}`;
+    const escaped = `%${PREFIX.charCodeAt(0).toString(16)}${PREFIX.slice(1)}`;
+    const read = capped(`${before}${seededBody(0x501)}${escaped}${BODY.slice(0, 30)}${GAP.repeat(20)}${BODY.slice(30)} ${"y".repeat(2000)}`);
+    const bodyStart = before.length + 1 + escaped.length;
+    for (const kind of ["text", "markdown"] as const) {
+      const shown = withheldTail(read, kind);
+      expect.soft(leaks(shown), kind).toBe(false);
+      expect.soft(shown.length, kind).toBeLessThanOrEqual(bodyStart);
+    }
+    // The cut at the cap stays at a span boundary.
+    const body = seededBody(0x418, 44);
+    const outer = `${escaped}${body}${PREFIX.slice(0, 3)}_${seededBody(0x419, 5)}`;
+    const fill = TEXT_PREVIEW_MAX - (1 + PREFIX.length + 1 + outer.length);
+    const text = `${"x".repeat(fill)} ${PREFIX}${seededBody(0x501)}${outer} done\n${"y".repeat(4000)}`;
+    const page = (value: string): string => redactTracked(value, true).text;
+    const whole = page(page(text));
+    for (const kind of ["text", "markdown"] as const) {
+      const visible = page(withheldTail(capped(text), kind));
+      expect.soft(visible.includes(body.slice(0, 20)), `${kind}: at the cap`).toBe(false);
+      expect.soft(whole.startsWith(visible), `${kind}: at the cap`).toBe(true);
+    }
+  }, LINEAR_TIMEOUT_MS);
+
+  it("caps the preview and reads an unchanged full read once", () => {
+    const read = capped("x".repeat(TEXT_PREVIEW_MAX + 2 * PREVIEW_OVERREAD));
+    const decoder = vi.spyOn(safeLinks, "decodedView");
+    const redactor = vi.spyOn(safeLinks, "redactEdits");
+    try {
+      expect.soft(withheldTail(read, "text").length).toBe(TEXT_PREVIEW_MAX);
+      expect(decoder.mock.calls.filter(([source]) => source === read).length).toBe(3);
+      expect(redactor).toHaveBeenCalledTimes(2 * 52);
+    } finally {
+      redactor.mockRestore();
+      decoder.mockRestore();
+    }
+  }, LINEAR_TIMEOUT_MS);
+
+  it("redacts a capped Markdown preview in the shared reading of a literal CR and an escaped LF", () => {
+    // A literal CR and an escaped LF read as one line break, so the token is whole.
+    const line = `see ${PREFIX}${BODY.slice(0, 26)}\r%0A${BODY.slice(26)} done`;
+    const text = `intro\n\n${line}\n\n${"plain line\n\n".repeat(25000)}`;
+    const shown = withheldTail(capped(text), "markdown");
+    expect.soft(leaks(redactTracked(text, true).text), "a CR and an escaped LF: whole").toBe(false);
+    expect.soft([leaks(shown), shown.includes(`see ${PREFIX}`)], "a CR and an escaped LF: capped Markdown, ordinary text kept").toEqual([false, true]);
   });
 
   it("reads a decoded marker value as text, never as a pending reference", () => {

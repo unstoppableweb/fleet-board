@@ -109,7 +109,8 @@ pub use urgency::{
 };
 pub use wait::{
     ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitOption,
-    WaitQuestion, render_wait_answers, render_wait_questions, resolve_wait_answers,
+    WaitQuestion, WaitRead, WaitState, WaitView, render_wait_answers, render_wait_questions,
+    resolve_wait_answers,
 };
 
 /// Delivery channel configuration and safe notification payloads.

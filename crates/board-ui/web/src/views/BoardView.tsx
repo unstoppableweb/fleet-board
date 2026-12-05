@@ -10,7 +10,7 @@ import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers
 import { SearchField } from "../ui/SearchField";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
-import { readSettings, writeSettings, type Settings } from "../settings";
+import { readPreference, readSettings, writePreference, writeSettings, type Settings } from "../settings";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { bridge } from "./bridge";
@@ -28,7 +28,7 @@ import { Brand, TopbarMore } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
 import { propertyPicker, propertyShortcuts } from "./properties";
-import { registerShortcut } from "../ui/shortcuts";
+import { keyLabel, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { ROW, type BoardCtx } from "./context";
 import { dismissOutside } from "../ui/dismiss";
@@ -36,6 +36,7 @@ import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
 const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
+const ListView = lazyPanel(() => import("./ListView").then((m) => m.default), "the list");
 const MembersPanel = lazyPanel(() => import("./Members").then((m) => m.MembersPanel), "the members");
 /** The board settings page (`#/b/<slug>/settings`), loaded the first time it opens. */
 const BoardSettings = lazyPanel(() => Promise.all([import("./BoardSettings"), tokenTableSettled()]).then(([m]) => m.default), "the board settings");
@@ -448,6 +449,21 @@ export function BoardView(props: {
     view.board();
     return store.boardDeleted;
   });
+  const viewKey = createMemo(() => {
+    const id = board()?.id;
+    return id && !deleted() ? `board.view.${id}` : undefined;
+  });
+  const [listChoice, setListChoice] = createSignal<boolean>();
+  const listKey = createMemo(() => {
+    const key = viewKey();
+    return key && (listChoice() ?? (readPreference(key).list === true)) ? key : undefined;
+  });
+  const changeLayout = (list: boolean): void => {
+    const key = viewKey();
+    if (!key || dragging()) return;
+    setListChoice(list);
+    writePreference(key, { ...readPreference(key), list });
+  };
   const instructionsStale = createMemo(() => {
     view.board();
     return store.instructionsStale();
@@ -570,6 +586,8 @@ export function BoardView(props: {
       setHash(withQuery(itemHash(slug(), kind, number), query()));
     },
   });
+  const openerBusy = (): boolean => settingsOpen() || creating() !== null || pendingDrop() !== null || modalOpen();
+  const [listOrder, setListOrder] = createSignal<() => Iterable<string>>();
   const opener = itemOpener({
     root: () => root,
     openKey: () => (props.item() === null ? null : String(props.item())),
@@ -580,6 +598,7 @@ export function BoardView(props: {
     // Tracked as a column tracks its cards (`Column.tsx`), so the page's previous and next follow
     // live changes: a task moved, removed, or no longer matching the search.
     order: function* () {
+      if (listKey()) return yield* listOrder()?.() ?? [];
       for (const status of shownStatuses()) {
         view.column(status.id);
         if (filtering() || sortedByActivity()) for (const id of store.columnIds(status.id)) view.card(id);
@@ -587,10 +606,13 @@ export function BoardView(props: {
       }
     },
     close: () => closeItem(),
-    busy: () => settingsOpen() || creating() !== null || pendingDrop() !== null || modalOpen(),
+    busy: openerBusy,
   });
   const pageOpen = opener.pageOpen;
   const openItem = (number: number): void => opener.open(openable(number));
+  const layoutAvailable = (): boolean => !!viewKey() && !openerBusy() && props.item() === null && dragging() === null;
+  onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listKey()) }));
+  const layoutKey = shortcutKey("board.layout");
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ id: "search.open", key: "Mod+k", scope: "global", label: "Quick open", whileTyping: true, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
@@ -727,7 +749,7 @@ export function BoardView(props: {
       ids: (status) => ctx.ids(status),
       statuses: () => shownStatuses().map((s) => s.id),
       // Moves need membership: a known non-member joins first.
-      canDrag: (task) => !store.isPending(task) && store.member !== false,
+      canDrag: (task) => !listKey() && !store.isPending(task) && store.member !== false,
       drop,
       label: (task) => {
         const card = store.card(task);
@@ -915,6 +937,19 @@ export function BoardView(props: {
             Projects
           </a>
         </nav>
+        <div class="view-toggle" hidden={!viewKey()} role="group" aria-label="Board layout" data-testid="view-toggle">
+          {[false, true].map((next) => {
+            const pressed = () => next === !!listKey();
+            return (
+              <button type="button" class="ui-button" data-size="sm" data-variant={pressed() ? "secondary" : "ghost"}
+                disabled={!!dragging()} aria-disabled={!!dragging()}
+                aria-pressed={pressed()} aria-keyshortcuts={pressed() ? undefined : layoutKey} onClick={() => changeLayout(next)}>
+                {next ? "List" : "Board"}
+                <Show when={!pressed()}><kbd class="ui-button-shortcut" aria-hidden="true">{keyLabel(layoutKey)}</kbd></Show>
+              </button>
+            );
+          })}
+        </div>
         <div class="board-search">
           <SearchField
             label={kind === "project" ? "Search projects" : "Search tasks"}
@@ -1089,7 +1124,9 @@ export function BoardView(props: {
         inert={pageOpen()}
       >
         <Show when={!deleted()}>
-          <For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>
+          <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
+            {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} item={props.item} keyboard={layoutAvailable} />}
+          </Show>
         </Show>
       </main>
       <Show when={settingsOpen() && loaded() && !deleted() && board()}>

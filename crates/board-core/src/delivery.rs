@@ -711,6 +711,9 @@ pub enum DeliveryFailureReason {
     Timeout,
     /// The process could not start.
     SpawnFailed,
+    /// The process may have started; it was stopped and reaped before the
+    /// retry.
+    MaybeStarted,
     /// No `fleet` executable was found when boardd started.
     FleetNotFound,
     /// The webhook answered with a failing HTTP status.

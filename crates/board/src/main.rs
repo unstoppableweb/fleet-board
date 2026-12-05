@@ -48,17 +48,18 @@ use board_protocol::rpc::{
     MarkDuplicateMethod, MarkDuplicateParams, MentionsOfMethod, MentionsOfParams, Method,
     MoveItemBoardMethod, MoveItemBoardParams, MoveItemMethod, MoveItemParams, MoveToParam,
     NewStatusParam, PositionParam, PurgeDescriptionRevisionsMethod,
-    PurgeDescriptionRevisionsParams, RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod,
-    RelateItemsParams, ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod,
-    ReleaseItemParams, RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod,
-    RemoveSubscribersParams, ReopenThreadMethod, ReopenThreadParams, ReorderStatusesMethod,
-    ReorderStatusesParams, RepointFleetChannelMethod, RepointFleetChannelParams,
-    ResolveThreadMethod, ResolveThreadParams, RotateAgentTokenMethod, RotateAgentTokenParams,
-    SetMemberRoleMethod, SetMemberRoleParams, SetOwnerMethod, SetOwnerParams, SetWaitingMethod,
-    SetWaitingParams, ShutdownMethod, ShutdownParams, UnrelateItemsMethod, UnwatchBoardMethod,
-    UnwatchBoardParams, UpdateAgentMethod, UpdateAgentParams, UpdateBoardMethod, UpdateBoardParams,
-    UpdateItemMethod, UpdateItemParams, UpdateLabelMethod, UpdateLabelParams, UpdateStatusMethod,
-    UpdateStatusParams, WatchBoardMethod, WatchBoardParams, WhoamiMethod, WhoamiParams,
+    PurgeDescriptionRevisionsParams, ReactivateWaitMethod, ReactivateWaitParams,
+    RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod, RelateItemsParams,
+    ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod, ReleaseItemParams,
+    RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod, RemoveSubscribersParams,
+    ReopenThreadMethod, ReopenThreadParams, ReorderStatusesMethod, ReorderStatusesParams,
+    RepointFleetChannelMethod, RepointFleetChannelParams, ResolveThreadMethod, ResolveThreadParams,
+    RotateAgentTokenMethod, RotateAgentTokenParams, SetMemberRoleMethod, SetMemberRoleParams,
+    SetOwnerMethod, SetOwnerParams, SetWaitingMethod, SetWaitingParams, ShutdownMethod,
+    ShutdownParams, UnrelateItemsMethod, UnwatchBoardMethod, UnwatchBoardParams, UpdateAgentMethod,
+    UpdateAgentParams, UpdateBoardMethod, UpdateBoardParams, UpdateItemMethod, UpdateItemParams,
+    UpdateLabelMethod, UpdateLabelParams, UpdateStatusMethod, UpdateStatusParams, WatchBoardMethod,
+    WatchBoardParams, WhoamiMethod, WhoamiParams,
 };
 use board_protocol::{ApiError, ErrorCode};
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -434,6 +435,67 @@ fn error_exit_code(
             }
             _ => ErrorExitCode::Other,
         }
+    }
+}
+
+fn delivery_probe_error(error: &ClientError) -> ApiError {
+    let (code, message, unknown) = match error {
+        ClientError::Api(error) => return error.clone(),
+        ClientError::Unauthorized => (
+            ErrorCode::Unauthorized,
+            "the probe requires a valid credential",
+            None,
+        ),
+        ClientError::Forbidden => (
+            ErrorCode::Forbidden,
+            "the credential cannot probe this channel",
+            None,
+        ),
+        ClientError::NotRunning => (ErrorCode::Unavailable, "boardd is not running", None),
+        ClientError::Timeout { method, .. } => (
+            ErrorCode::Timeout,
+            "the probe timed out; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::ResponseLost { method, .. } => (
+            ErrorCode::Internal,
+            "the probe response was lost; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::NotSent(_) => (ErrorCode::Internal, "the probe request was not sent", None),
+        ClientError::Spawn(_)
+        | ClientError::Io(_)
+        | ClientError::Protocol(_)
+        | ClientError::Unsupported(_) => (ErrorCode::Internal, "the channel probe failed", None),
+    };
+    ApiError::with_details(
+        code,
+        output::safe_text(message),
+        unknown.map(|method| json!({"outcome":"unknown","method":method})),
+        unknown.is_some(),
+    )
+}
+
+#[test]
+fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
+    for (failure, code, exit) in [
+        (ClientError::NotRunning, ErrorCode::Unavailable, 1),
+        (
+            ClientError::Timeout {
+                method: "test_delivery",
+                timeout: Duration::from_secs(1),
+                log: PathBuf::new(),
+            },
+            ErrorCode::Timeout,
+            9,
+        ),
+    ] {
+        let error = delivery_probe_error(&failure);
+        assert_eq!(error.code, code);
+        assert_eq!(
+            error_exit_code(&failure.into(), &error, "agent", false) as u8,
+            exit
+        );
     }
 }
 
@@ -1662,6 +1724,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                         item: app.item(&item)?,
                         limit: page.limit,
                         after: page.after.map(board_core::PageToken),
+                        newest_first: false,
                     },
                 )
                 .await?,
@@ -2557,13 +2620,36 @@ async fn item_command(
         Item::Ask {
             item,
             clear,
+            reactivate,
             wait,
             agent,
             question,
             questions,
         } => {
             let item = kind_item(app, &item, kind)?;
-            if clear {
+            if reactivate {
+                // An older daemon has no `reactivate_wait`.
+                if !client
+                    .welcome()
+                    .manifest
+                    .has_feature(board_protocol::feature::WAIT_REACTIVATE)
+                {
+                    return Err(ClientError::Unsupported(
+                        "daemon does not support wait.reactivate".into(),
+                    )
+                    .into());
+                }
+                let reactivated = client
+                    .call::<ReactivateWaitMethod>(ReactivateWaitParams {
+                        item,
+                        kind: Some(kind),
+                        wait,
+                        if_version: None,
+                        if_owner: None,
+                    })
+                    .await?;
+                (serde_json::to_value(reactivated)?, "waiting")
+            } else if clear {
                 let params = ClearWaitingParams {
                     item,
                     kind: Some(kind),
@@ -2637,6 +2723,7 @@ async fn item_command(
                         since,
                         limit: page.limit,
                         after: page.after.map(board_core::PageToken),
+                        newest_first: false,
                     },
                 )
                 .await?;
@@ -2992,8 +3079,17 @@ async fn daemon(app: &App, command: Daemon) -> Result<u8> {
     if app.json {
         println!("{result}");
     } else {
+        let delivery = match (
+            result["delivery_held"].as_u64(),
+            result["delivery_unresolved"].as_u64(),
+        ) {
+            (Some(held), Some(unresolved)) => {
+                format!(" delivery-held={held} delivery-unresolved={unresolved}")
+            }
+            _ => String::new(),
+        };
         println!(
-            "running pid={} {} fleet-bin={}",
+            "running pid={} {} fleet-bin={}{delivery}",
             result["pid"],
             result["http_url"].as_str().unwrap_or(""),
             result["fleet_bin"].as_str().unwrap_or("not found")
@@ -3632,6 +3728,7 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     .clone()
                     .context("authenticated agent missing")?,
             };
+            let all = channel.is_none();
             let ids = match channel {
                 Some(id) => vec![id],
                 None => profile
@@ -3644,13 +3741,38 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 return Err(ApiError::invalid_request("agent has no delivery channels").into());
             }
             let mut results = Vec::new();
+            let mut errors = Vec::new();
+            let mut exit = 0;
             for channel in ids {
-                let result = client
+                let result = match client
                     .test_delivery(board_protocol::delivery::TestDeliveryParams {
                         agent: target.clone(),
-                        channel,
+                        channel: channel.clone(),
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(result) => result,
+                    // Without `--channel`, a channel's error is reported and
+                    // the probe goes on; the exit code is the first error's.
+                    Err(failure) if all => {
+                        let error = delivery_probe_error(&failure);
+                        if exit == 0 {
+                            let source = anyhow::Error::new(failure);
+                            exit = error_exit_code(&source, &error, "agent", false) as u8;
+                        }
+                        if !app.json {
+                            let code = serde_json::to_value(error.code)?;
+                            println!(
+                                "{channel} error {}: {}",
+                                code.as_str().unwrap_or("unknown"),
+                                output::safe_text(&error.message)
+                            );
+                        }
+                        errors.push(json!({"channel": channel, "error": error}));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if !app.json {
                     let outcome = serde_json::to_value(result.outcome)?;
                     let outcome = outcome.as_str().unwrap_or("unknown");
@@ -3681,9 +3803,13 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 results.push(result);
             }
             if app.json {
-                println!("{}", serde_json::to_string(&json!({"results":results}))?);
+                let mut value = json!({"results":results});
+                if !errors.is_empty() {
+                    value["errors"] = json!(errors);
+                }
+                println!("{}", serde_json::to_string(&value)?);
             }
-            return Ok(0);
+            return Ok(exit);
         }
         Agent::RotateToken {
             agent,

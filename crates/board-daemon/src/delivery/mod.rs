@@ -23,10 +23,16 @@ use board_store::{
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
 
 /// Daemon-only security configuration for worker transports.
 #[derive(Debug, Clone)]
@@ -37,6 +43,21 @@ pub struct DeliveryConfig {
     pub allow_remote_https: bool,
     /// Resolved executable used by fleet delivery, if one was found.
     pub fleet_bin: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DeliveryCounts {
+    held: AtomicU64,
+    unresolved: AtomicU64,
+}
+
+impl DeliveryCounts {
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.held.load(Ordering::Relaxed),
+            self.unresolved.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// How long `test_delivery` waits for its probe. A probe that could not
@@ -55,7 +76,16 @@ pub(crate) struct Probe {
     pub session: String,
     /// Resolved fleet executable for this fleet test, if available.
     pub fleet_bin: Option<String>,
-    pub reply: oneshot::Sender<TestDeliveryResult>,
+    /// The result, or the retryable `unavailable` error when the channel is
+    /// busy ([`busy`]).
+    pub reply: oneshot::Sender<Result<TestDeliveryResult, ApiError>>,
+}
+
+/// The answer to a `test_delivery` probe whose channel the worker does not
+/// admit now: a job of the channel runs, a child of an earlier one is not
+/// reaped, or the reservation cap is reached.
+fn busy() -> ApiError {
+    ApiError::unavailable("the channel is busy; retry later", true)
 }
 
 #[derive(Debug)]
@@ -64,20 +94,6 @@ struct Transports {
     // One shared fleet adapter, so what it learns about the installed `fleet`
     // (whether it has send options) outlives a single attempt.
     fleet: Arc<FleetChannel>,
-    // Weak entries avoid retaining a mutex forever for removed channels. Only
-    // the scheduler owns this map; task-held Arcs keep live locks available.
-    locks: HashMap<String, Weak<Mutex<()>>>,
-}
-impl Transports {
-    fn lock(&mut self, key: &str) -> Arc<Mutex<()>> {
-        self.locks.retain(|_, lock| lock.strong_count() != 0);
-        if let Some(lock) = self.locks.get(key).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(Mutex::new(()));
-        self.locks.insert(key.to_owned(), Arc::downgrade(&lock));
-        lock
-    }
 }
 
 /// A backstop over a whole attempt: DNS and secret loading as well as the
@@ -91,6 +107,12 @@ fn attempt_timeout(registration: &DeliveryChannelRegistration) -> Duration {
 }
 
 /// One attempt of a payload that holds no comment text (a channel probe).
+/// `Err`: a child of the attempt is not reaped within the bound, so the
+/// probe records nothing ([`Halt::Unreaped`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a probe uses the same transport inputs and check as a batch"
+)]
 async fn attempt(
     webhook: &WebhookChannel,
     fleet: &FleetChannel,
@@ -99,7 +121,8 @@ async fn attempt(
     agent: &AgentRef,
     payload: &DeliveryPayload,
     key: &str,
-) -> Attempt {
+    check: &SendCheck<'_>,
+) -> Result<Attempt, process::Overdue> {
     attempt_checked(
         webhook,
         fleet,
@@ -108,15 +131,45 @@ async fn attempt(
         agent,
         payload,
         key,
-        &SendCheck::ALWAYS,
+        check,
     )
     .await
-    .unwrap_or_else(|Stale| Attempt::retry(channels::failure(DeliveryFailureReason::Network)))
+    .or_else(|halt| match halt {
+        Halt::Stale => Ok(Attempt::retry(channels::failure(
+            DeliveryFailureReason::Network,
+        ))),
+        Halt::Unreaped(overdue) => Err(overdue),
+    })
 }
 
-/// One attempt, or [`Stale`] when `check` finds, right before the channel
-/// hands the payload off, that a comment delete or purge began after the
-/// worker checked it. A stale attempt sends nothing.
+/// Why an attempt has no outcome to record.
+#[derive(Debug)]
+enum Halt {
+    /// The handoff check refused some or all of the payload.
+    Stale,
+    /// A child that the attempt dropped was not reaped within
+    /// [`process::REAP_BOUND`]. The worker records nothing (a batch stays in
+    /// flight, and the store's reclaim of its lease decides its outcome), and
+    /// the job hands the reaps to the scheduler, which keeps the channel
+    /// `Held` until they are confirmed ([`Reservations`]): the channel is
+    /// admitted again only after the reap, so no job can overlap that child.
+    Unreaped(process::Overdue),
+}
+
+impl From<Stale> for Halt {
+    fn from(Stale: Stale) -> Self {
+        Self::Stale
+    }
+}
+
+/// One attempt, or why it has no outcome to record ([`Halt`]).
+///
+/// The attempt runs inside a reap scope ([`process::REAP_SCOPE`]): a child
+/// that the backstop's cut drops is killed, and its reap joins the scope.
+/// The worker waits for those reaps before it returns an outcome, so the
+/// caller records a retry only after every child of the attempt is reaped.
+/// A cut after a child was spawned is `maybe_started` (the child may have
+/// delivered); a cut before any spawn stays `timeout`.
 #[expect(
     clippy::too_many_arguments,
     reason = "one attempt needs both transports, the batch fields and the check"
@@ -130,7 +183,7 @@ async fn attempt_checked(
     payload: &DeliveryPayload,
     key: &str,
     check: &SendCheck<'_>,
-) -> Result<Attempt, Stale> {
+) -> Result<Attempt, Halt> {
     if registration.validate().is_err() {
         return Ok(Attempt::refused());
     }
@@ -160,13 +213,26 @@ async fn attempt_checked(
             }
         }
     };
-    tokio::time::timeout(timeout, run)
-        .await
-        .unwrap_or_else(|_| {
-            Ok(Attempt::retry(channels::failure(
-                DeliveryFailureReason::Timeout,
-            )))
+    let scope = Arc::new(process::ReapScope::default());
+    let cut = process::REAP_SCOPE
+        .scope(Arc::clone(&scope), async move {
+            // The attempt's future drops here, inside the scope, also when
+            // the backstop cuts it, so a dropped child's reap joins it.
+            tokio::time::timeout(timeout, run).await
         })
+        .await;
+    if let Err(overdue) = scope.settle().await {
+        tracing::error!(channel = channel_id, "delivery.reap_overdue");
+        return Err(Halt::Unreaped(overdue));
+    }
+    match cut {
+        Ok(result) => result.map_err(Halt::from),
+        Err(_) => Ok(Attempt::retry(channels::failure(if scope.spawned() {
+            DeliveryFailureReason::MaybeStarted
+        } else {
+            DeliveryFailureReason::Timeout
+        }))),
+    }
 }
 
 /// Checks, right before a channel hands a payload off, that no comment
@@ -181,6 +247,12 @@ pub(crate) struct SendCheck<'a> {
     /// `None`: the payload holds no comment text (a channel probe).
     store: Option<Arc<dyn Store>>,
     generation: u64,
+    /// The receiver's disable epoch and the value the worker noted before
+    /// its store check: a disable that began after that note makes the
+    /// attempt stale. `None` for a channel probe.
+    disable: Option<(&'a Hold, u64)>,
+    /// When the receiver's credential expires: from then on, nothing is sent.
+    expires_at: Option<Timestamp>,
     pause: Option<&'a SendPause>,
 }
 
@@ -188,6 +260,8 @@ impl SendCheck<'_> {
     pub(crate) const ALWAYS: SendCheck<'static> = SendCheck {
         store: None,
         generation: 0,
+        disable: None,
+        expires_at: None,
         pause: None,
     };
 
@@ -201,22 +275,37 @@ impl SendCheck<'_> {
     }
 
     /// Whether the payload is still current: no comment delete or purge
-    /// began since the worker noted the generation. No await.
+    /// began since the worker noted the generation, no disable of the
+    /// receiver began since the worker noted its epoch, and the receiver's
+    /// credential has not expired. No await.
     pub(crate) fn is_current(&self) -> bool {
+        self.is_current_with_disable(self.disable)
+    }
+
+    fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
         self.store
             .as_ref()
             .is_none_or(|store| store.redaction_generation().started == self.generation)
+            && disable
+                .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
+            && self.expires_at.is_none_or(|at| Timestamp::now() < at)
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
     /// transport polls the body.
-    pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let (store, generation) = (self.store.clone(), self.generation);
-        move || {
-            store
-                .as_ref()
-                .is_none_or(|store| store.redaction_generation().started == generation)
-        }
+    /// The check keeps its agent's registry entry while it is alive.
+    pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+        let disable = self
+            .disable
+            .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
+        let check = SendCheck {
+            store: self.store.clone(),
+            generation: self.generation,
+            disable: None,
+            expires_at: self.expires_at,
+            pause: None,
+        };
+        move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
     }
 
     /// The pause's hold for the webhook body, when it holds there: the body
@@ -233,6 +322,165 @@ impl SendCheck<'_> {
         {
             pause.hold().await;
         }
+    }
+}
+
+/// The disable epochs of the agents, kept in memory by the daemon. A disable
+/// raises its agent's epoch, and marks it pending, before its store commit;
+/// it ends pending when the store call returns. The delivery worker notes
+/// the epoch, once no disable is pending, before it reads the agent's state
+/// in the store, and [`SendCheck`] compares it at each hand-off: so a disable
+/// that commits after that read is seen there, with no await. A restart
+/// loses the epochs; the store's own check (a disable cancels the agent's
+/// deliveries in its transaction) covers a disable committed before it.
+/// An agent's entry stays in the registry while a hold on it is alive.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Disables(Arc<std::sync::Mutex<HashMap<AgentId, Arc<Epochs>>>>);
+
+/// One agent's disable state: the epoch that the send check reads with no
+/// lock, and the same state on a watch channel for a worker that waits.
+#[derive(Debug)]
+struct Epochs {
+    epoch: Arc<AtomicU64>,
+    state: watch::Sender<DisableState>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DisableState {
+    epoch: u64,
+    pending: usize,
+}
+
+impl Epochs {
+    /// Raises the epoch, and adds `pending` disables in flight.
+    fn raise(&self, pending: usize) {
+        self.state.send_modify(|state| {
+            state.epoch += 1;
+            state.pending += pending;
+            self.epoch.store(state.epoch, Ordering::SeqCst);
+        });
+    }
+}
+
+impl Disables {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<AgentId, Arc<Epochs>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn hold(&self, agent: AgentId) -> Hold {
+        let epochs = Arc::clone(self.entries().entry(agent).or_insert_with(|| {
+            Arc::new(Epochs {
+                epoch: Arc::default(),
+                state: watch::channel(DisableState::default()).0,
+            })
+        }));
+        Hold {
+            registry: self.clone(),
+            agent,
+            epochs: Some(epochs),
+        }
+    }
+
+    /// The agent's epochs, for the worker.
+    fn watch(&self, agent: AgentId, shutdown: watch::Receiver<bool>) -> EpochWatch {
+        let hold = self.hold(agent);
+        let state = hold.epochs().state.subscribe();
+        EpochWatch {
+            hold,
+            state,
+            shutdown,
+        }
+    }
+
+    pub(crate) fn live_agents(&self) -> Vec<AgentId> {
+        self.entries().keys().copied().collect()
+    }
+
+    /// Starts one disable of `agent`, before its store call. Drop the guard
+    /// when the store call returns, committed or not.
+    pub(crate) fn begin(&self, agent: AgentId) -> DisableGuard {
+        let hold = self.hold(agent);
+        hold.epochs().raise(1);
+        DisableGuard(hold)
+    }
+
+    /// Raises the epoch of `agent` if its registry entry is held.
+    pub(crate) fn raise(&self, agent: AgentId) {
+        if let Some(epochs) = self.entries().get(&agent) {
+            epochs.raise(0);
+        }
+    }
+
+    /// How many agents have an entry.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries().len()
+    }
+}
+
+/// A hold on one agent's entry. The entry leaves the registry with its
+/// last hold; holds are made and dropped under the registry's lock.
+#[derive(Debug)]
+struct Hold {
+    registry: Disables,
+    agent: AgentId,
+    epochs: Option<Arc<Epochs>>,
+}
+
+impl Hold {
+    fn epochs(&self) -> &Epochs {
+        self.epochs
+            .as_deref()
+            .unwrap_or_else(|| unreachable!("a live hold owns its epochs"))
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut entries = self.registry.entries();
+        drop(self.epochs.take());
+        if entries
+            .get(&self.agent)
+            .is_some_and(|epochs| Arc::strong_count(epochs) == 1)
+        {
+            entries.remove(&self.agent);
+        }
+    }
+}
+
+/// A worker's view of one agent's epochs.
+#[derive(Debug)]
+struct EpochWatch {
+    hold: Hold,
+    state: watch::Receiver<DisableState>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl EpochWatch {
+    /// The agent's epoch once no disable is pending, or `None` on shutdown.
+    async fn settled(&mut self) -> Option<u64> {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.wait_for(|stopping| *stopping) => None,
+            state = self.state.wait_for(|state| state.pending == 0) => {
+                state.ok().map(|state| state.epoch)
+            }
+        }
+    }
+}
+
+/// One disable in flight ([`Disables::begin`]).
+#[derive(Debug)]
+pub(crate) struct DisableGuard(Hold);
+
+impl Drop for DisableGuard {
+    fn drop(&mut self) {
+        self.0
+            .epochs()
+            .state
+            .send_modify(|state| state.pending = state.pending.saturating_sub(1));
     }
 }
 
@@ -340,31 +588,32 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(rand::random_range(0..=cap))
 }
 
+/// One claimed batch: its attempts and its outcome. `Some`: a child of the
+/// channel is not reaped within the bound, so nothing is recorded and the
+/// scheduler keeps the channel `Held` until the reaps end.
 async fn deliver_batch(
     store: Arc<dyn Store>,
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
-    lock: Arc<Mutex<()>>,
     mut batch: DeliveryBatch,
     mut generation: u64,
+    mut epochs: EpochWatch,
     pause: Option<Arc<SendPause>>,
-) {
-    let _guard = lock.lock().await;
-    // The claim may have waited for the channel (a probe holds it for at most
-    // one attempt): restart the lease clock now, or stop if the batch was
-    // reclaimed, finished or cancelled meanwhile, so it is never sent twice.
+) -> Option<process::Overdue> {
+    // Restart the lease clock now, or stop if the batch was reclaimed,
+    // finished or cancelled since the claim, so it is never sent twice.
     if !store
         .renew_delivery(&batch, Timestamp::now())
         .await
         .unwrap_or(false)
     {
-        return;
+        return None;
     }
     if batch.failing_ms >= u64::try_from(BATCH_FAILING_LIMIT_MS).unwrap_or(u64::MAX) {
         let _ = store
             .finish_delivery(&batch, DeliveryOutcome::Dead, Timestamp::now())
             .await;
-        return;
+        return None;
     }
     match settle_pending_repoint(
         store.as_ref(),
@@ -374,19 +623,30 @@ async fn deliver_batch(
     )
     .await
     {
-        RepointSettlement::Stale => return,
+        RepointSettlement::Stale => return None,
+        RepointSettlement::Unreaped(overdue) => return Some(overdue),
         RepointSettlement::Ready(Some(session)) => batch.payload.session = session,
         RepointSettlement::Ready(None) => {}
     }
+    // Noted before the store reads the agent's state (below and in
+    // `delivery_is_current`), so a disable that commits after them is seen
+    // at the hand-off. The expiry never changes after the registration.
+    let mut epoch = epochs.settled().await?;
+    let expires_at = match store
+        .get_agent(&board_core::AgentLookup::Id(batch.agent.id))
+        .await
+    {
+        Ok(agent) if agent.state == board_core::AgentState::Active => agent.expires_at,
+        _ => return None,
+    };
     if !store.delivery_is_current(&batch).await.unwrap_or(false) {
-        return;
+        return None;
     }
     // A comment delete or purge that began to commit after the claim may
     // have rewritten this frozen payload: never hand off the copy
     // claimed before it. Reload the stored payload once the redaction
     // settles, and keep the session that the repoint settlement chose.
-    // The channel checks again right before it hands the payload off: a
-    // stale attempt sent nothing, and the worker reloads and tries again.
+    // A stopped attempt is retried in full while the batch is current.
     let mut retry = false;
     let result = loop {
         while store.redaction_generation().started != generation {
@@ -397,7 +657,7 @@ async fn deliver_batch(
                     batch.payload = stored.payload;
                     batch.payload.session = session;
                 }
-                Ok(None) | Err(_) => return,
+                Ok(None) | Err(_) => return None,
             }
         }
         // A stale attempt and the settle wait can outlast the claim: before
@@ -410,6 +670,7 @@ async fn deliver_batch(
         // cancelled batch is never sent, and a reclaimed one is sent only by
         // its new claim.
         if std::mem::replace(&mut retry, true) {
+            epoch = epochs.settled().await?;
             let unchanged = store
                 .renew_delivery(&batch, Timestamp::now())
                 .await
@@ -424,15 +685,31 @@ async fn deliver_batch(
                 pause.hold_retry().await;
             }
             if !unchanged || !store.delivery_is_current(&batch).await.unwrap_or(false) {
-                return;
+                return None;
             }
+        } else if !store
+            .renew_delivery(&batch, Timestamp::now())
+            .await
+            .unwrap_or(false)
+        {
+            // The first attempt starts on a lease renewed after every wait
+            // above; a batch reclaimed meanwhile is not sent.
+            return None;
+        }
+        // An expired receiver gets nothing more. The expiry sweep cancels
+        // its deliveries in its disable transaction, but only when it runs:
+        // from `expires_at` on, this check and the send check stop it first.
+        if expires_at.is_some_and(|at| Timestamp::now() >= at) {
+            return None;
         }
         let check = SendCheck {
             store: Some(Arc::clone(&store)),
             generation,
+            disable: Some((&epochs.hold, epoch)),
+            expires_at,
             pause: pause.as_deref(),
         };
-        if let Ok(result) = attempt_checked(
+        match attempt_checked(
             &webhook,
             &fleet,
             &batch.channel.registration,
@@ -444,7 +721,10 @@ async fn deliver_batch(
         )
         .await
         {
-            break result;
+            Ok(result) => break result,
+            Err(Halt::Stale) => {}
+            // A child is not reaped: record nothing (no retry can overlap it).
+            Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
     };
     let now = Timestamp::now();
@@ -477,6 +757,7 @@ async fn deliver_batch(
         // log store error text, which can contain registration parameters.
         tracing::error!(channel = batch.channel.id, "delivery.record.failed");
     }
+    None
 }
 
 enum RepointSettlement {
@@ -485,6 +766,31 @@ enum RepointSettlement {
     Ready(Option<String>),
     /// The channel changed again or the store could not confirm settlement.
     Stale,
+    /// A lookup's child is not reaped within the bound: nothing is settled
+    /// or sent, the repoint stays pending, and the channel goes `Held`.
+    Unreaped(process::Overdue),
+}
+
+/// One fleet repoint lookup in a reap scope of its own, under a backstop
+/// (its timeout, the drain grace and a margin, as an attempt's), followed by
+/// the barrier: the caller's next lookup or send starts only after the
+/// lookup's child is reaped. `Err`: it is not reaped within the bound, which
+/// is never read as an unknown session.
+async fn lookup(
+    fleet: &FleetChannel,
+    registration: &DeliveryChannelRegistration,
+    session: &str,
+) -> Result<Option<(String, String)>, process::Overdue> {
+    let backstop = FleetChannel::lookup_timeout() + process::DRAIN_GRACE + Duration::from_secs(1);
+    let scope = Arc::new(process::ReapScope::default());
+    let found = process::REAP_SCOPE
+        .scope(
+            Arc::clone(&scope),
+            tokio::time::timeout(backstop, fleet.show_session_scope(registration, session)),
+        )
+        .await;
+    scope.settle().await?;
+    Ok(found.ok().flatten())
 }
 
 async fn latest_delivery_channel(
@@ -554,12 +860,19 @@ async fn settle_pending_repoint(
         return RepointSettlement::Stale;
     };
     let current = current.clone();
-    let current_scope = fleet
-        .show_session_scope(&channel.registration, &current)
-        .await;
-    let pending_scope = fleet
-        .show_session_scope(&channel.registration, &pending)
-        .await;
+    let lookups = async {
+        Ok::<_, process::Overdue>((
+            lookup(fleet, &channel.registration, &current).await?,
+            lookup(fleet, &channel.registration, &pending).await?,
+        ))
+    };
+    let (current_scope, pending_scope) = match lookups.await {
+        Ok(found) => found,
+        Err(overdue) => {
+            tracing::error!(channel = channel.id, "delivery.reap_overdue");
+            return RepointSettlement::Unreaped(overdue);
+        }
+    };
     let refusal = match (current_scope, pending_scope) {
         (Some(current), Some(next)) if current == next => None,
         (Some(_), Some(_)) => Some(board_core::RepointRefusedReason::OtherWorktree),
@@ -631,6 +944,17 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
     else {
         return false;
     };
+    #[cfg(test)]
+    if let Some(pause) = process::seams().credential_read {
+        let gate = pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((ready, resume)) = gate {
+            let _ = ready.send(());
+            let _ = resume.await;
+        }
+    }
     store
         .agent_by_token(token_digest)
         .await
@@ -641,72 +965,120 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
         })
 }
 
+/// Whether a manual probe can no longer run in time: its caller stopped
+/// waiting, or the whole attempt (its backstop, not just the channel's
+/// timeout) and a reap past it ([`process::REAP_BOUND`]) cannot end before
+/// the caller's deadline.
+fn too_late(probe: &Probe) -> bool {
+    let limit = attempt_timeout(&probe.channel.registration) + process::REAP_BOUND;
+    #[cfg(test)]
+    let limit =
+        limit + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
+    probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
+}
+
+/// A late probe answers retrying only while its caller waits and the store can supply a cursor.
+async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
+    if !probe.reply.is_closed()
+        && let Ok(cursor) = store.head().await
+    {
+        let fleet_bin = if matches!(
+            &probe.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) {
+            probe.fleet_bin
+        } else {
+            None
+        };
+        let _ = probe.reply.send(Ok(TestDeliveryResult {
+            channel: probe.channel.id,
+            outcome: TestDeliveryOutcome::Retrying,
+            cursor,
+            replayed: false,
+            fleet_bin,
+            failure: None,
+        }));
+    }
+}
+
+/// One `test_delivery` probe. `Some`: a child of the attempt is not reaped
+/// within the bound (as [`deliver_batch`]).
 async fn deliver_probe(
     store: Arc<dyn Store>,
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
-    lock: Arc<Mutex<()>>,
     probe: Probe,
-) {
-    let _guard = lock.lock().await;
-    let fleet_bin = if matches!(
-        &probe.channel.registration,
-        DeliveryChannelRegistration::Fleet { .. }
-    ) {
-        probe.fleet_bin
-    } else {
+    mut epochs: EpochWatch,
+) -> Option<process::Overdue> {
+    let epoch = if too_late(&probe) {
         None
+    } else {
+        epochs.settled().await
     };
-    // Run only if the whole attempt (its backstop, not just the channel's
-    // timeout) can finish before the requester stops waiting.
-    let attempt_limit = attempt_timeout(&probe.channel.registration);
-    if probe.reply.is_closed() || tokio::time::Instant::now() + attempt_limit > probe.deadline {
-        if let Ok(cursor) = store.head().await {
-            let _ = probe.reply.send(TestDeliveryResult {
-                channel: probe.channel.id,
-                outcome: TestDeliveryOutcome::Retrying,
-                cursor,
-                replayed: false,
-                fleet_bin,
-                failure: None,
-            });
-        }
-        return;
-    }
+    let Some(epoch) = epoch else {
+        answer_late(&store, probe).await;
+        return None;
+    };
     let mut payload =
         DeliveryPayload::test(probe.agent.clone(), probe.channel.registration.content());
-    payload.session = probe.session;
+    payload.session.clone_from(&probe.session);
     let key = format!("test-{}", rand::random::<u64>());
-    let current = requester_still_valid(store.as_ref(), &probe.requester).await
-        && store
+    let receiver = if requester_still_valid(store.as_ref(), &probe.requester).await {
+        store
             .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
             .await
-            .is_ok_and(|agent| {
+            .ok()
+            .filter(|agent| {
                 agent.state == board_core::AgentState::Active
+                    && agent.expires_at.is_none_or(|at| Timestamp::now() < at)
                     && agent.delivery_channels.iter().any(|channel| {
                         channel.id == probe.channel.id
                             && channel.registration == probe.channel.registration
                     })
-            });
-    let transport = if current {
-        Some(
-            attempt(
-                &webhook,
-                &fleet,
-                &probe.channel.registration,
-                &probe.channel.id,
-                &probe.agent,
-                &payload,
-                &key,
-            )
-            .await,
+            })
+    } else {
+        None
+    };
+    if receiver.is_some() && too_late(&probe) {
+        answer_late(&store, probe).await;
+        return None;
+    }
+    let mut overdue = None;
+    let transport = if let Some(receiver) = receiver {
+        let check = SendCheck {
+            store: None,
+            generation: 0,
+            disable: Some((&epochs.hold, epoch)),
+            expires_at: receiver.expires_at,
+            pause: None,
+        };
+        match attempt(
+            &webhook,
+            &fleet,
+            &probe.channel.registration,
+            &probe.channel.id,
+            &probe.agent,
+            &payload,
+            &key,
+            &check,
         )
+        .await
+        {
+            Ok(result) => Some(result),
+            Err(reaps) => {
+                overdue = Some(reaps);
+                None
+            }
+        }
     } else {
         None
     };
     let mut outcome = match &transport {
         Some(Attempt::Delivered) => TestDeliveryOutcome::Delivered,
         Some(Attempt::Retry { .. } | Attempt::Wait) => TestDeliveryOutcome::Retrying,
+        // A child is not reaped: `retrying` with no failure,
+        // and nothing is recorded.
+        None if overdue.is_some() => TestDeliveryOutcome::Retrying,
         // A stale requester or channel runs nothing: dead, with no failure to record.
         Some(Attempt::Dead(_)) | None => TestDeliveryOutcome::Dead,
     };
@@ -733,69 +1105,73 @@ async fn deliver_probe(
         outcome = TestDeliveryOutcome::Retrying;
     }
     if let Ok(cursor) = store.head().await {
-        let _ = probe.reply.send(TestDeliveryResult {
+        let fleet_bin = if matches!(
+            &probe.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) {
+            probe.fleet_bin
+        } else {
+            None
+        };
+        let _ = probe.reply.send(Ok(TestDeliveryResult {
             channel: probe.channel.id,
             outcome,
             cursor,
             replayed: false,
             fleet_bin,
             failure,
-        });
+        }));
     }
+    overdue
 }
 
 /// Runs a scheduled recovery probe. A claim advances `next_probe_at`, so any
 /// outcome other than a successful send can be left for the next interval.
+/// `Some`: a child is not reaped within the bound (as [`deliver_batch`]).
 async fn deliver_channel_probe(
     store: Arc<dyn Store>,
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
-    lock: Arc<Mutex<()>>,
     probe: ChannelProbe,
-) {
-    let _guard = lock.lock().await;
-    let Some(mut channel) = store
+    mut epochs: EpochWatch,
+) -> Option<process::Overdue> {
+    let epoch = epochs.settled().await?;
+    let receiver = store
         .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
         .await
         .ok()
-        .filter(|agent| agent.state == board_core::AgentState::Active)
-        .and_then(|agent| {
-            agent.delivery_channels.into_iter().find(|channel| {
-                channel.id == probe.channel.id
-                    && channel.state == board_core::DeliveryChannelState::Degraded
-                    && channel.registration == probe.channel.registration
-            })
-        })
-    else {
-        return;
-    };
-    if channel.pending_session.is_some()
-        && matches!(
-            settle_pending_repoint(store.as_ref(), fleet.as_ref(), probe.agent.id, &mut channel)
-                .await,
-            RepointSettlement::Stale
-        )
-    {
-        return;
-    }
-    let still_current = store
-        .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
-        .await
-        .is_ok_and(|agent| {
+        .filter(|agent| {
             agent.state == board_core::AgentState::Active
-                && agent.delivery_channels.iter().any(|current| {
-                    current.id == channel.id
-                        && current.state == board_core::DeliveryChannelState::Degraded
-                        && current.registration == channel.registration
-                })
-        });
-    if !still_current {
-        return;
+                && agent.expires_at.is_none_or(|at| Timestamp::now() < at)
+        })?;
+    let mut channel = receiver.delivery_channels.into_iter().find(|channel| {
+        channel.id == probe.channel.id
+            && channel.state == board_core::DeliveryChannelState::Degraded
+            && channel.registration == probe.channel.registration
+    })?;
+    if channel.pending_session.is_some() {
+        match settle_pending_repoint(store.as_ref(), fleet.as_ref(), probe.agent.id, &mut channel)
+            .await
+        {
+            RepointSettlement::Ready(_) => {}
+            RepointSettlement::Stale => return None,
+            RepointSettlement::Unreaped(overdue) => return Some(overdue),
+        }
+    }
+    if channel.state != board_core::DeliveryChannelState::Degraded {
+        return None;
     }
     let mut payload = DeliveryPayload::test(probe.agent.clone(), channel.registration.content());
     payload.session = probe.session;
     let key = format!("probe-{}", rand::random::<u64>());
-    let result = attempt(
+    let check = SendCheck {
+        store: None,
+        generation: 0,
+        disable: Some((&epochs.hold, epoch)),
+        expires_at: receiver.expires_at,
+        pause: None,
+    };
+    let result = match attempt(
         &webhook,
         &fleet,
         &channel.registration,
@@ -803,8 +1179,14 @@ async fn deliver_channel_probe(
         &probe.agent,
         &payload,
         &key,
+        &check,
     )
-    .await;
+    .await
+    {
+        Ok(result) => result,
+        // A child is not reaped: record nothing.
+        Err(overdue) => return Some(overdue),
+    };
     if result == Attempt::Delivered {
         let _ = store
             .test_delivery_succeeded(probe.agent.id, &channel.id, Timestamp::now())
@@ -820,6 +1202,7 @@ async fn deliver_channel_probe(
             )
             .await;
     }
+    None
 }
 
 /// The most channels one agent can have (`NewAgent` validation), so one
@@ -862,26 +1245,223 @@ async fn claim_channel_probes(
     agent.is_none() && full
 }
 
-/// Starts queued recovery probes in the free recovery slots.
+/// A pass serves at most [`NUDGES_PER_PASS`] nudges, including the one the wait took.
+async fn serve_nudges(
+    store: &dyn Store,
+    nudges: &mut mpsc::Receiver<AgentId>,
+    carried_nudge: &mut Option<AgentId>,
+    queue: &mut VecDeque<ChannelProbe>,
+    shutdown: &watch::Receiver<bool>,
+) {
+    for _ in 0..NUDGES_PER_PASS {
+        if *shutdown.borrow() {
+            break;
+        }
+        let Some(agent) = carried_nudge.take().or_else(|| nudges.try_recv().ok()) else {
+            break;
+        };
+        #[cfg(test)]
+        step("nudge");
+        claim_channel_probes(store, queue, Some(agent)).await;
+    }
+}
+
+/// Starts queued recovery probes in the free recovery slots. A probe of a
+/// busy channel is dropped, never waited for: the claim advanced its
+/// `next_probe_at`, so it comes back at its next interval.
 fn start_channel_probes(
     store: &Arc<dyn Store>,
-    transports: &mut Transports,
+    transports: &Transports,
+    reservations: &mut Reservations,
     queue: &mut VecDeque<ChannelProbe>,
-    tasks: &mut tokio::task::JoinSet<()>,
+    tasks: &mut Jobs,
+    disables: &Disables,
+    shutdown: &watch::Receiver<bool>,
 ) {
     while tasks.len() < RECOVERY_SLOTS {
+        // The shutdown guard is held during a start.
+        let stopping = shutdown.borrow();
+        if *stopping {
+            queue.clear();
+            break;
+        }
         let Some(probe) = queue.pop_front() else {
             break;
         };
-        let lock = transports.lock(&probe.channel.id);
-        tasks.spawn(deliver_channel_probe(
-            Arc::clone(store),
-            transports.webhook.clone(),
-            Arc::clone(&transports.fleet),
-            lock,
-            probe,
-        ));
+        if reservations.busy(&probe.channel.id) {
+            continue;
+        }
+        #[cfg(test)]
+        step("recovery");
+        let channel = probe.channel.id.clone();
+        let epochs = disables.watch(probe.agent.id, shutdown.clone());
+        reservations.start(
+            tasks,
+            channel,
+            deliver_channel_probe(
+                Arc::clone(store),
+                transports.webhook.clone(),
+                Arc::clone(&transports.fleet),
+                probe,
+                epochs,
+            ),
+        );
+        drop(stopping);
+        #[cfg(test)]
+        if let Some(shutdown) = process::seams().shutdown_after_probe_start {
+            shutdown.send_replace(true);
+        }
     }
+}
+
+/// Starts waiting `test_delivery` probes in the free probe slots, in order.
+/// Returns probes that cannot finish by their deadlines without starting
+/// them or answering busy. A live probe of a busy channel is
+/// answered at once; a started probe keeps its reservation until it ends.
+fn start_probes(
+    store: &Arc<dyn Store>,
+    transports: &Transports,
+    reservations: &mut Reservations,
+    waiting: &mut VecDeque<Probe>,
+    tasks: &mut Jobs,
+    disables: &Disables,
+    shutdown: &watch::Receiver<bool>,
+) -> Vec<Probe> {
+    let mut late = Vec::new();
+    for probe in std::mem::take(waiting) {
+        // The shutdown guard is held during a start.
+        let stopping = shutdown.borrow();
+        if *stopping {
+            waiting.clear();
+            break;
+        }
+        if too_late(&probe) {
+            late.push(probe);
+            continue;
+        }
+        if reservations.busy(&probe.channel.id) {
+            let _ = probe.reply.send(Err(busy()));
+        } else if tasks.len() < PROBE_SLOTS {
+            let channel = probe.channel.id.clone();
+            let epochs = disables.watch(probe.agent.id, shutdown.clone());
+            reservations.start(
+                tasks,
+                channel,
+                deliver_probe(
+                    Arc::clone(store),
+                    transports.webhook.clone(),
+                    Arc::clone(&transports.fleet),
+                    probe,
+                    epochs,
+                ),
+            );
+            drop(stopping);
+            #[cfg(test)]
+            if let Some(shutdown) = process::seams().shutdown_after_probe_start {
+                shutdown.send_replace(true);
+            }
+        } else {
+            waiting.push_back(probe);
+        }
+    }
+    late
+}
+
+/// Admits one `test_delivery` request from the request queue. A probe of a
+/// busy channel is answered at once ([`busy`]), also when the waiting queue
+/// is full; past [`PROBE_QUEUE`] waiting probes another probe is refused at
+/// once (retryable), as a full request queue refuses it.
+fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: Probe) {
+    #[cfg(test)]
+    step("probe");
+    if reservations.busy(&probe.channel.id) {
+        let _ = probe.reply.send(Err(busy()));
+    } else if waiting.len() < PROBE_QUEUE {
+        waiting.push_back(probe);
+    } else {
+        let refused = ApiError::unavailable("delivery worker is busy", true);
+        let _ = probe.reply.send(Err(refused));
+    }
+}
+
+/// A waiting probe that cannot finish before its caller's deadline holds no waiting place.
+async fn drop_late(store: &Arc<dyn Store>, waiting: &mut VecDeque<Probe>) {
+    for _ in 0..waiting.len() {
+        let Some(probe) = waiting.pop_front() else {
+            break;
+        };
+        if too_late(&probe) {
+            answer_late(store, probe).await;
+        } else {
+            waiting.push_back(probe);
+        }
+    }
+}
+
+/// Reads at most [`PROBES_INSPECTED_PER_PASS`] requests and admits at most
+/// [`PROBE_SLOTS`] live ones per pass, including busy answers and refusals.
+/// Dead or late requests hold no place; a late caller still waiting gets the
+/// retrying answer. No waiting probe starts after shutdown.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "probe admission uses both queues, the receiver registry and shutdown"
+)]
+async fn drain_probes(
+    store: &Arc<dyn Store>,
+    transports: &Transports,
+    reservations: &mut Reservations,
+    incoming: impl Iterator<Item = Probe>,
+    waiting: &mut VecDeque<Probe>,
+    tasks: &mut Jobs,
+    shutdown: &watch::Receiver<bool>,
+    disables: &Disables,
+) {
+    if *shutdown.borrow() {
+        return;
+    }
+    drop_late(store, waiting).await;
+    let mut admitted = 0;
+    for (offset, probe) in incoming.enumerate() {
+        let inspected = offset + 1;
+        if too_late(&probe) {
+            answer_late(store, probe).await;
+        } else {
+            admit(reservations, waiting, probe);
+            admitted += 1;
+        }
+        if admitted == PROBE_SLOTS || inspected == PROBES_INSPECTED_PER_PASS {
+            break;
+        }
+    }
+    let late = start_probes(
+        store,
+        transports,
+        reservations,
+        waiting,
+        tasks,
+        disables,
+        shutdown,
+    );
+    for probe in late {
+        answer_late(store, probe).await;
+    }
+}
+
+/// The test pause in the maintenance await: taken once, at a pass where a
+/// waiting manual probe can start; that pass runs its maintenance.
+#[cfg(test)]
+fn maintenance_pause(
+    waiting: &VecDeque<Probe>,
+    tasks: &Jobs,
+) -> Option<(oneshot::Sender<()>, oneshot::Receiver<()>)> {
+    if waiting.is_empty() || tasks.len() >= PROBE_SLOTS {
+        return None;
+    }
+    process::seams()
+        .maintenance?
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 /// Concurrent outbox deliveries.
@@ -889,18 +1469,209 @@ const DELIVERY_SLOTS: usize = 8;
 /// Concurrent `test_delivery` probes. Probes have their own slots, so no
 /// number of probes can hold back outbox deliveries.
 const PROBE_SLOTS: usize = 2;
+/// A pass reads at most this many probe requests, live or not.
+const PROBES_INSPECTED_PER_PASS: usize = 8;
+/// A pass serves at most this many ready recovery nudges, as it admits at
+/// most [`PROBE_SLOTS`] manual requests.
+const NUDGES_PER_PASS: usize = 2;
 /// Concurrent recovery probes of degraded channels, separate from the
 /// `test_delivery` slots so neither holds the other back. Due probes are
 /// claimed again as soon as the queue drains, not only once a minute, so
 /// the 15-minute interval holds as long as probes finish within it.
 const RECOVERY_SLOTS: usize = 4;
+/// `test_delivery` probes that wait in the worker for a probe slot. The
+/// worker reads its request queue (as many again) at all times: past this, a
+/// probe of a free channel is refused, and a probe of a busy one gets its
+/// busy answer at once.
+const PROBE_QUEUE: usize = 32;
 
-/// Runs at most eight deliveries, two probes and four recovery probes at once. Inbox and board feeds are subscribed
-/// before querying the durable outbox, closing the query/sleep race. Timers
-/// exist only for due retries and minute-scale lease/retention maintenance.
+/// The most outstanding reservations, `Running` and `Held` together. The
+/// slots allow at most 14 `Running` ones, so the cap is reached only with
+/// held channels, and it leaves room for 50 of them.
+const MAX_RESERVATIONS: usize = 64;
+const _: () = assert!(MAX_RESERVATIONS > DELIVERY_SLOTS + PROBE_SLOTS + RECOVERY_SLOTS);
+
+/// The worker's jobs of one kind: each returns the reaps that passed the
+/// bound, if any.
+type Jobs = JoinSet<Option<process::Overdue>>;
+
+/// A channel's state in the scheduler. A channel with no entry is
+/// `Available`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reservation {
+    /// A job of the channel runs: a batch, a manual or a recovery probe.
+    Running,
+    /// A child of an ended job is not reaped yet, or its state is unknown.
+    Held,
+}
+
+/// The scheduler's one admission gate. A job of a channel starts only after
+/// the channel is reserved (`Running`), and no job ever waits for another
+/// job of its channel. The channel is `Available` again only when its job
+/// ended with every child reaped, or when the reaps of the `Held` channel
+/// ended. A panic, a cancellation or an unknown state keeps it `Held` (fail
+/// closed), also after the channel is deleted. The state is process-local:
+/// a restart begins with none (docs/ARCHITECTURE.md §8.5).
+#[derive(Debug)]
+struct Reservations {
+    channels: HashMap<String, Reservation>,
+    /// The channel of each job and each reap task.
+    tasks: HashMap<tokio::task::Id, String>,
+    /// The overdue reaps of `Held` channels. The scheduler polls this set in
+    /// its wait, so each confirmed reap wakes it.
+    reaps: JoinSet<u64>,
+    cap: usize,
+    /// Whether the cap was reached at the last check (logged once).
+    capped: bool,
+    counts: Arc<DeliveryCounts>,
+}
+
+impl Reservations {
+    fn new(counts: Arc<DeliveryCounts>) -> Self {
+        #[cfg(test)]
+        let cap = process::seams().cap.unwrap_or(MAX_RESERVATIONS);
+        #[cfg(not(test))]
+        let cap = MAX_RESERVATIONS;
+        Self {
+            channels: HashMap::new(),
+            tasks: HashMap::new(),
+            reaps: JoinSet::new(),
+            cap,
+            capped: false,
+            counts,
+        }
+    }
+
+    /// Whether no new reservation can be made: `Running` + `Held` is at the
+    /// cap (fail closed).
+    fn full(&mut self) -> bool {
+        let full = self.channels.len() >= self.cap;
+        if full && !self.capped {
+            tracing::warn!("delivery.reservation_cap");
+        }
+        self.capped = full;
+        full
+    }
+
+    /// The channels whose rows the store must not claim or report due now:
+    /// every `Running` or `Held` one. At the cap the caller claims nothing.
+    fn excluded(&self) -> board_store::ChannelExclusion {
+        self.channels.keys().cloned().collect()
+    }
+
+    /// Whether a job of `channel` cannot start now.
+    fn busy(&mut self, channel: &str) -> bool {
+        self.channels.contains_key(channel) || self.full()
+    }
+
+    /// Reserves `channel` and starts its job. The caller checked
+    /// [`Self::busy`] with no await since.
+    fn start(
+        &mut self,
+        jobs: &mut Jobs,
+        channel: String,
+        job: impl Future<Output = Option<process::Overdue>> + Send + 'static,
+    ) {
+        self.channels.insert(channel.clone(), Reservation::Running);
+        let id = jobs.spawn(with_seams(job)).id();
+        self.tasks.insert(id, channel);
+    }
+
+    /// A job ended: with no overdue reap its channel is free; with one, it
+    /// is `Held` until the reaps end; a failed job keeps it `Held`.
+    fn job_ended(
+        &mut self,
+        ended: Result<(tokio::task::Id, Option<process::Overdue>), tokio::task::JoinError>,
+    ) {
+        match ended {
+            Ok((id, None)) => self.release(id),
+            Ok((id, Some(overdue))) => {
+                if let Some(channel) = self.tasks.remove(&id) {
+                    self.hold(channel.clone());
+                    let reap = self.reaps.spawn(overdue.wait()).id();
+                    self.tasks.insert(reap, channel);
+                }
+            }
+            Err(error) => self.unresolved(error.id(), 0),
+        }
+    }
+
+    /// A `Held` channel's reaps ended: free only if each one confirmed its
+    /// reap.
+    fn reap_ended(&mut self, ended: Result<(tokio::task::Id, u64), tokio::task::JoinError>) {
+        match ended {
+            Ok((id, 0)) => self.release(id),
+            Ok((id, unresolved)) => self.unresolved(id, unresolved),
+            Err(error) => self.unresolved(error.id(), 1),
+        }
+    }
+
+    fn hold(&mut self, channel: String) {
+        if self.channels.insert(channel, Reservation::Held) != Some(Reservation::Held) {
+            self.counts.held.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release(&mut self, task: tokio::task::Id) {
+        if let Some(channel) = self.tasks.remove(&task)
+            && self.channels.remove(&channel) == Some(Reservation::Held)
+        {
+            self.counts.held.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Keeps the task's channel `Held` for the life of the process.
+    fn unresolved(&mut self, task: tokio::task::Id, failed_reaps: u64) {
+        if let Some(channel) = self.tasks.remove(&task) {
+            let unresolved = self
+                .counts
+                .unresolved
+                .fetch_add(failed_reaps, Ordering::Relaxed)
+                + failed_reaps;
+            tracing::error!(
+                channel = channel.as_str(),
+                unresolved,
+                "delivery.reap_unresolved"
+            );
+            self.hold(channel);
+        }
+    }
+}
+
+/// A job, with the scheduler task's test seams (tests).
+#[cfg(test)]
+fn with_seams<F: Future>(job: F) -> impl Future<Output = F::Output> {
+    process::SEAMS.scope(process::seams(), job)
+}
+
+/// Records a scheduler step for a test that asks for them.
+#[cfg(test)]
+fn step(name: &'static str) {
+    if let Some(steps) = process::seams().steps {
+        let _ = steps.send(name);
+    }
+}
+
+/// A job (no seams outside tests).
+#[cfg(not(test))]
+const fn with_seams<F: Future>(job: F) -> F {
+    job
+}
+
+/// Runs at most eight deliveries, two probes and four recovery probes at
+/// once, each of a channel that no other job holds ([`Reservations`]).
+/// Each pass joins ready completions, runs maintenance (when due), claims
+/// deliveries, serves recovery nudges, starts recovery and manual probes,
+/// then queries due work and waits. A channel freed with a due batch runs
+/// that batch before another probe.
+/// Inbox and board feeds are subscribed before querying the durable outbox,
+/// closing the query/sleep race. Timers exist only for due retries and
+/// minute-scale lease/retention maintenance.
 pub(crate) async fn run(
     store: Arc<dyn Store>,
+    disables: Disables,
     config: DeliveryConfig,
+    counts: Arc<DeliveryCounts>,
     mut probes: mpsc::Receiver<Probe>,
     mut nudges: mpsc::Receiver<AgentId>,
     mut shutdown: watch::Receiver<bool>,
@@ -908,74 +1679,93 @@ pub(crate) async fn run(
     let mut inbox = store.inbox_feed();
     let mut events = store.feed();
     let fleet_bin = config.fleet_bin;
-    let mut transports = Transports {
+    let transports = Transports {
         webhook: WebhookChannel {
             home: config.home,
             allow_remote_https: config.allow_remote_https,
         },
         fleet: Arc::new(FleetChannel::new(fleet_bin)),
-        locks: HashMap::new(),
     };
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut probe_tasks = tokio::task::JoinSet::new();
-    let mut recovery_tasks = tokio::task::JoinSet::new();
+    let mut reservations = Reservations::new(counts);
+    let mut tasks = Jobs::new();
+    let mut probe_tasks = Jobs::new();
+    let mut recovery_tasks = Jobs::new();
+    #[cfg(test)]
+    let scheduler = process::seams().scheduler;
+    #[cfg(test)]
+    if let Some(seed) = &scheduler {
+        seed.prepare(&mut reservations, &mut tasks, &mut recovery_tasks)
+            .await;
+    }
     let mut recovery_queue = VecDeque::new();
+    let mut waiting = VecDeque::new();
     let mut nudges_open = true;
     // Whether due probes may be waiting: set by each maintenance tick, and
     // kept while scheduled claims come back full.
     let mut probes_due = false;
+    // The manual probe that the wait took, for the next pass's probe step.
+    let mut carried: Option<Probe> = None;
+    let mut carried_nudge: Option<AgentId> = None;
     let mut maintenance = Timestamp(0);
     while !*shutdown.borrow() {
+        while let Some(ended) = reservations.reaps.try_join_next_with_id() {
+            reservations.reap_ended(ended);
+        }
+        for jobs in [&mut recovery_tasks, &mut probe_tasks, &mut tasks] {
+            while let Some(ended) = jobs.try_join_next_with_id() {
+                reservations.job_ended(ended);
+            }
+        }
         let now = Timestamp::now();
+        #[cfg(test)]
+        let pause = maintenance_pause(&waiting, &probe_tasks);
+        #[cfg(test)]
+        let maintenance_due = now >= maintenance || pause.is_some();
+        #[cfg(not(test))]
         let maintenance_due = now >= maintenance;
         if maintenance_due {
             if store.maintain_deliveries(now).await.is_err() {
                 tracing::error!("delivery.maintenance.failed");
             }
+            #[cfg(test)]
+            if let Some((paused, go)) = pause {
+                let _ = paused.send(());
+                let _ = go.await;
+            }
             maintenance = Timestamp(now.0.saturating_add(60_000));
         }
-        while probe_tasks.len() < PROBE_SLOTS && !*shutdown.borrow() {
-            let Ok(probe) = probes.try_recv() else {
-                break;
-            };
-            let lock = transports.lock(&probe.channel.id);
-            probe_tasks.spawn(deliver_probe(
-                Arc::clone(&store),
-                transports.webhook.clone(),
-                Arc::clone(&transports.fleet),
-                lock,
-                probe,
-            ));
-        }
-        probes_due |= maintenance_due;
-        if probes_due && recovery_queue.is_empty() {
-            probes_due = claim_channel_probes(store.as_ref(), &mut recovery_queue, None).await;
-        }
-        start_channel_probes(
-            &store,
-            &mut transports,
-            &mut recovery_queue,
-            &mut recovery_tasks,
-        );
         let mut store_failed = false;
-        while tasks.len() < DELIVERY_SLOTS && !*shutdown.borrow() {
+        #[cfg(test)]
+        step("claims");
+        while tasks.len() < DELIVERY_SLOTS && !*shutdown.borrow() && !reservations.full() {
             // Noted before the claim reads the frozen payload.
             let generation = store.redaction_generation().finished;
             match store
-                .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+                .claim_delivery(Timestamp::now(), &reservations.excluded())
                 .await
             {
                 Ok(Some(batch)) => {
-                    let lock = transports.lock(&batch.channel.id);
-                    tasks.spawn(deliver_batch(
-                        Arc::clone(&store),
-                        transports.webhook.clone(),
-                        Arc::clone(&transports.fleet),
-                        lock,
-                        batch,
-                        generation,
-                        None,
-                    ));
+                    // The store never returns an excluded channel; never
+                    // start a second job of a channel if it did.
+                    if reservations.busy(&batch.channel.id) {
+                        tracing::error!(channel = batch.channel.id, "delivery.claim_excluded");
+                        continue;
+                    }
+                    let channel = batch.channel.id.clone();
+                    let epochs = disables.watch(batch.agent.id, shutdown.clone());
+                    reservations.start(
+                        &mut tasks,
+                        channel,
+                        deliver_batch(
+                            Arc::clone(&store),
+                            transports.webhook.clone(),
+                            Arc::clone(&transports.fleet),
+                            batch,
+                            generation,
+                            epochs,
+                            None,
+                        ),
+                    );
                 }
                 Ok(None) => break,
                 Err(_) => {
@@ -984,10 +1774,46 @@ pub(crate) async fn run(
                 }
             }
         }
+        probes_due |= maintenance_due;
+        if probes_due && recovery_queue.is_empty() && !*shutdown.borrow() {
+            probes_due = claim_channel_probes(store.as_ref(), &mut recovery_queue, None).await;
+        }
+        serve_nudges(
+            store.as_ref(),
+            &mut nudges,
+            &mut carried_nudge,
+            &mut recovery_queue,
+            &shutdown,
+        )
+        .await;
+        start_channel_probes(
+            &store,
+            &transports,
+            &mut reservations,
+            &mut recovery_queue,
+            &mut recovery_tasks,
+            &disables,
+            &shutdown,
+        );
+        drain_probes(
+            &store,
+            &transports,
+            &mut reservations,
+            std::iter::from_fn(|| carried.take().or_else(|| probes.try_recv().ok())),
+            &mut waiting,
+            &mut probe_tasks,
+            &shutdown,
+            &disables,
+        )
+        .await;
+        #[cfg(test)]
+        if let Some(seed) = &scheduler {
+            seed.observe(&reservations, &recovery_tasks);
+        }
         let now = Timestamp::now();
-        let due = if tasks.len() < DELIVERY_SLOTS && !store_failed {
+        let due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full() {
             store
-                .next_delivery_due(&board_store::ChannelExclusion::new())
+                .next_delivery_due(&reservations.excluded())
                 .await
                 .ok()
                 .flatten()
@@ -1000,51 +1826,85 @@ pub(crate) async fn run(
         } else {
             Duration::from_millis(u64::try_from(due.0.saturating_sub(now.0)).unwrap_or(0))
         };
+        // The test pause between the due query and the wait: once, at a pass
+        // with no other wake pending, a `Held` reap pending and a batch due
+        // that the exclusion hides. Checked only while the pause is unused,
+        // so no later pass reads a feed message here.
+        #[cfg(test)]
+        if let Some(gap) = process::seams().gap.filter(|gap| {
+            gap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        }) {
+            use futures::FutureExt as _;
+            // A feed message read here is a wake: run the pass again, as the
+            // wait would.
+            if inbox.recv().now_or_never().is_some() || events.recv().now_or_never().is_some() {
+                continue;
+            }
+            let quiet = tasks.is_empty()
+                && probe_tasks.is_empty()
+                && recovery_tasks.is_empty()
+                && !reservations.reaps.is_empty()
+                && probes.is_empty()
+                && matches!(
+                    store
+                        .next_delivery_due(&board_store::ChannelExclusion::new())
+                        .await,
+                    Ok(Some(_))
+                );
+            let pause = if quiet {
+                gap.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            } else {
+                None
+            };
+            if let Some((paused, go)) = pause {
+                let _ = paused.send(());
+                let _ = go.await;
+            }
+        }
+        #[cfg(test)]
+        if probe_tasks.len() == PROBE_SLOTS
+            && let Some(gap) = process::seams().full_probe_wait
+        {
+            let pause = gap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((paused, go)) = pause {
+                let _ = paused.send(());
+                let _ = go.await;
+            }
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
-            result = tasks.join_next(), if !tasks.is_empty() => {
-                if result.is_some_and(|result| result.is_err()) {
-                    tracing::error!("delivery.task.failed");
-                }
-            }
-            result = probe_tasks.join_next(), if !probe_tasks.is_empty() => {
-                if result.is_some_and(|result| result.is_err()) {
-                    tracing::error!("delivery.probe.failed");
-                }
-            }
-            probe = probes.recv(), if probe_tasks.len() < PROBE_SLOTS => {
-                if let Some(probe) = probe {
-                    let lock = transports.lock(&probe.channel.id);
-                    probe_tasks.spawn(deliver_probe(
-                        Arc::clone(&store),
-                        transports.webhook.clone(),
-                        Arc::clone(&transports.fleet),
-                        lock,
-                        probe,
-                    ));
-                } else {
-                    break;
-                }
-            }
-            result = recovery_tasks.join_next(), if !recovery_tasks.is_empty() => {
-                if result.is_some_and(|result| result.is_err()) {
-                    tracing::error!("delivery.recovery.failed");
-                }
-            }
-            agent = nudges.recv(), if nudges_open => match agent {
-                Some(agent) => {
-                    claim_channel_probes(store.as_ref(), &mut recovery_queue, Some(agent)).await;
-                }
+            Some(ended) = tasks.join_next_with_id() => reservations.job_ended(ended),
+            Some(ended) = probe_tasks.join_next_with_id() => reservations.job_ended(ended),
+            Some(ended) = recovery_tasks.join_next_with_id() => reservations.job_ended(ended),
+            Some(ended) = reservations.reaps.join_next_with_id() => reservations.reap_ended(ended),
+            agent = nudges.recv(), if nudges_open && carried_nudge.is_none() => match agent {
+                Some(agent) => carried_nudge = Some(agent),
                 None => nudges_open = false,
             },
+            // Only takes the probe: the next pass admits it after its claims.
+            probe = probes.recv(), if carried.is_none() => {
+                if probe.is_none() {
+                    break;
+                }
+                carried = probe;
+            }
             result = inbox.recv() => { if result.is_err() { inbox = store.inbox_feed(); } },
             result = events.recv() => { if result.is_err() { events = store.feed(); } },
             () = tokio::time::sleep(delay) => {},
         }
     }
-    // Stop claiming, finish bounded attempts and their outcome transactions.
-    // If the process itself is killed, startup recovery requeues all leases.
+    // Drop the carried probe, waiting probes and request queue before joining active jobs.
+    drop(carried);
+    drop(waiting);
+    drop(probes);
     while tasks.join_next().await.is_some() {}
     while probe_tasks.join_next().await.is_some() {}
     while recovery_tasks.join_next().await.is_some() {}
@@ -1056,7 +1916,7 @@ impl crate::Board {
         &self,
         config: DeliveryConfig,
     ) -> Result<tokio::task::JoinHandle<()>, ApiError> {
-        let (sender, receiver) = mpsc::channel(32);
+        let (sender, receiver) = mpsc::channel(PROBE_QUEUE);
         let (nudge_sender, nudges) = mpsc::channel(64);
         self.delivery
             .set(sender)
@@ -1065,12 +1925,14 @@ impl crate::Board {
             .set(nudge_sender)
             .map_err(|_| ApiError::internal("delivery worker already started"))?;
         self.start_expiry_sweeper();
-        Ok(tokio::spawn(run(
+        Ok(tokio::spawn(with_seams(run(
             Arc::clone(self.store()),
+            self.disables.clone(),
             config,
+            Arc::clone(&self.delivery_counts),
             receiver,
             nudges,
             self.shutdown_receiver(),
-        )))
+        ))))
     }
 }

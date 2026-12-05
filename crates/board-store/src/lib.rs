@@ -609,7 +609,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// A change of `last_error` emits `agent_updated` in the same transaction.
     /// A `Dead` outcome with an `unauthorized_caller` failure degrades the
     /// channel at once (only the operator can fix it), so a later recovery
-    /// re-arms the refused batch's unread messages.
+    /// re-arms the refused batch's unread messages. A `Retry` or `Dead`
+    /// outcome with a `maybe_started` failure also emits the private inbox
+    /// event `delivery_maybe_started` with the attempt.
     async fn finish_delivery_with_failure(
         &self,
         batch: &DeliveryBatch,
@@ -1091,7 +1093,27 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    /// Brings the latest cleared wait of an item back as its active wait
+    /// (feature `wait.reactivate`): the same `wait_id`, questions and asker,
+    /// and `waiting_since` is now. One `item_updated` event records it.
+    /// An item that already has that wait active is a no-op that returns the
+    /// card and writes nothing. With `expected`, only that wait is
+    /// re-activated. Any other case (another wait, an answered wait, no
+    /// wait, a duplicate item) is `Conflict(WaitCleared)` and writes nothing.
+    async fn reactivate_wait(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        expected: Option<board_core::WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError>;
+    /// Reads the latest wait of an item and its state, from one snapshot. A
+    /// cleared wait is read from the newest events of the item
+    /// ([`board_core::limits::WAIT_LOOKUP_EVENTS`]).
+    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError>;
     /// Stores one structured answer comment and clears its wait atomically.
+    /// A cleared wait that [`Store::get_wait`] reads as cleared can still be
+    /// answered: the comment and the answers are recorded the same way.
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,
@@ -1483,6 +1505,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
 
+    /// Reads an item's events in descending sequence order (the same events
+    /// as [`Store::item_history_since`], newest first). `since` is still the
+    /// lower bound, so the pages walk down to it. The `next` token pages to
+    /// older events. A token that [`Store::item_history_since`] made (or the
+    /// reverse) is `Invalid`, and so is a token that another read, item or
+    /// `since` made.
+    async fn item_history_newest_first(
+        &self,
+        item: ItemId,
+        since: Option<ActivitySince>,
+        page: PageRequest,
+    ) -> Result<Page<Event>, StoreError>;
+
     /// Reads item-scoped events newest first for one validated activity scope.
     async fn activity(
         &self,
@@ -1519,6 +1554,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Lists a item's comments in creation order.
     async fn list_comments(
+        &self,
+        item: ItemId,
+        page: PageRequest,
+    ) -> Result<Page<Comment>, StoreError>;
+
+    /// Lists an item's comments in descending creation order (the same
+    /// comments as [`Store::list_comments`], newest first, with the same
+    /// content). The `next` token pages to older comments. A token that
+    /// [`Store::list_comments`] made (or the reverse) is `Invalid`, and so is
+    /// a token that another read or item made.
+    async fn list_comments_newest_first(
         &self,
         item: ItemId,
         page: PageRequest,

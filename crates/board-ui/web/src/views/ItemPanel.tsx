@@ -891,11 +891,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 </Show>
               );
               const activity = <Activity controller={controller} track={track} write={write} now={now} props={props} directory={directory} namer={namer} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
+              const body = <>{description}{subTasks}{attachments}</>;
               // One DOM for both layouts, in the page's reading order: the peek shows the same
               // containers as a single column (`display: contents`), so expanding a peek moves no
               // node, and the visual order is the DOM's for Tab and screen readers.
-              // `extra`: the project page's gutter sections; `lane`: the activity, which the project page shows in its own tab.
-              const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element): JSX.Element => (
+              // `extra` adds gutter sections; `lane` adds activity or tab panels; `overview` wraps the body for the project page.
+              const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element, overview?: (body: JSX.Element) => JSX.Element): JSX.Element => (
                 <div class="page-grid">
                   {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
@@ -909,9 +910,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     {extra}
                   </section>
                   <div class="page-lane" data-testid="page-lane">
-                    {description}
-                    {subTasks}
-                    {attachments}
+                    {overview ? overview(body) : body}
                     {lane}
                   </div>
                 </div>

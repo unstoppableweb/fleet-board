@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CoreError, WaitId,
+    AgentRef, CommentId, CoreError, Cursor, Timestamp, WaitId,
     item::WaitingQuestion,
     limits,
     text::{multi_line, single_line},
@@ -90,6 +90,60 @@ pub struct StructuredWaitAnswers {
     pub wait_id: WaitId,
     /// Resolved answers in the original question order.
     pub answers: Vec<ResolvedWaitAnswer>,
+}
+
+/// The state of the latest wait of an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitState {
+    /// The item waits now.
+    Active,
+    /// A comment or a clear ended the wait. Its questions can still be
+    /// answered, and the wait can be re-activated.
+    Cleared,
+    /// The questions were answered. The wait is done.
+    Answered,
+}
+
+/// The latest wait of an item, as `get_wait` reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitView {
+    /// Where the wait is.
+    pub state: WaitState,
+    /// The identity of the wait. It does not change when the wait is
+    /// re-activated.
+    pub wait_id: WaitId,
+    /// The agent that the wait is on.
+    pub agent: AgentRef,
+    /// The agent that asked, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<AgentRef>,
+    /// The question text.
+    pub question: String,
+    /// The structured questions, when there are some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<WaitQuestion>>,
+    /// When an active wait began (its last activation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    /// When a cleared or answered wait ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    /// The comment that ended the wait (a clearing comment or the answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<CommentId>,
+}
+
+/// The result of `get_wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitRead {
+    /// The latest wait. Absent when the item never had a wait that can be
+    /// named, or the wait is older than the lookup bound
+    /// ([`limits::WAIT_LOOKUP_EVENTS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitView>,
+    /// The cursor that the read is consistent with.
+    pub cursor: Cursor,
 }
 
 impl WaitQuestion {

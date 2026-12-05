@@ -8,6 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(test, feature = "test-support"))]
+tokio::task_local! {
+    pub(crate) static SWEEP_HOLD: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 use board_core::{
     ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
     AgentState, BoardRef, BoardWatchLevel, CommentKind, Cursor, DeliveryChannelRegistration,
@@ -71,9 +76,12 @@ pub struct Board {
     presence_window: Duration,
     shutdown: tokio::sync::watch::Sender<bool>,
     identities: Arc<Mutex<HashMap<AgentId, IdentityState>>>,
+    /// The agents' disable epochs, read by the delivery worker.
+    pub(crate) disables: crate::delivery::Disables,
     pub(crate) delivery:
         Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::delivery::Probe>>>,
     pub(crate) delivery_nudges: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentId>>>,
+    pub(crate) delivery_counts: Arc<crate::delivery::DeliveryCounts>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
@@ -265,6 +273,8 @@ pub struct Authenticated {
 pub struct CredentialLock {
     lock: Arc<tokio::sync::RwLock<()>>,
     unknown: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    pub(crate) refusal_reads: std::sync::atomic::AtomicUsize,
     /// Wakes [`Self::unknown_past`] when the unknown count rises.
     unknown_rose: tokio::sync::Notify,
 }
@@ -365,6 +375,10 @@ impl Authenticated {
     /// revocation, else [`credential_change_pending`] (a change is in flight
     /// or ended unknown, and the token can stay valid).
     pub fn refusal(&self) -> Option<ApiError> {
+        #[cfg(feature = "test-support")]
+        self.credential
+            .refusal_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (*self.revoked.borrow()).then(|| flag_refusal(&self.confirmed))
     }
 }
@@ -403,8 +417,10 @@ impl Board {
             presence_window,
             shutdown,
             identities: Arc::new(Mutex::new(HashMap::new())),
+            disables: crate::delivery::Disables::default(),
             delivery: Arc::new(std::sync::OnceLock::new()),
             delivery_nudges: Arc::new(std::sync::OnceLock::new()),
+            delivery_counts: Arc::default(),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
             mcp_http: false,
@@ -813,6 +829,8 @@ impl Board {
             // Flags set before the commit, so a check after it never passes.
             let mut pending = PendingRevocation::begin(&board, agent)?;
             let disabling = matches!(&change, CredentialChange::Disable);
+            // Raise the receiver epoch before the store call.
+            let delivery_stop = disabling.then(|| board.disables.begin(agent));
             #[cfg(feature = "test-support")]
             if let Some((held, release)) = board.hooks().take_change_hold() {
                 let _ = held.send(());
@@ -834,6 +852,10 @@ impl Board {
                     CredentialChange::Disable => board.store.disable_agent(&ctx, agent).await,
                 }
             };
+            // The store call returned (committed, refused or failed): a
+            // retry reads the outcome in the store, so it does not wait for
+            // the post-commit reads below.
+            drop(delivery_stop);
             let written = match written {
                 Ok(written) => written,
                 // A refusal rolls the transaction back: nothing committed.
@@ -856,6 +878,11 @@ impl Board {
                 Err(error) => return Err(map_store_error(error)),
             };
             #[cfg(feature = "test-support")]
+            if let Some((committed, release)) = board.hooks().take_commit_hold() {
+                let _ = committed.send(());
+                let _ = release.await;
+            }
+            #[cfg(feature = "test-support")]
             assert!(
                 !board.hooks().take_panic_after_commit(),
                 "test hook: a panic after the credential commit"
@@ -876,18 +903,51 @@ impl Board {
     }
 
     pub(crate) async fn expire_due_agents(&self, limit: u32) -> Result<Vec<AgentId>, ApiError> {
+        #[cfg(feature = "test-support")]
+        let now = Timestamp(
+            Timestamp::now()
+                .0
+                .saturating_add(self.hooks().sweep_clock_ms()),
+        );
+        #[cfg(not(feature = "test-support"))]
+        let now = Timestamp::now();
         let ctx = WriteCtx {
             actor: ActorRef::LocalAdmin,
-            now: Timestamp::now(),
+            now,
             idempotency: None,
             surface: None,
         };
-        let expired = self
-            .store
-            .expire_agents(&ctx, limit)
-            .await
-            .map_err(map_store_error)?
-            .value;
+        let mut raised = HashSet::new();
+        let mut guards = Vec::new();
+        for agent_id in self.disables.live_agents() {
+            if self
+                .store
+                .get_agent(&AgentLookup::Id(agent_id))
+                .await
+                .is_ok_and(|agent| {
+                    agent.state == AgentState::Active
+                        && agent.expires_at.is_some_and(|at| at <= now)
+                })
+            {
+                guards.push(self.disables.begin(agent_id));
+                raised.insert(agent_id);
+            }
+        }
+        #[cfg(all(test, feature = "test-support"))]
+        if let Ok(release) = SWEEP_HOLD.try_with(|(ready, release)| {
+            ready.notify_one();
+            Arc::clone(release)
+        }) {
+            release.notified().await;
+        }
+        let expired = self.store.expire_agents(&ctx, limit).await;
+        drop(guards);
+        let expired = expired.map_err(map_store_error)?.value;
+        for agent_id in &expired {
+            if !raised.contains(agent_id) {
+                self.disables.raise(*agent_id);
+            }
+        }
         for agent_id in &expired {
             let agent = self
                 .store
@@ -1619,6 +1679,8 @@ impl Board {
             RequestBody::SetOwner(p) => p.kind,
             RequestBody::SetWaiting(p) => p.kind,
             RequestBody::ClearWaiting(p) => p.kind,
+            RequestBody::ReactivateWait(p) => p.kind,
+            RequestBody::GetWait(p) => p.kind,
             RequestBody::AnswerWait(p) => p.kind,
             RequestBody::AddSubscribers(p) => p.kind,
             RequestBody::SetSubscriptionLevel(p) => p.kind,
@@ -2376,6 +2438,29 @@ impl Board {
                         .map_err(map_store_error)?,
                     false,
                 )
+            }
+            RequestBody::ReactivateWait(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                item_written(
+                    self.store
+                        .reactivate_wait(
+                            ctx,
+                            item,
+                            params.wait,
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::GetWait(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                value(&self.store.get_wait(item).await.map_err(map_store_error)?)
             }
             RequestBody::AnswerWait(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
@@ -3603,17 +3688,24 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let page = page_request(params.limit, params.after)?;
-                let events = match params.since {
-                    Some(since) => self
-                        .store
-                        .item_history_since(item, Some(since), page)
+                let events = if params.newest_first {
+                    self.store
+                        .item_history_newest_first(item, params.since, page)
                         .await
-                        .map_err(map_store_error)?,
-                    None => self
-                        .store
-                        .item_history(item, page)
-                        .await
-                        .map_err(map_store_error)?,
+                        .map_err(map_store_error)?
+                } else {
+                    match params.since {
+                        Some(since) => self
+                            .store
+                            .item_history_since(item, Some(since), page)
+                            .await
+                            .map_err(map_store_error)?,
+                        None => self
+                            .store
+                            .item_history(item, page)
+                            .await
+                            .map_err(map_store_error)?,
+                    }
                 };
                 let board = self.store.store_id();
                 value(&EventPage {
@@ -3757,11 +3849,12 @@ impl Board {
                     .map_err(map_store_error)?;
                 let page = page_request(params.limit, params.after)?;
                 value(
-                    &self
-                        .store
-                        .list_comments(item, page)
-                        .await
-                        .map_err(map_store_error)?,
+                    &if params.newest_first {
+                        self.store.list_comments_newest_first(item, page).await
+                    } else {
+                        self.store.list_comments(item, page).await
+                    }
+                    .map_err(map_store_error)?,
                 )
             }
             RequestBody::ListThread(params) => {
@@ -4512,6 +4605,7 @@ impl Board {
     }
 
     async fn daemon_status(&self) -> Result<Value, ApiError> {
+        let (held, unresolved) = self.delivery_counts.snapshot();
         value(&DaemonStatus {
             version: self.meta.version.clone(),
             build: self.meta.build.clone(),
@@ -4521,6 +4615,8 @@ impl Board {
             cursor: self.store.head().await.map_err(map_store_error)?,
             http_url: self.meta.http_url.clone(),
             subscribers: self.hub.subscribers(),
+            delivery_held: Some(held),
+            delivery_unresolved: Some(unresolved),
             fleet_bin: self.meta.fleet_bin.clone(),
         })
     }
@@ -5571,6 +5667,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
         "set_owner"
         | "set_waiting"
         | "clear_waiting"
+        | "reactivate_wait"
         | "add_subscribers"
         | "set_subscription_level"
         | "remove_subscribers"

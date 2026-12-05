@@ -223,9 +223,10 @@ export function keepToken(token: string): void {
 }
 
 /**
- * Stores `token` only if storage holds nothing, `token` itself, or still
- * `expected` (what it held when the caller decided), as one step under the
- * token lock: a token another tab stored meanwhile is never overwritten.
+ * Stores `token` only if storage holds nothing or still `expected` (what it
+ * held when the caller decided), as one step under the token lock: a token
+ * another tab stored meanwhile is never overwritten, and a token that is
+ * already stored is not written again.
  * Nothing stored counts too (this tab's own forget of a rejected token may
  * land in between, and storing over nothing overwrites no one).
  */
@@ -233,7 +234,7 @@ export function keepTokenIf(expected: string | null, token: string): void {
   underTokenLock(() =>
     stored((store) => {
       const current = store.getItem(TOKEN_KEY) || null;
-      if (current === null || current === token || current === expected) store.setItem(TOKEN_KEY, token);
+      if (current !== token && (current === null || current === expected)) store.setItem(TOKEN_KEY, token);
     }, undefined),
   );
 }

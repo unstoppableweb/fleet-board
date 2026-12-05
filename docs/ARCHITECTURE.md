@@ -452,6 +452,33 @@ that duplicate's board.
     `wait.identity`) has none: for it, the guard is `if_version` (MCP and
     RPC), and the CLI has no guard. A plain wait set before the change keeps
     no `wait_id` until it ends (no migration).
+  - **Wait re-activation** (feature `wait.reactivate`): the questions of a
+    wait that a comment or `clear_waiting` ended stay answerable, and the wait
+    can come back. The card blanks the wait fields as before, but the event
+    that ended the wait keeps the whole wait in the `from` of its `waiting_on`
+    change, so the state is derived from the events and needs no new column or
+    migration. The latest ended wait of an item is the newest
+    `waiting_on` change in its last `limits::WAIT_LOOKUP_EVENTS` (500) events,
+    found through the `events(item_id, seq)` index; an older wait is not
+    found. `get_wait { item }` reads it with its state: `active` (the card
+    waits now), `cleared` (a comment or a clear ended it) or `answered` (an
+    answer ended it). `reactivate_wait { item, wait?, if_version?, if_owner? }`
+    makes a `cleared` wait the active wait again in one transaction: the same
+    `wait_id`, questions and asker, `waiting_since` now, and one
+    `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
+    `reactivated: true`. The notice rules read that change, so the waited-on
+    agent gets a "Waiting on you" notice, unless that agent re-activated the
+    wait itself, and the "Waiting on you" view reads the card as before.
+    Re-activating the wait that is active already writes
+    nothing. Another wait, an answered wait, a duplicate item or no wait is
+    `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
+    `cleared` wait with the same `wait_id`: it records the answer comment and
+    the `waiting_on` change (`from` is the ended wait) as for an active wait,
+    and the wait is then `answered`. An answered wait stays answered when its
+    answer comment is deleted. Writes to one item run on the single
+    writer, so a re-activation and an answer in any order give a valid result;
+    keyed retries use the existing idempotency. No new event kind and no new
+    conflict reason: protocol 4 stays, and `reactivated` is an optional field.
   - Owners and subscribers must be registered, active agents.
 - **Projects** have their own status set and their own board view
   (`get_board_view { kind: project }`), and are moved, claimed (for projects
@@ -1398,6 +1425,25 @@ unauthenticated local-administrator Unix socket.
   `invalid_request` (see "Attachment transport and blob I/O"). `ErrorCode`
   is a leaf enum with
   `#[serde(other)]`.
+- The same decode error applies to a body that is not JSON or does not fit the
+  method's params, an invalid upload header (including `Content-Length`), a
+  malformed inbox query, an event-stream query parameter, or an attachment id
+  in a path. It also applies to an MCP tool argument (including a missing or
+  null required argument), Events poll or stream parameters, and the `/mcp`
+  toolsets query. The reply is
+  `invalid_request` with a fixed message and `details: {"reason":
+  "malformed_request"}`, plus `details.field` when the position is known
+  to the schema: a header name (`X-Board-Item`), a query parameter
+  (`board`), the path parameter `id`, or an MCP argument's schema path
+  (`fields`, `idempotency_key`, `maxEvents`). The message and the details hold
+  no part of the input. A caller's map key or
+  an unknown argument name is caller text, so the field stops at the object
+  that holds it. An unknown method is `unsupported` with a fixed message that
+  does not repeat the name. MCP Events answer the same decode errors as
+  JSON-RPC `-32602` with this message and `data`.
+  A bad or conflicting Content-Length is refused before the router. The reply
+  does not cover the CLI's local parse of its own arguments, or a request body
+  to `/mcp` that is not valid JSON.
 - `conflict` carries a machine-readable `details.reason`:
   `version_mismatch` (with `current_version`),
   `instructions_version_mismatch` (with `current_version`), `status_mismatch`,
@@ -1437,7 +1483,7 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
-| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1485,7 +1531,9 @@ member was added with. The feature
 the optional `wait_id`, question, comment and notice fields, the
 `wait_cleared` conflict reason and the structured wait limits above. It does
 not add a migration: new fields are persisted in the existing JSON item,
-event, comment and message payloads.
+event, comment and message payloads. The feature `wait.reactivate` announces
+the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of a
+cleared wait and the optional `reactivated` field of the `waiting_on` change.
 The feature `admin.on_behalf_of` announces request metadata `on_behalf_of`
 and the optional event-envelope field `via`; it is accepted only on the
 local-administrator Unix socket and does not change authorization.
@@ -1796,7 +1844,11 @@ board or inbox state:
   are bookkeeping too; the agent's `delivery_prefs` that decide them are
   agent state, and their change writes `agent_updated`. What an agent can act on is evented: a dead batch writes
   `delivery_failed` on its private stream, in the transaction that marks it
-  dead, and a channel's health (`ok`, `retrying`, `degraded`) is part of the
+  dead; an attempt whose process may have started (reason `maybe_started`,
+  §8.5) writes `delivery_maybe_started` with the attempt number, in the
+  transaction that records the channel's `last_error`, because a later
+  attempt may deliver the same messages again; and a
+  channel's health (`ok`, `retrying`, `degraded`) is part of the
   agent read.
 
 ### Envelope
@@ -1814,8 +1866,8 @@ board or inbox state:
 comment delete or a revision purge rewrote its stored payload (§5 "Comment
 deletes"; `events.redacted`, migration 0038). The field is absent on every
 other event. It marks each kind of rewrite in the same way: a comment
-snapshot, an event's mention `changes`, a waiting-on change that lost its
-`answers`, and attachment metadata. `seq`, kind, actor and time never
+snapshot, an event's mention `changes`, a waiting-on change whose
+`answers` list is emptied, and attachment metadata. `seq`, kind, actor and time never
 change. A private inbox event that such a write rewrote (a notice whose
 `answers` or body it removed) carries the same `redacted: true`, in its
 envelope (`InboxEventEnvelope`) and in the stored row: `inbox_events.data`
@@ -1916,6 +1968,9 @@ activity and is never reused:
   subject, ref, created_at);
 - `messages_read`: ids, so every session of the same agent stays in step;
 - `delivery_failed`: a channel and the message ids (§8.5);
+- `delivery_maybe_started`: a channel, the batch, the attempt and the
+  message ids, when an attempt's process may have started (§8.5; feature
+  `delivery.maybe_started`);
 - `hook_acknowledged`: a hook session's new position (`ack_inbox_hook`, §8.5);
 - `messages_removed`: the ids of messages that no longer exist, with a
   `reason`: `expired` (retention) or `superseded` (an overflow digest
@@ -2051,7 +2106,7 @@ of every deleted item (below, "What an item or board delete clears").
   with this root): the comment's `body` becomes `(deleted comment)`, its
   `mentions` and `structured` go, and it gets `redacted: true`; the event's
   mention `changes` (agents taken from the text) go too; a `waiting_on`
-  change answered by the comment loses its `answers`;
+  change answered by the comment keeps its `answers` key with an empty list;
 - rewrites the stored idempotency results that hold the comment, so a
   replay of an `add_comment` or `edit_comment` key answers the tombstone;
   the mention outcome flattened next to the comment (`mentioned`,
@@ -2222,12 +2277,11 @@ generation right before they send:
   `tools/call` that waits) does not end when the flag is set for a change
   in flight: a confirmed revocation ends it with `unauthorized`, and a
   change that is still pending at the bound (also one whose outcome is
-  unknown) ends it with the retryable `unavailable`. Every other `/mcp`
-  credential check never waits for a change: a check of a read, a keyed
-  replay or a wait's result and the reply's last check that meet a pending
-  or unknown change answer the retryable `unavailable` (HTTP 503) at once,
-  and a cancel then answers the same 503 and takes no effect (the `/mcp`
-  JSON reply, below). The
+  unknown) ends it with the retryable `unavailable`. A check of a read, a keyed
+  replay or a wait's result that meets a pending or unknown change answers
+  the retryable `unavailable` (HTTP 503). A last check or a cancel
+  answers that 503 only if no higher answer applies. A refused cancel takes
+  no effect (the `/mcp` JSON reply, below). The
   client keeps its token, waits a short backoff and sends the request
   again, or reconnects (a stream with its last cursor).
   The bound is 10 s (`CHANGE_WAIT`, `crates/board-http/src/mcp.rs`), also
@@ -2248,6 +2302,13 @@ generation right before they send:
   (an RPC mutation or an upload), it is the read-first `unavailable`,
   because the delete can have removed what the key replays, and a resend
   would then create it again.
+  The last check answers in one order: a confirmed revocation or expiry
+  (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
+  RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
+  keyed replay whose stored result a delete removed, also while a
+  credential change is pending; then a credential change that is still
+  pending (the retryable pending-change `unavailable`); then the retryable
+  `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
 - **First-run mutation replies.** The reply of an RPC mutation or an
@@ -2303,26 +2364,31 @@ generation right before they send:
   The request guard runs it after its own awaits (the unread count),
   with no await after it and no wait at the credential lock: it checks the
   unknown count, the revocation flag, the credential's expiry and
-  `started`. A change that is pending or became unknown is the retryable
-  pending-change `unavailable` (HTTP 503) at once, also for a reply whose
-  result was ready: `/mcp` never waits for a credential change. The client
-  keeps its token and sends the request again after a short backoff. A confirmed revocation or an expiry is `unauthorized` (HTTP 401
-  with the `WWW-Authenticate` challenge). A changed generation is the
+  `started`. A pending or unknown change gets the retryable `unavailable`
+  (HTTP 503) only if no higher answer applies. For that 503, the client
+  keeps its token and resends the request after a short backoff. A confirmed
+  revocation or an expiry is `unauthorized` (HTTP 401 with the
+  `WWW-Authenticate` challenge). A changed generation is the
   retryable `unavailable` for a read and the read-first `unavailable` for a
-  keyed replay. A `/mcp` read does not run again: the client sends it
+  keyed replay. The answers come in the same order as for the RPC reply's
+  last check: a confirmed revocation or expiry first, also when a change is
+  pending or unknown; then the read-first `unavailable` of a keyed
+  replay whose stored result a delete removed; then the retryable
+  pending-change answer; then the retryable `unavailable` of a read that a
+  delete overtook. A cancel's checks use the same order for its
+  credential answers. A `/mcp` read does not run again: the client sends it
   again. A wait that its tool deadline or a cancel drops leaves no read of
   the reply's data: its timeout or cancel answer is not compared with
   `started`. A reply whose own credential check met a pending change stays
   the retryable `unavailable` (HTTP 503) also when the change has ended
-  before the last check. A `notifications/cancelled` answers `202` only
-  when it took effect (or when no call of its agent runs with the id that
-  it names). It takes the agent's credential decision lock (the lock that
+  before the last check unless a higher answer applies.
+  A `notifications/cancelled` answers `202` when the daemon accepts it.
+  It takes the agent's credential decision lock (the lock that
   a change holds from before its commit until its signal) and, while it
-  holds it, makes the same checks and its effect with no await, so a
-  cancel never crosses a rotation. A pending or unknown credential change
-  is the retryable pending-change `unavailable` (HTTP 503) at once, and a
-  confirmed revocation or an expiry is `unauthorized` (HTTP 401 with the
-  challenge): a cancel never waits for a credential change. While another
+  holds it, makes the same checks and its effect with no await. A confirmed
+  revocation or expiry gets `unauthorized` (HTTP 401 with the challenge)
+  first. Otherwise, a pending or unknown credential change gets the
+  retryable `unavailable` (HTTP 503). While another
   cancel or a stream frame of the same agent holds the decision lock, the
   cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
@@ -2366,19 +2432,36 @@ generation right before they send:
   mark-read, and not reclaimed) runs after that channel lookup, with no
   other await before the attempt starts. Otherwise it sends nothing more (a
   cancelled batch is not sent, and a reclaimed one is sent only by its new
-  claim). When part of the payload
-  went to stdin, the child can act on that part (a `fleet send` can send a
-  cut prompt), so the attempt is not retried as stale: it gets the child's
-  own outcome. A child that exits 0 is delivered; any other outcome (a
-  failing exit, a timeout) is an ordinary failure, and a normal failure
-  retry can send the whole payload again, so the session can get the
-  prompt a second time. This is a known window; a follow-up change closes
-  it.
+  claim). The last check before each handoff uses the redaction generation
+  for a batch, the receiver's epoch, and the expiry clock. A passing check
+  authorizes that write or frame only; the next check applies to the later
+  bytes. When the check stops a write before its first byte, the batch is
+  retried in full while it is current. When it stops a process input after
+  a prefix and the child exits with zero, the attempt ends as
+  `maybe_started` (§8.5): the worker records it and retries with the usual
+  backoff. A nonzero exit or timeout keeps its failure outcome.
+  The daemon keeps a disable epoch per agent in memory: a disable raises it,
+  and marks it pending, before its store commit, and the mark ends when the
+  store call returns. The worker waits until no disable of the receiver is
+  pending and notes the epoch before it reads the agent's state and
+  `expires_at`. A batch reuses that expiry and notes the epoch again
+  before a retry renews its lease. When shutdown begins, a delivery or
+  probe that has not begun to send does not send.
+  At handoff the check compares the epoch and stops at or after
+  `expires_at`, without waiting for the sweep. The sweep raises the epoch
+  of a due agent that has a live entry before its store call. After a
+  restart, the worker reads the stored agent state. The check runs with
+  no await: in `process::write_checked` before `poll_write`, and in the
+  webhook body's `poll_frame` before handing the frame to hyper.
 
-So, except for the known open paths below, nothing that boardd hands to a
-socket, a pipe or a relay after a delete commits holds the removed text,
-and nothing goes to a credential after its revocation commits. A
-follow-up change closes these open paths:
+- **Fleet repoint settlement.** The worker confirms the reap of the current
+  session lookup before it starts the pending lookup, and confirms the reap
+  of the pending lookup before it settles the repoint or sends a payload.
+
+So, except for the known open paths below, a write or frame that boardd
+starts after a delete commits holds no removed text. Each write or frame
+starts only after a passing check; the next check applies to the later
+bytes. A follow-up change closes these open paths:
 
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
@@ -2394,9 +2477,6 @@ follow-up change closes these open paths:
 - **`hello`.** Its reply (the caller's own agent row, the manifest, the
   head cursor and the unread count; no board text) has no last credential
   check, and can go out after the caller's credential change commits.
-- **A delivery after an agent disable.** A channel checks only `started`
-  right before it hands off a payload: a disable of the agent that commits
-  after the claim check does not stop that send.
 - **The SSE stream after a token expiry.** An expiry commits before its
   revocation signal, and when the signal does not follow (a failed read
   after the commit), an open SSE stream of the expired credential is not
@@ -2412,10 +2492,10 @@ one poll. The HTTP egresses obey it (the SSE egress queue, the request
 guard's last check and the `/mcp` egress gate); a `board-http` test pins
 it for `/mcp`
 (`mcp_events_a_frame_goes_from_its_last_check_to_hyper_without_an_await`).
-A delete that commits before the last check removes the text from all that
-boardd hands off after that check. After the hand-off, the bytes in hyper's
-write buffer or a socket, and a request that a relay already received, are
-delivered copies.
+A delete that commits before a check removes the text from the write or
+frame that the check authorizes, and from every later one. After the
+hand-off, the bytes in hyper's write buffer or a socket, and a request that
+a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
@@ -2424,7 +2504,8 @@ delivered copies.
 | Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
-| Probe, shutdown | `test_delivery`, `shutdown` | not run again: the reply holds no stored text |
+| Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
+| Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS
@@ -2826,7 +2907,7 @@ when the claim also steals, and the previous owner remains recorded.
 `set_owner.message` is stored on `owner_changed`. The previous-owner agent
 refs and current owner in the event card preserve their display names.
 
-**Reads.** `item_history {item, since?, limit?, after?}` remains oldest first.
+**Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
 `activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
 exactly one scope and returns newest first. Both return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
@@ -4764,7 +4845,9 @@ its 250 ms budget is left out of that reply).
   401 at the transport for a token that fails when the request arrives,
   and for a token revoked during a read, a keyed replay, a wait or a poll,
   at the reply's last check; a change still pending at that check is HTTP
-  503, retryable; a first-run write has no last check, so its
+  503, retryable, after an expiry or a confirmed revocation (401) and
+  after the read-first answer of a keyed replay whose stored result a
+  delete removed (§5); a first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
   error at HTTP 200, an open path of §5), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
@@ -4833,9 +4916,10 @@ its 250 ms budget is left out of that reply).
   re-checked with `still_valid` before it is answered, as RPC reads are,
   and every JSON reply that ran no first-run write gets the request
   guard's last check, which never waits for a credential change (§5, the
-  `/mcp` JSON reply). A `notifications/cancelled` answers `202` only when
-  it took effect: during a credential change it answers the retryable
-  `unavailable` (HTTP 503) at once, and it waits at most 100 ms
+  `/mcp` JSON reply). A `notifications/cancelled` answers `202` when
+  the daemon accepts it; during a credential change it answers the retryable
+  `unavailable` (HTTP 503) at once unless a higher answer applies, and it
+  waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
   503 (§5).
@@ -5016,14 +5100,35 @@ pending | retrying → cancelled
 ```
 
 - **Worker.** A pool of 8 workers runs at most one delivery in flight per
-  channel, oldest first, so the order is preserved.
+  channel, oldest first, so the order is preserved. The scheduler (the
+  worker loop) owns one state per channel: `Available`, `Running` (a job of
+  the channel runs: a batch, a `test_delivery` probe or a recovery probe)
+  or `Held` (a child of an ended job is not reaped yet, see "The reap
+  barrier"). One admission gate reserves the channel (`Running`) before it
+  starts any job of it, for batch claims, `test_delivery` and scheduled
+  or nudged recovery; a channel that is `Running` or `Held` is not
+  admitted, and no job ever waits for another job of its channel inside a
+  slot. A batch of such a channel is not claimed, a `test_delivery`
+  probe that the worker has taken from its request queue answers busy
+  (the retryable `unavailable` error, "the
+  channel is busy; retry later"; no new wire value), and a recovery probe
+  waits for its next interval. One cap, 64, bounds all outstanding
+  reservations (`Running` and `Held` together); at the cap no new one is
+  made (fail closed, logged once as `delivery.reservation_cap`) until a
+  job ends or a reap is confirmed. The slots allow at most 14 `Running`
+  reservations, so the cap is reached only with held channels.
+  Each pass joins all ready reaps, recovery probes, manual probes and
+  deliveries, in that order, before claiming; claims precede manual probes.
 - **Exclusion snapshot.** `claim_delivery` and `next_delivery_due` take a
   set of channel ids that the worker cannot admit now. The store skips
   those channels, in every delivery lane, for fresh, retrying and
   reclaimed rows alike: it does not
   return or lease their batches, and their due times do not wake the
   worker. Their rows stay as they are and come back when a later snapshot
-  leaves the channel out. The worker passes an empty snapshot today.
+  leaves the channel out. The worker passes every channel that is
+  `Running` or `Held`. At the reservation cap every channel is excluded:
+  the worker then neither claims nor asks for the next due row, and waits
+  for a job or a reap to end (or for maintenance).
 - **Coalescing.** When a delivery starts, the channel's pending rows, up to
   the 100 oldest unread messages, are frozen into one batch, with one
   idempotency key and one payload, kept across its retries (the payload's
@@ -5031,8 +5136,21 @@ pending | retrying → cancelled
   next batch. The cap bounds the payload and every per-batch query.
 - **Probes.** `test_delivery` runs in its own two worker slots, never in the
   delivery slots, and waits at most 140 s; a probe that could not finish
-  before its requester stops waiting does not run, and a queued probe
-  re-checks its requester's credential when it starts.
+  before its requester stops waiting does not run (its whole attempt,
+  timeout + 2 s, and `REAP_BOUND` after it must fit). A queued probe checks
+  its requester's credential when it starts, then checks the remaining time
+  and whether the caller still waits just before the transport. A probe of
+  a busy channel answers busy at once without taking a probe slot, even
+  when the 32 waiting places are full. Past that bound, a probe of a free
+  channel is refused (retryable). The request queue to the worker holds 32
+  requests. While it is full, the retryable `unavailable` error "delivery
+  worker is busy" answers a request whatever the state of its channel. A
+  waiting probe that cannot finish before its caller deadline holds no
+  waiting place; a caller that still waits gets the retrying answer. A pass
+  reads at most eight probe requests. A pass admits at most two probe
+  requests. A pass sends at most two wake-up nudges. After shutdown is
+  requested no queued or carried probe starts, and the worker closes its
+  request queue.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
@@ -5045,6 +5163,74 @@ pending | retrying → cancelled
   records a retry that exhausts it as dead. A dead batch emits
   `delivery_failed` on the agent's inbox stream and leaves the messages
   unread.
+- **An attempt that may have started**. When an error comes after the
+  process started (a pipe set-up error, a stdin write error
+  or a wait error), or the handoff check stopped its input after a prefix
+  and the child exited with zero, the program may have run and may have
+  delivered. The
+  attempt fails with reason `maybe_started` and is retried with the usual
+  backoff: a second delivery is inside the at-least-once contract. The
+  order makes a retry never overlap the first run: before the attempt
+  returns, the worker kills the process group (the pin guard), then kills
+  the child through its own handle, then reaps it; only then does the
+  worker record the retry. The store writes the channel's `last_error`
+  (`maybe_started`) and the private event `delivery_maybe_started`
+  (`channel`, `batch`, `attempt`, `message_ids`) in one transaction, so the
+  agent sees that the same messages may arrive again (feature
+  `delivery.maybe_started`). Only an attempt that the worker stopped and
+  reaped is marked this way; a reclaimed batch follows the reclaim rule.
+- **The reap barrier**. The worker's
+  backstop (the channel's timeout, the drain grace and a margin) wraps the
+  whole attempt, also the stop that kills and reaps a child. Each attempt
+  runs in a reap scope (a tokio task-local). The scope records whether a
+  delivery child was spawned, and every reap that a dropped child started:
+  a child whose attempt is cut (dropped) before its reap is killed (std's
+  `Child::kill`, one pid; a failed kill is logged as
+  `delivery.cleanup_failed`) and reaped by an async task that joins the
+  scope; there is no blocking wait. The attempt's future is dropped inside
+  the scope. After the attempt, normally or cut by the backstop, the worker
+  waits for every reap in the scope before it records any outcome, for at
+  most `REAP_BOUND` (10 s: the child got SIGKILL before its reap started,
+  so a reap takes at most one SIGCHLD or one 100 ms tick; only a process
+  stuck in uninterruptible I/O takes longer). A cut after a child was
+  spawned records `maybe_started`, not `timeout`; a cut before any spawn
+  stays `timeout`. Past the bound the worker logs `delivery.reap_overdue`
+  (the channel id only), records nothing (no retry, no failure) and leaves
+  the batch in flight: the store's reclaim of the expired lease decides its
+  outcome, by the reclaim rule. The reap task keeps running. If boardd's process ends during the wait, nothing is
+  recorded either; a graceful stop joins the worker's tasks, so the
+  barrier runs to its end or its bound as above. A recovery or
+  `test_delivery` probe past the bound follows the same rule: it logs
+  `delivery.reap_overdue` and records nothing on the channel (no failure, no
+  health change, no recovery); `test_delivery`
+  answers `retrying` with no `failure`, so it claims neither a delivery
+  nor a stopped run. Past the bound, for a batch and for both probes, the
+  job hands the remaining reaps to the scheduler, which moves the channel
+  from `Running` to `Held` and polls the reaps (no bound: each child got
+  SIGKILL; the scheduler retains each completion and polls it in its wait,
+  so each confirmed reap wakes the worker). The channel is `Available` again
+  only when each reap is confirmed: the child's own pid was reaped, or a
+  read gave `ECHILD` for it (a definite loss of ownership); any other wait
+  error is read again. A reap or a job that panicked, was cancelled or
+  ended in an unknown state keeps the channel `Held` for the life of the
+  process (fail closed, logged as `delivery.reap_unresolved`, the channel
+  id only), also if the channel is deleted. So no batch and no probe of
+  that channel starts while a child of an earlier attempt is not reaped;
+  the channel is admitted again only after the reap.
+  Each fleet repoint lookup runs in its own reap scope under the lookup
+  timeout, drain grace and a margin. An overdue reap leaves the channel
+  `Held` and the repoint pending, with no settlement or send. Delivery and
+  probe transports run in their own attempt scopes; the process-group pin
+  has its own clean-up (below).
+  The barrier is process-local: at startup, boardd decides the outcome of
+  each batch in flight by the reclaim rule. A
+  graceful stop stops claiming and joins only the active jobs, which are
+  bounded because none waits for a channel; it does not join the reaps of
+  `Held` channels, which end with the process.
+- **Delivery status.** The `delivery.status` feature announces the optional
+  `daemon_status` fields `delivery_held` (channels now held) and
+  `delivery_unresolved` (failed or cancelled reaps since daemon startup).
+  These process-local counts start at zero and do not produce store events.
 - **Degraded channels.** Three consecutive dead batches (or one batch
   refused as `unauthorized_caller`, see Failure reasons) mark the channel
   `degraded` (shown with its next probe by `board agent show`) and pause
@@ -5052,8 +5238,9 @@ pending | retrying → cancelled
   (`next_probe_at`, leased in the store so a channel is probed once per
   interval) and at once on the agent's next authenticated request (the
   request path only signals the worker, at most once a minute per agent; it
-  does no I/O). A probe is a test delivery that writes nothing to the
-  inbox. A successful probe (or `test_delivery`) **recovers** the channel
+  does no I/O). A probe writes nothing to the inbox. Recovery and manual
+  probes check the receiver's state and use the same epoch and expiry
+  checks at handoff as a batch. A successful probe **recovers** the channel
   in one transaction: health `ok`, and one delivery is re-armed covering
   every unread message of the agent that has no pending, retrying or
   in-flight row on that channel (messages of dead batches included, and
@@ -5091,9 +5278,11 @@ pending | retrying → cancelled
   restarts with one. `board daemon status` and `board agent test-delivery`
   report the path in use.
 - **Failure reasons**. Each failed attempt has a reason:
-  `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed`,
-  `fleet_not_found`, `http_status`, `network` or `refused` (unknown values
-  read as `unknown`). The worker gives it with the exit code or HTTP status.
+  `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
+  program did not start), `maybe_started` (it may have started; it was
+  stopped and reaped before the retry), `fleet_not_found`,
+  `http_status`, `network` or `refused` (unknown values read as
+  `unknown`). The worker gives it with the exit code or HTTP status.
   **No stderr text is stored** (the orchestrator's decision on #100, after
   four review runs each found a secret that a redactor kept): free text
   cannot be told apart from a secret or from message text a process echoes.
@@ -5138,7 +5327,9 @@ pending | retrying → cancelled
 - **Cancellation.** A batch is `cancelled` when all its messages were read
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
-  agent is disabled.
+  agent is disabled. A disable that commits during an attempt stops it at
+  its next check, and an expired agent's deliveries stop at the next check
+  after its expiry time (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. All of them go back to
   `retrying`, whatever their age. While running, a delivery whose attempt
@@ -5236,11 +5427,43 @@ pending | retrying → cancelled
     only after the group signal, and reaps the pin only after that. If the
     pin cannot start (`delivery.group_unpinned`), the child runs in a new
     group of its own and no group signal is sent: the child's own handle
-    kills the direct child (`start_kill` on a timeout). If the child cannot
-    join the pin's group, the worker ends the pin with no group signal and
-    fails the attempt (`delivery.spawn_failed`) without a second spawn,
-    because a spawn error can come after the OS started the program; the
-    worker retries the delivery later.
+    kills the direct child. If the child cannot start, the worker ends the
+    pin with no group signal and fails the attempt (`spawn_failed`) without
+    a second spawn; the worker retries the delivery later.
+
+    **The worker owns the child from its spawn to its reap**. It starts the
+    child with `std::process::Command` (`process_group` of the pin, or a new
+    group), holds the std `Child` at
+    all times, and only then converts the pipes for tokio. Any error after
+    the std spawn
+    is `maybe_started` (above): the group kill, the child's own kill
+    (std's `Child::kill`, one pid, and std sends nothing after its own
+    reap), then the reap, which waits at most `REAP_BOUND`. A cancelled
+    attempt does the same in its drop, and gives the killed child to an
+    async reap in the attempt's reap scope, which the worker waits for (the
+    reap barrier, above). The worker's
+    waiter reaps only the child's own pid: it registers a SIGCHLD listener,
+    then calls `try_wait` (`waitpid` on that pid), then waits for the next
+    SIGCHLD or a tick of at most 100 ms and calls `try_wait` again. If the
+    listener cannot register, the tick alone paces the `try_wait` calls. It never
+    calls `waitpid(-1)`, `waitpid(0)` or a wait on a negative pid. If a read
+    says the pid is not its unreaped child any more (`ECHILD`), it forgets
+    the child and never signals it.
+
+    **A std spawn error means that no program runs**, on Linux and on macOS
+    (Rust 1.99.0, `library/std/src/sys/process/unix/unix.rs`). std starts a
+    child in one of two ways:
+    1. fork and exec: the child reports an exec or `setpgid` error over a
+       close-on-exec pipe (a socket pair on Linux) and exits; std waits for
+       (reaps) that child before `spawn` returns the error. A child whose
+       exec succeeded closes the pipe, and std returns the child.
+    2. `posix_spawn` (used on macOS, and on Linux with glibc 2.24 or later
+       or musl when no option needs the fork path; the group is set with
+       `POSIX_SPAWN_SETPGROUP`): `posix_spawnp` itself returns the exec
+       error, with no child. std uses `posix_spawn` only on the platforms
+       where that call reports exec errors (`ENOENT`) itself.
+    So `spawn_failed` is safe to retry with no kill, and everything after a
+    successful std spawn is `maybe_started`.
 - **Signals:** every signal that fleet-board's code sends
   to a recorded or computed pid goes through one checked type,
   `board_core::SignalPid` (an id greater than 1 that fits `pid_t`). The
@@ -5256,7 +5479,7 @@ pending | retrying → cancelled
   a socket that never answers), and the lifecycle tests signal their
   retained, unreaped child by its own id, after checking that
   `daemon.json` names it. A signal through a child's own handle (tokio
-  `start_kill`, Node `ChildProcess.kill`) needs no pid. So `kill(0)`,
+  `start_kill`, std `Child::kill`, Node `ChildProcess.kill`) needs no pid. So `kill(0)`,
   `kill(-1)`, `kill(1)` and a negative group cannot be sent. The e2e harness
   stops the daemon it spawned through the child's own handle (global setup's
   returned teardown); `e2e/global-teardown.ts` only asks for a shutdown and
@@ -5435,7 +5658,7 @@ default is a later step.
   administrator ends a degrade: a batch of the other lane that was claimed
   before the degrade and is delivered (or retried) after it leaves the
   channel degraded, and one whose attempt has not started when the
-  channel degrades does not start (its renew after the transport lock puts
+  channel degrades does not start (its lease renewal puts
   it back to retrying with its frozen key, members and failing budget, and
   it runs after the recovery; the degraded wait does not count toward that
   budget, and the renew charges nothing, also when it runs late). A
@@ -5454,7 +5677,7 @@ default is a later step.
   recovery charges none of the degraded wait. Recovery
   re-arms the unread messages in the
   `immediate` lane (they are late already); a fleet repoint re-arms the
-  same way. The two lanes of one channel share its transport lock, so
+  same way. The two lanes of one channel share its reservation, so
   their sends do not overlap.
 - *The payload.* A digest batch's payload carries `lane: "digest"`. An
   immediate batch's payload has no `lane`, so with digests off (the

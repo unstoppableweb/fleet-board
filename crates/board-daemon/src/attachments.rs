@@ -252,6 +252,7 @@ impl AttachmentService {
         let uploader = actor
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
+        let declared_type = parse_declared_type(request.content_type.as_deref())?;
         let name = AttachmentName::sanitize(&request.name);
         // The write-time token guard, before any store call
         // or byte written: the name as sent and as it would be stored, the
@@ -279,7 +280,6 @@ impl AttachmentService {
         if let Some(field) = refused {
             return Err(crate::board::token_refused("attachment.add", field));
         }
-        let declared_type = parse_declared_type(request.content_type.as_deref())?;
         let item = self
             .store
             .resolve_item(&request.item)
@@ -1334,9 +1334,8 @@ fn parse_declared_type(raw: Option<&str>) -> Result<Option<ContentType>, ApiErro
     raw.map(|raw| {
         let essence = raw.split(';').next().unwrap_or_default().trim();
         let normalized = essence.to_ascii_lowercase();
-        ContentType::parse(&normalized).map_err(|error| {
-            ApiError::invalid_request(format!("invalid Content-Type header: {error}"))
-        })
+        ContentType::parse(&normalized)
+            .map_err(|_| ApiError::malformed_request(Some("Content-Type")))
     })
     .transpose()
 }

@@ -83,6 +83,7 @@ fn exit_failure(output: &process::ProcessOutput) -> DeliveryFailure {
 fn run_failure(error: process::RunError) -> DeliveryFailure {
     failure(match error {
         process::RunError::Spawn => DeliveryFailureReason::SpawnFailed,
+        process::RunError::MaybeStarted => DeliveryFailureReason::MaybeStarted,
         process::RunError::Timeout => DeliveryFailureReason::Timeout,
         // A stale run sent nothing; the checked callers never get here.
         process::RunError::Stale => DeliveryFailureReason::Network,
@@ -730,8 +731,7 @@ impl FleetChannel {
         }
     }
 
-    /// Runs one `fleet` command of a delivery; [`Stale`] when `input` was
-    /// stale after the start, so the command got no payload.
+    /// Runs one `fleet` command.
     async fn run_fleet(
         &self,
         command: Command,
@@ -746,6 +746,14 @@ impl FleetChannel {
             Err(process::RunError::Stale) => Err(Stale),
             output => Ok(output),
         }
+    }
+
+    pub(super) fn lookup_timeout() -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = process::seams().lookup_timeout {
+            return timeout;
+        }
+        Duration::from_secs(30)
     }
 
     pub(crate) async fn show_session_scope(
@@ -781,11 +789,13 @@ impl FleetChannel {
             command.env("FLEET_HOME", home);
         }
         command.args(["--json", "session", "show", session]);
+        #[cfg(test)]
+        process::attach_lookup_reap().await;
         let output = process::run(
             "fleet",
             command,
             process::Input::plain(&[]),
-            Duration::from_secs(30),
+            Self::lookup_timeout(),
         )
         .await
         .ok()?;
@@ -1013,8 +1023,7 @@ impl FleetChannel {
             {
                 Ok(output) => match output.code {
                     Some(0) => return Ok(Attempt::Delivered),
-                    // A cut payload gets the child's own outcome (§5 "Buffered
-                    // copies"): no other send of it, so never a stale retry.
+                    // A stopped input with a flag refusal keeps the child's failure outcome.
                     Some(FLEET_USAGE_ERROR | FLEET_NO_SEND_OPTIONS) if output.cut => {
                         return Ok(fleet_failure(channel_id, session, &output));
                     }

@@ -317,6 +317,31 @@ fn mcp_stdio_smoke() -> Result<()> {
         "a read shows presence: {read}"
     );
 
+    // A rejected argument gets a fixed text: no part of the input (built at
+    // run time) comes back, only the schema field.
+    let marker = format!("decode-marker-{}", std::process::id());
+    let rejected = mcp.request(
+        "tools/call",
+        json!({ "name": "board_item_create", "arguments": {
+            "board": "web", "kind": "task", "title": "t", "fields": marker,
+        }}),
+    )?;
+    assert!(!rejected.to_string().contains(&marker), "the reply text");
+    let error = &rejected["result"]["structuredContent"]["error"];
+    assert!(
+        rejected["result"]["isError"] == true,
+        "isError matches: false"
+    );
+    assert!(error["code"] == "invalid_request", "code matches: false");
+    assert!(
+        error["details"]["reason"] == "malformed_request",
+        "details.reason matches: false"
+    );
+    assert!(
+        error["details"]["field"] == "fields",
+        "details.field matches: false"
+    );
+
     let stale = mcp.call(
         "board_item_move",
         json!({ "item": item, "to": { "status": "done" }, "if_version": version - 1 }),
@@ -365,37 +390,94 @@ fn mcp_stdio_smoke() -> Result<()> {
     assert_eq!(timed_out, json!({ "matched": false, "reason": "timeout" }));
 
     // Arguments are checked against the schema: an unknown field is refused
-    // (the wire params would ignore it) and a bad value names its field.
-    let extra = mcp.call("board_whoami", json!({ "surprise": 1 }))?;
-    assert_eq!(
-        extra["structuredContent"]["error"]["code"], "invalid_request",
-        "{extra}"
-    );
-    assert!(
-        extra["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("surprise"))
-    );
-    let nested = mcp.call(
-        "board_item_move",
-        json!({ "item": item, "to": { "status": "done", "bogus": true } }),
-    )?;
-    assert!(
-        nested["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("to.bogus")),
-        "{nested}"
-    );
-    let bad = mcp.call(
-        "board_item_move",
-        json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
-    )?;
-    assert!(
-        bad["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("if_version")),
-        "{bad}"
-    );
+    // (the wire params would ignore it) and a bad value names its field. The
+    // unknown name is caller text: the field is the object that holds it.
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
+    for (label, arguments, tool, field) in [
+        (
+            "unknown field",
+            json!({ "surprise": 1 }),
+            "board_whoami",
+            None,
+        ),
+        (
+            "unknown nested field",
+            json!({ "item": item, "to": { "status": "done", "bogus": true } }),
+            "board_item_move",
+            Some("to"),
+        ),
+        (
+            "wrong field type",
+            json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
+            "board_item_move",
+            Some("if_version"),
+        ),
+        (
+            "position variant type",
+            json!({ "item": item, "to": { "status": "done", "position": { "before": [marker] } } }),
+            "board_item_move",
+            Some("to.position.before"),
+        ),
+        (
+            "missing required argument",
+            json!({ "all_boards": true, marker.as_str(): 1 }),
+            "board_item_query",
+            Some("filter"),
+        ),
+        (
+            "missing title",
+            json!({ "board": "web", "kind": "task" }),
+            "board_item_create",
+            Some("title"),
+        ),
+        (
+            "missing link target",
+            json!({ "board": "web", "kind": "task", "title": "t", "links": [{"kind": "url"}] }),
+            "board_item_create",
+            Some("links[0].target"),
+        ),
+        (
+            "null required argument",
+            json!({ "all_boards": true, "filter": null, marker.as_str(): 1 }),
+            "board_item_query",
+            Some("filter"),
+        ),
+    ] {
+        let refused = mcp.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )?;
+        let result = &refused["result"];
+        let error = &result["structuredContent"]["error"];
+        assert!(result["isError"] == true, "{label}: isError matches: false");
+        assert!(
+            error["code"] == "invalid_request",
+            "{label}: code matches: false"
+        );
+        assert!(
+            error["message"] == fixed_message,
+            "{label}: message matches: false"
+        );
+        assert!(
+            error["details"]["reason"] == "malformed_request",
+            "{label}: details.reason matches: false"
+        );
+        assert!(
+            match field {
+                Some(name) => error["details"].get("field") == Some(&json!(name)),
+                None => error["details"].get("field").is_none(),
+            },
+            "{label}: details.field matches: false"
+        );
+        let text = refused.to_string();
+        assert!(
+            !["surprise", "bogus", "two", marker.as_str()]
+                .iter()
+                .any(|value| text.contains(*value)),
+            "{label}: the reply text"
+        );
+    }
 
     let unknown = mcp.request(
         "tools/call",
@@ -597,21 +679,16 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         .as_str()
         .context("item id")?
         .to_owned();
+    // Workaround: waits until the new token is saved before the wait reconnects.
+    let release_stream = hold_event_stream_close(home.path())?;
     let mut mcp = home.mcp(Some("alice"))?;
     let pending = mcp.send(
         "tools/call",
         json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
     )?;
-    // Rotate only once the wait follows the event stream (the daemon counts
-    // its subscriber): the rotation revokes the token that the stream uses,
-    // so the stream ends and the wait re-reads the credential file.
     let following = std::time::Instant::now() + Duration::from_secs(5);
-    while home.ok(None, &["daemon", "status"])?["subscribers"]
-        .as_u64()
-        .unwrap_or(0)
-        == 0
-    {
+    while home.ok(None, &["daemon", "status"])?["subscribers"].as_u64() != Some(1) {
         ensure!(
             std::time::Instant::now() < following,
             "the wait does not follow the event stream"
@@ -619,6 +696,7 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     home.ok(Some("alice"), &["agent", "rotate-token"])?;
+    release_stream.send(())?;
     let result = mcp.reply(pending)?["result"].clone();
     assert_eq!(
         result["structuredContent"]["reason"], "timeout",
@@ -628,6 +706,55 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         result["structuredContent"]["may_have_missed"], true,
         "a timeout after a credential retry does not say so: {result}"
     );
+    Ok(())
+}
+
+fn hold_event_stream_close(home: &Path) -> Result<mpsc::Sender<()>> {
+    let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
+    let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
+    let upstream = socket.with_file_name("up.sock");
+    std::fs::rename(&socket, &upstream)?;
+    let listener = UnixListener::bind(&socket)?;
+    let (release, held_close) = mpsc::channel();
+    let held_close = Arc::new(Mutex::new(Some(held_close)));
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (upstream, held_close) = (upstream.clone(), Arc::clone(&held_close));
+            thread::spawn(move || relay_until_close(client, &upstream, &held_close));
+        }
+    });
+    Ok(release)
+}
+
+fn relay_until_close(
+    mut client: UnixStream,
+    upstream: &Path,
+    held_close: &Mutex<Option<mpsc::Receiver<()>>>,
+) -> Result<()> {
+    let Some((mut head, body)) = read_http(&mut BufReader::new(&client))? else {
+        return Ok(());
+    };
+    let release = head
+        .lines()
+        .next()
+        .filter(|line| line.starts_with("GET ") && line.contains(board_protocol::PATH_EVENTS))
+        .and_then(|_| {
+            held_close
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        });
+    if release.is_some() {
+        head = head.replacen(" HTTP/1.1\r\n", " HTTP/1.0\r\n", 1);
+    }
+    head.insert_str(head.len() - 2, "connection: close\r\n");
+    let mut daemon = UnixStream::connect(upstream)?;
+    daemon.write_all(head.as_bytes())?;
+    daemon.write_all(&body)?;
+    std::io::copy(&mut daemon, &mut client)?;
+    if let Some(release) = release {
+        release.recv_timeout(REPLY_TIMEOUT)?;
+    }
     Ok(())
 }
 

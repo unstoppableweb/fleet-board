@@ -3250,6 +3250,188 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "Bring an item's latest cleared wait back as its active wait, with the same questions and asker (no repost). A comment by the waited-on agent clears a wait; use this to ask again. `wait` (the `wait_id` from `board_item_get_wait`) re-activates only that wait: another wait or an answered wait is `conflict` with `wait_cleared`. When that wait is active already, nothing changes.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the\nlatest cleared wait of an item back as its active wait.",
+      "properties": {
+        "idempotency_key": {
+          "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
+          "type": "string"
+        },
+        "if_owner": {
+          "additionalProperties": false,
+          "description": "Apply only when the current owner matches; null requires an unowned item.",
+          "properties": {
+            "id": {
+              "description": "Stable id.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Current normalized name.",
+              "type": "string"
+            },
+            "presence": {
+              "additionalProperties": false,
+              "description": "Daemon-derived presence; omitted from stored and historical projections.\nAccepted and ignored on input, so an owner read from an item can be\npassed back as a guard unchanged.",
+              "properties": {
+                "last_seen_at": {
+                  "description": "The most recent authenticated request, rounded down to a minute.",
+                  "format": "int64",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "description": "The state derived by the daemon.",
+                  "oneOf": [
+                    {
+                      "const": "active",
+                      "description": "Seen recently or holding an open stream.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "inactive",
+                      "description": "No recent request and no open stream.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "disabled",
+                      "description": "Authentication has been disabled.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "expired",
+                      "description": "The agent's configured expiry has passed.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "if_version": {
+          "description": "Apply only when the item still has this version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "item": {
+          "description": "Item id, board-local number or key.",
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "description": "Whether a status belongs to tasks or projects.",
+              "oneOf": [
+                {
+                  "const": "task",
+                  "description": "A task item.",
+                  "type": "string"
+                },
+                {
+                  "const": "project",
+                  "description": "A project item.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Expected item kind."
+        },
+        "wait": {
+          "description": "The wait to re-activate: the `wait_id` that the caller read (from\n`get_wait`, a notice or an event). Another wait, an answered wait or\nno wait is `conflict/wait_cleared` and writes nothing. When the wait\nis active already, nothing changes. Omitted: the latest cleared wait.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "name": "board_item_reactivate_wait",
+    "x-toolset": "core"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read an item's latest wait: `state` is `active`, `cleared` (it can still be answered with `board_item_answer_wait` and re-activated) or `answered`, with its `wait_id` and questions. No `wait` in the result means the item has no wait that can be named.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Parameters for `get_wait` (feature `wait.reactivate`).",
+      "properties": {
+        "item": {
+          "description": "Item id, board-local number or key.",
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "description": "Whether a status belongs to tasks or projects.",
+              "oneOf": [
+                {
+                  "const": "task",
+                  "description": "A task item.",
+                  "type": "string"
+                },
+                {
+                  "const": "project",
+                  "description": "A project item.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Expected item kind."
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "name": "board_item_get_wait",
+    "x-toolset": "core"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Answer a structured wait addressed to you and clear it. Give `wait` (the item's `wait_id`; required) and one answer per question id, with option indexes and/or freeform text.",
     "inputSchema": {
       "additionalProperties": false,
@@ -3374,6 +3556,10 @@ expression: listed
             "integer",
             "null"
           ]
+        },
+        "newest_first": {
+          "description": "List the newest events first (feature `list.newest_first`). The\nnext token then pages to older events, and `since` is still the\nlower bound. Send the same item and `since` with each `next` token:\na token of the other order, or one that another item or `since`\nmade, is `invalid_request`.",
+          "type": "boolean"
         },
         "since": {
           "anyOf": [
@@ -3576,6 +3762,10 @@ expression: listed
             "integer",
             "null"
           ]
+        },
+        "newest_first": {
+          "description": "List the newest comments first (feature `list.newest_first`). The\nnext token then pages to older comments. Send the same item with\neach `next` token: a token of the other order, or one that another\nitem made, is `invalid_request`.",
+          "type": "boolean"
         }
       },
       "required": [

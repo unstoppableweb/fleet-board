@@ -76,7 +76,11 @@ pub use inbox::{
     comment_threads_contract, inbox_direct_contract,
     inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
     inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
-    structured_wait_answer_race_contract, structured_wait_contract, waiting_on_contract,
+    structured_wait_answer_race_contract, structured_wait_contract,
+    wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
+    wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
+    wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
+    wait_reactivate_stored_text_contract, waiting_on_contract,
 };
 mod history;
 pub use history::{
@@ -124,6 +128,8 @@ pub use group::{
     facet_counts_contract, grouped_paging_change_contract, grouped_scope_snapshot_contract,
     query_groups_contract,
 };
+mod newest_first;
+pub use newest_first::newest_first_contract;
 mod stats;
 pub use stats::stats_contract;
 mod title_search;
@@ -2360,6 +2366,7 @@ where
     Box::pin(query_groups_contract(factory().await)).await?;
     Box::pin(facet_counts_contract(factory().await)).await?;
     Box::pin(stats_contract(factory().await)).await?;
+    Box::pin(newest_first_contract(factory().await)).await?;
     Box::pin(grouped_paging_change_contract(factory().await)).await?;
     Box::pin(title_search_contract(factory().await)).await?;
     board_status_contract(factory().await).await?;
@@ -2380,6 +2387,13 @@ where
     waiting_on_contract(factory().await).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
+    Box::pin(wait_reactivate_contract(factory().await)).await?;
+    wait_reactivate_concurrency_contract(factory().await).await?;
+    Box::pin(wait_reactivate_stored_text_contract(factory().await)).await?;
+    wait_answered_comment_delete_contract(factory().await).await?;
+    wait_lookup_ignores_custom_field_contract(factory().await).await?;
+    wait_reactivate_duplicate_active_contract(factory().await).await?;
+    wait_reactivate_attachment_context_board_contract(factory().await).await?;
     disable_agent_releases_owned_items_contract(factory().await).await?;
     heartbeat_idempotency_contract(factory().await).await?;
     heartbeat_steal_race_contract(factory().await).await?;
@@ -2569,6 +2583,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::stats_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn newest_first_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::newest_first_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -2952,6 +2973,56 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::structured_wait_answer_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_reactivate_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_reactivate_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_reactivate_concurrency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_reactivate_concurrency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_reactivate_stored_text_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_reactivate_stored_text_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_answered_comment_delete_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_answered_comment_delete_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_lookup_ignores_custom_field_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_lookup_ignores_custom_field_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_reactivate_duplicate_active_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_reactivate_duplicate_active_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_reactivate_attachment_context_board_contract()
+            -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_reactivate_attachment_context_board_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

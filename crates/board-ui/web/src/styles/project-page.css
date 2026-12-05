@@ -1,34 +1,28 @@
 /* ---- The project page ------------------------------
    A project's page (views/ProjectPage.tsx, a lazy chunk): the tabs under
-   the page header, the Overview's Progress and Assignees in the gutter, and
+   the page header, Progress and Assignees in the shared gutter, and
    the Activity and Tasks tabs at the lane's width. Colors are tokens; the
    burndown's geometry is its SVG attributes. */
 
-.project-top,
-.project-tabs {
-  display: flex;
-  width: 100%;
-  max-width: 760px;
-  margin: 0 auto;
-  padding: var(--space-item) var(--space-group) 0;
-  box-sizing: border-box;
-}
+@media (max-width: 900px) {
+  .item-page .project-page .page-grid {
+    grid-template-areas:
+      "top"
+      "lane"
+      "gutter";
+  }
 
-.project-top {
-  flex-direction: column;
-  gap: var(--space-group);
-  padding-top: var(--space-section);
+  .item-page .project-page .page-gutter {
+    border-bottom: 0;
+    margin-top: var(--space-group);
+    margin-bottom: 0;
+  }
 }
 
 .project-panel {
   display: flex;
   flex-direction: column;
   gap: var(--space-group);
-  width: 100%;
-  max-width: 760px;
-  margin: 0 auto;
-  padding: var(--space-section) var(--space-group);
-  box-sizing: border-box;
 }
 
 .project-panel[hidden] {
@@ -37,6 +31,14 @@
 
 .project-panel > .item-section > .comment-form {
   margin-bottom: var(--space-group);
+}
+
+.project-panel .activity-item > a {
+  flex: none;
+}
+
+.project-panel .activity-item > .history-actor {
+  overflow-wrap: anywhere;
 }
 
 .project-filter {
@@ -179,16 +181,4 @@
   flex: none;
   color: var(--fg-tertiary);
   font-variant-numeric: tabular-nums;
-}
-
-/* Narrow: the tabs and tab panels take the phone's gutters. */
-@media (max-width: 600px) {
-  .project-top,
-  .project-tabs {
-    padding: var(--space-item) var(--space-item) 0;
-  }
-
-  .project-panel {
-    padding: var(--space-group) var(--space-item);
-  }
 }

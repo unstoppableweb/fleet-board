@@ -65,8 +65,32 @@ struct StreamingCli {
     readers: Vec<JoinHandle<std::io::Result<()>>>,
 }
 
+/// Installs a SIGCHLD handler once for this test process, before its first
+/// child. With the handler, the kernel keeps each exited child until its own
+/// handle reaps it, so a kill after `try_wait` reaches only that child.
+/// tokio's handler stays after its runtime drops.
+fn keep_children_until_reaped() -> Result<()> {
+    static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+                            .map(drop)
+                    })
+                })
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(|error| anyhow::anyhow!("install the SIGCHLD handler: {error}"))
+}
+
 impl Board {
     fn new() -> Result<Self> {
+        keep_children_until_reaped()?;
         let binary = PathBuf::from(env!("CARGO_BIN_EXE_board"));
         let mut candidates = Vec::new();
         if let Some(bin) = std::env::var_os("BOARDD_BIN") {
@@ -160,6 +184,41 @@ impl Board {
             cli.diagnostics()
         );
         Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    /// Runs a `test-delivery` probe (`args` holds `--json`) until its channel
+    /// admits it.
+    fn probe_when_free(&self, identity: Option<&str>, args: &[&str]) -> Result<Value> {
+        const BUSY: &str = "the channel is busy; retry later";
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let cli = self.cli();
+            let mut command = cli.command();
+            if let Some(identity) = identity {
+                command.env("BOARD_AGENT", identity);
+            }
+            command.args(args);
+            let line = render_command(env!("CARGO_BIN_EXE_board"), args);
+            let out = cli.run_command(command, Stdio::null(), &line, INVOCATION_TIMEOUT)?;
+            if out.status.code() == Some(0) {
+                assert!(
+                    out.stderr.is_empty(),
+                    "unexpected stderr\n{}",
+                    cli.diagnostics()
+                );
+                return Ok(serde_json::from_slice(&out.stdout)?);
+            }
+            let busy = [&out.stdout, &out.stderr]
+                .into_iter()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains(BUSY));
+            if !busy {
+                bail!("the probe failed\n{}", cli.diagnostics());
+            }
+            if Instant::now() >= until {
+                bail!("the channel stayed busy for 30 s: {line}");
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
     }
 
     fn json_with_stdin_as(&self, identity: &str, args: &[&str], input: &[u8]) -> Result<Value> {
@@ -1975,6 +2034,53 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     assert!(cleared["item"].get("waiting_by").is_none());
+    let plain_wait_id = waiting["item"]["wait_id"]
+        .as_str()
+        .context("plain wait id")?
+        .to_owned();
+    let reactivated = board.json(&[
+        "-b",
+        "web",
+        "task",
+        "ask",
+        tid,
+        "--reactivate",
+        "--wait",
+        &plain_wait_id,
+    ])?;
+    assert_eq!(reactivated["item"]["waiting_on"]["name"], "wait-owner");
+    assert_eq!(reactivated["item"]["waiting_by"]["name"], "test");
+    assert_eq!(
+        reactivated["item"]["waiting_question"],
+        "Need an API decision"
+    );
+    assert_eq!(reactivated["item"]["wait_id"], plain_wait_id.as_str());
+    let unchanged = board.json(&["-b", "web", "task", "ask", tid, "--reactivate"])?;
+    assert_eq!(unchanged["item"]["version"], reactivated["item"]["version"]);
+    let wait_conflict = board.output(
+        &[
+            "-b",
+            "web",
+            "task",
+            "ask",
+            tid,
+            "wait-owner",
+            "Need an API decision",
+            "--wait",
+            &plain_wait_id,
+        ],
+        64,
+    )?;
+    let wait_conflict: Value = serde_json::from_slice(&wait_conflict.stderr)?;
+    assert_eq!(wait_conflict["error"]["code"], "invalid_request");
+    assert!(
+        wait_conflict["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot be used with")),
+        "{wait_conflict}"
+    );
+    let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
+    assert!(cleared["item"].get("waiting_on").is_none());
     board.json(&["-b", "web", "task", "subscribe", tid])?;
     let shown = board.json(&["-b", "web", "task", "show", tid])?;
     let subscribers = shown["item"]["subscribers"]
@@ -5235,7 +5341,7 @@ fn inbox_hook_closed_stdout_does_not_ack_and_held_stdin_has_a_deadline() -> Resu
             break;
         }
         if Instant::now() >= until {
-            child.kill()?;
+            kill_and_reap(&mut child, LINE_WAIT)?;
             bail!("hook waited indefinitely for stdin");
         }
         thread::sleep(POLL_INTERVAL);
@@ -5278,6 +5384,89 @@ fn inbox_hook_daemon_down_is_silent_and_never_autostarts() -> Result<()> {
     }
     assert!(!board.home.path().join("run/daemon.json").exists());
     assert!(daemon_pid(board.home.path()).is_none());
+    Ok(())
+}
+
+/// `agent test-delivery` with no `--channel` probes every channel: a channel
+/// whose probe returns an error (here the busy answer) gets an `errors`
+/// entry, the next channel is still probed, and the exit code is the first
+/// error's code, after all the output.
+#[test]
+fn test_delivery_of_all_channels_goes_on_after_an_error() -> Result<()> {
+    let board = Board::new()?;
+    let dir = board.home.path();
+    let gate = dir.join("gate");
+    let slow = dir.join("slow");
+    let fast = dir.join("fast");
+    write_script(
+        &slow,
+        "#!/bin/sh\ncat > /dev/null\n: > \"$1/started\"\nwhile [ -f \"$1/gate\" ]; do sleep 0.05; done\n",
+    )?;
+    write_script(&fast, "#!/bin/sh\ncat > /dev/null\n")?;
+    fs::write(&gate, "")?;
+    let spec =
+        |relay: &PathBuf| format!("exec:{}", json!({"argv": [relay, dir], "timeout_secs": 60}));
+    let registered = board.json(&[
+        "agent",
+        "register",
+        "worker",
+        "--deliver",
+        &spec(&slow),
+        "--deliver",
+        &spec(&fast),
+        "--yes",
+    ])?;
+    let channels = &registered["agent"]["delivery_channels"];
+    let busy = channels[0]["id"].as_str().context("busy channel")?;
+    let free = channels[1]["id"].as_str().context("free channel")?;
+    let (held, json_out, text_out) = thread::scope(|scope| -> Result<_> {
+        let held =
+            scope.spawn(|| board.json(&["agent", "test-delivery", "worker", "--channel", busy]));
+        let until = Instant::now() + Duration::from_secs(30);
+        while !dir.join("started").exists() {
+            if Instant::now() >= until {
+                fs::remove_file(&gate)?;
+                bail!("the probe of the first channel did not start");
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+        let json_out = board
+            .cli()
+            .run(&["--json", "agent", "test-delivery", "worker", "--admin"]);
+        let text_out = board
+            .cli()
+            .run(&["agent", "test-delivery", "worker", "--admin"]);
+        fs::remove_file(&gate)?;
+        let held = held
+            .join()
+            .map_err(|_| anyhow::anyhow!("the probe thread panicked"))?;
+        Ok((held?, json_out?, text_out?))
+    })?;
+    assert_eq!(held["results"][0]["outcome"], "delivered");
+    assert_eq!(
+        String::from_utf8(text_out.stdout)?,
+        format!("{busy} error unavailable: the channel is busy; retry later\n{free} delivered\n")
+    );
+    assert_eq!(
+        text_out.status.code(),
+        Some(1),
+        "the busy error's exit code"
+    );
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "the busy error's exit code"
+    );
+    let value: Value = serde_json::from_slice(&json_out.stdout).context("no JSON on stdout")?;
+    assert_eq!(value["errors"][0]["channel"], busy);
+    assert_eq!(value["results"][0]["channel"], free);
+    let masked = serde_json::to_string(&value)?
+        .replace(busy, "<busy>")
+        .replace(free, "<free>");
+    assert_golden(
+        "agent-test-delivery-busy.json",
+        &serde_json::from_str(&masked)?,
+    )?;
     Ok(())
 }
 
@@ -5462,6 +5651,62 @@ fn write_script(path: &std::path::Path, source: impl AsRef<[u8]>) -> Result<()> 
 }
 
 #[test]
+fn all_channel_probes_report_client_errors_and_continue() -> Result<()> {
+    let board = Board::new()?;
+    let dir = board.home.path();
+    let first_relay = dir.join("first-probe");
+    let later_relay = dir.join("later-probe");
+    write_script(&first_relay, "#!/bin/sh\n/bin/cat > /dev/null\n")?;
+    write_script(
+        &later_relay,
+        "#!/bin/sh\n/bin/cat > /dev/null\nprintf 'ran\\n' >> \"$1\"\n",
+    )?;
+    let ran = dir.join("later-runs");
+    let first_spec = format!("exec:{}", json!({"argv": [first_relay]}));
+    let later_spec = format!("exec:{}", json!({"argv": [later_relay, ran]}));
+    let registered = board.json(&[
+        "agent",
+        "register",
+        "worker",
+        "--deliver",
+        &first_spec,
+        "--deliver",
+        &later_spec,
+        "--yes",
+    ])?;
+    let channels = &registered["agent"]["delivery_channels"];
+    let first = channels[0]["id"]
+        .as_str()
+        .context("the first channel exists")?;
+    let later = channels[1]["id"]
+        .as_str()
+        .context("the later channel exists")?;
+    for (failure, code, exit) in [
+        ("unauthorized", "unauthorized", 7),
+        ("forbidden", "forbidden", 1),
+        ("lost", "internal", 9),
+    ] {
+        let _proxy = TestProxy::start(dir, ProxyMode::ProbeError(first.to_owned(), failure))?;
+        let args = ["agent", "test-delivery", "worker", "--admin"];
+        let text = board.cli().run(&args)?;
+        let output = board.cli().run(&[&["--json"], args.as_slice()].concat())?;
+        let value: Value = serde_json::from_slice(&output.stdout)
+            .context("all channel results are emitted as JSON")?;
+        assert_eq!(value["errors"][0]["channel"], first);
+        assert_eq!(value["errors"][0]["error"]["code"], code);
+        assert_eq!(value["results"][0]["channel"], later);
+        assert_eq!(value["results"][0]["outcome"], "delivered");
+        assert_eq!(output.status.code(), Some(exit));
+        assert_eq!(text.status.code(), Some(exit));
+        let stdout = String::from_utf8(text.stdout)?;
+        assert!(stdout.starts_with(&format!("{first} error {code}: ")));
+        assert!(stdout.ends_with(&format!("{later} delivered\n")));
+    }
+    assert_eq!(fs::read_to_string(ran)?.lines().count(), 6);
+    Ok(())
+}
+
+#[test]
 fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> Result<()> {
     let board = Board::new()?;
     board.board()?;
@@ -5490,7 +5735,8 @@ fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> R
     let probe_payload: Value = serde_json::from_str(fs::read_to_string(&payload)?.trim())?;
     assert_eq!(probe_payload["unread"], 0);
     assert_eq!(
-        board.json_as("worker", &["agent", "test-delivery"])?["results"][0]["outcome"],
+        board.probe_when_free(Some("worker"), &["--json", "agent", "test-delivery"])?["results"][0]
+            ["outcome"],
         "delivered"
     );
     let token = fs::read_to_string(board.home.path().join("agents/worker.token"))?;
@@ -5533,8 +5779,12 @@ fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> R
     ])?;
     let item_id = item["item"]["id"].as_str().context("item id")?;
     board.json_as("worker", &["inbox", "mark-read", "--all"])?;
-    // Successful probe serializes with preceding attempts on this channel.
-    board.json(&["agent", "test-delivery", "worker"])?;
+    // A probe that a channel admits has no earlier attempt of the channel
+    // running.
+    board.probe_when_free(
+        None,
+        &["--json", "agent", "test-delivery", "worker", "--admin"],
+    )?;
     fs::write(&payload, "")?;
     board.json(&["comment", "add", item_id, "A single delivered comment"])?;
     let until = Instant::now() + Duration::from_secs(20);
@@ -5588,7 +5838,10 @@ fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> R
         thread::sleep(POLL_INTERVAL);
     }
     assert_eq!(
-        board.json_as("worker", &["agent", "test-delivery", "--channel", channel])?["results"][0]["outcome"],
+        board.probe_when_free(
+            Some("worker"),
+            &["--json", "agent", "test-delivery", "--channel", channel]
+        )?["results"][0]["outcome"],
         "retrying"
     );
     board.output(&["agent", "update", "worker", "--clear-delivery"], 64)?;
@@ -5733,7 +5986,7 @@ fn inbox_hook_blocked_stdout_exits_on_deadline_without_acknowledging() -> Result
             break;
         }
         if Instant::now() >= until {
-            child.kill()?;
+            kill_and_reap(&mut child, LINE_WAIT)?;
             bail!("blocked stdout prevented hook deadline/shutdown");
         }
         thread::sleep(POLL_INTERVAL);
@@ -6626,7 +6879,7 @@ fn token_in_text_is_refused_with_exit_64_and_no_echo() -> Result<()> {
 }
 
 /// What a `TestProxy` changes on the way to and from the test daemon.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ProxyMode {
     /// Removes the `query` feature from the hello, as a boardd older than
     /// the feature does.
@@ -6645,6 +6898,7 @@ enum ProxyMode {
     /// cursor in `RESET_PROXY`, and records the `Last-Event-ID` of each
     /// event-stream request there; the other requests are copied.
     ResetFirstEvents,
+    ProbeError(String, &'static str),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -6691,11 +6945,14 @@ impl TestProxy {
         let original = fs::read(&record)?;
         let mut info: Value = serde_json::from_slice(&original)?;
         let upstream = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
-        let socket = home.join(match mode {
+        let socket = home.join(match &mode {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
+            ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
+            ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
+            ProxyMode::ProbeError(..) => "run/probe-lost.sock",
         });
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
@@ -6707,7 +6964,8 @@ impl TestProxy {
                     match listener.accept() {
                         Ok((client, _)) => {
                             let upstream = upstream.clone();
-                            thread::spawn(move || proxy(client, &upstream, mode));
+                            let mode = mode.clone();
+                            thread::spawn(move || proxy(client, &upstream, &mode));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(POLL_INTERVAL);
@@ -6749,7 +7007,7 @@ impl Drop for TestProxy {
 fn proxy(
     mut client: std::os::unix::net::UnixStream,
     upstream: &std::path::Path,
-    mode: ProxyMode,
+    mode: &ProxyMode,
 ) -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
     // A socket accepted from a non-blocking listener can inherit the flag.
@@ -6777,7 +7035,41 @@ fn proxy(
         {
             return Ok(());
         }
+        let mut body = Vec::new();
+        if let ProxyMode::ProbeError(channel, failure) = mode
+            && head.starts_with(b"POST ")
+        {
+            let length = request_line
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or_default();
+            body.resize(length, 0);
+            client.read_exact(&mut body)?;
+            let request: Value = serde_json::from_slice(&body)?;
+            if request["method"] == "test_delivery"
+                && request["params"]["channel"] == channel.as_str()
+            {
+                if *failure == "lost" {
+                    return Ok(());
+                }
+                let response = json!({"ok":false,"error":{
+                    "code":failure,"message":"the probe is not permitted","retryable":false
+                }});
+                return reply_with(
+                    &mut client,
+                    b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+                    &serde_json::to_vec(&response)?,
+                );
+            }
+        }
         server.write_all(&head)?;
+        server.write_all(&body)?;
         let (mut from_client, mut to_server) = (client.try_clone()?, server.try_clone()?);
         let forward = thread::spawn(move || {
             let _ = std::io::copy(&mut from_client, &mut to_server);
@@ -6802,7 +7094,7 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
-        ProxyMode::FutureField | ProxyMode::ResetFirstEvents => None,
+        ProxyMode::FutureField | ProxyMode::ResetFirstEvents | ProxyMode::ProbeError(..) => None,
     };
     if let (Some(removed), Some(features)) =
         (removed, welcome["manifest"]["features"].as_array_mut())
