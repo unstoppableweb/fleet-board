@@ -1485,6 +1485,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
 
+    /// Reads an item's events in descending sequence order (the same events
+    /// as [`Store::item_history_since`], newest first). `since` is still the
+    /// lower bound, so the pages walk down to it. The `next` token pages to
+    /// older events. A token that [`Store::item_history_since`] made (or the
+    /// reverse) is `Invalid`, and so is a token that another read, item or
+    /// `since` made.
+    async fn item_history_newest_first(
+        &self,
+        item: ItemId,
+        since: Option<ActivitySince>,
+        page: PageRequest,
+    ) -> Result<Page<Event>, StoreError>;
+
     /// Reads item-scoped events newest first for one validated activity scope.
     async fn activity(
         &self,
@@ -1521,6 +1534,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Lists a item's comments in creation order.
     async fn list_comments(
+        &self,
+        item: ItemId,
+        page: PageRequest,
+    ) -> Result<Page<Comment>, StoreError>;
+
+    /// Lists an item's comments in descending creation order (the same
+    /// comments as [`Store::list_comments`], newest first, with the same
+    /// content). The `next` token pages to older comments. A token that
+    /// [`Store::list_comments`] made (or the reverse) is `Invalid`, and so is
+    /// a token that another read or item made.
+    async fn list_comments_newest_first(
         &self,
         item: ItemId,
         page: PageRequest,

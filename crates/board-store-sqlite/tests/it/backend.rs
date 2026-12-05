@@ -8,7 +8,10 @@ use board_core::{
     },
 };
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx};
-use board_store_sqlite::{SCHEMA_VERSION, SqliteStore, test_support::CompactionCounts};
+use board_store_sqlite::{
+    SCHEMA_VERSION, SqliteStore,
+    test_support::{self, CompactionCounts},
+};
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 
@@ -399,6 +402,53 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
     });
     assert_eq!(item_event["item"]["fields"], expected_fields);
     assert_eq!(item_result["item"]["fields"], expected_fields);
+    Ok(())
+}
+
+/// The newest-first comment and history pages are index range scans in
+/// descending order, with no sort and no table scan (no extra index).
+#[test]
+fn newest_first_queries_use_the_item_indexes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("plan.db");
+    let store = SqliteStore::open(&path)?;
+    let connection = Connection::open(&path)?;
+    // The statements come from the builders that the production reads call:
+    // every first page and continuation, and the history with a time `since`.
+    let mut queries = Vec::new();
+    for continuation in [false, true] {
+        queries.push((
+            test_support::comments_newest_first_sql(continuation),
+            "comments_item",
+        ));
+        for since_at in [false, true] {
+            queries.push((
+                test_support::history_sql(true, continuation, since_at),
+                "events_item",
+            ));
+        }
+    }
+    assert_eq!(queries.len(), 6);
+    for (sql, index) in queries {
+        let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let plan: Vec<String> = stmt
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(
+                    rusqlite::types::Null,
+                    stmt.parameter_count(),
+                )),
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<Result<_, _>>()?;
+        let plan = plan.join(" | ");
+        assert!(
+            plan.contains(&format!("USING INDEX {index}")),
+            "{sql}\n  -> {plan}"
+        );
+        assert!(!plan.contains("SCAN"), "{sql}\n  -> {plan}");
+        assert!(!plan.contains("USE TEMP B-TREE"), "{sql}\n  -> {plan}");
+    }
+    drop(store);
     Ok(())
 }
 

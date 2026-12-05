@@ -3605,17 +3605,24 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let page = page_request(params.limit, params.after)?;
-                let events = match params.since {
-                    Some(since) => self
-                        .store
-                        .item_history_since(item, Some(since), page)
+                let events = if params.newest_first {
+                    self.store
+                        .item_history_newest_first(item, params.since, page)
                         .await
-                        .map_err(map_store_error)?,
-                    None => self
-                        .store
-                        .item_history(item, page)
-                        .await
-                        .map_err(map_store_error)?,
+                        .map_err(map_store_error)?
+                } else {
+                    match params.since {
+                        Some(since) => self
+                            .store
+                            .item_history_since(item, Some(since), page)
+                            .await
+                            .map_err(map_store_error)?,
+                        None => self
+                            .store
+                            .item_history(item, page)
+                            .await
+                            .map_err(map_store_error)?,
+                    }
                 };
                 let board = self.store.store_id();
                 value(&EventPage {
@@ -3759,11 +3766,12 @@ impl Board {
                     .map_err(map_store_error)?;
                 let page = page_request(params.limit, params.after)?;
                 value(
-                    &self
-                        .store
-                        .list_comments(item, page)
-                        .await
-                        .map_err(map_store_error)?,
+                    &if params.newest_first {
+                        self.store.list_comments_newest_first(item, page).await
+                    } else {
+                        self.store.list_comments(item, page).await
+                    }
+                    .map_err(map_store_error)?,
                 )
             }
             RequestBody::ListThread(params) => {
