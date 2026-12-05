@@ -1,11 +1,11 @@
 // A project's page (the item panel's page layout for a project; a lazy
 // chunk of its own): the Overview, Activity and Tasks tabs, the tab in the
-// address (`…/projects/i/<n>/activity`, `/tasks`). Overview is the item's
-// page body with two gutter sections, Progress (counts and a burndown) and
-// Assignees; Activity shows the project's item feed and a paged list of
-// task activity; Tasks is the project's tasks by status. The
-// tasks are read once (`list_items { project }`, at most `PROGRESS_CAP`) and
-// again after a change to one of them, as the Sub-tasks block does.
+// address (`…/projects/i/<n>/activity`, `/tasks`). All tabs share the
+// Progress (counts and a burndown) and Assignees gutter sections. Overview
+// shows the item body; Activity shows the project's item feed and a paged
+// list of task activity; Tasks shows the project's tasks by status. The tasks
+// are read once (`list_items { project }`, at most `PROGRESS_CAP`) and again
+// after a change to one of them, as the Sub-tasks block does.
 //
 // Everything project-only lives here, so the item panel (a typical task
 // open) carries only the loader and its two slots: the page body is built
@@ -18,7 +18,7 @@ import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
 import { hashQuery, itemHash, parseRoute, parseUnifiedRoute, withQuery } from "../route";
 import { redactText } from "../safeLinks";
-import { ActivityFeed, eventItemId, itemLink } from "../store/activity";
+import { ActivityFeed, actorLabel, eventItemId, itemLink } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
 import { projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
@@ -35,8 +35,8 @@ export interface ProjectPageProps {
   project: () => ItemCard;
   /** The board's statuses (both kinds, in board order); empty until read. */
   statuses: () => readonly Status[];
-  /** Builds the Overview body, with `extra` at the end of its gutter. */
-  grid: (extra: JSX.Element) => JSX.Element;
+  /** Builds the page grid with the shared header, gutter sections and tab panels. */
+  grid: (extra: JSX.Element, lane: JSX.Element, pageTop: JSX.Element, overview?: (body: JSX.Element) => JSX.Element) => JSX.Element;
   /** The title and waiting controls, shared across tabs. */
   top: JSX.Element;
   /** The item panel's activity section, shown in the Activity tab. */
@@ -322,20 +322,8 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     return out;
   });
 
-  return (
-    <div class="project-page" data-testid="project-page" data-tab={tab()}>
-      <div class="project-top">{p.top}</div>
-      <div class="project-tabs">
-        <Tabs id={TABS_ID} tabs={TABS} value={tab()} onChange={choose} label="Project" testid="project-tabs" />
-      </div>
-      <div role="tabpanel" id={tabIds(TABS_ID, "overview").panel} aria-labelledby={tabIds(TABS_ID, "overview").tab} hidden={tab() !== "overview"} data-testid="project-overview">
-        {p.grid(
-          <>
-            {progress}
-            {assignees}
-          </>,
-        )}
-      </div>
+  const lane = (
+    <>
       <div role="tabpanel" id={tabIds(TABS_ID, "activity").panel} aria-labelledby={tabIds(TABS_ID, "activity").tab} hidden={tab() !== "activity"} class="project-panel" data-testid="project-activity-tab">
         {p.activity}
         {feedView}
@@ -361,6 +349,31 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           </Show>
         </Show>
       </div>
+    </>
+  );
+  const pageTop = (
+    <div class="page-top">
+      {p.top}
+      <div>
+        <Tabs id={TABS_ID} tabs={TABS} value={tab()} onChange={choose} label="Project" testid="project-tabs" />
+      </div>
+    </div>
+  );
+  return (
+    <div class="project-page" data-testid="project-page" data-tab={tab()}>
+      {p.grid(
+        <>
+          {progress}
+          {assignees}
+        </>,
+        lane,
+        pageTop,
+        (body) => (
+          <div role="tabpanel" id={tabIds(TABS_ID, "overview").panel} aria-labelledby={tabIds(TABS_ID, "overview").tab} hidden={tab() !== "overview"} class="project-panel" data-testid="project-overview">
+            {body}
+          </div>
+        ),
+      )}
     </div>
   );
 }
@@ -391,6 +404,7 @@ function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: (
   const at = p.event.at;
   return (
     <li class="history-entry activity-entry activity-item" data-testid="activity-entry" data-kind={p.event.kind}>
+      <span class="history-actor">{actorLabel(p.event)}</span>
       <span>{activityVerb(p.event.kind)}</span>
       <Show when={item()?.gone ? undefined : item()} fallback={<span class="muted">{item()?.gone ? "a deleted task" : "a task"}</span>}>
         {(task) => {

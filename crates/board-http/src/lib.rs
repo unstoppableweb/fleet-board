@@ -31,7 +31,10 @@ use std::{
 use axum::{
     Extension, Json, Router,
     body::{Body, Bytes},
-    extract::{Path as AxumPath, Query, State, rejection::BytesRejection},
+    extract::{
+        Path as AxumPath, Query, State,
+        rejection::{BytesRejection, PathRejection},
+    },
     http::{self, HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -797,7 +800,19 @@ fn protocol_error(
     if !api {
         return None;
     }
-    let query = if matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
+    let header = headers.get("board-protocol");
+    let query = if header.is_none() && matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
+        // Only the protocol parameter is read before authentication.
+        let undecodable_protocol = uri.query().is_some_and(|query| {
+            query.split('&').any(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                percent_decode_utf8(key).as_deref() == Some("protocol")
+                    && percent_decode_utf8(value).is_none()
+            })
+        });
+        if undecodable_protocol {
+            return Some((StatusCode::BAD_REQUEST, ApiError::malformed_request(None)));
+        }
         Query::<Vec<(String, String)>>::try_from_uri(uri)
             .ok()
             .and_then(|q| {
@@ -808,8 +823,7 @@ fn protocol_error(
     } else {
         None
     };
-    let value = headers
-        .get("board-protocol")
+    let value = header
         .map(|value| value.to_str().unwrap_or_default())
         .or(query.as_deref());
     if let Some(value) = value
@@ -852,7 +866,7 @@ async fn hello(
     }
 }
 
-/// The last redaction check of a response that holds stored text. The
+/// The last credential or redaction check of a response. The
 /// handler puts it on the response, and the request guard runs it after its
 /// own awaits, right before the response goes to hyper (ARCHITECTURE §5
 /// "Buffered copies").
@@ -864,6 +878,8 @@ enum LastCheck {
     /// `generation`. A failed check tells the client to read the current
     /// state first: a resend could create again what the delete removed.
     Replay(u64),
+    /// A reply that needs a credential check but holds no stored text.
+    Credential,
     /// A download's headers: the attachment row must still exist.
     Download {
         generation: u64,
@@ -937,24 +953,9 @@ async fn last_check(
             Some(generation)
         }
         LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
-        LastCheck::Mcp {
-            generation,
-            pending,
-            ..
-        } => {
-            let auth =
-                identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-            // No wait at the credential lock: a pending or unknown change is
-            // the retryable pending-change answer at once. A confirmed
-            // revocation or an expiry comes first (401).
-            if let Some(refusal) = mcp::credential_refusal(auth) {
-                return Err(refusal);
-            }
-            // The reply's own check met a pending change that has ended
-            // since: the answer stays the retryable 503.
-            if pending {
-                return Err(board_daemon::board::credential_change_pending());
-            }
+        LastCheck::Credential => None,
+        LastCheck::Mcp { generation, .. } => {
+            identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
             generation
         }
         LastCheck::Committed { expected, method } => {
@@ -970,25 +971,70 @@ async fn last_check(
             return Err(board_daemon::board::first_run_reply_withheld());
         }
     };
-    if let Some(refusal) = identity.and_then(Authenticated::refusal) {
+    // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
+    // (401), read-first for a keyed replay whose stored result a delete
+    // removed, retryable 503 for a pending or unknown credential change,
+    // then a reply that a delete overtook.
+    if let Some(gate) = &state.egress {
+        gate.at_credential_read().await;
+    }
+    let (refused, pending) = credential_answers(&check, identity);
+    if let Some(refusal) = refused {
         return Err(refusal);
     }
     // A reply that holds no stored data needs no redaction compare.
-    if generation.is_none_or(|generation| store.redaction_generation().started == generation) {
-        return Ok(());
+    let overtaken =
+        generation.is_some_and(|generation| store.redaction_generation().started != generation);
+    let replay = matches!(
+        check,
+        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
+    );
+    if overtaken && replay {
+        return Err(board_daemon::board::stored_result_gone());
     }
-    Err(match check {
-        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. } => {
-            board_daemon::board::stored_result_gone()
-        }
-        LastCheck::Reply(_)
-        | LastCheck::Download { .. }
-        | LastCheck::Mcp { .. }
-        | LastCheck::Committed { .. } => ApiError::unavailable(
+    if let Some(pending) = pending {
+        return Err(pending);
+    }
+    if overtaken {
+        return Err(ApiError::unavailable(
             "a delete committed while the reply was prepared; send the request again",
             true,
-        ),
-    })
+        ));
+    }
+    Ok(())
+}
+
+/// The credential answers of a last check, final first: a confirmed
+/// revocation or expiry as `unauthorized`, and the
+/// retryable pending-change answer for a pending or unknown change (on
+/// `/mcp` also when one of the request's own checks met a pending change
+/// that has ended since).
+fn credential_answers(
+    check: &LastCheck,
+    identity: Option<&Authenticated>,
+) -> (Option<ApiError>, Option<ApiError>) {
+    let Some(auth) = identity else {
+        return (None, None);
+    };
+    match check {
+        LastCheck::Mcp { pending, .. } => {
+            let (refused, retryable) = mcp::credential_answers(auth);
+            (
+                refused,
+                retryable.or_else(|| pending.then(board_daemon::board::credential_change_pending)),
+            )
+        }
+        _ => match auth.refusal() {
+            Some(refusal) if refusal.code == board_protocol::ErrorCode::Unauthorized => {
+                (Some(refusal), None)
+            }
+            pending => (
+                mcp::expired(auth.agent.expires_at)
+                    .then(|| ApiError::unauthorized("the agent credential expired")),
+                pending,
+            ),
+        },
+    }
 }
 
 /// How many times an RPC read runs when a delete or purge begins during
@@ -1046,10 +1092,11 @@ async fn rpc(
     }
     // A probe waits on worker I/O and has no credential-bearing store write.
     // Recheck its caller as for reads before returning the outcome.
-    let mutates = request.body.mutates() && !matches!(request.body, RequestBody::TestDelivery(_));
+    let probe = matches!(request.body, RequestBody::TestDelivery(_));
+    let mutates = request.body.mutates() && !probe;
     // A probe outcome and a shutdown acknowledgement hold no stored text,
     // and running them again is not safe: they are never run again.
-    let rerun = !shutdown && !matches!(request.body, RequestBody::TestDelivery(_));
+    let rerun = !shutdown && !probe;
     let store = state.board.store();
     let mut runs = 0;
     // The first reply of a keyed replay: a run again only reads its stored
@@ -1085,14 +1132,14 @@ async fn rpc(
         // its own commit; with none noted, against the one noted before the
         // dispatch (fail closed). ARCHITECTURE §5 "First-run mutation replies".
         let last = match &result {
-            Ok(_) if rerun && reread && mutates => Some(LastCheck::Replay(generation)),
-            Ok(_) if rerun && reread => Some(LastCheck::Reply(generation)),
-            Ok(_) if rerun && mutates && !first_run_unchecked(&request.body) => {
-                Some(LastCheck::Committed {
-                    expected: note.expected().unwrap_or(generation),
-                    method: request.body.name(),
-                })
-            }
+            Ok(_) if shutdown => None,
+            Ok(_) if probe => Some(LastCheck::Credential),
+            Ok(_) if reread && mutates => Some(LastCheck::Replay(generation)),
+            Ok(_) if reread => Some(LastCheck::Reply(generation)),
+            Ok(_) if mutates && !first_run_unchecked(&request.body) => Some(LastCheck::Committed {
+                expected: note.expected().unwrap_or(generation),
+                method: request.body.name(),
+            }),
             _ => None,
         };
         if reread && let Some(auth) = &identity.0 {
@@ -1228,8 +1275,14 @@ async fn upload_attachment(
 async fn download_attachment(
     State(state): State<Arc<HttpState>>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<AttachmentId>,
+    id: Result<AxumPath<String>, PathRejection>,
 ) -> Response {
+    let id = id
+        .ok()
+        .and_then(|AxumPath(id)| id.parse::<AttachmentId>().ok());
+    let Some(id) = id else {
+        return api_error(ApiError::malformed_request(Some("id")));
+    };
     let Some(attachments) = state.board.attachments() else {
         return api_error(ApiError::unsupported(
             "attachment storage is not configured",
@@ -1320,28 +1373,28 @@ async fn download_attachment(
 fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, ApiError> {
     let item = required_header(headers, HEADER_X_BOARD_ITEM)?
         .parse::<ItemRef>()
-        .map_err(|error| ApiError::invalid_request(format!("invalid item reference: {error}")))?;
+        .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_ITEM)))?;
     let comment = optional_header(headers, HEADER_X_BOARD_COMMENT)?
         .map(|value| {
             value
                 .parse::<CommentId>()
-                .map_err(|error| ApiError::invalid_request(format!("invalid comment id: {error}")))
+                .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_COMMENT)))
         })
         .transpose()?;
-    let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)?;
-    let content_type = optional_header(headers, header::CONTENT_TYPE.as_str())?.map(str::to_owned);
+    let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)
+        .ok_or_else(|| ApiError::malformed_request(Some(HEADER_X_BOARD_ATTACHMENT_NAME)))?;
+    let content_type = optional_header(headers, "Content-Type")?.map(str::to_owned);
     let content_length = optional_header(headers, header::CONTENT_LENGTH.as_str())?
         .map(|value| {
-            value.parse::<u64>().map_err(|_| {
-                ApiError::invalid_request("Content-Length must be an unsigned byte count")
-            })
+            value
+                .parse::<u64>()
+                .map_err(|_| ApiError::malformed_request(Some(header::CONTENT_LENGTH.as_str())))
         })
         .transpose()?;
     let idempotency_key = optional_header(headers, HEADER_X_BOARD_IDEMPOTENCY_KEY)?
         .map(|value| {
-            IdempotencyKey::parse(value).map_err(|error| {
-                ApiError::invalid_request(format!("invalid idempotency key: {error}"))
-            })
+            IdempotencyKey::parse(value)
+                .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_IDEMPOTENCY_KEY)))
         })
         .transpose()?;
     let if_owner = optional_header(headers, HEADER_X_BOARD_IF_OWNER)?
@@ -1349,9 +1402,10 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
             if value == "none" {
                 Ok(None)
             } else {
-                value.parse::<AgentLookup>().map(Some).map_err(|error| {
-                    ApiError::invalid_request(format!("invalid owner reference: {error}"))
-                })
+                value
+                    .parse::<AgentLookup>()
+                    .map(Some)
+                    .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_IF_OWNER)))
             }
         })
         .transpose()?;
@@ -1367,40 +1421,32 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
 }
 
 fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
-    optional_header(headers, name)?
-        .ok_or_else(|| ApiError::invalid_request(format!("missing required {name} header")))
+    optional_header(headers, name)?.ok_or_else(|| ApiError::malformed_request(Some(name)))
 }
 
 fn optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ApiError> {
     let values = headers.get_all(name).iter().collect::<Vec<_>>();
     if values.len() > 1 {
-        return Err(ApiError::invalid_request(format!(
-            "{name} header must not appear more than once"
-        )));
+        return Err(ApiError::malformed_request(Some(name)));
     }
     values
         .first()
         .map(|value| {
-            value.to_str().map_err(|_| {
-                ApiError::invalid_request(format!("{name} header must be valid ASCII"))
-            })
+            value
+                .to_str()
+                .map_err(|_| ApiError::malformed_request(Some(name)))
         })
         .transpose()
 }
 
-fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
+fn percent_decode_utf8(encoded: &str) -> Option<String> {
     let input = encoded.as_bytes();
     let mut output = Vec::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
         if input[index] == b'%' {
-            let high = input.get(index + 1).and_then(|byte| hex_nibble(*byte));
-            let low = input.get(index + 2).and_then(|byte| hex_nibble(*byte));
-            let (Some(high), Some(low)) = (high, low) else {
-                return Err(ApiError::invalid_request(
-                    "attachment name contains an invalid percent escape",
-                ));
-            };
+            let high = hex_nibble(*input.get(index + 1)?)?;
+            let low = hex_nibble(*input.get(index + 2)?)?;
             output.push(high << 4 | low);
             index += 3;
         } else {
@@ -1408,8 +1454,7 @@ fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
             index += 1;
         }
     }
-    String::from_utf8(output)
-        .map_err(|_| ApiError::invalid_request("attachment name is not valid UTF-8"))
+    String::from_utf8(output).ok()
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -1475,17 +1520,16 @@ pub fn needs_credential_recheck(
 }
 
 fn decode_request(body: &[u8]) -> Result<Request, ApiError> {
-    let mut value: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| ApiError::invalid_request(format!("malformed request: {error}")))?;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::malformed_request(None))?;
     // Presence is response-only: a client echoing an agent ref must not change
     // the request's fingerprint or reach the store.
     board_core::strip_agent_presence(&mut value);
     if let Some(method) = value.get("method").and_then(serde_json::Value::as_str)
         && !board_protocol::rpc::METHOD_NAMES.contains(&method)
     {
-        return Err(ApiError::unsupported(format!(
-            "unsupported method: {method}"
-        )));
+        // The reply never repeats the method name.
+        return Err(ApiError::unsupported("unsupported method"));
     }
     // Schema 2 rotates the timeline and renames its prefix. A saved cursor
     // from the reset timeline needs a fresh snapshot, even with a v2 client.
@@ -1499,17 +1543,31 @@ fn decode_request(body: &[u8]) -> Result<Request, ApiError> {
             "cursor predates the identity reset",
         ));
     }
-    serde_json::from_value(value)
-        .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))
+    serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))
 }
 
 fn request_has_on_behalf_of(body: &[u8]) -> Result<bool, ApiError> {
-    let value: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| ApiError::invalid_request(format!("malformed request: {error}")))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::malformed_request(None))?;
     Ok(value
         .get("meta")
         .and_then(serde_json::Value::as_object)
         .is_some_and(|meta| meta.contains_key("on_behalf_of")))
+}
+
+/// Checks for invalid percent escapes or invalid UTF-8 in the query.
+fn query_has_invalid_encoding(uri: &http::Uri) -> bool {
+    uri.query()
+        .is_some_and(|query| query.contains('%') && percent_decode_utf8(query).is_none())
+}
+
+fn event_query(uri: &http::Uri) -> Result<Vec<(String, String)>, ApiError> {
+    if query_has_invalid_encoding(uri) {
+        return Err(ApiError::malformed_request(None));
+    }
+    Query::<Vec<(String, String)>>::try_from_uri(uri)
+        .map(|params| params.0)
+        .map_err(|_| ApiError::malformed_request(None))
 }
 
 async fn events(
@@ -1523,9 +1581,9 @@ async fn events(
     };
     let revoked = authentication.revoked;
     let stream_revoked = revoked.clone();
-    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
-        Ok(params) => params.0,
-        Err(_) => return api_error(ApiError::invalid_request("invalid event query")),
+    let params = match event_query(&uri) {
+        Ok(params) => params,
+        Err(error) => return api_error(error),
     };
     let presence_opt_in = params
         .iter()
@@ -1569,7 +1627,7 @@ async fn events(
                     .await
                     .map(|id| filter.boards.push(id))
                     .map_err(map_store_error),
-                Err(error) => Err(ApiError::invalid_request(format!("board: {error}"))),
+                Err(_) => Err(ApiError::malformed_request(Some("board"))),
             },
             "item" => match value.parse::<ItemRef>() {
                 Ok(ItemRef::Id(id)) => {
@@ -1583,7 +1641,7 @@ async fn events(
                     .await
                     .map(|id| filter.item = Some(id))
                     .map_err(map_store_error),
-                Err(error) => Err(ApiError::invalid_request(format!("item: {error}"))),
+                Err(_) => Err(ApiError::malformed_request(Some("item"))),
             },
             _ => Ok(()),
         };
@@ -1676,9 +1734,9 @@ async fn inbox_events(
     let Some(auth) = identity.0 else {
         return api_error(ApiError::unauthorized("an agent token is required"));
     };
-    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
-        Ok(p) => p.0,
-        Err(_) => return api_error(ApiError::invalid_request("invalid inbox query")),
+    let params = match event_query(&uri) {
+        Ok(params) => params,
+        Err(error) => return api_error(error),
     };
     let presence_opt_in = params
         .iter()
@@ -2116,6 +2174,9 @@ pub mod test_support {
         /// A pause of the next `/mcp` cancellation whose first try of the
         /// decision lock found it held, before its bounded retry.
         cancel_retry: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next last check.
+        credential_read: std::sync::Mutex<Option<ReplyHold>>,
+        body_read: std::sync::Mutex<Option<ReplyHold>>,
         /// When each reported chunk was queued, with the chunk.
         queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
         /// A pause of the next `/mcp` credential check before its store read.
@@ -2157,6 +2218,8 @@ pub mod test_support {
                     cancel: std::sync::Mutex::new(None),
                     cancel_effect: std::sync::Mutex::new(None),
                     cancel_retry: std::sync::Mutex::new(None),
+                    credential_read: std::sync::Mutex::new(None),
+                    body_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
@@ -2356,9 +2419,39 @@ pub mod test_support {
             Self::held(&self.cancel_retry).await;
         }
 
-        /// Holds the next `/mcp` credential check of a read, a replay or a
-        /// wait's result, once, right before its store-backed check
-        /// (`Board::still_valid`). As [`Self::hold_next_reply`].
+        /// Holds the next last check once, as [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_credential_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.credential_read)
+        }
+
+        pub(crate) async fn at_credential_read(&self) {
+            Self::held(&self.credential_read).await;
+        }
+
+        /// Holds the next authenticated `/mcp` body read before it can end.
+        #[must_use]
+        pub fn hold_next_body_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.body_read)
+        }
+
+        pub(crate) async fn at_body_read(&self) {
+            Self::held(&self.body_read).await;
+        }
+
+        /// Holds the next `/mcp` credential check of a read, a replay, a
+        /// wait's result or a cancellation, once, before `Board::still_valid`.
+        /// As [`Self::hold_next_reply`].
         #[must_use]
         pub fn hold_next_store_check(
             &self,
@@ -2498,6 +2591,14 @@ mod test_support {
         }
 
         pub(crate) fn at_cancel_retry(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_credential_read(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_body_read(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

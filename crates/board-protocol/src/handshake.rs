@@ -218,6 +218,9 @@ pub mod feature {
     /// `stats` gives day series of item counts and activity over a date
     /// range (at most 180 days), with board, project and owner filters.
     pub const STATS: &str = "stats";
+    /// `list_comments` and `item_history` take `newest_first`: the page
+    /// lists the newest items first, and its `next` token pages to older ones.
+    pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
     /// Events and comments record the client surface of their write
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
@@ -432,6 +435,7 @@ impl Manifest {
                 feature::TASK_WAIT_MISSED,
                 feature::STATS,
                 feature::DELIVERY_LANES,
+                feature::LIST_NEWEST_FIRST,
             ]
             .into_iter()
             .map(str::to_owned)

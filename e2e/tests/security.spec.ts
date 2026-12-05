@@ -1687,6 +1687,10 @@ test("the backstop flags a token with invisible characters inside, at a hard bre
     ["a percent-encoded invisible character in the next line's continuation", `> bat_${a}\n%E2%80%8B> ${b} now`],
     // An escaped visible character after the continuation is a token character once decoded and normalized (a fullwidth letter): it is counted, never taken as continuation.
     ["an escaped fullwidth letter right after the next line's quote marker", `> bat_${a}\n> ${encodeURIComponent(String.fromCodePoint((b.codePointAt(0) as number) + 0xfee0))}${b.slice(1)} now`],
+    // A continuation line that holds only an escaped letter, before the next line break.
+    ["an escaped fullwidth letter alone on a continuation line, the rest on the next line", `> bat_${a}\n> ${encodeURIComponent(String.fromCodePoint((b.codePointAt(0) as number) + 0xfee0))}\n${b.slice(1)} now`],
+    // An escaped character that normalizes to a quote marker is continuation syntax.
+    ["an escaped fullwidth quote marker at the next line's start", `> bat_${a}\n${encodeURIComponent(String.fromCodePoint(0xff1e))} ${b} now`],
     // PR #148 review run 3: a malformed byte next to an encoded zero-width space never keeps it encoded.
     ["a malformed byte, then an encoded zero-width space before a token", `%FF%E2%80%8Bbat_${tail}`],
     // PR #148 review run 4: overlong spellings decode as the redactor decodes them.

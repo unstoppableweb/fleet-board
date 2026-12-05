@@ -1387,6 +1387,15 @@ mod tests {
             unimplemented!("not used by EventHub tests")
         }
 
+        async fn item_history_newest_first(
+            &self,
+            _item: ItemId,
+            _since: Option<board_core::ActivitySince>,
+            _page: PageRequest,
+        ) -> StoreResult<Page<Event>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
         async fn activity(
             &self,
             _query: board_core::ActivityQuery,
@@ -1424,6 +1433,14 @@ mod tests {
         }
 
         async fn list_comments(
+            &self,
+            _item: ItemId,
+            _page: PageRequest,
+        ) -> StoreResult<Page<Comment>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
+        async fn list_comments_newest_first(
             &self,
             _item: ItemId,
             _page: PageRequest,

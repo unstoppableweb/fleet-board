@@ -3090,7 +3090,18 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "after": "history-next",
         "item": "web#42",
         "limit": 50,
+        "newest_first": true,
         "since": "dbs_00000000000000000000000000.7.0a0b0c0d"
+      }
+    },
+    "item_history_default": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "item_history",
+      "params": {
+        "item": "web#42",
+        "limit": 50
       }
     },
     "join_board": {
@@ -3176,6 +3187,17 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "method": "list_comments",
       "params": {
         "after": "comments-next",
+        "item": "web#42",
+        "limit": 20,
+        "newest_first": true
+      }
+    },
+    "list_comments_default": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "list_comments",
+      "params": {
         "item": "web#42",
         "limit": 20
       }
@@ -7618,7 +7640,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "wait.identity",
         "task.wait_missed",
         "stats",
-        "delivery.lanes"
+        "delivery.lanes",
+        "list.newest_first"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,

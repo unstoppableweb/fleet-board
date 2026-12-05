@@ -36,29 +36,42 @@ function observe(): void {
   // redactor reads it: blanks and `>` markers, raw or as escapes (`%20`,
   // `%09`, `%3E`), and invisible characters among them, raw or as escapes.
   // The pattern also takes any escaped UTF-8 character; `joined` then keeps
-  // only the part up to the first one that does not decode to an invisible
-  // character, so the walk still counts a visible one (a fullwidth letter).
+  // only the part up to the first one that is not continuation syntax once
+  // decoded (an invisible character, or one that normalizes to a blank or a
+  // `>`), so the walk still counts a visible one (a fullwidth letter).
   const ESCAPED_CHAR = String.raw`%[cdCD][0-9a-fA-F]%[89abAB][0-9a-fA-F]|%[eE][0-9a-fA-F](?:%[89abAB][0-9a-fA-F]){2}|%[fF][0-7](?:%[89abAB][0-9a-fA-F]){3}`;
   const CONTINUATION = String.raw`(?:[^\S\r\n]|>|[\p{Cf}\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}\ufffc]|%(?:20|09|3[eE])|${ESCAPED_CHAR})`;
-  // The continuation is taken whole (a lookahead and a back-reference: no backtracking).
-  const JOIN = new RegExp(String.raw`\\?(?:\r\n|\r|\n)(?=(${CONTINUATION}*))\1(?![\r\n])`, "gu");
+  // The continuation is taken whole (a lookahead and a back-reference: no
+  // backtracking); `joined` checks for a blank line where it really ends.
+  const JOIN = new RegExp(String.raw`\\?(?:\r\n|\r|\n)(?=(${CONTINUATION}*))\1`, "gu");
   const SEPARATOR = new RegExp(String.raw`[\u2028\u2029]${CONTINUATION}*`, "gu");
   /** The break, then each continuation unit, in order. */
   const UNIT = new RegExp(String.raw`^(?:\\?(?:\r\n|\r|\n)|[\u2028\u2029])|${CONTINUATION}`, "gu");
-  /** Whether an escaped UTF-8 character decodes to an invisible one (the walk's decoding: overlong forms too). */
-  const escapedInvisible = (escaped: string): boolean => {
+  /** Whether an escaped UTF-8 character is continuation syntax once decoded (the walk's decoding: overlong forms too): an invisible character, or one that normalizes to a blank or a `>` marker. */
+  const escapedContinuation = (escaped: string): boolean => {
     const bytes = escaped.split("%").slice(1).map((hex) => parseInt(hex, 16));
     let point = (bytes[0] as number) & (0xff >> (bytes.length + 1));
     for (const next of bytes.slice(1)) point = (point << 6) | (next & 0x3f);
-    return point <= 0x10ffff && (point < 0xd800 || point > 0xdfff) && INVISIBLE.test(String.fromCodePoint(point));
+    if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return false;
+    const char = String.fromCodePoint(point);
+    return INVISIBLE.test(char) || /^(?:[^\S\r\n]|>)$/.test(char.normalize("NFKC"));
   };
-  /** A break and its continuation as one BREAK, up to the first escaped character that is not invisible: that one and the rest stay as written. */
-  const joined = (matched: string): string => {
+  /**
+   * A break and its continuation as one BREAK, up to the first escaped
+   * character that is not continuation syntax: that one and the rest stay
+   * as written. A line break whose continuation ends at another line break
+   * is a blank line, never joined; that is checked where the continuation
+   * really ends, after the trim.
+   */
+  const joined = (matched: string, ...rest: unknown[]): string => {
     let kept = 0;
     for (const unit of matched.match(UNIT) ?? []) {
-      if (unit.length > 3 && unit.startsWith("%") && !escapedInvisible(unit)) break;
+      if (unit.length > 3 && unit.startsWith("%") && !escapedContinuation(unit)) break;
       kept += unit.length;
     }
+    const whole = rest[rest.length - 1] as string;
+    const after = kept < matched.length ? matched[kept] : whole[(rest[rest.length - 2] as number) + matched.length];
+    if (!/^[\u2028\u2029]/.test(matched) && (after === "\n" || after === "\r")) return matched;
     return BREAK + matched.slice(kept);
   };
   const BREAK = "\u0001";

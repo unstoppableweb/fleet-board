@@ -237,8 +237,9 @@ pub(super) enum RunError {
     /// program runs.
     Spawn,
     /// It may have started (a pipe setup, stdin write or wait error after
-    /// the spawn). It was killed and reaped before this returned, so a retry
-    /// never overlaps it.
+    /// the spawn), or the check stopped the input after a prefix and the
+    /// child exited with zero. It was killed and reaped before this
+    /// returned, so a retry does not overlap it.
     MaybeStarted,
     /// It ran past its deadline and was killed.
     Timeout,
@@ -359,18 +360,17 @@ pub(super) async fn drive<S>(
     (exited, feed)
 }
 
-/// A run's outcome once its child is gone: `Stale` when the check failed
-/// before the first byte, also after a timeout, so the worker reloads the
-/// payload at once. Otherwise the child's own outcome, also after a cut
-/// input: the child can have acted on the part it got, so it is never
-/// retried as stale. A normal failure retry can still send the whole payload
-/// again; a follow-up change closes that.
+/// Feeds the input and returns the child's outcome.
 pub(super) fn settle(
     feed: Feed,
     outcome: Result<ProcessOutput, RunError>,
 ) -> Result<ProcessOutput, RunError> {
     if feed == Feed::Stale {
         return Err(RunError::Stale);
+    }
+    // A stop after a prefix with exit zero is maybe_started.
+    if feed == Feed::Cut && matches!(&outcome, Ok(output) if output.code == Some(0)) {
+        return Err(RunError::MaybeStarted);
     }
     outcome.map(|output| ProcessOutput {
         cut: feed == Feed::Cut,
@@ -382,8 +382,7 @@ pub(super) struct ProcessOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    /// Part of the input went to stdin, then the check failed ([`Feed::Cut`]):
-    /// the outcome is the child's own, and the caller sends nothing more.
+    /// The check stopped the input.
     pub cut: bool,
 }
 

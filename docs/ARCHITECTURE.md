@@ -1398,6 +1398,25 @@ unauthenticated local-administrator Unix socket.
   `invalid_request` (see "Attachment transport and blob I/O"). `ErrorCode`
   is a leaf enum with
   `#[serde(other)]`.
+- The same decode error applies to a body that is not JSON or does not fit the
+  method's params, an invalid upload header (including `Content-Length`), a
+  malformed inbox query, an event-stream query parameter, or an attachment id
+  in a path. It also applies to an MCP tool argument (including a missing or
+  null required argument), Events poll or stream parameters, and the `/mcp`
+  toolsets query. The reply is
+  `invalid_request` with a fixed message and `details: {"reason":
+  "malformed_request"}`, plus `details.field` when the position is known
+  to the schema: a header name (`X-Board-Item`), a query parameter
+  (`board`), the path parameter `id`, or an MCP argument's schema path
+  (`fields`, `idempotency_key`, `maxEvents`). The message and the details hold
+  no part of the input. A caller's map key or
+  an unknown argument name is caller text, so the field stops at the object
+  that holds it. An unknown method is `unsupported` with a fixed message that
+  does not repeat the name. MCP Events answer the same decode errors as
+  JSON-RPC `-32602` with this message and `data`.
+  A bad or conflicting Content-Length is refused before the router. The reply
+  does not cover the CLI's local parse of its own arguments, or a request body
+  to `/mcp` that is not valid JSON.
 - `conflict` carries a machine-readable `details.reason`:
   `version_mismatch` (with `current_version`),
   `instructions_version_mismatch` (with `current_version`), `status_mismatch`,
@@ -2230,12 +2249,11 @@ generation right before they send:
   `tools/call` that waits) does not end when the flag is set for a change
   in flight: a confirmed revocation ends it with `unauthorized`, and a
   change that is still pending at the bound (also one whose outcome is
-  unknown) ends it with the retryable `unavailable`. Every other `/mcp`
-  credential check never waits for a change: a check of a read, a keyed
-  replay or a wait's result and the reply's last check that meet a pending
-  or unknown change answer the retryable `unavailable` (HTTP 503) at once,
-  and a cancel then answers the same 503 and takes no effect (the `/mcp`
-  JSON reply, below). The
+  unknown) ends it with the retryable `unavailable`. A check of a read, a keyed
+  replay or a wait's result that meets a pending or unknown change answers
+  the retryable `unavailable` (HTTP 503). A last check or a cancel
+  answers that 503 only if no higher answer applies. A refused cancel takes
+  no effect (the `/mcp` JSON reply, below). The
   client keeps its token, waits a short backoff and sends the request
   again, or reconnects (a stream with its last cursor).
   The bound is 10 s (`CHANGE_WAIT`, `crates/board-http/src/mcp.rs`), also
@@ -2256,6 +2274,13 @@ generation right before they send:
   (an RPC mutation or an upload), it is the read-first `unavailable`,
   because the delete can have removed what the key replays, and a resend
   would then create it again.
+  The last check answers in one order: a confirmed revocation or expiry
+  (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
+  RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
+  keyed replay whose stored result a delete removed, also while a
+  credential change is pending; then a credential change that is still
+  pending (the retryable pending-change `unavailable`); then the retryable
+  `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
 - **First-run mutation replies.** The reply of an RPC mutation or an
@@ -2311,26 +2336,31 @@ generation right before they send:
   The request guard runs it after its own awaits (the unread count),
   with no await after it and no wait at the credential lock: it checks the
   unknown count, the revocation flag, the credential's expiry and
-  `started`. A change that is pending or became unknown is the retryable
-  pending-change `unavailable` (HTTP 503) at once, also for a reply whose
-  result was ready: `/mcp` never waits for a credential change. The client
-  keeps its token and sends the request again after a short backoff. A confirmed revocation or an expiry is `unauthorized` (HTTP 401
-  with the `WWW-Authenticate` challenge). A changed generation is the
+  `started`. A pending or unknown change gets the retryable `unavailable`
+  (HTTP 503) only if no higher answer applies. For that 503, the client
+  keeps its token and resends the request after a short backoff. A confirmed
+  revocation or an expiry is `unauthorized` (HTTP 401 with the
+  `WWW-Authenticate` challenge). A changed generation is the
   retryable `unavailable` for a read and the read-first `unavailable` for a
-  keyed replay. A `/mcp` read does not run again: the client sends it
+  keyed replay. The answers come in the same order as for the RPC reply's
+  last check: a confirmed revocation or expiry first, also when a change is
+  pending or unknown; then the read-first `unavailable` of a keyed
+  replay whose stored result a delete removed; then the retryable
+  pending-change answer; then the retryable `unavailable` of a read that a
+  delete overtook. A cancel's checks use the same order for its
+  credential answers. A `/mcp` read does not run again: the client sends it
   again. A wait that its tool deadline or a cancel drops leaves no read of
   the reply's data: its timeout or cancel answer is not compared with
   `started`. A reply whose own credential check met a pending change stays
   the retryable `unavailable` (HTTP 503) also when the change has ended
-  before the last check. A `notifications/cancelled` answers `202` only
-  when it took effect (or when no call of its agent runs with the id that
-  it names). It takes the agent's credential decision lock (the lock that
+  before the last check unless a higher answer applies.
+  A `notifications/cancelled` answers `202` when the daemon accepts it.
+  It takes the agent's credential decision lock (the lock that
   a change holds from before its commit until its signal) and, while it
-  holds it, makes the same checks and its effect with no await, so a
-  cancel never crosses a rotation. A pending or unknown credential change
-  is the retryable pending-change `unavailable` (HTTP 503) at once, and a
-  confirmed revocation or an expiry is `unauthorized` (HTTP 401 with the
-  challenge): a cancel never waits for a credential change. While another
+  holds it, makes the same checks and its effect with no await. A confirmed
+  revocation or expiry gets `unauthorized` (HTTP 401 with the challenge)
+  first. Otherwise, a pending or unknown credential change gets the
+  retryable `unavailable` (HTTP 503). While another
   cancel or a stream frame of the same agent holds the decision lock, the
   cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
@@ -2374,23 +2404,35 @@ generation right before they send:
   mark-read, and not reclaimed) runs after that channel lookup, with no
   other await before the attempt starts. Otherwise it sends nothing more (a
   cancelled batch is not sent, and a reclaimed one is sent only by its new
-  claim). When part of the payload
-  went to stdin, the child can act on that part (a `fleet send` can send a
-  cut prompt), so the attempt is not retried as stale: it gets the child's
-  own outcome. A child that exits 0 is delivered; any other outcome (a
-  failing exit, a timeout) is an ordinary failure, and a normal failure
-  retry can send the whole payload again, so the session can get the
-  prompt a second time. This is a known window; a follow-up change closes
-  it.
+  claim). The last check before each handoff uses the redaction generation
+  for a batch, the receiver's epoch, and the expiry clock. A passing check
+  authorizes that write or frame only; the next check applies to the later
+  bytes. When the check stops a write before its first byte, the batch is
+  retried in full while it is current. When it stops a process input after
+  a prefix and the child exits with zero, the attempt ends as
+  `maybe_started` (§8.5): the worker records it and retries with the usual
+  backoff. A nonzero exit or timeout keeps its failure outcome.
+  The daemon keeps a disable epoch per agent in memory: a disable raises it,
+  and marks it pending, before its store commit, and the mark ends when the
+  store call returns. The worker waits until no disable of the receiver is
+  pending and notes the epoch before it reads the agent's state and
+  `expires_at`. A batch reuses that expiry and notes the epoch again
+  before a retry renews its lease. Shutdown ends a pending epoch wait.
+  At handoff the check compares the epoch and stops at or after
+  `expires_at`, without waiting for the sweep. The sweep raises the epoch
+  of a due agent that has a live entry before its store call. After a
+  restart, the worker reads the stored agent state. The check runs with
+  no await: in `process::write_checked` before `poll_write`, and in the
+  webhook body's `poll_frame` before handing the frame to hyper.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap
   of the pending lookup before it settles the repoint or sends a payload.
 
-So, except for the known open paths below, nothing that boardd hands to a
-socket, a pipe or a relay after a delete commits holds the removed text,
-and nothing goes to a credential after its revocation commits. A
-follow-up change closes these open paths:
+So, except for the known open paths below, a write or frame that boardd
+starts after a delete commits holds no removed text. Each write or frame
+starts only after a passing check; the next check applies to the later
+bytes. A follow-up change closes these open paths:
 
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
@@ -2406,9 +2448,6 @@ follow-up change closes these open paths:
 - **`hello`.** Its reply (the caller's own agent row, the manifest, the
   head cursor and the unread count; no board text) has no last credential
   check, and can go out after the caller's credential change commits.
-- **A delivery after an agent disable.** A channel checks only `started`
-  right before it hands off a payload: a disable of the agent that commits
-  after the claim check does not stop that send.
 - **The SSE stream after a token expiry.** An expiry commits before its
   revocation signal, and when the signal does not follow (a failed read
   after the commit), an open SSE stream of the expired credential is not
@@ -2424,10 +2463,10 @@ one poll. The HTTP egresses obey it (the SSE egress queue, the request
 guard's last check and the `/mcp` egress gate); a `board-http` test pins
 it for `/mcp`
 (`mcp_events_a_frame_goes_from_its_last_check_to_hyper_without_an_await`).
-A delete that commits before the last check removes the text from all that
-boardd hands off after that check. After the hand-off, the bytes in hyper's
-write buffer or a socket, and a request that a relay already received, are
-delivered copies.
+A delete that commits before a check removes the text from the write or
+frame that the check authorizes, and from every later one. After the
+hand-off, the bytes in hyper's write buffer or a socket, and a request that
+a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
@@ -2436,7 +2475,8 @@ delivered copies.
 | Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
-| Probe, shutdown | `test_delivery`, `shutdown` | not run again: the reply holds no stored text |
+| Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
+| Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS
@@ -2838,7 +2878,7 @@ when the claim also steals, and the previous owner remains recorded.
 `set_owner.message` is stored on `owner_changed`. The previous-owner agent
 refs and current owner in the event card preserve their display names.
 
-**Reads.** `item_history {item, since?, limit?, after?}` remains oldest first.
+**Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
 `activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
 exactly one scope and returns newest first. Both return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
@@ -4764,7 +4804,9 @@ its 250 ms budget is left out of that reply).
   401 at the transport for a token that fails when the request arrives,
   and for a token revoked during a read, a keyed replay, a wait or a poll,
   at the reply's last check; a change still pending at that check is HTTP
-  503, retryable; a first-run write has no last check, so its
+  503, retryable, after an expiry or a confirmed revocation (401) and
+  after the read-first answer of a keyed replay whose stored result a
+  delete removed (§5); a first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
   error at HTTP 200, an open path of §5), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
@@ -4833,9 +4875,10 @@ its 250 ms budget is left out of that reply).
   re-checked with `still_valid` before it is answered, as RPC reads are,
   and every JSON reply that ran no first-run write gets the request
   guard's last check, which never waits for a credential change (§5, the
-  `/mcp` JSON reply). A `notifications/cancelled` answers `202` only when
-  it took effect: during a credential change it answers the retryable
-  `unavailable` (HTTP 503) at once, and it waits at most 100 ms
+  `/mcp` JSON reply). A `notifications/cancelled` answers `202` when
+  the daemon accepts it; during a credential change it answers the retryable
+  `unavailable` (HTTP 503) at once unless a higher answer applies, and it
+  waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
   503 (§5).
@@ -5078,7 +5121,9 @@ pending | retrying → cancelled
   unread.
 - **An attempt that may have started**. When an error comes after the
   process started (a pipe set-up error, a stdin write error
-  or a wait error), the program may have run and may have delivered. The
+  or a wait error), or the handoff check stopped its input after a prefix
+  and the child exited with zero, the program may have run and may have
+  delivered. The
   attempt fails with reason `maybe_started` and is retried with the usual
   backoff: a second delivery is inside the at-least-once contract. The
   order makes a retry never overlap the first run: before the attempt
@@ -5149,8 +5194,9 @@ pending | retrying → cancelled
   (`next_probe_at`, leased in the store so a channel is probed once per
   interval) and at once on the agent's next authenticated request (the
   request path only signals the worker, at most once a minute per agent; it
-  does no I/O). A probe is a test delivery that writes nothing to the
-  inbox. A successful probe (or `test_delivery`) **recovers** the channel
+  does no I/O). A probe writes nothing to the inbox. Recovery and manual
+  probes check the receiver's state and use the same epoch and expiry
+  checks at handoff as a batch. A successful probe **recovers** the channel
   in one transaction: health `ok`, and one delivery is re-armed covering
   every unread message of the agent that has no pending, retrying or
   in-flight row on that channel (messages of dead batches included, and
@@ -5237,7 +5283,9 @@ pending | retrying → cancelled
 - **Cancellation.** A batch is `cancelled` when all its messages were read
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
-  agent is disabled.
+  agent is disabled. A disable that commits during an attempt stops it at
+  its next check, and an expired agent's deliveries stop at the next check
+  after its expiry time (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. All of them go back to
   `retrying`, whatever their age. While running, a delivery whose attempt
@@ -5566,7 +5614,7 @@ default is a later step.
   administrator ends a degrade: a batch of the other lane that was claimed
   before the degrade and is delivered (or retried) after it leaves the
   channel degraded, and one whose attempt has not started when the
-  channel degrades does not start (its renew after the transport lock puts
+  channel degrades does not start (its lease renewal puts
   it back to retrying with its frozen key, members and failing budget, and
   it runs after the recovery; the degraded wait does not count toward that
   budget, and the renew charges nothing, also when it runs late). A
@@ -5585,7 +5633,7 @@ default is a later step.
   recovery charges none of the degraded wait. Recovery
   re-arms the unread messages in the
   `immediate` lane (they are late already); a fleet repoint re-arms the
-  same way. The two lanes of one channel share its transport lock, so
+  same way. The two lanes of one channel share its reservation, so
   their sends do not overlap.
 - *The payload.* A digest batch's payload carries `lane: "digest"`. An
   immediate batch's payload has no `lane`, so with digests off (the

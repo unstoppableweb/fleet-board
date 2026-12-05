@@ -1198,6 +1198,7 @@ fn requests() -> Vec<Request> {
             since: Some(ActivitySince::Cursor(cursor())),
             limit: Some(50),
             after: Some(PageToken("history-next".to_owned())),
+            newest_first: true,
         })),
         request(RequestBody::Activity(ActivityParams {
             board: Some(board_ref()),
@@ -1234,6 +1235,7 @@ fn requests() -> Vec<Request> {
             item: item_ref(),
             limit: Some(20),
             after: Some(PageToken("comments-next".to_owned())),
+            newest_first: true,
         })),
         request(RequestBody::ListThread(ListThreadParams {
             root: comment_id(),
@@ -3296,6 +3298,27 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             group: Some(agent_id().to_string()),
             sub_group: Some("none".to_owned()),
             today: None,
+        }))),
+    );
+    // The newest-first option is a field only when it is true: a request
+    // without it carries no `newest_first` on the wire.
+    request_values.insert(
+        "item_history_default".to_owned(),
+        round_trip(&request(RequestBody::ItemHistory(ItemHistoryParams {
+            item: item_ref(),
+            since: None,
+            limit: Some(50),
+            after: None,
+            newest_first: false,
+        }))),
+    );
+    request_values.insert(
+        "list_comments_default".to_owned(),
+        round_trip(&request(RequestBody::ListComments(ListCommentsParams {
+            item: item_ref(),
+            limit: Some(20),
+            after: None,
+            newest_first: false,
         }))),
     );
     // The due filter and order, with the caller's `today`.

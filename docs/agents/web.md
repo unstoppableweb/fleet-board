@@ -1751,10 +1751,14 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   nothing), and it also comes before any token that the read ends inside
   (`openToken`, `views/previewCut.ts`: the redactor itself decides, on the
   text's tail with a probe for each length of missing body after it, in a
-  window that each reading counts in its own view, so the cut never
-  shows part of what it would hide, however long the invisible runs or the
-  indentation are; the #148 gate, gate G5), so a token that the
-  read itself cuts is never shown, not even in part (PR #106 gate); Markdown
+  window whose start and end each reading takes from its own view, so the
+  cut never shows part of what it would hide, however long the invisible
+  runs or the indentation are), so a token that the read itself cuts is
+  never shown, not even in part. The text
+  is redacted as it was read, and the cut comes before any token that the
+  read ends inside both as the read reads it (mapped into the redacted
+  text) and as the redacted text reads it; the earlier cut wins. Markdown
+  line endings are unified to LF after the redaction, and Markdown
   is cut right after the last blank line before that point, so no paragraph
   is cut in two: a construct that markup makes (a link, a code span,
   emphasis) never crosses a blank line, so one that would cross the cut,
