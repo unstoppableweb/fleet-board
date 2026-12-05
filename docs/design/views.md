@@ -11,6 +11,7 @@ rules for each view: docs/agents/web.md.
 | Workspace's team list | Board picker | `#/` |
 | Team | Board (`slug`) | `#/b/<slug>` |
 | Team's issues, board layout | Task view | `#/b/<slug>` |
+| Team's issues, list layout | Switch layouts per board. List groups items by status and does not support drag. | `#/b/<slug>` |
 | Team's projects | Project view | `#/b/<slug>/projects` |
 | Issue, opened over the list | Item panel | `…/i/<number>` |
 | A view across teams | Unified view | `#/unified` |

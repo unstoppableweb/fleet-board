@@ -7,10 +7,11 @@ import { Button } from "../ui/Button";
 import { registerShortcut } from "../ui/shortcuts";
 import { minuteNow } from "./clock";
 import { HEX, OVERSCAN, type BoardCtx } from "./context";
-import { GroupedRows, type RowGroup } from "./GroupedRows";
+import { GroupedRows } from "./GroupedRows";
 import "../styles/list-view.css";
 
 const ROW_HEIGHT = 44;
+type RowOrder = { rows: readonly string[] };
 
 export default function ListView(props: {
   ctx: BoardCtx;
@@ -58,24 +59,25 @@ export default function ListView(props: {
     });
   });
 
-  const groups = mapArray(props.statuses, (status): RowGroup<string> => {
-    const rows = createMemo((): readonly string[] => {
+  const groups = mapArray(props.statuses, (status) => {
+    const rowOrder = createMemo((): RowOrder => {
       ctx.view.column(status.id);
       if (ctx.filtering() || ctx.sortedByActivity()) {
         for (const id of ctx.store.columnIds(status.id)) ctx.view.card(id);
       }
-      return ctx.ids(status.id).slice();
+      return { rows: ctx.ids(status.id) };
     });
     return {
       id: status.id,
       name: status.name,
       category: status.category,
       color: status.color && HEX.test(status.color) ? status.color : undefined,
-      get rows() { return rows(); },
+      rowOrder,
+      get rows() { return rowOrder().rows; },
       get count() {
         ctx.view.column(status.id);
         const total = ctx.store.total(status.id);
-        return ctx.filtering() ? `${rows().length}/${total}` : total;
+        return ctx.filtering() ? `${rowOrder().rows.length}/${total}` : total;
       },
     };
   });
@@ -83,7 +85,6 @@ export default function ListView(props: {
   function* order(): Iterable<string> {
     for (const group of expanded()) yield* group.rows;
   }
-  const ordered = createMemo(() => Array.from(order()));
   props.onOrder(order);
   onCleanup(() => props.onOrder(undefined));
   const sizes = mapArray(expanded, (group) => createMemo(() => group.rows.length));
@@ -97,7 +98,7 @@ export default function ListView(props: {
     const at = focusEpoch;
     queueMicrotask(() => { if (at === focusEpoch && scroll.isConnected) rowElement(id)?.focus(); });
   };
-  let previous: { id: string; group: string; rows: readonly string[] } | undefined;
+  let previous: { id: string; group: string; order: RowOrder; rows: readonly string[] } | undefined;
   const reconcileRowFocus = (leaving = false): void => {
     if (!leaving && props.item() !== null) return;
     const back = !leaving && opener?.isConnected === false ? opener.dataset.task : undefined;
@@ -112,10 +113,14 @@ export default function ListView(props: {
       const status = ctx.store.card(id)?.status_id;
       const shown = expanded();
       const group = shown.find((entry) => entry.id === status);
-      const rows = group?.rows;
-      if (group !== undefined && rows?.includes(id)) {
+      const current = group?.rowOrder();
+      if (group !== undefined && current?.rows.includes(id)) {
         if (back !== undefined) setSelected(id);
-        previous = { id, group: group.id, rows };
+        const before = previous;
+        const rows = before && (before.order === current ||
+          (before.group === group.id && before.rows.length === current.rows.length && before.rows.every((row, index) => row === current.rows[index])))
+          ? before.rows : current.rows.slice();
+        previous = { id, group: group.id, order: current, rows };
         target = () => rowElement(id);
       } else {
         const before = previous?.id === id ? previous : undefined;
@@ -142,7 +147,7 @@ export default function ListView(props: {
   createEffect(() => reconcileRowFocus());
   onCleanup(() => reconcileRowFocus(true));
   const move = (direction: number): void => {
-    const ids = ordered();
+    const ids = Array.from(order());
     const current = ids.indexOf(selected() ?? "");
     const next = ids[current < 0 ? (direction > 0 ? 0 : ids.length - 1) : Math.max(0, Math.min(ids.length - 1, current + direction))];
     if (next !== undefined) focusRow(next);
@@ -229,8 +234,13 @@ export default function ListView(props: {
           const failed = () => { ctx.view.column(group.id); return ctx.store.pageError(group.id); };
           const stale = () => { ctx.view.column(group.id); return ctx.store.isStale(group.id); };
           const [reloading, setReloading] = createSignal(false);
+          createEffect(() => {
+            if (!stale() && paging() && !loading() && !failed() && ctx.store.failures(group.id) > 0) {
+              void ctx.controller.loadMore(group.id);
+            }
+          });
           const retry = (): void => {
-            if (!stale()) { void ctx.controller.loadMore(group.id, true); return; }
+            if (!stale()) { void ctx.controller.loadMore(group.id, failed()); return; }
             setReloading(true);
             void ctx.controller.load().catch(() => ctx.notify("Could not refresh the board.")).finally(() => setReloading(false));
           };

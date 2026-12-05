@@ -612,7 +612,7 @@ export function BoardView(props: {
   const openItem = (number: number): void => opener.open(openable(number));
   const layoutAvailable = (): boolean => !!viewKey() && !openerBusy() && props.item() === null && dragging() === null;
   onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listKey()) }));
-  const layoutKey = keyLabel(shortcutKey("board.layout"));
+  const layoutKey = shortcutKey("board.layout");
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ id: "search.open", key: "Mod+k", scope: "global", label: "Quick open", whileTyping: true, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
@@ -945,7 +945,7 @@ export function BoardView(props: {
                 disabled={!!dragging()} aria-disabled={!!dragging()}
                 aria-pressed={pressed()} aria-keyshortcuts={pressed() ? undefined : layoutKey} onClick={() => changeLayout(next)}>
                 {next ? "List" : "Board"}
-                <Show when={!pressed()}><kbd class="ui-button-shortcut" aria-hidden="true">{layoutKey}</kbd></Show>
+                <Show when={!pressed()}><kbd class="ui-button-shortcut" aria-hidden="true">{keyLabel(layoutKey)}</kbd></Show>
               </button>
             );
           })}
