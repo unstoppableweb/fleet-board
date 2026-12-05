@@ -186,6 +186,41 @@ impl Board {
         Ok(serde_json::from_slice(&out.stdout)?)
     }
 
+    /// Runs a `test-delivery` probe (`args` holds `--json`) until its channel
+    /// admits it.
+    fn probe_when_free(&self, identity: Option<&str>, args: &[&str]) -> Result<Value> {
+        const BUSY: &str = "the channel is busy; retry later";
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let cli = self.cli();
+            let mut command = cli.command();
+            if let Some(identity) = identity {
+                command.env("BOARD_AGENT", identity);
+            }
+            command.args(args);
+            let line = render_command(env!("CARGO_BIN_EXE_board"), args);
+            let out = cli.run_command(command, Stdio::null(), &line, INVOCATION_TIMEOUT)?;
+            if out.status.code() == Some(0) {
+                assert!(
+                    out.stderr.is_empty(),
+                    "unexpected stderr\n{}",
+                    cli.diagnostics()
+                );
+                return Ok(serde_json::from_slice(&out.stdout)?);
+            }
+            let busy = [&out.stdout, &out.stderr]
+                .into_iter()
+                .any(|bytes| String::from_utf8_lossy(bytes).contains(BUSY));
+            if !busy {
+                bail!("the probe failed\n{}", cli.diagnostics());
+            }
+            if Instant::now() >= until {
+                bail!("the channel stayed busy for 30 s: {line}");
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     fn json_with_stdin_as(&self, identity: &str, args: &[&str], input: &[u8]) -> Result<Value> {
         let mut args_with_json = Vec::with_capacity(args.len() + 1);
         args_with_json.push("--json");
@@ -5653,7 +5688,8 @@ fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> R
     let probe_payload: Value = serde_json::from_str(fs::read_to_string(&payload)?.trim())?;
     assert_eq!(probe_payload["unread"], 0);
     assert_eq!(
-        board.json_as("worker", &["agent", "test-delivery"])?["results"][0]["outcome"],
+        board.probe_when_free(Some("worker"), &["--json", "agent", "test-delivery"])?["results"][0]
+            ["outcome"],
         "delivered"
     );
     let token = fs::read_to_string(board.home.path().join("agents/worker.token"))?;
@@ -5696,8 +5732,12 @@ fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> R
     ])?;
     let item_id = item["item"]["id"].as_str().context("item id")?;
     board.json_as("worker", &["inbox", "mark-read", "--all"])?;
-    // Successful probe serializes with preceding attempts on this channel.
-    board.json(&["agent", "test-delivery", "worker"])?;
+    // A probe that a channel admits has no earlier attempt of the channel
+    // running.
+    board.probe_when_free(
+        None,
+        &["--json", "agent", "test-delivery", "worker", "--admin"],
+    )?;
     fs::write(&payload, "")?;
     board.json(&["comment", "add", item_id, "A single delivered comment"])?;
     let until = Instant::now() + Duration::from_secs(20);
@@ -5751,7 +5791,10 @@ fn delivery_specs_confirmation_administrator_probe_clear_and_real_comment() -> R
         thread::sleep(POLL_INTERVAL);
     }
     assert_eq!(
-        board.json_as("worker", &["agent", "test-delivery", "--channel", channel])?["results"][0]["outcome"],
+        board.probe_when_free(
+            Some("worker"),
+            &["--json", "agent", "test-delivery", "--channel", channel]
+        )?["results"][0]["outcome"],
         "retrying"
     );
     board.output(&["agent", "update", "worker", "--clear-delivery"], 64)?;
