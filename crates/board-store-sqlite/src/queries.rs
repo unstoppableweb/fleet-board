@@ -151,7 +151,7 @@ pub(crate) enum NewestRead {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NewestSince {
-    Seq(u64),
+    Cursor(Cursor),
     At(i64),
 }
 
@@ -1099,7 +1099,7 @@ fn history_page(
     newest_first: bool,
 ) -> Result<Page<Event>> {
     let bound = since.as_ref().map(|since| match since {
-        ActivitySince::Cursor(cursor) => NewestSince::Seq(cursor.seq.0),
+        ActivitySince::Cursor(cursor) => NewestSince::Cursor(*cursor),
         ActivitySince::Timestamp(at) => NewestSince::At(at.0),
     });
     let token_seq: Option<u64> = if newest_first {

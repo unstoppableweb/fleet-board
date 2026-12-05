@@ -109,8 +109,7 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
         )));
     }
 
-    // A comment that is written between two pages is not in the older pages,
-    // and no older comment is skipped or repeated.
+    // The walk is live: each page reads the rows that exist when it runs, below its token.
     let first = store.list_comments_newest_first(item, small(None)?).await?;
     let (newcomer, _) = comment(&store, item, 70).await?;
     let second = store
@@ -283,6 +282,34 @@ pub async fn newest_first_contract(store: Arc<dyn Store>) -> CaseResult {
                     item,
                     Some(ActivitySince::Timestamp(board_core::Timestamp(1))),
                     small(time_token.clone())?,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token with a cursor, with only the store id changed",
+            store
+                .item_history_newest_first(
+                    item,
+                    Some(ActivitySince::Cursor(board_core::Cursor {
+                        store_id: board_core::StoreId::new(),
+                        ..since
+                    })),
+                    small(cursor_token.clone())?,
+                )
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "a history token with a cursor, with only the tag changed",
+            store
+                .item_history_newest_first(
+                    item,
+                    Some(ActivitySince::Cursor(board_core::Cursor {
+                        tag: board_core::EventTag(since.tag.0 ^ 1),
+                        ..since
+                    })),
+                    small(cursor_token.clone())?,
                 )
                 .await
                 .map(|_| ()),
