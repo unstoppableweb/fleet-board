@@ -19,7 +19,8 @@ use crate::map_store_error;
 use board_blob::{BlobError, BlobKey, BlobLock, BlobObject, BlobStore, sniff};
 use board_core::{
     AgentId, AgentLookup, Attachment, AttachmentId, AttachmentName, BlobDigest, CommentId,
-    ConflictReason, ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, Timestamp,
+    ConflictReason, ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, StoreId,
+    Timestamp,
 };
 use board_protocol::{ApiError, ErrorCode, rpc::BackupResult};
 use board_store::{
@@ -162,8 +163,6 @@ pub struct AttachmentService {
     /// Bytes reserved by uploads that are staging or not yet published, so
     /// concurrent uploads can't all spend the same free space.
     staging_reserved: Arc<Mutex<Reservations>>,
-    /// Whether the blob store is known to record this database's `store_id`.
-    store_id_recorded: AtomicBool,
     /// A test's hold on an upload after its admission and before it takes
     /// the publication lock; `None` in production.
     admitted_hook: Option<HookSlot>,
@@ -216,7 +215,6 @@ impl AttachmentService {
                 u64::try_from(COLLECTION_GRACE.as_millis()).unwrap_or(u64::MAX),
             ),
             staging_reserved: Arc::new(Mutex::new(Reservations::default())),
-            store_id_recorded: AtomicBool::new(false),
             admitted_hook: None,
         }
     }
@@ -608,10 +606,9 @@ impl AttachmentService {
             .pin_root()
             .await
             .map_err(|error| map_blob_error(&error))?;
-        match pinned.read_store_id().await {
-            Ok(None) => Ok(()),
-            Ok(Some(recorded)) if recorded == self.store.store_id() => Ok(()),
-            _ => Err(ApiError::unavailable(
+        match classify_owner(pinned.read_store_id().await, self.store.store_id()).0 {
+            OwnerState::Same | OwnerState::Absent => Ok(()),
+            OwnerState::Other | OwnerState::Transient(_) => Err(ApiError::unavailable(
                 "attachment storage owner is unknown; retry later",
                 true,
             )),
@@ -645,11 +642,12 @@ impl AttachmentService {
             .pin_root()
             .await
             .map_err(|error| map_blob_error(&error))?;
-        let owner_error = match pinned.read_store_id().await {
-            Ok(Some(recorded)) if recorded == self.store.store_id() => None,
-            Ok(Some(_)) => Some("store_id_mismatch"),
-            Ok(None) => Some("store_id_missing"),
-            Err(error) => Some(blob_error_kind(&error)),
+        let (owner, kind) = classify_owner(pinned.read_store_id().await, self.store.store_id());
+        let owner_error = match owner {
+            OwnerState::Same => None,
+            OwnerState::Other => Some(kind.unwrap_or("store_id_mismatch")),
+            OwnerState::Absent => Some("store_id_missing"),
+            OwnerState::Transient(error) => Some(blob_error_kind(&error)),
         };
         if let Some(error) = owner_error {
             tracing::error!(error, "attachment.erase.owner_unknown");
@@ -719,20 +717,19 @@ impl AttachmentService {
             .pin_root()
             .await
             .map_err(|error| map_blob_error(&error))?;
-        match pinned.read_store_id().await {
-            Err(error) => {
-                tracing::error!(
-                    error = %blob_error_kind(&error),
-                    "attachment.collector.owner_unknown"
-                );
+        let (owner, kind) = classify_owner(pinned.read_store_id().await, store_id);
+        match owner {
+            OwnerState::Same => {}
+            OwnerState::Other => {
+                if let Some(error) = kind {
+                    tracing::error!(error = %error, "attachment.collector.owner_unknown");
+                } else {
+                    tracing::error!("attachment.collector.store_id_mismatch");
+                }
                 return Ok(CollectionStats::default());
             }
-            Ok(Some(recorded)) if recorded != store_id => {
-                tracing::error!("attachment.collector.store_id_mismatch");
-                return Ok(CollectionStats::default());
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => {
+            OwnerState::Transient(error) => return Err(map_blob_error(&error)),
+            OwnerState::Absent => {
                 // First pass over a blob store that records no owner: adopt
                 // it, unless blobs exist while this database references no
                 // attachment bytes. That is a fresh or wrong `board.db` (for
@@ -757,10 +754,15 @@ impl AttachmentService {
                     );
                     return Ok(CollectionStats::default());
                 }
-                pinned
-                    .write_store_id(store_id)
-                    .await
-                    .map_err(|error| map_blob_error(&error))?;
+                let written = pinned.write_store_id(store_id).await;
+                match classify_owner(written.map(|()| Some(store_id)), store_id).0 {
+                    OwnerState::Same => {}
+                    OwnerState::Other | OwnerState::Absent => {
+                        tracing::error!("attachment.collector.store_id_mismatch");
+                        return Ok(CollectionStats::default());
+                    }
+                    OwnerState::Transient(error) => return Err(map_blob_error(&error)),
+                }
             }
         }
 
@@ -1149,18 +1151,15 @@ impl AttachmentService {
     /// another database's id refuses uploads, and so does one with blobs but
     /// no id while this database references no attachment bytes.
     async fn ensure_store_id_recorded(&self) -> Result<(), ApiError> {
-        if self.store_id_recorded.load(Ordering::Acquire) {
-            return Ok(());
-        }
         let store_id = self.store.store_id();
         let pinned = self
             .blobs
             .pin_root()
             .await
             .map_err(|error| map_blob_error(&error))?;
-        match pinned.read_store_id().await {
-            Ok(Some(recorded)) if recorded == store_id => {}
-            Ok(None) => {
+        let (owner, kind) = match classify_owner(pinned.read_store_id().await, store_id) {
+            (OwnerState::Same, _) => return Ok(()),
+            (OwnerState::Absent, _) => {
                 // The collector's adoption rule: a root with blobs but no id
                 // is adopted only by a database that already references
                 // attachment bytes. Refusing the upload otherwise matters:
@@ -1189,28 +1188,26 @@ impl AttachmentService {
                         ));
                     }
                 }
-                pinned
-                    .write_store_id(store_id)
-                    .await
-                    .map_err(|error| map_blob_error(&error))?;
+                let written = pinned.write_store_id(store_id).await;
+                classify_owner(written.map(|()| Some(store_id)), store_id)
             }
-            owner => {
-                if let Err(error) = owner {
-                    tracing::error!(
-                        error = %blob_error_kind(&error),
-                        "attachment.upload.owner_unknown"
-                    );
+            classified => classified,
+        };
+        match owner {
+            OwnerState::Same => Ok(()),
+            OwnerState::Transient(error) => Err(map_blob_error(&error)),
+            OwnerState::Other | OwnerState::Absent => {
+                if let Some(error) = kind {
+                    tracing::error!(error = %error, "attachment.upload.owner_unknown");
                 } else {
                     tracing::error!("attachment.upload.store_id_mismatch");
                 }
-                return Err(ApiError::unavailable(
+                Err(ApiError::unavailable(
                     "attachment storage belongs to another database; see the daemon log",
                     false,
-                ));
+                ))
             }
         }
-        self.store_id_recorded.store(true, Ordering::Release);
-        Ok(())
     }
 
     async fn ensure_free_space(&self, requested_bytes: u64) -> Result<(), ApiError> {
@@ -1397,6 +1394,26 @@ fn map_blob_error(error: &BlobError) -> ApiError {
         }
         BlobError::Corrupt(_) => ApiError::unavailable("attachment storage is unavailable", true),
         BlobError::Internal(_) => ApiError::internal("attachment storage failed"),
+    }
+}
+
+enum OwnerState {
+    Same,
+    Absent,
+    Other,
+    Transient(BlobError),
+}
+
+fn classify_owner(
+    result: Result<Option<StoreId>, BlobError>,
+    store_id: StoreId,
+) -> (OwnerState, Option<&'static str>) {
+    match result {
+        Ok(Some(recorded)) if recorded == store_id => (OwnerState::Same, None),
+        Ok(Some(_)) => (OwnerState::Other, None),
+        Ok(None) => (OwnerState::Absent, None),
+        Err(error @ BlobError::Corrupt(_)) => (OwnerState::Other, Some(blob_error_kind(&error))),
+        Err(error) => (OwnerState::Transient(error), None),
     }
 }
 

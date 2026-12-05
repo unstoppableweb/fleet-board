@@ -609,12 +609,39 @@ fn check_regular_at<Name: nix::NixPath + ?Sized>(
 fn delete_leaf_at(shard: &File, digest: &str) -> Result<bool, BlobError> {
     match check_regular_at(shard, digest) {
         Ok(()) => {
-            unlinkat(shard, digest, UnlinkatFlags::NoRemoveDir)
-                .map_err(|error| map_io(error.into()))?;
-            Ok(true)
+            #[cfg(feature = "conformance")]
+            {
+                let hook = LEAF_CHECK_HOOKS
+                    .lock()
+                    .ok()
+                    .and_then(|mut hooks| hooks.remove(digest));
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            match unlinkat(shard, digest, UnlinkatFlags::NoRemoveDir) {
+                Ok(()) => Ok(true),
+                Err(Errno::ENOENT) => Ok(false),
+                Err(error) => Err(map_io(error.into())),
+            }
         }
         Err(BlobError::NotFound) => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "conformance")]
+type LeafCheckHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(feature = "conformance")]
+static LEAF_CHECK_HOOKS: LazyLock<Mutex<HashMap<String, LeafCheckHook>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "conformance")]
+/// Registers a hook that runs after the next leaf check for this digest.
+pub fn after_leaf_check(digest_hex: &str, hook: impl FnOnce() + Send + 'static) {
+    if let Ok(mut hooks) = LEAF_CHECK_HOOKS.lock() {
+        hooks.insert(digest_hex.to_owned(), Box::new(hook));
     }
 }
 

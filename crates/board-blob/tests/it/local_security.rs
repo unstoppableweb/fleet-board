@@ -13,10 +13,14 @@ use std::{
     task::{Context, Poll},
 };
 
-use board_blob::{BlobError, BlobKey, BlobStore, LocalBlobStore, directory_syncs};
+use board_blob::{
+    BlobError, BlobKey, BlobStore, LocalBlobStore, after_leaf_check, directory_syncs,
+};
 use board_core::StoreId;
 use nix::{sys::stat::Mode, unistd::mkfifo};
 use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 async fn open_store(root: &Path) -> Result<LocalBlobStore, BlobError> {
     LocalBlobStore::open(root).await
@@ -157,6 +161,34 @@ async fn a_delete_of_a_missing_blob_syncs_its_directory() -> Result<(), Box<dyn 
         if path != &root {
             fs::remove_dir(path)?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_leaf_that_vanishes_before_its_unlink_still_syncs_its_shard() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let single = publish_bytes(&store, b"leaf one").await?;
+    let bulk = publish_bytes(&store, b"leaf two").await?;
+    for (blob, many) in [(single, false), (bulk, true)] {
+        let shard = root.join("sha256").join(&blob.as_str()[7..9]);
+        let leaf = blob_path(&root, &blob);
+        after_leaf_check(&blob.as_str()[7..], move || {
+            assert!(fs::remove_file(leaf).is_ok(), "remove the blob file");
+        });
+
+        let before = directory_syncs(&shard);
+        if many {
+            assert_eq!(store.delete_many(std::slice::from_ref(&blob)).await?, 0);
+        } else {
+            store.delete(&blob).await?;
+        }
+        assert!(
+            directory_syncs(&shard) > before,
+            "the delete syncs the shard"
+        );
     }
     Ok(())
 }
