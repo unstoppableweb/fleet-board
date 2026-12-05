@@ -2332,9 +2332,9 @@ async fn a_refused_disable_delivers_the_batch_on_the_retry() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::RefusedDisableAfterTheFleetStart).await
 }
 
-/// A stopped attempt is retried in full.
+/// A stop after a prefix ends the attempt as `maybe_started`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stopped_attempt_is_retried_in_full() -> TestResult {
+async fn a_stop_after_a_prefix_ends_as_maybe_started() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::RefusedDisableMidStdin).await
 }
 
@@ -3055,8 +3055,6 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .await?
         .ok_or("no batch was claimed")?;
     assert!(serde_json::to_string(&batch.payload)?.contains(SECRET));
-    let retry_payload = matches!(at, DeleteAt::RefusedDisableMidStdin)
-        .then(|| batch.payload.fleet_prompt(DeliveryContent::Summary));
     let (pause, due, resume) = match at {
         DeleteAt::AtTheWebhookBody | DeleteAt::DisableAtTheWebhookBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
@@ -3454,11 +3452,33 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             assert!(sent.is_empty(), "a failing exit keeps its outcome");
             return Ok(());
         }
-        if matches!(at, DeleteAt::RefusedDisableMidStdin) {
-            assert_eq!(sent.len(), 1, "a stopped attempt retries the batch");
+        if matches!(
+            at,
+            DeleteAt::MidStdinWrite | DeleteAt::RefusedDisableMidStdin
+        ) {
+            assert!(sent.is_empty(), "no full payload goes out in the same run");
+            let channel = &store
+                .get_agent(&board_core::AgentLookup::Id(receiver_id))
+                .await?
+                .delivery_channels[0];
+            assert_eq!(
+                channel.last_error.as_ref().map(|failure| failure.reason),
+                Some(DeliveryFailureReason::MaybeStarted),
+                "a stop after a prefix ends as maybe_started"
+            );
+            let events = store
+                .inbox_after(
+                    receiver_id,
+                    &board_core::Cursor::start(store.store_id()),
+                    100,
+                )
+                .await?;
             assert!(
-                sent.first() == retry_payload.as_ref(),
-                "the retry sends the full payload"
+                events.iter().any(|event| matches!(
+                    event.body,
+                    board_core::InboxEventBody::DeliveryMaybeStarted { attempt: 1, .. }
+                )),
+                "the receiver sees that the messages may repeat"
             );
             return Ok(());
         }

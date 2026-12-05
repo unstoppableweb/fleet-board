@@ -208,7 +208,6 @@ impl ExecChannel {
             )
             .await
             {
-                Ok(output) if output.cut && output.code == Some(0) => return Err(Stale),
                 Ok(output) if output.code == Some(0) => Attempt::Delivered,
                 Ok(output) => Attempt::retry(exit_failure(&output)),
                 Err(process::RunError::Stale) => return Err(Stale),
@@ -745,7 +744,6 @@ impl FleetChannel {
         };
         match output {
             Err(process::RunError::Stale) => Err(Stale),
-            Ok(output) if output.cut && output.code == Some(0) => Err(Stale),
             output => Ok(output),
         }
     }

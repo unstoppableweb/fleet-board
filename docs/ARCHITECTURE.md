@@ -2375,9 +2375,13 @@ generation right before they send:
   other await before the attempt starts. Otherwise it sends nothing more (a
   cancelled batch is not sent, and a reclaimed one is sent only by its new
   claim). The last check before each handoff uses the redaction generation
-  for a batch, the receiver's epoch, and the expiry clock. A batch whose
-  handoff the check stopped is retried in full while it is current. A
-  nonzero exit or timeout keeps its failure outcome.
+  for a batch, the receiver's epoch, and the expiry clock. A passing check
+  authorizes that write or frame only; the next check applies to the later
+  bytes. When the check stops a write before its first byte, the batch is
+  retried in full while it is current. When it stops a process input after
+  a prefix and the child exits with zero, the attempt ends as
+  `maybe_started` (§8.5): the worker records it and retries with the usual
+  backoff. A nonzero exit or timeout keeps its failure outcome.
   The daemon keeps a disable epoch per agent in memory: a disable raises it,
   and marks it pending, before its store commit, and the mark ends when the
   store call returns. The worker waits until no disable of the receiver is
@@ -2395,9 +2399,9 @@ generation right before they send:
   session lookup before it starts the pending lookup, and confirms the reap
   of the pending lookup before it settles the repoint or sends a payload.
 
-So, except for the known open paths below, nothing that boardd hands to a
-socket, a pipe or a relay after a delete commits holds the removed text,
-and nothing goes to a credential after its revocation commits. A
+So, except for the known open paths below, a write or frame that boardd
+starts after a delete commits holds no removed text, and no write or frame
+to a credential starts after its revocation commits. A
 follow-up change closes these open paths:
 
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
@@ -2429,10 +2433,10 @@ one poll. The HTTP egresses obey it (the SSE egress queue, the request
 guard's last check and the `/mcp` egress gate); a `board-http` test pins
 it for `/mcp`
 (`mcp_events_a_frame_goes_from_its_last_check_to_hyper_without_an_await`).
-A delete that commits before the last check removes the text from all that
-boardd hands off after that check. After the hand-off, the bytes in hyper's
-write buffer or a socket, and a request that a relay already received, are
-delivered copies.
+A delete that commits before a check removes the text from the write or
+frame that the check authorizes, and from every later one. After the
+hand-off, the bytes in hyper's write buffer or a socket, and a request that
+a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
@@ -5076,7 +5080,9 @@ pending | retrying → cancelled
   unread.
 - **An attempt that may have started**. When an error comes after the
   process started (a pipe set-up error, a stdin write error
-  or a wait error), the program may have run and may have delivered. The
+  or a wait error), or the handoff check stopped its input after a prefix
+  and the child exited with zero, the program may have run and may have
+  delivered. The
   attempt fails with reason `maybe_started` and is retried with the usual
   backoff: a second delivery is inside the at-least-once contract. The
   order makes a retry never overlap the first run: before the attempt

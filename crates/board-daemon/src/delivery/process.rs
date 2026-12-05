@@ -229,8 +229,9 @@ pub(super) enum RunError {
     /// program runs.
     Spawn,
     /// It may have started (a pipe setup, stdin write or wait error after
-    /// the spawn). It was killed and reaped before this returned, so a retry
-    /// never overlaps it.
+    /// the spawn), or the check stopped the input after a prefix and the
+    /// child exited with zero. It was killed and reaped before this
+    /// returned, so a retry does not overlap it.
     MaybeStarted,
     /// It ran past its deadline and was killed.
     Timeout,
@@ -358,6 +359,10 @@ pub(super) fn settle(
 ) -> Result<ProcessOutput, RunError> {
     if feed == Feed::Stale {
         return Err(RunError::Stale);
+    }
+    // A stop after a prefix with exit zero is maybe_started.
+    if feed == Feed::Cut && matches!(&outcome, Ok(output) if output.code == Some(0)) {
+        return Err(RunError::MaybeStarted);
     }
     outcome.map(|output| ProcessOutput {
         cut: feed == Feed::Cut,
