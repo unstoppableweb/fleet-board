@@ -977,6 +977,30 @@ fn too_late(probe: &Probe) -> bool {
     probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
 }
 
+/// A late probe answers retrying only while its caller waits and the store can supply a cursor.
+async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
+    if !probe.reply.is_closed()
+        && let Ok(cursor) = store.head().await
+    {
+        let fleet_bin = if matches!(
+            &probe.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) {
+            probe.fleet_bin
+        } else {
+            None
+        };
+        let _ = probe.reply.send(Ok(TestDeliveryResult {
+            channel: probe.channel.id,
+            outcome: TestDeliveryOutcome::Retrying,
+            cursor,
+            replayed: false,
+            fleet_bin,
+            failure: None,
+        }));
+    }
+}
+
 /// One `test_delivery` probe. `Some`: a child of the attempt is not reaped
 /// within the bound (as [`deliver_batch`]).
 async fn deliver_probe(
@@ -986,33 +1010,13 @@ async fn deliver_probe(
     probe: Probe,
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
-    let fleet_bin = if matches!(
-        &probe.channel.registration,
-        DeliveryChannelRegistration::Fleet { .. }
-    ) {
-        probe.fleet_bin.clone()
-    } else {
-        None
-    };
-    let retrying = |cursor| {
-        Ok(TestDeliveryResult {
-            channel: probe.channel.id.clone(),
-            outcome: TestDeliveryOutcome::Retrying,
-            cursor,
-            replayed: false,
-            fleet_bin: fleet_bin.clone(),
-            failure: None,
-        })
-    };
     let epoch = if too_late(&probe) {
         None
     } else {
         epochs.settled().await
     };
     let Some(epoch) = epoch else {
-        if let Ok(cursor) = store.head().await {
-            let _ = probe.reply.send(retrying(cursor));
-        }
+        answer_late(&store, probe).await;
         return None;
     };
     let mut payload =
@@ -1036,9 +1040,7 @@ async fn deliver_probe(
         None
     };
     if receiver.is_some() && too_late(&probe) {
-        if let Ok(cursor) = store.head().await {
-            let _ = probe.reply.send(retrying(cursor));
-        }
+        answer_late(&store, probe).await;
         return None;
     }
     let mut overdue = None;
@@ -1103,6 +1105,14 @@ async fn deliver_probe(
         outcome = TestDeliveryOutcome::Retrying;
     }
     if let Ok(cursor) = store.head().await {
+        let fleet_bin = if matches!(
+            &probe.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) {
+            probe.fleet_bin
+        } else {
+            None
+        };
         let _ = probe.reply.send(Ok(TestDeliveryResult {
             channel: probe.channel.id,
             outcome,
@@ -1235,9 +1245,11 @@ async fn claim_channel_probes(
     agent.is_none() && full
 }
 
+/// A pass serves at most [`NUDGES_PER_PASS`] nudges, including the one the wait took.
 async fn serve_nudges(
     store: &dyn Store,
     nudges: &mut mpsc::Receiver<AgentId>,
+    carried_nudge: &mut Option<AgentId>,
     queue: &mut VecDeque<ChannelProbe>,
     shutdown: &watch::Receiver<bool>,
 ) {
@@ -1245,7 +1257,7 @@ async fn serve_nudges(
         if *shutdown.borrow() {
             break;
         }
-        let Ok(agent) = nudges.try_recv() else {
+        let Some(agent) = carried_nudge.take().or_else(|| nudges.try_recv().ok()) else {
             break;
         };
         #[cfg(test)]
@@ -1370,15 +1382,28 @@ fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: 
     }
 }
 
-/// Admits at most [`PROBE_SLOTS`] requests per pass: first the probe taken
-/// by the wait, then requests from the receiver. Busy answers and refusals
-/// count toward the bound. No waiting probe starts after shutdown.
-/// A waiting probe whose caller left does not hold a waiting place.
+/// A waiting probe that cannot finish before its caller's deadline holds no waiting place.
+async fn drop_late(store: &Arc<dyn Store>, waiting: &mut VecDeque<Probe>) {
+    for _ in 0..waiting.len() {
+        let Some(probe) = waiting.pop_front() else {
+            break;
+        };
+        if too_late(&probe) {
+            answer_late(store, probe).await;
+        } else {
+            waiting.push_back(probe);
+        }
+    }
+}
+
+/// Admits at most [`PROBE_SLOTS`] live requests per pass, including busy answers
+/// and refusals. Dead or late requests hold no place; a late caller still
+/// waiting gets the retrying answer. No waiting probe starts after shutdown.
 #[expect(
     clippy::too_many_arguments,
     reason = "probe admission uses both queues, the receiver registry and shutdown"
 )]
-fn drain_probes(
+async fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
     reservations: &mut Reservations,
@@ -1391,10 +1416,20 @@ fn drain_probes(
     if *shutdown.borrow() {
         return;
     }
-    waiting.retain(|probe| !probe.reply.is_closed());
-    for probe in incoming.take(PROBE_SLOTS) {
+    drop_late(store, waiting).await;
+    let mut admitted = 0;
+    for probe in incoming {
+        if too_late(&probe) {
+            answer_late(store, probe).await;
+            continue;
+        }
         admit(reservations, waiting, probe);
+        admitted += 1;
+        if admitted == PROBE_SLOTS {
+            break;
+        }
     }
+    drop_late(store, waiting).await;
     start_probes(
         store,
         transports,
@@ -1662,6 +1697,7 @@ pub(crate) async fn run(
     let mut probes_due = false;
     // The manual probe that the wait took, for the next pass's probe step.
     let mut carried: Option<Probe> = None;
+    let mut carried_nudge: Option<AgentId> = None;
     let mut maintenance = Timestamp(0);
     while !*shutdown.borrow() {
         while let Some(ended) = reservations.reaps.try_join_next_with_id() {
@@ -1734,7 +1770,14 @@ pub(crate) async fn run(
         if probes_due && recovery_queue.is_empty() && !*shutdown.borrow() {
             probes_due = claim_channel_probes(store.as_ref(), &mut recovery_queue, None).await;
         }
-        serve_nudges(store.as_ref(), &mut nudges, &mut recovery_queue, &shutdown).await;
+        serve_nudges(
+            store.as_ref(),
+            &mut nudges,
+            &mut carried_nudge,
+            &mut recovery_queue,
+            &shutdown,
+        )
+        .await;
         start_channel_probes(
             &store,
             &transports,
@@ -1753,7 +1796,8 @@ pub(crate) async fn run(
             &mut probe_tasks,
             &shutdown,
             &disables,
-        );
+        )
+        .await;
         #[cfg(test)]
         if let Some(seed) = &scheduler {
             seed.observe(&reservations, &recovery_tasks);
@@ -1833,10 +1877,8 @@ pub(crate) async fn run(
             Some(ended) = probe_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = recovery_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = reservations.reaps.join_next_with_id() => reservations.reap_ended(ended),
-            agent = nudges.recv(), if nudges_open => match agent {
-                Some(agent) => {
-                    claim_channel_probes(store.as_ref(), &mut recovery_queue, Some(agent)).await;
-                }
+            agent = nudges.recv(), if nudges_open && carried_nudge.is_none() => match agent {
+                Some(agent) => carried_nudge = Some(agent),
                 None => nudges_open = false,
             },
             // Only takes the probe: the next pass admits it after its claims.
