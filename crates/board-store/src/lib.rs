@@ -642,6 +642,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         excluded: &ChannelExclusion,
     ) -> Result<Option<Timestamp>, StoreError>;
     /// Reclaims expired attempts, cancels stale batches and prunes terminal rows.
+    /// A batch reclaimed from `in_flight` records a private maybe-started notice.
     async fn maintain_deliveries(&self, now: Timestamp) -> Result<(), StoreError>;
     /// Leases degraded channels for a probe and moves each one's
     /// `next_probe_at` to `now + CHANNEL_PROBE_INTERVAL_MS`, so no channel is
