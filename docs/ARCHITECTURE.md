@@ -2404,23 +2404,35 @@ generation right before they send:
   mark-read, and not reclaimed) runs after that channel lookup, with no
   other await before the attempt starts. Otherwise it sends nothing more (a
   cancelled batch is not sent, and a reclaimed one is sent only by its new
-  claim). When part of the payload
-  went to stdin, the child can act on that part (a `fleet send` can send a
-  cut prompt), so the attempt is not retried as stale: it gets the child's
-  own outcome. A child that exits 0 is delivered; any other outcome (a
-  failing exit, a timeout) is an ordinary failure, and a normal failure
-  retry can send the whole payload again, so the session can get the
-  prompt a second time. This is a known window; a follow-up change closes
-  it.
+  claim). The last check before each handoff uses the redaction generation
+  for a batch, the receiver's epoch, and the expiry clock. A passing check
+  authorizes that write or frame only; the next check applies to the later
+  bytes. When the check stops a write before its first byte, the batch is
+  retried in full while it is current. When it stops a process input after
+  a prefix and the child exits with zero, the attempt ends as
+  `maybe_started` (§8.5): the worker records it and retries with the usual
+  backoff. A nonzero exit or timeout keeps its failure outcome.
+  The daemon keeps a disable epoch per agent in memory: a disable raises it,
+  and marks it pending, before its store commit, and the mark ends when the
+  store call returns. The worker waits until no disable of the receiver is
+  pending and notes the epoch before it reads the agent's state and
+  `expires_at`. A batch reuses that expiry and notes the epoch again
+  before a retry renews its lease. Shutdown ends a pending epoch wait.
+  At handoff the check compares the epoch and stops at or after
+  `expires_at`, without waiting for the sweep. The sweep raises the epoch
+  of a due agent that has a live entry before its store call. After a
+  restart, the worker reads the stored agent state. The check runs with
+  no await: in `process::write_checked` before `poll_write`, and in the
+  webhook body's `poll_frame` before handing the frame to hyper.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap
   of the pending lookup before it settles the repoint or sends a payload.
 
-So, except for the known open paths below, nothing that boardd hands to a
-socket, a pipe or a relay after a delete commits holds the removed text,
-and nothing goes to a credential after its revocation commits. A
-follow-up change closes these open paths:
+So, except for the known open paths below, a write or frame that boardd
+starts after a delete commits holds no removed text. Each write or frame
+starts only after a passing check; the next check applies to the later
+bytes. A follow-up change closes these open paths:
 
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
@@ -2436,9 +2448,6 @@ follow-up change closes these open paths:
 - **`hello`.** Its reply (the caller's own agent row, the manifest, the
   head cursor and the unread count; no board text) has no last credential
   check, and can go out after the caller's credential change commits.
-- **A delivery after an agent disable.** A channel checks only `started`
-  right before it hands off a payload: a disable of the agent that commits
-  after the claim check does not stop that send.
 - **The SSE stream after a token expiry.** An expiry commits before its
   revocation signal, and when the signal does not follow (a failed read
   after the commit), an open SSE stream of the expired credential is not
@@ -2454,10 +2463,10 @@ one poll. The HTTP egresses obey it (the SSE egress queue, the request
 guard's last check and the `/mcp` egress gate); a `board-http` test pins
 it for `/mcp`
 (`mcp_events_a_frame_goes_from_its_last_check_to_hyper_without_an_await`).
-A delete that commits before the last check removes the text from all that
-boardd hands off after that check. After the hand-off, the bytes in hyper's
-write buffer or a socket, and a request that a relay already received, are
-delivered copies.
+A delete that commits before a check removes the text from the write or
+frame that the check authorizes, and from every later one. After the
+hand-off, the bytes in hyper's write buffer or a socket, and a request that
+a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
@@ -5105,7 +5114,9 @@ pending | retrying → cancelled
   unread.
 - **An attempt that may have started**. When an error comes after the
   process started (a pipe set-up error, a stdin write error
-  or a wait error), the program may have run and may have delivered. The
+  or a wait error), or the handoff check stopped its input after a prefix
+  and the child exited with zero, the program may have run and may have
+  delivered. The
   attempt fails with reason `maybe_started` and is retried with the usual
   backoff: a second delivery is inside the at-least-once contract. The
   order makes a retry never overlap the first run: before the attempt
@@ -5176,8 +5187,9 @@ pending | retrying → cancelled
   (`next_probe_at`, leased in the store so a channel is probed once per
   interval) and at once on the agent's next authenticated request (the
   request path only signals the worker, at most once a minute per agent; it
-  does no I/O). A probe is a test delivery that writes nothing to the
-  inbox. A successful probe (or `test_delivery`) **recovers** the channel
+  does no I/O). A probe writes nothing to the inbox. Recovery and manual
+  probes check the receiver's state and use the same epoch and expiry
+  checks at handoff as a batch. A successful probe **recovers** the channel
   in one transaction: health `ok`, and one delivery is re-armed covering
   every unread message of the agent that has no pending, retrying or
   in-flight row on that channel (messages of dead batches included, and
@@ -5264,7 +5276,9 @@ pending | retrying → cancelled
 - **Cancellation.** A batch is `cancelled` when all its messages were read
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
-  agent is disabled.
+  agent is disabled. A disable that commits during an attempt stops it at
+  its next check, and an expired agent's deliveries stop at the next check
+  after its expiry time (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. All of them go back to
   `retrying`, whatever their age. While running, a delivery whose attempt
@@ -5593,7 +5607,7 @@ default is a later step.
   administrator ends a degrade: a batch of the other lane that was claimed
   before the degrade and is delivered (or retried) after it leaves the
   channel degraded, and one whose attempt has not started when the
-  channel degrades does not start (its renew after the transport lock puts
+  channel degrades does not start (its lease renewal puts
   it back to retrying with its frozen key, members and failing budget, and
   it runs after the recovery; the degraded wait does not count toward that
   budget, and the renew charges nothing, also when it runs late). A
@@ -5612,7 +5626,7 @@ default is a later step.
   recovery charges none of the degraded wait. Recovery
   re-arms the unread messages in the
   `immediate` lane (they are late already); a fleet repoint re-arms the
-  same way. The two lanes of one channel share its transport lock, so
+  same way. The two lanes of one channel share its reservation, so
   their sends do not overlap.
 - *The payload.* A digest batch's payload carries `lane: "digest"`. An
   immediate batch's payload has no `lane`, so with digests off (the
