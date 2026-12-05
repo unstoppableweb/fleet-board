@@ -268,12 +268,9 @@ comment stays as a tombstone, and the text is removed from the board's store.
 A delete cannot call back copies that already left the board (events that
 clients received, deliveries already sent, message text already shown) or
 older backups. Rotate a pasted secret
-(for an agent token, `board agent rotate-token`) even after the delete. A
-delete that answers retryable `unavailable` (exit 1) with the message
-`attachment storage owner is unknown; retry later` deleted nothing. A delete
-that answers any other retryable `unavailable` did delete the comment, but a
-file that only it used could not be erased yet. In both cases run the same
-command again (with the same `--idempotency-key`, if you gave one). If an earlier text
+(for an agent token, `board agent rotate-token`) even after the delete. After a
+retryable `unavailable`, run the same command again with the same
+`--idempotency-key`, if you gave one. If an earlier text
 held a secret and the current text is correct, use
 `board comment purge-revisions <comment>`. React with
 `board comment react <item> <name> [--comment C]` and remove the reaction with

@@ -643,7 +643,7 @@ impl AttachmentService {
             .blobs
             .pin_root()
             .await
-            .map_err(|error| map_blob_error(&error))?;
+            .map_err(|_| gate_unavailable())?;
         let (owner, kind) = classify_owner(pinned.read_store_id().await, self.store.store_id());
         let owner_error = match owner {
             OwnerState::Same => None,
@@ -718,7 +718,7 @@ impl AttachmentService {
             .blobs
             .pin_root()
             .await
-            .map_err(|error| map_blob_error(&error))?;
+            .map_err(|_| gate_unavailable())?;
         let (owner, kind) = classify_owner(pinned.read_store_id().await, store_id);
         match owner {
             OwnerState::Same => {}
@@ -730,7 +730,7 @@ impl AttachmentService {
                 }
                 return Ok(CollectionStats::default());
             }
-            OwnerState::Transient(error) => return Err(map_blob_error(&error)),
+            OwnerState::Transient(_) => return Err(gate_unavailable()),
             OwnerState::Absent => {
                 // First pass over a blob store that records no owner: adopt
                 // it, unless blobs exist while this database references no
@@ -747,7 +747,7 @@ impl AttachmentService {
                 let any_blob = !pinned
                     .list(None, 1)
                     .await
-                    .map_err(|error| map_blob_error(&error))?
+                    .map_err(|_| gate_unavailable())?
                     .is_empty();
                 if total_used == 0 && any_blob {
                     tracing::error!(
@@ -763,7 +763,7 @@ impl AttachmentService {
                         tracing::error!("attachment.collector.store_id_mismatch");
                         return Ok(CollectionStats::default());
                     }
-                    OwnerState::Transient(error) => return Err(map_blob_error(&error)),
+                    OwnerState::Transient(_) => return Err(gate_unavailable()),
                 }
             }
         }
@@ -1151,12 +1151,12 @@ impl AttachmentService {
             .blobs
             .pin_root()
             .await
-            .map_err(|error| map_blob_error(&error))?;
+            .map_err(|_| gate_unavailable())?;
         let (owner, kind) = classify_owner(pinned.read_store_id().await, self.store.store_id());
         match owner {
             OwnerState::Same | OwnerState::Absent => Ok(()),
             OwnerState::Other => Err(upload_owner_refusal(kind)),
-            OwnerState::Transient(error) => Err(map_blob_error(&error)),
+            OwnerState::Transient(_) => Err(gate_unavailable()),
         }
     }
 
@@ -1172,7 +1172,7 @@ impl AttachmentService {
             .blobs
             .pin_root()
             .await
-            .map_err(|error| map_blob_error(&error))?;
+            .map_err(|_| gate_unavailable())?;
         let (owner, kind) = match classify_owner(pinned.read_store_id().await, store_id) {
             (OwnerState::Same, _) => return Ok(pinned),
             (OwnerState::Absent, _) => {
@@ -1185,7 +1185,7 @@ impl AttachmentService {
                 let fresh = pinned
                     .list(None, 1)
                     .await
-                    .map_err(|error| map_blob_error(&error))?
+                    .map_err(|_| gate_unavailable())?
                     .is_empty();
                 if !fresh {
                     let total_used = self
@@ -1211,7 +1211,7 @@ impl AttachmentService {
         };
         match owner {
             OwnerState::Same => Ok(pinned),
-            OwnerState::Transient(error) => Err(map_blob_error(&error)),
+            OwnerState::Transient(_) => Err(gate_unavailable()),
             OwnerState::Other | OwnerState::Absent => Err(upload_owner_refusal(kind)),
         }
     }
@@ -1401,6 +1401,10 @@ fn map_blob_error(error: &BlobError) -> ApiError {
         BlobError::Corrupt(_) => ApiError::unavailable("attachment storage is unavailable", true),
         BlobError::Internal(_) => ApiError::internal("attachment storage failed"),
     }
+}
+
+fn gate_unavailable() -> ApiError {
+    ApiError::unavailable("attachment storage is unavailable", true)
 }
 
 enum OwnerState {

@@ -92,6 +92,10 @@ struct ControlledBlobStore {
     published: Arc<AtomicU64>,
     marker_read: Arc<std::sync::Mutex<MarkerRead>>,
     fail_pin: Arc<AtomicBool>,
+    fail_listing: Arc<AtomicBool>,
+    fail_write: Arc<AtomicBool>,
+    pin_budget: Arc<AtomicU64>,
+    internal: Arc<AtomicBool>,
 }
 
 impl ControlledBlobStore {
@@ -108,7 +112,19 @@ impl ControlledBlobStore {
             published: Arc::new(AtomicU64::new(0)),
             marker_read: Arc::new(std::sync::Mutex::new(MarkerRead::Real)),
             fail_pin: Arc::new(AtomicBool::new(false)),
+            fail_listing: Arc::new(AtomicBool::new(false)),
+            fail_write: Arc::new(AtomicBool::new(false)),
+            pin_budget: Arc::new(AtomicU64::new(u64::MAX)),
+            internal: Arc::new(AtomicBool::new(false)),
         }
+    }
+}
+
+fn scripted_failure(internal: &AtomicBool, message: &str) -> BlobError {
+    if internal.load(Ordering::Acquire) {
+        BlobError::Internal("scripted internal failure".to_owned())
+    } else {
+        BlobError::Unavailable(message.to_owned())
     }
 }
 
@@ -134,7 +150,12 @@ struct SpaceScript {
 impl BlobStore for ControlledBlobStore {
     async fn pin_root(&self) -> Result<Arc<dyn PinnedBlobRoot>, BlobError> {
         if self.fail_pin.load(Ordering::Acquire) {
-            return Err(BlobError::Unavailable("scripted pin failure".to_owned()));
+            return Err(scripted_failure(&self.internal, "scripted pin failure"));
+        }
+        match self.pin_budget.load(Ordering::Acquire) {
+            u64::MAX => {}
+            0 => return Err(scripted_failure(&self.internal, "scripted pin failure")),
+            left => self.pin_budget.store(left - 1, Ordering::Release),
         }
         Ok(Arc::new(ControlledBlobRoot {
             inner: self.inner.pin_root().await?,
@@ -145,6 +166,9 @@ impl BlobStore for ControlledBlobStore {
             failing_deletes: Arc::clone(&self.failing_deletes),
             failing_keys: Arc::clone(&self.failing_keys),
             marker_read: Arc::clone(&self.marker_read),
+            fail_listing: Arc::clone(&self.fail_listing),
+            fail_write: Arc::clone(&self.fail_write),
+            internal: Arc::clone(&self.internal),
         }))
     }
 
@@ -238,6 +262,9 @@ struct ControlledBlobRoot {
     failing_deletes: Arc<AtomicU64>,
     failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
     marker_read: Arc<std::sync::Mutex<MarkerRead>>,
+    fail_listing: Arc<AtomicBool>,
+    fail_write: Arc<AtomicBool>,
+    internal: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -250,13 +277,20 @@ impl PinnedBlobRoot for ControlledBlobRoot {
         match mode {
             MarkerRead::Real => self.inner.read_store_id().await,
             MarkerRead::Hidden => Ok(None),
-            MarkerRead::Fail => Err(BlobError::Unavailable(
-                "scripted marker read failure".to_owned(),
+            MarkerRead::Fail => Err(scripted_failure(
+                &self.internal,
+                "scripted marker read failure",
             )),
         }
     }
 
     async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
+        if self.fail_write.load(Ordering::Acquire) {
+            return Err(scripted_failure(
+                &self.internal,
+                "scripted marker write failure",
+            ));
+        }
         self.inner.write_store_id(id).await
     }
 
@@ -289,6 +323,9 @@ impl PinnedBlobRoot for ControlledBlobRoot {
     }
 
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+        if self.fail_listing.load(Ordering::Acquire) {
+            return Err(scripted_failure(&self.internal, "scripted listing failure"));
+        }
         self.inner.list(after, limit).await
     }
 
@@ -1258,6 +1295,131 @@ async fn a_pin_failure_refuses_the_deletes_before_the_commit() -> TestResult {
 
     fail_pin.store(true, Ordering::Release);
     assert_deletes_refused(&board, &actor, item, &comment, &upload.attachment).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_internal_failure_answers_retryable_at_every_gate() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let marker_read = Arc::clone(&controlled.marker_read);
+    let fail_pin = Arc::clone(&controlled.fail_pin);
+    let fail_listing = Arc::clone(&controlled.fail_listing);
+    let fail_write = Arc::clone(&controlled.fail_write);
+    let pin_budget = Arc::clone(&controlled.pin_budget);
+    controlled.internal.store(true, Ordering::Release);
+    let (_board_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let mut body = Cursor::new(b"first blob");
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let pending = vec![blob.key.to_string()];
+    store.record_blob_erasure(blob.key.to_string()).await?;
+
+    let marker = root.join("store_id");
+    for (label, mode, pin, listing) in [
+        ("marker read", MarkerRead::Fail, false, false),
+        ("root pin", MarkerRead::Real, true, false),
+        ("adoption list", MarkerRead::Real, false, true),
+    ] {
+        *marker_read.lock().map_err(|_| "marker read lock failed")? = mode;
+        fail_pin.store(pin, Ordering::Release);
+        fail_listing.store(listing, Ordering::Release);
+        if listing {
+            fs::remove_file(&marker)?;
+        }
+        if pin {
+            assert!(matches!(
+                service.erase_pending_blobs().await,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: true,
+                    ..
+                })
+            ));
+            assert_eq!(store.pending_blob_erasures().await?, pending);
+        }
+        assert!(
+            matches!(
+                service.collect_garbage().await,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: true,
+                    ..
+                })
+            ),
+            "collection: {label}"
+        );
+        let mut body = Cursor::new(b"new upload");
+        let upload = service
+            .upload(upload_request(item, 10), &actor, None, &mut body)
+            .await;
+        assert!(
+            matches!(
+                upload,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: true,
+                    ..
+                })
+            ),
+            "upload: {label}"
+        );
+    }
+    fail_listing.store(false, Ordering::Release);
+    fail_write.store(true, Ordering::Release);
+    assert!(
+        matches!(
+            service.collect_garbage().await,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "collection: marker write"
+    );
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert!(
+        matches!(
+            upload,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "upload: marker write"
+    );
+    assert!(!marker.exists());
+
+    fail_write.store(false, Ordering::Release);
+    local.write_store_id(store.store_id()).await?;
+    pin_budget.store(1, Ordering::Release);
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert!(
+        matches!(
+            upload,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "upload: second pin"
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

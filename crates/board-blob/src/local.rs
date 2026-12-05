@@ -1,5 +1,11 @@
 #[cfg(feature = "conformance")]
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
@@ -646,20 +652,40 @@ pub fn after_leaf_check(digest_hex: &str, hook: impl FnOnce() + Send + 'static) 
 }
 
 #[cfg(feature = "conformance")]
-static DIRECTORY_SYNCS: LazyLock<Mutex<HashMap<(u64, u64), u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type DirectorySyncs = HashMap<(u64, u64), (u64, u64)>;
+
+#[cfg(feature = "conformance")]
+static DIRECTORY_SYNCS: LazyLock<Mutex<DirectorySyncs>> = LazyLock::new(Mutex::default);
+
+#[cfg(feature = "conformance")]
+static SYNC_CLOCK: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "conformance")]
 /// Returns the number of successful delete directory syncs for the path.
 pub fn directory_syncs(path: &Path) -> u64 {
+    directory_sync_stats(path).0
+}
+
+#[cfg(feature = "conformance")]
+pub fn sync_clock() -> u64 {
+    SYNC_CLOCK.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "conformance")]
+pub fn last_directory_sync(path: &Path) -> u64 {
+    directory_sync_stats(path).1
+}
+
+#[cfg(feature = "conformance")]
+fn directory_sync_stats(path: &Path) -> (u64, u64) {
     let Ok(metadata) = fs::metadata(path) else {
-        return 0;
+        return (0, 0);
     };
     DIRECTORY_SYNCS
         .lock()
         .ok()
         .and_then(|counts| counts.get(&(metadata.dev(), metadata.ino())).copied())
-        .unwrap_or(0)
+        .unwrap_or_default()
 }
 
 fn sync_directory(directory: &File) -> Result<(), BlobError> {
@@ -668,7 +694,9 @@ fn sync_directory(directory: &File) -> Result<(), BlobError> {
     if let Ok(metadata) = directory.metadata()
         && let Ok(mut counts) = DIRECTORY_SYNCS.lock()
     {
-        *counts.entry((metadata.dev(), metadata.ino())).or_default() += 1;
+        let (count, last) = counts.entry((metadata.dev(), metadata.ino())).or_default();
+        *count += 1;
+        *last = SYNC_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
     }
     Ok(())
 }
@@ -706,17 +734,12 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
     }
     let mut removed = 0_u64;
     let mut first_error = None;
-    let mut objects_synced = false;
+    let mut missing_shard = false;
     for (name, digests) in groups {
         let shard = match open_dir_at(&objects, name) {
             Ok(shard) => shard,
             Err(BlobError::NotFound) => {
-                if !objects_synced {
-                    objects_synced = true;
-                    if let Err(error) = sync_directory(&objects) {
-                        first_error.get_or_insert(error);
-                    }
-                }
+                missing_shard = true;
                 continue;
             }
             Err(error) => {
@@ -739,6 +762,9 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
         if needs_sync && let Err(error) = sync_directory(&shard) {
             first_error.get_or_insert(error);
         }
+    }
+    if missing_shard && let Err(error) = sync_directory(&objects) {
+        first_error.get_or_insert(error);
     }
     first_error.map_or(Ok(removed), Err)
 }

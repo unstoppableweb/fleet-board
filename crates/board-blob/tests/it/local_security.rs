@@ -9,12 +9,16 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, symlink},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
 };
 
 use board_blob::{
     BlobError, BlobKey, BlobStore, LocalBlobStore, after_leaf_check, directory_syncs,
+    last_directory_sync, sync_clock,
 };
 use board_core::StoreId;
 use nix::{sys::stat::Mode, unistd::mkfifo};
@@ -162,6 +166,46 @@ async fn a_delete_of_a_missing_blob_syncs_its_directory() -> Result<(), Box<dyn 
             fs::remove_dir(path)?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_syncs_the_objects_directory_after_a_later_missing_shard() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let mut blobs = Vec::<BlobKey>::new();
+    for index in 0..=u8::MAX {
+        let blob = publish_bytes(&store, &[index]).await?;
+        if blobs
+            .iter()
+            .any(|seen| seen.as_str()[7..9] == blob.as_str()[7..9])
+        {
+            continue;
+        }
+        blobs.push(blob);
+        if blobs.len() == 3 {
+            break;
+        }
+    }
+    blobs.sort_unstable();
+    let [first, middle, last]: [BlobKey; 3] = blobs.try_into().map_err(|_| "need three shards")?;
+    let first_leaf = blob_path(&root, &first);
+    fs::remove_dir_all(first_leaf.parent().ok_or("first shard path")?)?;
+
+    let last_leaf = blob_path(&root, &last);
+    let hook_clock = Arc::new(AtomicU64::new(0));
+    let clock = Arc::clone(&hook_clock);
+    after_leaf_check(&middle.as_str()[7..], move || {
+        let shard = last_leaf.parent().expect("last shard path");
+        assert!(fs::remove_dir_all(shard).is_ok(), "remove the last shard");
+        clock.store(sync_clock(), Ordering::Relaxed);
+    });
+
+    assert_eq!(store.delete_many(&[first, middle, last]).await?, 1);
+    let objects = root.join("sha256");
+    assert!(last_directory_sync(&objects) > hook_clock.load(Ordering::Relaxed));
+    assert!(directory_syncs(&objects) >= 1);
     Ok(())
 }
 
