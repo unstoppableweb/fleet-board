@@ -100,6 +100,7 @@ export function pickerController(env: PickerEnv): PickerController {
           const keeping =
             <T,>(send: (value: T, version: number, fresh?: ItemCard) => Promise<ItemCard | void>) =>
             (value: T, version: number, fresh?: ItemCard): Promise<ItemCard | void> => {
+              if (was.anchor.matches("a.grouped-row[data-task]")) return send(value, version, fresh);
               const keep = keepFocus(was.id);
               const written = send(value, version, fresh);
               requestAnimationFrame(keep);
