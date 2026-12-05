@@ -1753,6 +1753,38 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "to": null
           },
           {
+            "field": "waiting_on",
+            "from": null,
+            "reactivated": true,
+            "to": {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question": "Which response API should we use?",
+              "questions": [
+                {
+                  "context": "https://example.invalid/decision",
+                  "header": "API shape",
+                  "id": "api-shape",
+                  "options": [
+                    {
+                      "description": "Use the existing endpoints",
+                      "label": "REST"
+                    }
+                  ],
+                  "question": "Which response API should we use?",
+                  "recommended": 0
+                }
+              ],
+              "wait_id": "wqt_00000000000000000000000000"
+            }
+          },
+          {
             "added": [
               {
                 "board": {
@@ -3043,6 +3075,16 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "limit": 50
       }
     },
+    "get_wait": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "get_wait",
+      "params": {
+        "item": "web#42",
+        "kind": "task"
+      }
+    },
     "heartbeat_item": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -3471,6 +3513,19 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment": "cmt_0000000000000000000000000o",
         "item": "web#42",
         "name": "+1"
+      }
+    },
+    "reactivate_wait": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "reactivate_wait",
+      "params": {
+        "if_owner": null,
+        "if_version": 14,
+        "item": "web#42",
+        "kind": "task",
+        "wait": "wqt_00000000000000000000000000"
       }
     },
     "read_messages": {
@@ -5289,6 +5344,42 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "next": "unified-next"
       }
     },
+    "get_wait": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "wait": {
+          "agent": {
+            "id": "agt_00000000000000000000000004",
+            "name": "waiting-agent"
+          },
+          "asker": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "comment": "cmt_0000000000000000000000000o",
+          "ended_at": 1700000000000,
+          "question": "Which response API should we use?",
+          "questions": [
+            {
+              "context": "https://example.invalid/decision",
+              "header": "API shape",
+              "id": "api-shape",
+              "options": [
+                {
+                  "description": "Use the existing endpoints",
+                  "label": "REST"
+                }
+              ],
+              "question": "Which response API should we use?",
+              "recommended": 0
+            }
+          ],
+          "state": "cleared",
+          "wait_id": "wqt_00000000000000000000000000"
+        }
+      }
+    },
     "heartbeat_item": {
       "ok": true,
       "result": {
@@ -6506,6 +6597,59 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "replayed": false
       }
     },
+    "reactivate_wait": {
+      "ok": true,
+      "result": {
+        "created": false,
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "item": {
+          "attachment_count": 2,
+          "board_id": "brd_00000000000000000000000000",
+          "child_count": 1,
+          "claimed_at": 1799999950000,
+          "comment_count": 2,
+          "created_at": 1799999900000,
+          "created_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "due": "2026-11-20",
+          "estimate": 3,
+          "fields": {
+            "brief": "docs/brief.md",
+            "fleet.session": "ses_abc123"
+          },
+          "id": "tsk_0000000000000000000000000g",
+          "key": "release/42",
+          "kind": "task",
+          "labels": [
+            "lbl_00000000000000000000000000"
+          ],
+          "number": 42,
+          "open_child_count": 1,
+          "owner": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "owner_active_at": 1799999950000,
+          "parent_id": "tsk_00000000000000000000000008",
+          "priority": "high",
+          "project_id": "prj_00000000000000000000000000",
+          "rank": "a0",
+          "status_category": "active",
+          "status_changed_at": 1800000000000,
+          "status_id": "sts_00000000000000000000000008",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_00000000000000000000000004"
+          ],
+          "title": "Ship the protocol",
+          "updated_at": 1800000000123,
+          "version": 5
+        },
+        "replayed": false
+      }
+    },
     "read_messages": {
       "ok": true,
       "result": {
@@ -7640,6 +7784,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "wait.identity",
         "task.wait_missed",
         "stats",
+        "wait.reactivate",
         "delivery.lanes",
         "list.newest_first"
       ],
@@ -7723,6 +7868,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "set_waiting",
         "clear_waiting",
         "answer_wait",
+        "reactivate_wait",
+        "get_wait",
         "add_subscribers",
         "set_subscription_level",
         "remove_subscribers",

@@ -891,20 +891,30 @@ pub(crate) enum Item {
     // clap lists a required group before the positionals, which read as
     // `<--clear|AGENT> <ITEM>`; state the parser's order instead.
     #[command(
-        group(ArgGroup::new("waiting-action").required(true).args(["clear", "question", "questions"])),
-        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear"
+        group(ArgGroup::new("waiting-action").required(true).args(["clear", "reactivate", "question", "questions"])),
+        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear\n       board task ask [OPTIONS] <ITEM> --reactivate [--wait WAIT_ID]"
     )]
     Ask {
         item: String,
         /// Clear the current wait instead of setting or replacing it.
-        #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
+        #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
+        /// Bring the latest cleared wait back as the active wait: the same
+        /// questions and asker, no repost. Nothing changes when that wait is
+        /// active already.
+        #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
+        reactivate: bool,
         /// With `--clear`: clear only this wait (the card's `wait_id`);
-        /// another wait or no wait is a conflict (`wait_cleared`).
-        #[arg(long, requires = "clear", value_name = "WAIT_ID")]
+        /// another wait or no wait is a conflict (`wait_cleared`). With
+        /// `--reactivate`: re-activate only this wait.
+        #[arg(
+            long,
+            value_name = "WAIT_ID",
+            conflicts_with_all = ["agent", "question", "questions"]
+        )]
         wait: Option<board_core::WaitId>,
         /// Active agent expected to respond.
-        #[arg(required_unless_present_any = ["clear", "questions"])]
+        #[arg(required_unless_present_any = ["clear", "reactivate", "questions"])]
         agent: Option<AgentLookup>,
         /// Question for the agent; '-' reads stdin.
         #[arg(requires = "agent", conflicts_with = "questions")]
@@ -1769,5 +1779,43 @@ mod inbox_tests {
         }
         assert!(Cli::try_parse_from(["board", "inbox", "read", "--unread"]).is_ok());
         assert!(Cli::try_parse_from(["board", "inbox", "mark-read", "--all"]).is_ok());
+    }
+
+    #[test]
+    fn ask_wait_flag_conflicts_with_setting_a_new_wait() {
+        let wait = board_core::WaitId::new().to_string();
+        for args in [
+            vec![
+                "board", "task", "ask", "web#1", "alice", "q?", "--wait", &wait,
+            ],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "alice",
+                "--questions",
+                "q.json",
+                "--wait",
+                &wait,
+            ],
+            vec!["board", "task", "ask", "web#1", "--wait", &wait],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for args in [
+            vec!["board", "task", "ask", "web#1", "--clear", "--wait", &wait],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "--reactivate",
+                "--wait",
+                &wait,
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
     }
 }

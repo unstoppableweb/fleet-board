@@ -2047,6 +2047,7 @@ fn mark_duplicate(
             to: None,
             comment: None,
             answers: None,
+            reactivated: false,
         });
     }
 
@@ -5385,6 +5386,19 @@ impl Store for SqliteStore {
         self.write(ctx, move |m| clear_waiting(m, id, expected, pre))
             .await
     }
+    async fn reactivate_wait(
+        &self,
+        ctx: &WriteCtx,
+        id: ItemId,
+        expected: Option<WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>> {
+        self.write(ctx, move |m| reactivate_wait(m, id, expected, pre))
+            .await
+    }
+    async fn get_wait(&self, id: ItemId) -> Result<board_core::WaitRead> {
+        self.read(move |c, b| queries::wait_read(c, b, id)).await
+    }
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,
@@ -6695,6 +6709,7 @@ impl Store for SqliteStore {
                     to: None,
                     comment: Some(comment.id),
                     answers: None,
+reactivated: false,
                 })
             } else if subscriber_changes.is_empty() {
                 db::save_item(m.conn, &t, None)?;
@@ -7694,7 +7709,7 @@ fn remove_agent_memberships(m: &mut Mutation<'_>, agent: &board_core::AgentRef) 
     Ok(())
 }
 
-fn waiting_snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
+pub(crate) fn waiting_snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
     Some(WaitingSnapshot {
         agent: card.waiting_on.clone()?,
         question: card.waiting_question.clone()?,
@@ -7702,6 +7717,123 @@ fn waiting_snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
         questions: card.waiting_questions.clone().map(Vec::into_boxed_slice),
         asker: card.waiting_by.clone().map(Box::new),
     })
+}
+
+pub(crate) const WAIT_TEXT_REFUSED: &str = "the stored wait text cannot be used again";
+
+fn text_is_refused(text: &str) -> bool {
+    board_core::holds_token(text.trim())
+}
+
+fn snapshot_text_is_refused(snapshot: &WaitingSnapshot) -> bool {
+    let asker_name = snapshot.asker.as_deref().map(|a| a.name.as_str());
+    if text_is_refused(&snapshot.question)
+        || text_is_refused(snapshot.agent.name.as_str())
+        || asker_name.is_some_and(text_is_refused)
+    {
+        return true;
+    }
+    snapshot
+        .questions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|question| {
+            text_is_refused(&question.id)
+                || text_is_refused(&question.header)
+                || text_is_refused(&question.question)
+                || question.context.as_deref().is_some_and(text_is_refused)
+                || question.options.iter().any(|option| {
+                    text_is_refused(&option.label)
+                        || option.description.as_deref().is_some_and(text_is_refused)
+                })
+        })
+}
+
+fn card_text_is_refused(card: &ItemCard) -> bool {
+    text_is_refused(card.title.as_str())
+        || card
+            .key
+            .as_ref()
+            .map(board_core::ItemKey::as_str)
+            .is_some_and(text_is_refused)
+        || card
+            .owner
+            .as_ref()
+            .map(|owner| owner.name.as_str())
+            .is_some_and(text_is_refused)
+}
+
+/// Whether any text that the operation restores or emits is text that a new wait would refuse.
+fn wait_text_is_refused(
+    m: &Mutation<'_>,
+    snapshot: Option<&WaitingSnapshot>,
+    card: &ItemCard,
+) -> Result<bool> {
+    let board_slug: String = m
+        .conn
+        .query_row(
+            "SELECT slug FROM boards WHERE id=?",
+            [card.board_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    Ok(snapshot.is_some_and(snapshot_text_is_refused)
+        || card_text_is_refused(card)
+        || text_is_refused(&board_slug)
+        || text_is_refused(m.ctx.actor.name()))
+}
+
+/// Whether any text that a replayed `answer_wait` result emits is text that a new wait would
+/// refuse.
+pub(crate) fn replayed_answer_is_refused(answered: &WaitAnswered) -> bool {
+    let structured_refused = answered.comment.structured.as_ref().is_some_and(|group| {
+        group.answers.iter().any(|answer| {
+            text_is_refused(&answer.question_id)
+                || answer
+                    .selected
+                    .iter()
+                    .any(|option| text_is_refused(&option.label))
+                || answer.freeform.as_deref().is_some_and(text_is_refused)
+        })
+    });
+    text_is_refused(answered.comment.body.as_str())
+        || text_is_refused(answered.comment.author.name.as_str())
+        || structured_refused
+        || card_text_is_refused(&answered.item)
+        || waiting_snapshot(&answered.item)
+            .as_ref()
+            .is_some_and(snapshot_text_is_refused)
+}
+
+/// Refuses any structured question whose attachment context does not belong to
+/// the item's current board.
+fn check_wait_question_contexts(
+    conn: &rusqlite::Connection,
+    board: BoardId,
+    questions: &[board_core::WaitQuestion],
+) -> Result<()> {
+    for question in questions {
+        if let Some(attachment) = question
+            .context
+            .as_deref()
+            .and_then(|context| context.parse::<board_core::AttachmentId>().ok())
+        {
+            let on_board: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=? AND board_id=?)",
+                    params![attachment.to_string(), board.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(db::error)?;
+            if !on_board {
+                return Err(StoreError::Invalid(
+                    "question.context must name an attachment on the item's board".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn set_waiting(
@@ -7719,28 +7851,8 @@ fn set_waiting(
             "structured questions are only supported on tasks".into(),
         ));
     }
-    if let Some(questions) = &waiting.questions {
-        for question in questions {
-            if let Some(attachment) = question
-                .context
-                .as_deref()
-                .and_then(|context| context.parse::<board_core::AttachmentId>().ok())
-            {
-                let on_board: bool = m
-                    .conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=? AND board_id=?)",
-                        params![attachment.to_string(), item.card.board_id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .map_err(db::error)?;
-                if !on_board {
-                    return Err(StoreError::Invalid(
-                        "question.context must name an attachment on the item's board".into(),
-                    ));
-                }
-            }
-        }
+    if let Some(questions) = waiting.questions.as_deref() {
+        check_wait_question_contexts(m.conn, item.card.board_id, questions)?;
     }
     precondition(&item.card, pre)?;
     if m.ctx.actor.id() == Some(waiting.agent) {
@@ -7772,6 +7884,7 @@ fn set_waiting(
                 to,
                 comment: None,
                 answers: None,
+                reactivated: false,
             }]),
         },
         before,
@@ -7798,24 +7911,61 @@ fn answer_wait(
         ));
     }
 
-    let Some(waiting_on) = item.card.waiting_on.as_ref() else {
-        return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+    // No active wait: the latest wait of the item can still be answered
+    // when it is cleared (and not answered), is the wait that the caller
+    // names, and the item is not a duplicate. Any other case is
+    // `wait_cleared`, as before.
+    let late = if item.card.waiting_on.is_none() {
+        match queries::ended_wait(m.conn, id)? {
+            Some(ended)
+                if ended.wait_id == expected_wait
+                    && !ended.answered
+                    && item.card.duplicate_of.is_none() =>
+            {
+                Some(ended)
+            }
+            _ => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
+        }
+    } else {
+        None
     };
-    if Some(expected_wait) != item.card.wait_id {
-        return Err(StoreError::Conflict(ConflictReason::WaitCleared));
-    }
-    let wait_id = item.card.wait_id.ok_or_else(|| {
-        StoreError::Invalid("this wait does not have a structured question group".into())
-    })?;
-    let questions = item.card.waiting_questions.as_deref().ok_or_else(|| {
-        StoreError::Invalid("this wait does not have a structured question group".into())
-    })?;
+    let no_group =
+        || StoreError::Invalid("this wait does not have a structured question group".into());
+    let (waiting_on, wait_id, questions) = if let Some(ended) = &late {
+        let questions = ended.snapshot.questions.as_deref().ok_or_else(no_group)?;
+        (
+            ended.snapshot.agent.clone(),
+            ended.wait_id,
+            questions.to_vec(),
+        )
+    } else {
+        let Some(waiting_on) = item.card.waiting_on.clone() else {
+            return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+        };
+        if Some(expected_wait) != item.card.wait_id {
+            return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+        }
+        let wait_id = item.card.wait_id.ok_or_else(no_group)?;
+        let questions = item.card.waiting_questions.clone().ok_or_else(no_group)?;
+        (waiting_on, wait_id, questions)
+    };
+    let questions = questions.as_slice();
 
     let author_id = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     if waiting_on.id != author_id {
         return Err(StoreError::Forbidden(
             board_store::ForbiddenReason::WaitTargetOnly,
         ));
+    }
+    // The text of the wait (an active wait, or a cleared one answered late) is
+    // copied into the answer comment: it passes the same stored-text check as a
+    // re-activation.
+    let stored = late.as_ref().map_or_else(
+        || waiting_snapshot(&item.card),
+        |ended| Some(ended.snapshot.clone()),
+    );
+    if wait_text_is_refused(m, stored.as_ref(), &item.card)? {
+        return Err(StoreError::Invalid(WAIT_TEXT_REFUSED.into()));
     }
     // The wait guard intentionally precedes this version check: a racing
     // second submit reports wait_cleared instead of a less useful version error.
@@ -7888,7 +8038,10 @@ fn answer_wait(
     persist_thread_participants(m, &comment)?;
     item.card.comment_count += 1;
     let owner_activity = refresh_owner_activity_for_actor(m, &mut item.card);
-    let from = waiting_snapshot(&item.card);
+    let from = match &late {
+        Some(ended) => Some(ended.snapshot.clone()),
+        None => waiting_snapshot(&item.card),
+    };
     item.card.waiting_on = None;
     item.card.waiting_by = None;
     item.card.waiting_question = None;
@@ -7937,6 +8090,7 @@ fn answer_wait(
                 to: None,
                 comment: Some(comment.id),
                 answers: Some(resolved_answers.clone().into_boxed_slice()),
+                reactivated: false,
             }]),
         },
         before,
@@ -7950,6 +8104,74 @@ fn answer_wait(
         comment,
         comment_count,
     })
+}
+
+fn reactivate_wait(
+    m: &mut Mutation<'_>,
+    id: ItemId,
+    expected: Option<WaitId>,
+    pre: Precondition,
+) -> Result<ItemCard> {
+    let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
+    item.subscribers = db::item_subscribers(m.conn, id)?;
+    db::member(m.conn, m.ctx, item.card.board_id)?;
+    if item.card.duplicate_of.is_some() {
+        return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+    }
+    // The wait is active already: the same wait is a no-op, another wait
+    // is gone for this caller. The wait check comes before the version.
+    if item.card.waiting_on.is_some() {
+        if expected.is_some_and(|wait| item.card.wait_id != Some(wait)) {
+            return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+        }
+        let active = waiting_snapshot(&item.card);
+        if wait_text_is_refused(m, active.as_ref(), &item.card)? {
+            return Err(StoreError::Invalid(WAIT_TEXT_REFUSED.into()));
+        }
+        precondition(&item.card, pre)?;
+        return Ok(item.card);
+    }
+    let Some(ended) = queries::ended_wait(m.conn, id)? else {
+        return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+    };
+    if ended.answered || expected.is_some_and(|wait| wait != ended.wait_id) {
+        return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+    }
+    if wait_text_is_refused(m, Some(&ended.snapshot), &item.card)? {
+        return Err(StoreError::Invalid(WAIT_TEXT_REFUSED.into()));
+    }
+    if let Some(questions) = ended.snapshot.questions.as_deref() {
+        check_wait_question_contexts(m.conn, item.card.board_id, questions)?;
+    }
+    precondition(&item.card, pre)?;
+    let agent = db::active_agent(m.conn, ended.snapshot.agent.id)?;
+    let before = item.clone();
+    join(m, item.card.board_id, agent.id, true)?;
+    item.card.waiting_on = Some(agent);
+    item.card.waiting_by = ended.snapshot.asker.as_deref().cloned();
+    item.card.waiting_question = Some(ended.snapshot.question.clone());
+    item.card.waiting_questions = ended.snapshot.questions.as_deref().map(<[_]>::to_vec);
+    item.card.wait_id = Some(ended.wait_id);
+    item.card.waiting_since = Some(m.ctx.now);
+    changed(m, &mut item)?;
+    let to = waiting_snapshot(&item.card);
+    m.emit_with_before(
+        item.card.board_id,
+        Some(id),
+        EventBody::ItemUpdated {
+            item: item.card.clone(),
+            fields: vec!["waiting_on".into()],
+            changes: Some(vec![ItemChange::WaitingOn {
+                from: None,
+                to,
+                comment: None,
+                answers: None,
+                reactivated: true,
+            }]),
+        },
+        before,
+    )?;
+    Ok(item.card)
 }
 
 fn clear_waiting(
@@ -7995,6 +8217,7 @@ fn clear_waiting(
                 to: None,
                 comment: None,
                 answers: None,
+                reactivated: false,
             }]),
         },
         before,

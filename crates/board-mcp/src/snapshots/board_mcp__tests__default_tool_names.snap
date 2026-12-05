@@ -29,6 +29,8 @@ expression: "tools::tool_names(Toolsets::default(), &manifest)"
   "board_item_subscription_level",
   "board_item_set_waiting",
   "board_item_clear_waiting",
+  "board_item_reactivate_wait",
+  "board_item_get_wait",
   "board_item_answer_wait",
   "board_item_history",
   "board_comment_add",

@@ -218,6 +218,13 @@ pub mod feature {
     /// `stats` gives day series of item counts and activity over a date
     /// range (at most 180 days), with board, project and owner filters.
     pub const STATS: &str = "stats";
+    /// A cleared wait stays answerable and can be brought back. `get_wait`
+    /// reads the latest wait of an item and its state (`active`, `cleared`
+    /// or `answered`). `reactivate_wait` makes the latest cleared wait the
+    /// active wait again, with the same `wait_id`, questions and asker.
+    /// `answer_wait` also accepts a cleared wait. The `waiting_on` change of
+    /// the event of a re-activation has `reactivated: true`.
+    pub const WAIT_REACTIVATE: &str = "wait.reactivate";
     /// `list_comments` and `item_history` take `newest_first`: the page
     /// lists the newest items first, and its `next` token pages to older ones.
     pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
@@ -434,6 +441,7 @@ impl Manifest {
                 feature::WAIT_IDENTITY,
                 feature::TASK_WAIT_MISSED,
                 feature::STATS,
+                feature::WAIT_REACTIVATE,
                 feature::DELIVERY_LANES,
                 feature::LIST_NEWEST_FIRST,
             ]

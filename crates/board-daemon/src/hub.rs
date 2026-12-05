@@ -1089,6 +1089,18 @@ mod tests {
         ) -> StoreResult<Written<ItemCard>> {
             unimplemented!("not used by EventHub tests")
         }
+        async fn reactivate_wait(
+            &self,
+            _ctx: &WriteCtx,
+            _item: ItemId,
+            _expected: Option<board_core::WaitId>,
+            _pre: Precondition,
+        ) -> StoreResult<Written<ItemCard>> {
+            unimplemented!("not used by EventHub tests")
+        }
+        async fn get_wait(&self, _item: ItemId) -> StoreResult<board_core::WaitRead> {
+            unimplemented!("not used by EventHub tests")
+        }
         async fn answer_wait(
             &self,
             _ctx: &WriteCtx,

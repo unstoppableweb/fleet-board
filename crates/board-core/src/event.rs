@@ -316,6 +316,10 @@ pub enum ItemChange {
         /// Structured answers recorded when the wait was answered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<Box<[crate::wait::ResolvedWaitAnswer]>>,
+        /// The wait is the same wait as before, brought back by
+        /// `reactivate_wait` (feature `wait.reactivate`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reactivated: bool,
     },
     /// Free-form fields were set (with their previous value, absent for a
     /// new key) or unset (with the value they had).
@@ -1390,6 +1394,7 @@ mod tests {
                 }),
                 comment: None,
                 answers: None,
+                reactivated: false,
             },
         ];
 
@@ -1535,5 +1540,22 @@ mod tests {
             };
             assert_eq!(reason, Some(HandOffReason::Unknown));
         }
+    }
+
+    #[test]
+    fn waiting_on_empty_answers_round_trips_as_empty_array() {
+        let raw = serde_json::json!({
+            "field": "waiting_on",
+            "from": null,
+            "to": null,
+            "answers": []
+        });
+        let decoded: ItemChange = serde_json::from_value(raw).unwrap();
+        let ItemChange::WaitingOn { answers, .. } = &decoded else {
+            panic!("expected waiting_on change");
+        };
+        assert_eq!(answers.as_deref(), Some(&[][..]));
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(encoded.get("answers"), Some(&serde_json::json!([])));
     }
 }

@@ -84,7 +84,8 @@ An item can wait on you with structured questions (`board_item_set_waiting` with
 
 - Give `wait`, the item's `wait_id`. The tool requires it.
 - Give one answer per question id: `selected` option indexes (zero-based), `freeform` text, or both.
-- A changed or cleared wait returns `conflict` with `details.reason: wait_cleared`. Read the item again before you answer.
+- A changed or replaced wait, or an answered wait, returns `conflict` with `details.reason: wait_cleared`. Read the item again before you answer. A wait that a comment cleared is still answerable.
+- `board_item_get_wait` reads the latest wait and its `state` (`active`, `cleared`, `answered`). `board_item_reactivate_wait` brings a cleared wait back as the active wait (feature `wait.reactivate`): the same `wait_id` and questions, no repost.
 
 A comment from the waited-on agent also clears a wait, as a quick reply.
 

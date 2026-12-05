@@ -452,6 +452,33 @@ that duplicate's board.
     `wait.identity`) has none: for it, the guard is `if_version` (MCP and
     RPC), and the CLI has no guard. A plain wait set before the change keeps
     no `wait_id` until it ends (no migration).
+  - **Wait re-activation** (feature `wait.reactivate`): the questions of a
+    wait that a comment or `clear_waiting` ended stay answerable, and the wait
+    can come back. The card blanks the wait fields as before, but the event
+    that ended the wait keeps the whole wait in the `from` of its `waiting_on`
+    change, so the state is derived from the events and needs no new column or
+    migration. The latest ended wait of an item is the newest
+    `waiting_on` change in its last `limits::WAIT_LOOKUP_EVENTS` (500) events,
+    found through the `events(item_id, seq)` index; an older wait is not
+    found. `get_wait { item }` reads it with its state: `active` (the card
+    waits now), `cleared` (a comment or a clear ended it) or `answered` (an
+    answer ended it). `reactivate_wait { item, wait?, if_version?, if_owner? }`
+    makes a `cleared` wait the active wait again in one transaction: the same
+    `wait_id`, questions and asker, `waiting_since` now, and one
+    `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
+    `reactivated: true`. The notice rules read that change, so the waited-on
+    agent gets a "Waiting on you" notice, unless that agent re-activated the
+    wait itself, and the "Waiting on you" view reads the card as before.
+    Re-activating the wait that is active already writes
+    nothing. Another wait, an answered wait, a duplicate item or no wait is
+    `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
+    `cleared` wait with the same `wait_id`: it records the answer comment and
+    the `waiting_on` change (`from` is the ended wait) as for an active wait,
+    and the wait is then `answered`. An answered wait stays answered when its
+    answer comment is deleted. Writes to one item run on the single
+    writer, so a re-activation and an answer in any order give a valid result;
+    keyed retries use the existing idempotency. No new event kind and no new
+    conflict reason: protocol 4 stays, and `reactivated` is an optional field.
   - Owners and subscribers must be registered, active agents.
 - **Projects** have their own status set and their own board view
   (`get_board_view { kind: project }`), and are moved, claimed (for projects
@@ -1456,7 +1483,7 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
-| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1504,7 +1531,9 @@ member was added with. The feature
 the optional `wait_id`, question, comment and notice fields, the
 `wait_cleared` conflict reason and the structured wait limits above. It does
 not add a migration: new fields are persisted in the existing JSON item,
-event, comment and message payloads.
+event, comment and message payloads. The feature `wait.reactivate` announces
+the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of a
+cleared wait and the optional `reactivated` field of the `waiting_on` change.
 The feature `admin.on_behalf_of` announces request metadata `on_behalf_of`
 and the optional event-envelope field `via`; it is accepted only on the
 local-administrator Unix socket and does not change authorization.
@@ -1837,8 +1866,8 @@ board or inbox state:
 comment delete or a revision purge rewrote its stored payload (§5 "Comment
 deletes"; `events.redacted`, migration 0038). The field is absent on every
 other event. It marks each kind of rewrite in the same way: a comment
-snapshot, an event's mention `changes`, a waiting-on change that lost its
-`answers`, and attachment metadata. `seq`, kind, actor and time never
+snapshot, an event's mention `changes`, a waiting-on change whose
+`answers` list is emptied, and attachment metadata. `seq`, kind, actor and time never
 change. A private inbox event that such a write rewrote (a notice whose
 `answers` or body it removed) carries the same `redacted: true`, in its
 envelope (`InboxEventEnvelope`) and in the stored row: `inbox_events.data`
@@ -2077,7 +2106,7 @@ of every deleted item (below, "What an item or board delete clears").
   with this root): the comment's `body` becomes `(deleted comment)`, its
   `mentions` and `structured` go, and it gets `redacted: true`; the event's
   mention `changes` (agents taken from the text) go too; a `waiting_on`
-  change answered by the comment loses its `answers`;
+  change answered by the comment keeps its `answers` key with an empty list;
 - rewrites the stored idempotency results that hold the comment, so a
   replay of an `add_comment` or `edit_comment` key answers the tombstone;
   the mention outcome flattened next to the comment (`mentioned`,

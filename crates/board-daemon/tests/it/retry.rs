@@ -651,6 +651,18 @@ impl Store for GateStore {
     ) -> Result<Written<ItemCard>, StoreError> {
         self.inner.clear_waiting(ctx, item, expected, pre).await
     }
+    async fn reactivate_wait(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        expected: Option<board_core::WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError> {
+        self.inner.reactivate_wait(ctx, item, expected, pre).await
+    }
+    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError> {
+        self.inner.get_wait(item).await
+    }
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,

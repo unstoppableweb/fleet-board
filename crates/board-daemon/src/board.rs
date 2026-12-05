@@ -1679,6 +1679,8 @@ impl Board {
             RequestBody::SetOwner(p) => p.kind,
             RequestBody::SetWaiting(p) => p.kind,
             RequestBody::ClearWaiting(p) => p.kind,
+            RequestBody::ReactivateWait(p) => p.kind,
+            RequestBody::GetWait(p) => p.kind,
             RequestBody::AnswerWait(p) => p.kind,
             RequestBody::AddSubscribers(p) => p.kind,
             RequestBody::SetSubscriptionLevel(p) => p.kind,
@@ -2433,6 +2435,29 @@ impl Board {
                         .map_err(map_store_error)?,
                     false,
                 )
+            }
+            RequestBody::ReactivateWait(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                item_written(
+                    self.store
+                        .reactivate_wait(
+                            ctx,
+                            item,
+                            params.wait,
+                            Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                        )
+                        .await
+                        .map_err(map_store_error)?,
+                    false,
+                )
+            }
+            RequestBody::GetWait(params) => {
+                let item = self.item_of_kind(&params.item, params.kind).await?;
+                value(&self.store.get_wait(item).await.map_err(map_store_error)?)
             }
             RequestBody::AnswerWait(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
@@ -5632,6 +5657,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
         "set_owner"
         | "set_waiting"
         | "clear_waiting"
+        | "reactivate_wait"
         | "add_subscribers"
         | "set_subscription_level"
         | "remove_subscribers"

@@ -1272,14 +1272,18 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
             }
         }
         EventBody::ItemUpdated { item, changes, .. } if item.board_id == change.board.id => {
-            if let Some((from, to, comment)) = changes
+            if let Some((from, to, comment, reactivated)) = changes
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
                 .find_map(|change| match change {
                     crate::ItemChange::WaitingOn {
-                        from, to, comment, ..
-                    } => Some((from.as_ref(), to.as_ref(), comment)),
+                        from,
+                        to,
+                        comment,
+                        reactivated,
+                        ..
+                    } => Some((from.as_ref(), to.as_ref(), comment, *reactivated)),
                     _ => None,
                 })
             {
@@ -1289,23 +1293,25 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                     let recipients =
                         item_recipients(&change, Some(target.agent.id), SubscriptionFloor::Status);
                     let waiting_for = format!("Waiting on @{}", target.agent.name);
-                    push_notifications(
-                        &mut out,
-                        targets(
-                            &change,
+                    if !(reactivated && change.actor == Some(target.agent.id)) {
+                        push_notifications(
+                            &mut out,
+                            targets(
+                                &change,
+                                Topic::WaitingOn,
+                                recipients
+                                    .iter()
+                                    .copied()
+                                    .filter(|recipient| *recipient == target.agent.id)
+                                    .collect(),
+                                Roles::All(RecipientRole::WaitedOn),
+                            ),
                             Topic::WaitingOn,
-                            recipients
-                                .iter()
-                                .copied()
-                                .filter(|recipient| *recipient == target.agent.id)
-                                .collect(),
-                            Roles::All(RecipientRole::WaitedOn),
-                        ),
-                        Topic::WaitingOn,
-                        &item_subject(&change.board.slug, item, "Waiting on you"),
-                        &target.question,
-                        &item_reference(change.board.id, item.id, None, change.seq),
-                    );
+                            &item_subject(&change.board.slug, item, "Waiting on you"),
+                            &target.question,
+                            &item_reference(change.board.id, item.id, None, change.seq),
+                        );
+                    }
                     push_notifications(
                         &mut out,
                         targets(
@@ -2520,6 +2526,7 @@ mod tests {
                 to: None,
                 comment: None,
                 answers: None,
+                reactivated: false,
             }]),
         };
         let mut active = [owner.id, waited.id, subscriber.id];
@@ -2548,6 +2555,110 @@ mod tests {
             .collect();
         assert_eq!(for_waited.len(), 1);
         assert_eq!(for_waited[0].role, RecipientRole::WaitedOn);
+    }
+
+    #[test]
+    fn reactivated_wait_suppresses_target_self_notice_under_both_notify_self_settings() {
+        let board = board();
+        let asker = agent("asker");
+        let target = agent("target");
+        let subscriber = agent("subscriber");
+        let mut before = state(Some(asker.clone()), vec![subscriber.id], "Queued");
+        before.item.board_id = board.id;
+        let after = before.clone();
+        let snapshot = crate::event::WaitingSnapshot {
+            agent: target.clone(),
+            asker: Some(Box::new(asker.clone())),
+            question: "Still needed?".to_owned(),
+            questions: None,
+            wait_id: None,
+        };
+        let event = EventBody::ItemUpdated {
+            item: after.item.clone(),
+            fields: vec!["waiting_on".to_owned()],
+            changes: Some(vec![ItemChange::WaitingOn {
+                from: None,
+                to: Some(snapshot),
+                comment: None,
+                answers: None,
+                reactivated: true,
+            }]),
+        };
+        let mut active = [asker.id, target.id, subscriber.id];
+        active.sort_unstable();
+        for (row, actor, notify_self, expect_target, expected_others) in [
+            (
+                "actor=target notify_self=false",
+                target.id,
+                false,
+                false,
+                vec![asker.id, subscriber.id],
+            ),
+            (
+                "actor=target notify_self=true",
+                target.id,
+                true,
+                false,
+                vec![asker.id, subscriber.id],
+            ),
+            (
+                "actor=asker notify_self=false",
+                asker.id,
+                false,
+                true,
+                vec![subscriber.id],
+            ),
+            (
+                "actor=asker notify_self=true",
+                asker.id,
+                true,
+                true,
+                vec![asker.id, subscriber.id],
+            ),
+        ] {
+            let notices = notifications(change(
+                &event,
+                &board,
+                Some(&before),
+                Some(&after),
+                (&[], &active),
+                Some(actor),
+                notify_self,
+            ));
+            let target_notices: Vec<_> = notices
+                .iter()
+                .filter(|notice| notice.recipient == target.id)
+                .collect();
+            if expect_target {
+                assert_eq!(target_notices.len(), 1, "{row}: target notice count");
+                assert_eq!(
+                    target_notices[0].role,
+                    RecipientRole::WaitedOn,
+                    "{row}: target notice role"
+                );
+                assert!(
+                    target_notices[0]
+                        .subject
+                        .as_str()
+                        .contains("Waiting on you"),
+                    "{row}: target notice subject"
+                );
+            } else {
+                assert!(
+                    target_notices.is_empty(),
+                    "{row}: target must not receive Waiting on you"
+                );
+            }
+            let mut other_recipients: Vec<_> = notices
+                .iter()
+                .filter(|notice| notice.recipient != target.id)
+                .map(|notice| notice.recipient)
+                .collect();
+            other_recipients.sort_unstable();
+            let mut expected_others = expected_others;
+            expected_others.sort_unstable();
+            assert_eq!(other_recipients, expected_others, "{row}: other recipients");
+        }
     }
 
     #[test]

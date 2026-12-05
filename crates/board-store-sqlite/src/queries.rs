@@ -6,7 +6,9 @@ use board_core::{
     LabelId, LabelRef, MentionListItem, MentionSource, Page, PageRequest, PageToken, RelatedItem,
     Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp, input::ItemQuery,
 };
-use board_core::{ItemSort, OwnerFilter};
+use board_core::{
+    ItemChange, ItemSort, OwnerFilter, WaitId, WaitRead, WaitState, WaitView, WaitingSnapshot,
+};
 use board_store::{
     BoardColumn, BoardView, BoardWithStatuses, EventFilter, FindItemsQuery, FindItemsSelector,
     ItemSearch, Snapshot, StoreError,
@@ -964,6 +966,135 @@ pub(crate) fn events(
     Ok(events.into_iter().map(Arc::new).collect())
 }
 
+/// The latest wait of an item that is not active: the wait and the event
+/// that ended it.
+pub(crate) struct EndedWait {
+    pub snapshot: WaitingSnapshot,
+    pub wait_id: WaitId,
+    /// The ending event holds the structured answers.
+    pub answered: bool,
+    pub at: Timestamp,
+    pub comment: Option<CommentId>,
+}
+
+/// Finds the latest wait of an item that is not active, in the newest
+/// [`board_core::limits::WAIT_LOOKUP_EVENTS`] events of the item. Two
+/// statements on `events(item_id, seq)`: the sequence of the bound event
+/// (an index-only scan of at most that many entries), then the newest wait
+/// change at or after it (a descending index range, `LIMIT 1`, no sort).
+/// `None` when the newest wait change is not an end of a wait with a
+/// `wait_id`, or when there is none inside the bound.
+pub(crate) fn ended_wait(conn: &Connection, item: ItemId) -> Result<Option<EndedWait>> {
+    let bound: Option<i64> = conn
+        .query_row(
+            WAIT_BOUND_SQL,
+            rusqlite::params![item.to_string(), board_core::limits::WAIT_LOOKUP_EVENTS - 1],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db::error)?;
+    let mut statement = conn.prepare_cached(ENDED_WAIT_SQL).map_err(db::error)?;
+    let row = statement
+        .query_row(
+            rusqlite::params![item.to_string(), bound.unwrap_or(0)],
+            event_row,
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let found = event(row)?;
+    let changes = match &found.body {
+        EventBody::ItemUpdated { changes, .. }
+        | EventBody::ItemMoved { changes, .. }
+        | EventBody::ItemReleased { changes, .. } => changes.as_deref(),
+        _ => None,
+    };
+    let Some((from, to, comment, answers)) =
+        changes
+            .unwrap_or_default()
+            .iter()
+            .find_map(|change| match change {
+                ItemChange::WaitingOn {
+                    from,
+                    to,
+                    comment,
+                    answers,
+                    ..
+                } => Some((from, to, comment, answers)),
+                _ => None,
+            })
+    else {
+        return Ok(None);
+    };
+    let Some(snapshot) = from.as_ref().filter(|_| to.is_none()) else {
+        return Ok(None);
+    };
+    let Some(wait_id) = snapshot.wait_id else {
+        return Ok(None);
+    };
+    Ok(Some(EndedWait {
+        snapshot: snapshot.clone(),
+        wait_id,
+        answered: answers.is_some(),
+        at: found.at,
+        comment: *comment,
+    }))
+}
+
+/// The statement of [`ended_wait`] that finds the oldest event inside the
+/// bound (the plan test reads it).
+pub(crate) const WAIT_BOUND_SQL: &str =
+    "SELECT seq FROM events WHERE item_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2";
+
+/// The statement of [`ended_wait`] after the bound (the plan test reads it).
+pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
+
+/// `get_wait`: the latest wait of an item.
+pub(crate) fn wait_read(conn: &Connection, timeline: StoreId, item: ItemId) -> Result<WaitRead> {
+    let detail: ItemDetail = db::one(conn, "items", item, "item")?;
+    let card = detail.card;
+    let view = |state, wait_id, snapshot: WaitingSnapshot| WaitView {
+        state,
+        wait_id,
+        agent: snapshot.agent,
+        asker: snapshot.asker.map(|asker| *asker),
+        question: snapshot.question,
+        questions: snapshot.questions.map(Vec::from),
+        since: None,
+        ended_at: None,
+        comment: None,
+    };
+    let wait = if card.waiting_on.is_some() {
+        match (card.wait_id, crate::operations::waiting_snapshot(&card)) {
+            (Some(wait_id), Some(snapshot)) => Some(WaitView {
+                since: card.waiting_since,
+                ..view(WaitState::Active, wait_id, snapshot)
+            }),
+            _ => None,
+        }
+    } else {
+        ended_wait(conn, item)?.map(|ended| WaitView {
+            ended_at: Some(ended.at),
+            comment: ended.comment,
+            ..view(
+                if ended.answered {
+                    WaitState::Answered
+                } else {
+                    WaitState::Cleared
+                },
+                ended.wait_id,
+                ended.snapshot,
+            )
+        })
+    };
+    Ok(WaitRead {
+        wait,
+        cursor: db::head(conn, timeline)?,
+    })
+}
+
 type EventRow = (
     u64,
     u32,
@@ -1520,7 +1651,7 @@ pub(crate) fn lookup_idempotency(
         ));
     }
     Ok(Some(board_store::StoredResult {
-        value: db::decode(&value)?,
+        value: db::decode_replayed_result(&stored_method, &value)?,
         cursor: cursor.parse().map_err(db::invalid)?,
         inbox_cursor: inbox_cursor
             .map(|c| c.parse().map_err(db::invalid))

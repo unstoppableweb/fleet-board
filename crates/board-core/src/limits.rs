@@ -88,6 +88,11 @@ pub const MAX_WAIT_OPTION_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_WAIT_CONTEXT_BYTES: usize = 2_048;
 /// Longest freeform answer to one structured wait question, in bytes.
 pub const MAX_WAIT_ANSWER_FREEFORM_BYTES: usize = 2 * 1024;
+/// Most of the newest events of one item that the lookup of its latest
+/// cleared wait reads (`get_wait`, `reactivate_wait`, `answer_wait` on a
+/// cleared wait). A cleared wait that is older than this many events of its
+/// item is not found.
+pub const WAIT_LOOKUP_EVENTS: i64 = 500;
 /// Largest inbox message body (markdown), in bytes.
 pub const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024;
 /// Longest inbox message subject, in Unicode characters.
