@@ -132,7 +132,7 @@ pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>
 /// `since` that made it: a read refuses a token that another one made.
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Newest<T> {
+pub(crate) struct NewestToken<T> {
     newest_first: T,
     read: NewestRead,
     item: String,
@@ -155,8 +155,13 @@ pub(crate) enum NewestSince {
     At(i64),
 }
 
-fn newest<P>(position: P, read: NewestRead, item: ItemId, since: Option<NewestSince>) -> Newest<P> {
-    Newest {
+fn newest<P>(
+    position: P,
+    read: NewestRead,
+    item: ItemId,
+    since: Option<NewestSince>,
+) -> NewestToken<P> {
+    NewestToken {
         newest_first: position,
         read,
         item: item.to_string(),
@@ -172,7 +177,7 @@ fn newest_token<P: DeserializeOwned>(
     item: ItemId,
     since: Option<NewestSince>,
 ) -> Result<Option<P>> {
-    let Some(found) = token::<Newest<serde_json::Value>>(request)? else {
+    let Some(found) = token::<NewestToken<serde_json::Value>>(request)? else {
         return Ok(None);
     };
     if found.read != read || found.item != item.to_string() || found.since != since {
