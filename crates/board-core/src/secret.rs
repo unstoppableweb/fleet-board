@@ -186,13 +186,29 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
         if rest.is_empty() {
             return None;
         }
-        let end = rest.find(is_break).map_or(rest.len(), |at| {
-            at + if rest[at..].starts_with("\r\n") { 2 } else { 1 }
-        });
+        let end = rest
+            .find(is_break)
+            .map_or(rest.len(), |at| at + line_end_len(&rest[at..]));
         let (line, tail) = rest.split_at(end);
         rest = tail;
         Some(line)
     })
+}
+
+/// The length of the line end that `from` starts with (its first character is
+/// a break): CRLF is one, and so is a bare CR with only blanks before an LF, as
+/// the matcher reads it (an LF joins an open CR across blanks).
+fn line_end_len(from: &str) -> usize {
+    if from.starts_with("\r\n") {
+        return 2;
+    }
+    if let Some(after) = from.strip_prefix('\r') {
+        let rest = after.trim_start_matches(is_blank);
+        if rest.starts_with('\n') {
+            return from.len() - rest.len() + 1;
+        }
+    }
+    1
 }
 
 /// For a short field (a name, a key, a label, a subject): the whole
@@ -655,6 +671,9 @@ struct Separator {
     marks: bool,
     /// Underscores the Markdown reading left out (saturating).
     underscores: u8,
+    /// Whether two line breaks have nothing between them but blanks and
+    /// invisible characters: a blank line.
+    blank: bool,
 }
 
 impl Separator {
@@ -687,6 +706,9 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
     // Whether an unmatched CR is open before the next kept character: omitted
     // classes keep it open so a following LF joins it as one break.
     let mut cr_open = false;
+    // Whether the last thing read was a line break (blanks and invisible
+    // characters do not change that).
+    let mut after_break = false;
     // Blanks held back, each with the separator before it: left out before a
     // line break or a line separator (they hang unseen at a line's end, the
     // web's rule since #164), else kept as characters. Each blank is held
@@ -736,6 +758,7 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
                 separator.gap |= index > at;
                 separator.underscores = separator.underscores.saturating_add(1);
                 line_start = false;
+                after_break = false;
                 at = index + 1;
                 continue;
             }
@@ -758,6 +781,7 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
             // An LF joins an open CR separated only by omitted characters.
             if character == '\n' && cr_open {
                 cr_open = false;
+                after_break = true;
                 line_start = true;
                 continue;
             }
@@ -770,6 +794,8 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
             } else {
                 cr_open = character == '\r';
             }
+            separator.blank |= after_break;
+            after_break = true;
             separator.breaks = separator.breaks.saturating_add(1);
             line_start = true;
             continue;
@@ -795,6 +821,7 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
                 separator.marks = true;
             }
             line_start = false;
+            after_break = false;
             continue;
         }
         keep_held(&mut held, &mut chars, &mut separators, &mut made);
@@ -809,6 +836,7 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
         separator = Separator::default();
         line_start = false;
         cr_open = false;
+        after_break = false;
     }
     keep_held(&mut held, &mut chars, &mut separators, &mut made);
     (chars, separators, made)
@@ -940,11 +968,18 @@ fn reading_holds_token(symbols: &[Symbol], reading: Reading) -> bool {
                         .take_while(|&&byte| byte == b'\\')
                         .count();
                     let body = t_idx + 1 + run;
-                    let breaks: usize = separators[t_idx + 1..=body.min(len - 1)]
+                    let gaps = &separators[t_idx + 1..=body.min(len - 1)];
+                    let breaks: usize = gaps
                         .iter()
                         .map(|separator| usize::from(separator.breaks))
                         .sum();
-                    if run == 0 || body >= len || !is_body(chars[body]) || breaks > 2 {
+                    // A blank line never joins: no two breaks side by side.
+                    if run == 0
+                        || body >= len
+                        || !is_body(chars[body])
+                        || breaks > 2
+                        || gaps.iter().any(|separator| separator.blank)
+                    {
                         return false;
                     }
                     body
@@ -1562,6 +1597,20 @@ mod tests {
             redact_tokens(&cr) == format!("keep\rthis\r\r{TOKEN_REMOVED}\r\rkeep"),
             "a bare CR blank line does not split two blocks"
         );
+        // A CR, blanks and an LF are one line end in the matcher, so they are
+        // no blank line: the token's block stays whole and the others stay.
+        let (head, tail) = token.split_at(20);
+        for blanks in [" ", "  ", "\t"] {
+            let split = format!("keep one\n\nsee {head}\r{blanks}\n{tail} here\n\nkeep two");
+            assert!(
+                holds_token(&split),
+                "the matcher joins a CR, blanks and an LF"
+            );
+            assert!(
+                redact_tokens(&split) == format!("keep one\n\n{TOKEN_REMOVED}\n\nkeep two"),
+                "a CR, blanks and an LF split a block"
+            );
+        }
     }
 
     #[test]
@@ -1598,7 +1647,13 @@ mod tests {
     #[test]
     fn the_marker_holds_no_token_and_clean_text_is_unchanged() {
         assert!(!holds_token(TOKEN_REMOVED));
-        for text in ["", "no token here", "bat_ alone\n\n\nbat_xxx", "\n\n"] {
+        for text in [
+            "",
+            "no token here",
+            "bat_ alone\n\n\nbat_xxx",
+            "\n\n",
+            "one\r \ntwo",
+        ] {
             assert!(matches!(redact_tokens(text), Cow::Borrowed(same) if same == text));
             assert!(matches!(redact_short(text), Cow::Borrowed(same) if same == text));
         }

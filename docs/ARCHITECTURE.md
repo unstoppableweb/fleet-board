@@ -5932,7 +5932,9 @@ default is a later step.
     parts. The raw text holds no whole token there, and the web shows the
     parts apart too. A Markdown-escaped backslash right before a line break
     (`\\`, shown as `\`) is a hard break in the Markdown reading, so the
-    daemon refuses that text as the web hides it. The Markdown reading hides more than a renderer does
+    daemon refuses that text as the web hides it. Between the `t` and the
+    first body character, one break on each side of the underscore is read
+    (two in all); a blank line never joins. The Markdown reading hides more than a renderer does
     (an intraword `_` a parser keeps as text), so only the complete shape
     matches. The work is linear, and text with nothing that can start a
     token skips it. The web uses the same rules, and both sides run the
