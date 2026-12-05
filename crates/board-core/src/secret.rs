@@ -875,6 +875,7 @@ fn drop_held(held: &mut Vec<Separator>, separator: &mut Separator) {
         separator.gap |= before.gap;
         separator.marks |= before.marks;
         separator.underscores = separator.underscores.saturating_add(before.underscores);
+        separator.blank |= before.blank;
     }
 }
 
