@@ -978,6 +978,16 @@ impl Store for GateStore {
     ) -> Result<Page<Event>, StoreError> {
         self.inner.item_history_since(item, since, page).await
     }
+    async fn item_history_newest_first(
+        &self,
+        item: ItemId,
+        since: Option<board_core::ActivitySince>,
+        page: PageRequest,
+    ) -> Result<Page<Event>, StoreError> {
+        self.inner
+            .item_history_newest_first(item, since, page)
+            .await
+    }
     async fn activity(
         &self,
         query: board_core::ActivityQuery,
@@ -1018,6 +1028,13 @@ impl Store for GateStore {
         page: PageRequest,
     ) -> Result<Page<Comment>, StoreError> {
         self.inner.list_comments(item, page).await
+    }
+    async fn list_comments_newest_first(
+        &self,
+        item: ItemId,
+        page: PageRequest,
+    ) -> Result<Page<Comment>, StoreError> {
+        self.inner.list_comments_newest_first(item, page).await
     }
     async fn add_attachment(
         &self,

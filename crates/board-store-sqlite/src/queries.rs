@@ -128,6 +128,69 @@ pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>
         .map(|t| serde_json::from_str(&t.0).map_err(db::invalid))
         .transpose()
 }
+/// The page token of a newest-first list. It is an object, and a forward
+/// token is an array or a number, so a token of the other order does not
+/// decode and the read refuses it. It also names the read, the item and the
+/// `since` that made it: a read refuses a token that another one made.
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewestToken<T> {
+    newest_first: T,
+    read: NewestRead,
+    item: String,
+    since: Option<NewestSince>,
+}
+
+/// The read that made a newest-first token.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NewestRead {
+    Comments,
+    History,
+}
+
+/// The `since` bound of the history read that made a newest-first token.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NewestSince {
+    Cursor(Cursor),
+    At(i64),
+}
+
+fn newest<P>(
+    position: P,
+    read: NewestRead,
+    item: ItemId,
+    since: Option<NewestSince>,
+) -> NewestToken<P> {
+    NewestToken {
+        newest_first: position,
+        read,
+        item: item.to_string(),
+        since,
+    }
+}
+
+/// Decodes the newest-first token of a request. A token that another read,
+/// item or `since` made is `Invalid`; the text has no token content.
+fn newest_token<P: DeserializeOwned>(
+    request: &PageRequest,
+    read: NewestRead,
+    item: ItemId,
+    since: Option<NewestSince>,
+) -> Result<Option<P>> {
+    let Some(found) = token::<NewestToken<serde_json::Value>>(request)? else {
+        return Ok(None);
+    };
+    if found.read != read || found.item != item.to_string() || found.since != since {
+        return Err(StoreError::Invalid(
+            "the page token belongs to another read".into(),
+        ));
+    }
+    serde_json::from_value(found.newest_first)
+        .map(Some)
+        .map_err(db::invalid)
+}
 pub(crate) fn page<T, K: Serialize>(
     mut items: Vec<T>,
     request: &PageRequest,
@@ -774,6 +837,47 @@ pub(crate) fn comments(
     })
 }
 
+/// The statement of [`comments_newest_first`]. A continuation also bounds
+/// `(created_at, id)`.
+pub(crate) fn comments_newest_first_sql(continuation: bool) -> String {
+    let mut sql = String::from("SELECT data FROM comments WHERE item_id=?");
+    if continuation {
+        sql.push_str(" AND (created_at,id)<(?,?)");
+    }
+    sql.push_str(" ORDER BY created_at DESC,id DESC LIMIT ?");
+    sql
+}
+
+/// [`comments`], newest first: `(created_at, id)` descending on the same
+/// index, and the token pages to older comments.
+pub(crate) fn comments_newest_first(
+    conn: &Connection,
+    board: StoreId,
+    item: ItemId,
+    request: &PageRequest,
+) -> Result<Page<Comment>> {
+    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    let before: Option<(i64, String)> = newest_token(request, NewestRead::Comments, item, None)?;
+    let sql = comments_newest_first_sql(before.is_some());
+    let mut values: Vec<Value> = vec![item.to_string().into()];
+    if let Some((at, id)) = before {
+        values.push(at.into());
+        values.push(id.into());
+    }
+    values.push(i64::from(request.limit + 1).into());
+    let mut rows = db::rows(conn, &sql, values)?;
+    attachments::hydrate_comments(conn, &mut rows)?;
+    crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
+    page(rows, request, db::head(conn, board)?, |c: &Comment| {
+        newest(
+            (c.created_at.0, c.id.to_string()),
+            NewestRead::Comments,
+            item,
+            None,
+        )
+    })
+}
+
 pub(crate) fn thread(
     conn: &Connection,
     store_id: StoreId,
@@ -1081,7 +1185,59 @@ pub(crate) fn history_since(
     since: Option<ActivitySince>,
     request: &PageRequest,
 ) -> Result<Page<Event>> {
-    let after_page: u64 = token(request)?.unwrap_or(0);
+    history_page(conn, timeline, item, since, request, false)
+}
+
+/// [`history_since`], newest first: `seq` descending on the same index,
+/// `since` still the lower bound, and the token pages to older events.
+pub(crate) fn history_newest_first(
+    conn: &Connection,
+    timeline: StoreId,
+    item: ItemId,
+    since: Option<ActivitySince>,
+    request: &PageRequest,
+) -> Result<Page<Event>> {
+    history_page(conn, timeline, item, since, request, true)
+}
+
+/// The statement of [`history_page`]. Newest first orders by `seq`
+/// descending; a continuation (newest first only) also bounds `seq`; a time
+/// `since` also bounds `at`.
+pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
+    let mut sql = String::from(
+        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
+    );
+    if newest_first && continuation {
+        sql.push_str(" AND seq<?");
+    }
+    if since_at {
+        sql.push_str(" AND at>=?");
+    }
+    sql.push_str(if newest_first {
+        " ORDER BY seq DESC LIMIT ?"
+    } else {
+        " ORDER BY seq LIMIT ?"
+    });
+    sql
+}
+
+fn history_page(
+    conn: &Connection,
+    timeline: StoreId,
+    item: ItemId,
+    since: Option<ActivitySince>,
+    request: &PageRequest,
+    newest_first: bool,
+) -> Result<Page<Event>> {
+    let bound = since.as_ref().map(|since| match since {
+        ActivitySince::Cursor(cursor) => NewestSince::Cursor(*cursor),
+        ActivitySince::Timestamp(at) => NewestSince::At(at.0),
+    });
+    let token_seq: Option<u64> = if newest_first {
+        newest_token(request, NewestRead::History, item, bound)?
+    } else {
+        token(request)?
+    };
     let mut since_seq = 0;
     let mut since_at = None;
     match since {
@@ -1092,19 +1248,26 @@ pub(crate) fn history_since(
         Some(ActivitySince::Timestamp(at)) => since_at = Some(at.0),
         None => {}
     }
-    let after = after_page.max(since_seq);
-    let mut sql = String::from(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
+    let after = if newest_first {
+        since_seq
+    } else {
+        token_seq.unwrap_or(0).max(since_seq)
+    };
+    let sql = history_sql(
+        newest_first,
+        newest_first && token_seq.is_some(),
+        since_at.is_some(),
     );
     let mut values: Vec<Value> = vec![
         item.to_string().into(),
         i64::try_from(after).map_err(db::invalid)?.into(),
     ];
+    if newest_first && let Some(before) = token_seq {
+        values.push(i64::try_from(before).map_err(db::invalid)?.into());
+    }
     if let Some(at) = since_at {
-        sql.push_str(" AND at>=?");
         values.push(at.into());
     }
-    sql.push_str(" ORDER BY seq LIMIT ?");
     values.push(i64::from(request.limit + 1).into());
     let mut statement = conn.prepare(&sql).map_err(db::error)?;
     let rows = statement
@@ -1119,7 +1282,14 @@ pub(crate) fn history_since(
     let next = if more {
         items
             .last()
-            .map(|event| db::encode(&event.seq.0).map(PageToken))
+            .map(|event| {
+                if newest_first {
+                    db::encode(&newest(event.seq.0, NewestRead::History, item, bound))
+                } else {
+                    db::encode(&event.seq.0)
+                }
+                .map(PageToken)
+            })
             .transpose()?
     } else {
         None

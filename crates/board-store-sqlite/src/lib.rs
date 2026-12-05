@@ -1236,6 +1236,16 @@ pub mod test_support {
     pub const WAIT_BOUND_SQL: &str = crate::queries::WAIT_BOUND_SQL;
     /// The wait lookup statement used by the plan test.
     pub const ENDED_WAIT_SQL: &str = crate::queries::ENDED_WAIT_SQL;
+
+    /// The statement of a newest-first comment read, for the plan test.
+    pub fn comments_newest_first_sql(continuation: bool) -> String {
+        crate::queries::comments_newest_first_sql(continuation)
+    }
+
+    /// The statement of an item history read, for the plan test.
+    pub fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
+        crate::queries::history_sql(newest_first, continuation, since_at)
+    }
     pub use rusqlite::Connection;
 
     use board_store::StoreError;

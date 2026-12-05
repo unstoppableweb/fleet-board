@@ -266,6 +266,8 @@ pub struct Authenticated {
 pub struct CredentialLock {
     lock: Arc<tokio::sync::RwLock<()>>,
     unknown: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    pub(crate) refusal_reads: std::sync::atomic::AtomicUsize,
     /// Wakes [`Self::unknown_past`] when the unknown count rises.
     unknown_rose: tokio::sync::Notify,
 }
@@ -366,6 +368,10 @@ impl Authenticated {
     /// revocation, else [`credential_change_pending`] (a change is in flight
     /// or ended unknown, and the token can stay valid).
     pub fn refusal(&self) -> Option<ApiError> {
+        #[cfg(feature = "test-support")]
+        self.credential
+            .refusal_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (*self.revoked.borrow()).then(|| flag_refusal(&self.confirmed))
     }
 }
@@ -3624,17 +3630,24 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let page = page_request(params.limit, params.after)?;
-                let events = match params.since {
-                    Some(since) => self
-                        .store
-                        .item_history_since(item, Some(since), page)
+                let events = if params.newest_first {
+                    self.store
+                        .item_history_newest_first(item, params.since, page)
                         .await
-                        .map_err(map_store_error)?,
-                    None => self
-                        .store
-                        .item_history(item, page)
-                        .await
-                        .map_err(map_store_error)?,
+                        .map_err(map_store_error)?
+                } else {
+                    match params.since {
+                        Some(since) => self
+                            .store
+                            .item_history_since(item, Some(since), page)
+                            .await
+                            .map_err(map_store_error)?,
+                        None => self
+                            .store
+                            .item_history(item, page)
+                            .await
+                            .map_err(map_store_error)?,
+                    }
                 };
                 let board = self.store.store_id();
                 value(&EventPage {
@@ -3778,11 +3791,12 @@ impl Board {
                     .map_err(map_store_error)?;
                 let page = page_request(params.limit, params.after)?;
                 value(
-                    &self
-                        .store
-                        .list_comments(item, page)
-                        .await
-                        .map_err(map_store_error)?,
+                    &if params.newest_first {
+                        self.store.list_comments_newest_first(item, page).await
+                    } else {
+                        self.store.list_comments(item, page).await
+                    }
+                    .map_err(map_store_error)?,
                 )
             }
             RequestBody::ListThread(params) => {

@@ -1724,6 +1724,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                         item: app.item(&item)?,
                         limit: page.limit,
                         after: page.after.map(board_core::PageToken),
+                        newest_first: false,
                     },
                 )
                 .await?,
@@ -2727,6 +2728,7 @@ async fn item_command(
                         since,
                         limit: page.limit,
                         after: page.after.map(board_core::PageToken),
+                        newest_first: false,
                     },
                 )
                 .await?;

@@ -43,7 +43,10 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
-use super::{LastCheck, api_error, needs_credential_recheck, wait_revoked, wait_shutdown};
+use super::{
+    LastCheck, api_error, needs_credential_recheck, percent_decode_utf8, wait_revoked,
+    wait_shutdown,
+};
 
 /// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -288,10 +291,16 @@ async fn serve_request(
             "at most {MAX_AGENT_UPLOADS} request bodies per agent and {MAX_DAEMON_UPLOADS} in all may upload at once"
         )));
     };
+    if let Some(hold) = &hold {
+        hold.at_body_read().await;
+    }
     let read = tokio::select! {
         biased;
         () = wait_revoked(auth.revoked.clone()) => {
-            return refused(flag_refusal(&auth, "the agent token was revoked during the request"));
+            return refused_before_dispatch(
+                &auth,
+                flag_refusal(&auth, "the agent token was revoked during the request"),
+            );
         }
         () = wait_shutdown(board.shutdown_receiver()) => {
             return api_error(ApiError::unavailable("the board daemon is shutting down", true));
@@ -359,8 +368,11 @@ async fn serve_request(
                 {
                     // The credential may have been revoked while the body
                     // was read: a revoked token cancels nothing.
+                    if let Some(hold) = &hold {
+                        hold.at_store_check().await;
+                    }
                     if let Err(error) = board.still_valid(&auth).await {
-                        return refused(error);
+                        return refused_before_dispatch(&auth, error);
                     }
                     cancels = Some(id);
                 }
@@ -437,7 +449,7 @@ async fn serve_request(
         if let Some(hold) = &hold {
             hold.at_cancel().await;
         }
-        // The 202 goes out only when the cancel took effect.
+        // The 202 confirms acceptance of the cancellation request.
         if let Err(error) =
             apply_cancel(canceller, hold.as_ref(), || limits.cancel(agent, id)).await
         {
@@ -528,22 +540,41 @@ async fn apply_cancel(
 /// Whether a credential that expires at `expires_at` has expired now (the
 /// test of the daemon's `credential_active`: active while
 /// `expires_at > now`).
-fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
+pub(crate) fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
     expires_at.is_some_and(|at| at.millis() <= board_core::Timestamp::now().millis())
 }
 
-/// The credential checks of a last check, with no await and no wait: a
-/// change that became unknown since the authentication, or a pending change
-/// (the retryable pending-change answer at once), the revocation flag
-/// ([`Authenticated::refusal`]), and the expiry.
+fn refused_before_dispatch(auth: &Authenticated, error: ApiError) -> Response {
+    refused(if expired(auth.agent.expires_at) {
+        ApiError::unauthorized("the agent credential expired")
+    } else {
+        error
+    })
+}
+
+/// The credential checks of the last check, with no await.
 pub(crate) fn credential_refusal(auth: &Authenticated) -> Option<ApiError> {
-    if auth.credential.unknowns() != auth.unknowns {
-        return Some(board_daemon::board::credential_change_pending());
-    }
-    auth.refusal().or_else(|| {
+    let (refused, pending) = credential_answers(auth);
+    refused.or(pending)
+}
+
+/// The credential answers of a check, from one read of the revocation flag
+/// (`Authenticated::refusal`).
+pub(crate) fn credential_answers(auth: &Authenticated) -> (Option<ApiError>, Option<ApiError>) {
+    let (revoked, pending) = match auth.refusal() {
+        Some(refusal) if refusal.code == ErrorCode::Unauthorized => (Some(refusal), None),
+        other => (None, other),
+    };
+    let refused = revoked.or_else(|| {
         expired(auth.agent.expires_at)
             .then(|| ApiError::unauthorized("the agent credential expired"))
-    })
+    });
+    let pending = if auth.credential.unknowns() == auth.unknowns {
+        pending
+    } else {
+        Some(board_daemon::board::credential_change_pending())
+    };
+    (refused, pending)
 }
 
 /// Ends when a credential that expires at `expires_at` has expired (never
@@ -932,23 +963,25 @@ fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
         return Ok(Toolsets::default());
     };
     let mut found = None;
+    let mut repeated = false;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_utf8(key).ok_or_else(|| ApiError::malformed_request(None))?;
         if key == "toolsets" {
-            if found.is_some() {
-                return Err(ApiError::invalid_request("give toolsets once"));
-            }
-            found = Some(value.replace("%2C", ",").replace("%2c", ","));
+            repeated |= found.replace(value).is_some();
         }
+    }
+    if repeated {
+        return Err(ApiError::malformed_request(Some("toolsets")));
     }
     match found {
         None => Ok(Toolsets::default()),
         // The error never repeats the value: a query can carry anything.
-        Some(list) => list.parse::<Toolsets>().map_err(|_| {
-            ApiError::invalid_request(
-                "toolsets: give a comma-separated list of core, items, board_admin, agents or all",
-            )
-        }),
+        Some(list) => list
+            .replace("%2C", ",")
+            .replace("%2c", ",")
+            .parse::<Toolsets>()
+            .map_err(|_| ApiError::malformed_request(Some("toolsets"))),
     }
 }
 
@@ -1856,8 +1889,8 @@ impl Backend for HttpBackend {
         let mut value = serde_json::to_value(&body)
             .map_err(|error| ApiError::internal(format!("encode request: {error}")))?;
         board_core::strip_agent_presence(&mut value);
-        let body: RequestBody = serde_json::from_value(value)
-            .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))?;
+        let body: RequestBody =
+            serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
         self.calls
             .note(self.board.store().redaction_generation().finished);

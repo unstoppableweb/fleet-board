@@ -6539,6 +6539,15 @@ impl Store for SqliteStore {
         self.read(move |c, b| queries::history_since(c, b, id, since, &page))
             .await
     }
+    async fn item_history_newest_first(
+        &self,
+        id: ItemId,
+        since: Option<board_core::ActivitySince>,
+        page: PageRequest,
+    ) -> Result<Page<Event>> {
+        self.read(move |c, b| queries::history_newest_first(c, b, id, since, &page))
+            .await
+    }
     async fn activity(
         &self,
         query: board_core::ActivityQuery,
@@ -6765,6 +6774,14 @@ reactivated: false,
     }
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
         self.read(move |c, b| queries::comments(c, b, id, &page))
+            .await
+    }
+    async fn list_comments_newest_first(
+        &self,
+        id: ItemId,
+        page: PageRequest,
+    ) -> Result<Page<Comment>> {
+        self.read(move |c, b| queries::comments_newest_first(c, b, id, &page))
             .await
     }
     async fn edit_comment(

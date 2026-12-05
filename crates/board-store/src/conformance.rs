@@ -125,6 +125,8 @@ pub use group::{
     facet_counts_contract, grouped_paging_change_contract, grouped_scope_snapshot_contract,
     query_groups_contract,
 };
+mod newest_first;
+pub use newest_first::newest_first_contract;
 mod stats;
 pub use stats::stats_contract;
 mod title_search;
@@ -2361,6 +2363,7 @@ where
     Box::pin(query_groups_contract(factory().await)).await?;
     Box::pin(facet_counts_contract(factory().await)).await?;
     Box::pin(stats_contract(factory().await)).await?;
+    Box::pin(newest_first_contract(factory().await)).await?;
     Box::pin(grouped_paging_change_contract(factory().await)).await?;
     Box::pin(title_search_contract(factory().await)).await?;
     board_status_contract(factory().await).await?;
@@ -2572,6 +2575,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::stats_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn newest_first_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::newest_first_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

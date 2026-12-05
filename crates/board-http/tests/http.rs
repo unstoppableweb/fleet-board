@@ -1333,6 +1333,515 @@ async fn malformed_rpc_media_type_and_unknown_method() -> TestResult {
     h.finish().await
 }
 
+/// What a rejected request's reply must carry: a fixed text, a stable code
+/// and `details.reason`, and no part of the rejected input.
+enum Refusal {
+    /// An RPC, upload or event-stream error envelope, with `details.field`.
+    Api(u16, Option<&'static str>),
+    /// An unknown RPC method: `unsupported`, 501.
+    Method,
+    /// An MCP tool execution error, with `details.field`.
+    Tool(Option<&'static str>),
+    /// An MCP JSON-RPC `-32602` error, with `data.field`.
+    JsonRpc(Option<&'static str>),
+    /// An MCP JSON-RPC `-32601` error for an undecodable tool call.
+    Protocol,
+    /// A tokenless call on TCP: 401 before any decode.
+    Unauthorized,
+}
+
+/// Every surface that decodes a request answers a rejected body, header,
+/// query or argument with the fixed reply, which holds no part of the input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
+    // Attachments on, for the upload rows; MCP and MCP Events on.
+    let h = Box::pin(Harness::start_inner(
+        Some(1024),
+        None,
+        "127.0.0.1:0",
+        McpMode::Events,
+    ))
+    .await?;
+    let item = create_item(&h, "web").await?;
+    // Built at run time: no reply may repeat any of it.
+    let marker = format!("decode-marker-{}", std::process::id());
+    let token = guard_token("plain");
+    let rpc = |tcp: bool, body: String| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v1/rpc")
+            .header("Content-Type", "application/json");
+        builder = if tcp {
+            builder.header("Host", h.address.to_string())
+        } else {
+            builder.header("Host", "localhost")
+        };
+        Ok((tcp, builder.body(Full::new(Bytes::from(body)))?))
+    };
+    let upload = |headers: &[(&str, &str)]| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/attachments")
+            .header("Host", "localhost")
+            .header("Content-Length", "1");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        for (name, value) in [
+            ("X-Board-Attachment-Name", "note.txt"),
+            ("Content-Type", "text/plain"),
+        ] {
+            if !headers.iter().any(|(given, _)| *given == name) {
+                builder = builder.header(name, value);
+            }
+        }
+        Ok((false, builder.body(Full::new(Bytes::from_static(b"x")))?))
+    };
+    // Params of the wrong type.
+    let create = |params: &str| json!({"method":"create_item","params":params}).to_string();
+    let bad_item = format!("{marker}#!");
+    let bad_key = format!("{marker} !");
+    let bad_owner = format!("{marker}!!");
+    let bad_escape = format!("{marker}%zz");
+    let bad_utf8 = format!("{marker}%FF");
+    let mut non_ascii = marker.as_bytes().to_vec();
+    non_ascii.push(0xff);
+    let mut upload_non_ascii = upload(&[("X-Board-Item", &item)])?;
+    upload_non_ascii.1.headers_mut().insert(
+        "x-board-attachment-name",
+        http::HeaderValue::from_bytes(&non_ascii)?,
+    );
+    let mut http_rows = vec![
+        (
+            "rpc syntax",
+            rpc(
+                false,
+                format!(r#"{{"method":"create_board","params":{{"slug":"{marker}"#),
+            )?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc value",
+            rpc(false, create(&marker))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc token",
+            rpc(false, create(&token))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc tokenless tcp",
+            rpc(true, create(&marker))?,
+            Refusal::Unauthorized,
+        ),
+        (
+            "rpc method",
+            rpc(false, json!({"method":marker,"params":{}}).to_string())?,
+            Refusal::Method,
+        ),
+        (
+            "upload missing item",
+            upload(&[])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload duplicate item",
+            upload(&[("X-Board-Item", &item), ("X-Board-Item", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload non-ASCII name",
+            upload_non_ascii,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload item",
+            upload(&[("X-Board-Item", &bad_item)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload comment",
+            upload(&[("X-Board-Item", &item), ("X-Board-Comment", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Comment")),
+        ),
+        (
+            "upload key",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Idempotency-Key", &bad_key),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Idempotency-Key")),
+        ),
+        (
+            "upload owner",
+            upload(&[("X-Board-Item", &item), ("X-Board-If-Owner", &bad_owner)])?,
+            Refusal::Api(400, Some("X-Board-If-Owner")),
+        ),
+        (
+            "upload type",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &marker)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload duplicate type",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("Content-Type", "text/plain"),
+                ("Content-Type", "text/html"),
+            ])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload type without subtype",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &token)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload name escape",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_escape),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload name utf8",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_utf8),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "inbox query",
+            (
+                false,
+                get(&format!("/api/v1/inbox/events?after={bad_escape}"))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query escape",
+            (false, get(&format!("/api/v1/events?after={bad_escape}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query utf8",
+            (false, get(&format!("/api/v1/events?after={bad_utf8}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events protocol query utf8",
+            (
+                false,
+                get(&format!("/api/v1/events?protocol=%{:02X}", u8::MAX))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+    ];
+    for (param, value) in [
+        ("board", format!("{marker}!")),
+        ("item", format!("{marker}%23x")),
+    ] {
+        http_rows.push((
+            if param == "board" {
+                "events board"
+            } else {
+                "events item"
+            },
+            (
+                false,
+                get(&format!("/api/v1/events?{param}={value}&protocol=4"))?,
+            ),
+            Refusal::Api(400, Some(if param == "board" { "board" } else { "item" })),
+        ));
+    }
+    for (label, id) in [("download id", &marker), ("download id utf8", &bad_utf8)] {
+        http_rows.push((
+            label,
+            (false, get(&format!("/api/v1/attachments/{id}/content"))?),
+            Refusal::Api(400, Some("id")),
+        ));
+    }
+    let mut replies = Vec::new();
+    for (label, (tcp, request), refusal) in http_rows {
+        let response = if tcp {
+            send(TcpStream::connect(h.address).await?, request).await?
+        } else {
+            h.uds(request).await?
+        };
+        let status = response.status().as_u16();
+        let bytes = if response.headers().get(http::header::CONTENT_TYPE)
+            == Some(&http::HeaderValue::from_static("text/event-stream"))
+        {
+            Bytes::new()
+        } else {
+            response.into_body().collect().await?.to_bytes()
+        };
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        replies.push((label, status, bytes, body, refusal));
+    }
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "PUT /api/v1/attachments HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\n\
+         X-Board-Item: {item}\r\nX-Board-Attachment-Name: note.txt\r\n\
+         Content-Type: text/plain\r\nContent-Length: {marker}\r\nConnection: close\r\n\r\n",
+        h.address, h.bearer,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (headers, body) = reply
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP/1 content length: complete headers: false")?;
+    assert!(
+        headers.starts_with("HTTP/1.1 400 "),
+        "HTTP/1 content length: status 400: false"
+    );
+    assert!(
+        !headers.to_ascii_lowercase().contains("application/json")
+            && serde_json::from_str::<Value>(body).is_err(),
+        "HTTP/1 content length: JSON envelope absent: false"
+    );
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "GET /api/v1/events?after={bad_escape} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        h.address,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 401 "),
+        "events query without a token: status 401: false"
+    );
+    let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
+    let poll = |params: Value| mcp_events(1, "events/poll", &params);
+    let malformed_call = |arguments: &str| {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"board_item_create","arguments":arguments}})
+    };
+    for (label, message, refusal) in [
+        (
+            "mcp value",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":marker})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp token",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":token})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp unknown argument",
+            tool(json!({"board":"web","kind":"task","title":"t",marker.as_str():1})),
+            Refusal::Tool(None),
+        ),
+        (
+            "mcp missing required argument",
+            mcp_call(
+                1,
+                "board_item_query",
+                &json!({"all_boards":true,marker.as_str():1}),
+            ),
+            Refusal::Tool(Some("filter")),
+        ),
+        (
+            "mcp missing title",
+            tool(json!({"board":"web","kind":"task"})),
+            Refusal::Tool(Some("title")),
+        ),
+        (
+            "mcp missing link target",
+            tool(json!({"board":"web","kind":"task","title":"t","links":[{"kind":"url"}]})),
+            Refusal::Tool(Some("links[0].target")),
+        ),
+        (
+            "mcp map key",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":{marker.as_str():1}})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp idempotency key",
+            tool(json!({"board":"web","kind":"task","title":"t","idempotency_key":bad_key})),
+            Refusal::Tool(Some("idempotency_key")),
+        ),
+        (
+            "mcp position variant type",
+            mcp_call(
+                1,
+                "board_item_move",
+                &json!({"item":item,"to":{"status":"Queued","position":{"before":[marker]}}}),
+            ),
+            Refusal::Tool(Some("to.position.before")),
+        ),
+        (
+            "events arguments",
+            poll(json!({"name":"fleet_board.board_event","arguments":{"boards":marker}})),
+            Refusal::JsonRpc(Some("boards")),
+        ),
+        (
+            "events params",
+            poll(json!({"name":"fleet_board.board_event","maxEvents":marker})),
+            Refusal::JsonRpc(Some("maxEvents")),
+        ),
+        (
+            "mcp call params",
+            malformed_call(&marker),
+            Refusal::Protocol,
+        ),
+        ("mcp call token", malformed_call(&token), Refusal::Protocol),
+    ] {
+        let reply = h.mcp(true, Some(&h.token), &message).await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            refusal,
+        ));
+    }
+    for (label, path, field) in [
+        (
+            "mcp duplicate toolsets",
+            format!("/mcp?toolsets=core&toolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp encoded duplicate toolsets",
+            format!("/mcp?toolsets=core&%74oolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp invalid toolsets",
+            format!("/mcp?toolsets=core,{marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp toolsets query key utf8",
+            format!("/mcp?{bad_utf8}=1"),
+            None,
+        ),
+    ] {
+        let reply = h
+            .mcp_send(McpRequest {
+                path: &path,
+                token: Some(&h.token),
+                message: Some(&mcp_list(1)),
+                ..McpRequest::default()
+            })
+            .await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            Refusal::Api(400, field),
+        ));
+    }
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
+    let token_body = &GUARD_BODY.as_bytes()[..20];
+    // Every row runs; a failure names each wrong row and check, never a body.
+    let mut wrong = Vec::new();
+    for (label, status, bytes, body, refusal) in replies {
+        if label == "mcp encoded duplicate toolsets"
+            && bytes.windows(b"core".len()).any(|part| part == b"core")
+        {
+            wrong.push(format!("{label}: holds the first value"));
+        }
+        if bytes
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
+        {
+            wrong.push(format!("{label}: holds the marker"));
+        }
+        if bytes
+            .windows(token_body.len())
+            .any(|part| part.eq_ignore_ascii_case(token_body))
+        {
+            wrong.push(format!("{label}: holds the token body"));
+        }
+        let (code, error, details, field) = match refusal {
+            Refusal::Api(want, field) => {
+                if status != want {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                (
+                    body["error"]["code"] == "invalid_request",
+                    &body["error"],
+                    &body["error"]["details"],
+                    field,
+                )
+            }
+            Refusal::Method => {
+                if status != 501 || body["error"]["code"] != "unsupported" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["error"]["message"] != "unsupported method" {
+                    wrong.push(format!("{label}: message"));
+                }
+                continue;
+            }
+            Refusal::Protocol => {
+                if status != 200 {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["jsonrpc"] != "2.0"
+                    || body["id"] != 1
+                    || body.get("result").is_some()
+                    || body["error"]["code"] != -32601
+                    || !body["error"]["message"].is_string()
+                {
+                    wrong.push(format!("{label}: JSON-RPC error"));
+                }
+                continue;
+            }
+            Refusal::Unauthorized => {
+                if status != 401 || body["error"]["code"] != "unauthorized" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                continue;
+            }
+            Refusal::Tool(field) => {
+                let error = &body["result"]["structuredContent"]["error"];
+                (
+                    body["result"]["isError"] == true && error["code"] == "invalid_request",
+                    error,
+                    &error["details"],
+                    field,
+                )
+            }
+            Refusal::JsonRpc(field) => (
+                body["error"]["code"] == -32602,
+                &body["error"],
+                &body["error"]["data"],
+                field,
+            ),
+        };
+        if !code {
+            wrong.push(format!("{label}: code"));
+        }
+        if error["message"] != fixed_message {
+            wrong.push(format!("{label}: message"));
+        }
+        if details["reason"] != "malformed_request" {
+            wrong.push(format!("{label}: reason"));
+        }
+        let field_matches = match field {
+            Some(name) => details.get("field") == Some(&Value::from(name)),
+            None => details.get("field").is_none(),
+        };
+        if !field_matches {
+            wrong.push(format!("{label}: field"));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong rows: {wrong:?}");
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     let h = Harness::start().await?;
@@ -2037,6 +2546,18 @@ impl Harness {
         token: Option<&str>,
         value: Value,
     ) -> TestResult<(StatusCode, Value)> {
+        let response = self.rpc_response(tcp, token, value).await?;
+        let status = response.status();
+        let value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        Ok((status, value))
+    }
+
+    async fn rpc_response(
+        &self,
+        tcp: bool,
+        token: Option<&str>,
+        value: Value,
+    ) -> TestResult<Response<Incoming>> {
         let mut builder = Request::builder()
             .method("POST")
             .uri("/api/v1/rpc")
@@ -2053,14 +2574,11 @@ impl Harness {
             builder = builder.header("Authorization", format!("Bearer {token}"));
         }
         let request = builder.body(Full::new(Bytes::from(serde_json::to_vec(&value)?)))?;
-        let response = if tcp {
-            send(TcpStream::connect(self.address).await?, request).await?
+        if tcp {
+            send(TcpStream::connect(self.address).await?, request).await
         } else {
-            send(UnixStream::connect(&self.socket).await?, request).await?
-        };
-        let status = response.status();
-        let value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
-        Ok((status, value))
+            send(UnixStream::connect(&self.socket).await?, request).await
+        }
     }
 }
 
@@ -4085,11 +4603,12 @@ mod ui_assets {
     }
 }
 
-/// One `/mcp` exchange as the reply's status, headers and JSON-RPC message
-/// (from a JSON body or the first SSE `data:` line).
+/// One `/mcp` exchange as the reply's status, headers, raw body bytes and
+/// JSON-RPC message (from a JSON body or the first SSE `data:` line).
 struct McpReply {
     status: StatusCode,
     headers: http::HeaderMap,
+    bytes: Bytes,
     body: Value,
 }
 
@@ -4192,11 +4711,11 @@ impl Harness {
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();
-        let text = String::from_utf8_lossy(&bytes);
         let body = serde_json::from_slice(&bytes)
             .ok()
             .or_else(|| {
-                text.lines()
+                String::from_utf8_lossy(&bytes)
+                    .lines()
                     .filter_map(|line| line.strip_prefix("data:"))
                     .find_map(|data| serde_json::from_str(data.trim()).ok())
             })
@@ -4204,6 +4723,7 @@ impl Harness {
         Ok(McpReply {
             status,
             headers,
+            bytes,
             body,
         })
     }
@@ -10545,6 +11065,11 @@ async fn finish_shared(h: Arc<Harness>) -> TestResult {
         .await
 }
 
+fn spawn_rpc_reply(h: &Arc<Harness>, request: Value) -> JoinHandle<TestResult<Response<Incoming>>> {
+    let h = Arc::clone(h);
+    tokio::spawn(async move { h.rpc_response(true, Some(&h.token), request).await })
+}
+
 /// A `/mcp` call of `tool` with the harness's token, on its own task.
 fn spawn_mcp_call(
     h: &Arc<Harness>,
@@ -11581,6 +12106,478 @@ async fn mcp_a_cancel_past_the_decision_bound_answers_503_and_takes_no_effect() 
         "the cancel after the holder"
     );
     assert_cancelled(live).await?;
+    finish_shared(h).await
+}
+
+/// Sets the harness agent's credential to expire `after_ms` from now (the
+/// store's column and its JSON copy): a request that authenticates after
+/// this carries the expiry. Returns the expiry in milliseconds.
+async fn expire_test_agent_in(h: &Harness, after_ms: i64) -> TestResult<i64> {
+    let expires_at = board_core::Timestamp::now().millis() + after_ms;
+    let db = h.temp.path().join("board.db");
+    tokio::task::spawn_blocking(move || -> TestResult {
+        let connection = board_store_sqlite::test_support::Connection::open(db)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let changed = connection.execute(
+            "UPDATE agents SET expires_at=?1, data=json_set(data,'$.expires_at',?1) WHERE name='test-agent'",
+            [expires_at],
+        )?;
+        assert_eq!(changed, 1, "the test agent row");
+        Ok(())
+    })
+    .await??;
+    Ok(expires_at)
+}
+
+/// Returns once the clock has passed `expires_at` (milliseconds).
+async fn until_past(expires_at: i64) {
+    while board_core::Timestamp::now().millis() <= expires_at {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether an answer is the read-first `unavailable` at HTTP 503
+/// (`retryable: false`, `details.read_first`).
+fn is_read_first(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && body["error"]["code"] == "unavailable"
+        && body["error"]["retryable"] == false
+        && body["error"]["details"]["read_first"] == true
+}
+
+/// The number of tasks on board `slug`.
+async fn task_count(h: &Harness, slug: &str) -> TestResult<usize> {
+    let (status, listed) = h
+        .rpc(json!({"method":"list_items","params":{"board":slug,"kind":"task"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "list_items failed");
+    Ok(listed["result"]["items"]
+        .as_array()
+        .ok_or("missing items")?
+        .len())
+}
+
+/// A keyed `create_item` replay whose stored result a delete removed while
+/// the request guard holds it, with a credential change of the caller
+/// pending at the reply's last check: the answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not run
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"replay-pending","kind":"task","title":"keyed","key":"pending"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = {
+        let h = Arc::clone(&h);
+        let keyed = keyed.clone();
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A keyed `/mcp` `board_item_create` replay whose stored result a delete
+/// removed while the request guard holds it, with a credential change of
+/// the caller pending at the reply's last check: the answer is the
+/// read-first `unavailable` at HTTP 503 (`retryable: false`,
+/// `details.read_first`, no challenge), which comes before the retryable
+/// pending-change answer, and the mutation does not run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"mcp-replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let arguments = json!({
+        "board": "mcp-replay-pending",
+        "kind": "task",
+        "title": "keyed",
+        "key": "pending"
+    });
+    let first = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(1, "board_item_create", &arguments),
+        )
+        .await?;
+    let item = first.tool_ok()["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = spawn_mcp_call(&h, 2, "board_item_create", arguments);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(reply.status, &reply.body) && !reply.headers.contains_key("www-authenticate"),
+        "the replay during the change: {}, retryable {}, read_first {}",
+        reply_shape(&reply),
+        reply.body["error"]["retryable"],
+        reply.body["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "mcp-replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply that waits in the request guard while its credential
+/// expires and a change of it ends with an unknown outcome: its last check
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_reply_with_an_expired_credential_answers_401_during_an_unknown_change() -> TestResult
+{
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    // The change commits and its revocation read fails: the outcome is
+    // unknown.
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    until_past(expires_at).await;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// A cancel that must take no effect: the call that it names stays open.
+async fn refused_cancel_answer(
+    cancelling: JoinHandle<TestResult<McpReply>>,
+    mut effect: tokio::sync::oneshot::Receiver<()>,
+    agent: board_core::AgentId,
+) -> TestResult<McpReply> {
+    let reply = tokio::select! {
+        reply = tokio::time::timeout(Duration::from_secs(30), cancelling) => reply???,
+        _ = &mut effect => return Err("the cancel took effect".into()),
+    };
+    assert!(effect.try_recv().is_err(), "the cancel took effect");
+    assert_eq!(
+        board_http::test_support::mcp_open_waits(agent),
+        1,
+        "the named call ended"
+    );
+    Ok(reply)
+}
+
+async fn assert_rpc_unauthorized(reply: Response<Incoming>) -> TestResult {
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert!(!reply.headers().contains_key("www-authenticate"));
+    let body: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+    assert_eq!(body["error"]["code"], "unauthorized");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_reply_with_an_expired_credential_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (at_read, release_read) = gate.hold_next_credential_read();
+    let call = spawn_rpc_reply(&h, json!({"method":"whoami","params":{}}));
+    tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+    until_past(expires_at).await;
+    release_read
+        .send(())
+        .map_err(|()| "the check did not wait")?;
+    assert_rpc_unauthorized(tokio::time::timeout(Duration::from_secs(30), call).await???).await?;
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let marker = h.temp.path().join("probe-count");
+    let worker = h
+        .board
+        .start_delivery(board_daemon::delivery::DeliveryConfig {
+            home: h.socket.parent().ok_or("socket directory")?.to_path_buf(),
+            allow_remote_https: false,
+            fleet_bin: None,
+        })?;
+    let (status, updated) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"update_agent","params":{"agent":"test-agent","delivery_channels":[
+                {"kind":"exec","argv":["/bin/sh","-c","printf x >> \"$1\"","sh",marker]}
+            ]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let channel = updated["result"]["agent"]["delivery_channels"][0]["id"]
+        .as_str()
+        .ok_or("channel id")?;
+    let (held, release) = gate.hold_next_guard();
+    let probe = spawn_rpc_reply(
+        &h,
+        json!({"method":"test_delivery","params":{"channel":channel}}),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), probe).await???;
+    assert_eq!(
+        tokio::fs::read(marker).await?.as_slice(),
+        b"x",
+        "the probe runs once"
+    );
+    assert_rpc_unauthorized(reply).await?;
+    h.board.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(30), worker).await??;
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply after a confirmed revocation answers 401 with the challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let auth = h.board.authenticate(&h.token).await?;
+    // Arrange: a revocation.
+    let (rotate, release_change) = pending_change(&h, false).await?;
+    let (at_read, release_read) = gate.hold_next_credential_read();
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+    release_change
+        .send(())
+        .map_err(|()| "the change stopped waiting")?;
+    rotated_token(&tokio::time::timeout(Duration::from_secs(10), rotate).await??)?;
+    let reads_before = board_daemon::test_support::refusal_reads(&auth);
+    // Act: the reply reaches its last check.
+    release_read
+        .send(())
+        .map_err(|()| "the check did not wait")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert_eq!(
+        board_daemon::test_support::refusal_reads(&auth) - reads_before,
+        1,
+        "the last credential check reads the revocation flag once"
+    );
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply after the confirmed revocation: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn successful_replies_check_the_credential_once() -> TestResult {
+    for mcp in [false, true] {
+        let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+        let auth = h.board.authenticate(&h.token).await?;
+        let (at_read, release_read) = gate.hold_next_credential_read();
+        let caller = Arc::clone(&h);
+        let call = tokio::spawn(async move {
+            let status = if mcp {
+                let reply = caller
+                    .mcp(
+                        true,
+                        Some(&caller.token),
+                        &mcp_call(1, "board_whoami", &json!({})),
+                    )
+                    .await?;
+                reply.tool_ok();
+                reply.status
+            } else {
+                let (status, reply) = caller
+                    .rpc_as(
+                        true,
+                        Some(&caller.token),
+                        json!({"method":"whoami","params":{}}),
+                    )
+                    .await?;
+                assert_eq!(reply["ok"], true);
+                status
+            };
+            TestResult::Ok(status)
+        });
+        tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+        let reads_before = board_daemon::test_support::refusal_reads(&auth);
+        release_read
+            .send(())
+            .map_err(|()| "the check did not wait")?;
+        let status = tokio::time::timeout(Duration::from_secs(30), call).await???;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            board_daemon::test_support::refusal_reads(&auth) - reads_before,
+            1,
+            "the last credential check reads the revocation flag once"
+        );
+        rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+        finish_shared(h).await?;
+    }
+    Ok(())
+}
+
+/// A cancel whose credential expires while a change of it is pending
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer, and takes no effect: the call that it names goes
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_with_an_expired_credential_answers_401_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 40).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    // The cancel is held before its decision while the change starts.
+    let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let cancelling = spawn_cancel(&h, 40);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    until_past(expires_at).await;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the cancel of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    refused_change(rotate, release_change).await?;
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_early_cancel_refusals_give_expiry_priority() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 43).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (held, release) = gate.hold_next_store_check();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let parsed = spawn_cancel(&h, 43);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (at_body, release_body) = gate.hold_next_body_read();
+    let (body, reading) = stalled_upload(&h).await?;
+    let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":43}});
+    let bytes = Bytes::from(serde_json::to_vec(&notification)?);
+    body.send(Ok(Frame::data(bytes))).await?;
+    tokio::time::timeout(Duration::from_secs(10), at_body).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    until_past(expires_at).await;
+    release_body
+        .send(())
+        .map_err(|()| "the body read did not wait")?;
+    release.send(()).map_err(|()| "the check did not wait")?;
+
+    let body_reply = tokio::time::timeout(Duration::from_secs(10), reading).await???;
+    assert_eq!(board_http::test_support::mcp_open_waits(agent), 1);
+    drop(body);
+
+    let reply = refused_cancel_answer(parsed, effect, agent).await?;
+    assert_eq!(
+        [body_reply.status(), reply.status],
+        [StatusCode::UNAUTHORIZED; 2],
+        "both early cancellation refusals answer 401"
+    );
+    assert!(body_reply.headers().contains_key("www-authenticate"));
+    assert!(reply.headers.contains_key("www-authenticate"));
+    refused_change(rotate, release_change).await?;
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
+/// A cancel whose credential's change ends with an unknown outcome after the
+/// cancel was accepted (the change sets no flag, so only the unknown count
+/// tells) answers the retryable pending-change answer at HTTP 503 and takes
+/// no effect: the call that it names goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_during_an_unknown_change_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 41).await?;
+    // The cancel is held before its decision while the change runs.
+    let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let cancelling = spawn_cancel(&h, 41);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    board_daemon::test_support::skip_precommit_revocation(&h.board);
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
+    assert!(
+        is_pending_change(&reply),
+        "the cancel during the unknown change: {}",
+        reply_shape(&reply)
+    );
+    live.abort();
+    let _ = live.await;
     finish_shared(h).await
 }
 

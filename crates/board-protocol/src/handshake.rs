@@ -225,6 +225,9 @@ pub mod feature {
     /// `answer_wait` also accepts a cleared wait. The `waiting_on` change of
     /// the event of a re-activation has `reactivated: true`.
     pub const WAIT_REACTIVATE: &str = "wait.reactivate";
+    /// `list_comments` and `item_history` take `newest_first`: the page
+    /// lists the newest items first, and its `next` token pages to older ones.
+    pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
     /// Events and comments record the client surface of their write
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
@@ -440,6 +443,7 @@ impl Manifest {
                 feature::STATS,
                 feature::WAIT_REACTIVATE,
                 feature::DELIVERY_LANES,
+                feature::LIST_NEWEST_FIRST,
             ]
             .into_iter()
             .map(str::to_owned)
