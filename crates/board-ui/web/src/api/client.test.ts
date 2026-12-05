@@ -270,6 +270,7 @@ describe("token writes under the same-origin lock", () => {
     keepTokenIf(null, "fake-tab-a");
     data.set("board.token", "fake-tab-b");
     keepTokenIf(null, "fake-tab-a");
+    keepTokenIf("fake-tab-b", "fake-tab-b");
     expect(writes, "no write").toEqual([]);
     vi.stubGlobal("localStorage", undefined);
   });

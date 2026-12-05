@@ -234,7 +234,7 @@ export function keepTokenIf(expected: string | null, token: string): void {
   underTokenLock(() =>
     stored((store) => {
       const current = store.getItem(TOKEN_KEY) || null;
-      if (current === null || current === expected) store.setItem(TOKEN_KEY, token);
+      if (current !== token && (current === null || current === expected)) store.setItem(TOKEN_KEY, token);
     }, undefined),
   );
 }
