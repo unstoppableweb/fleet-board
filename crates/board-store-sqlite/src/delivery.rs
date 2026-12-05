@@ -32,7 +32,7 @@ const DUE_HEADS: &str = "FROM delivery_channels c JOIN agents a ON a.id=c.agent 
 /// A batch in flight at a stop is reclaimed by the next maintenance.
 pub(crate) fn recover(conn: &Connection) -> Result<()> {
     conn.execute(
-        "UPDATE deliveries SET started_at=0 WHERE state='in_flight'",
+        "UPDATE deliveries SET started_at=NULL WHERE state='in_flight'",
         [],
     )
     .map_err(db::error)?;
@@ -1145,7 +1145,7 @@ pub(crate) fn renew(m: &mut Mutation<'_>, batch: &DeliveryBatch) -> Result<bool>
     Ok(true)
 }
 pub(crate) fn current(conn: &Connection, batch: &DeliveryBatch) -> Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id JOIN agents a ON a.id=c.agent JOIN messages m ON m.id=d.message_id WHERE d.batch_key=? AND d.attempt=? AND d.state='in_flight' AND c.active=1 AND a.state='active' AND m.read_at IS NULL)",params![batch.key,batch.attempt],|r|r.get(0)).map_err(db::error)
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id JOIN agents a ON a.id=c.agent JOIN messages m ON m.id=d.message_id WHERE d.batch_key=? AND d.attempt=? AND d.state='in_flight' AND d.started_at IS NOT NULL AND c.active=1 AND a.state='active' AND m.read_at IS NULL)",params![batch.key,batch.attempt],|r|r.get(0)).map_err(db::error)
 }
 pub(crate) fn finish(
     m: &mut Mutation<'_>,
@@ -1178,9 +1178,10 @@ pub(crate) fn finish(
         .query_row(
             "SELECT started_at FROM deliveries WHERE batch_key=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
             params![batch.key, batch.attempt],
-            |row| row.get(0),
+            |row| row.get::<_, Option<i64>>(0),
         )
-        .map_err(db::error)?;
+        .map_err(db::error)?
+        .ok_or_else(|| StoreError::Internal("current delivery batch has no start time".into()))?;
     let (dead, degraded): (u32, bool) = m
         .conn
         .query_row(
@@ -1353,7 +1354,7 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
                 "SELECT d.batch_data,d.attempt FROM deliveries d
                  JOIN delivery_channels c ON c.id=d.channel_id
                  WHERE d.state='in_flight' AND d.batch_data IS NOT NULL
-                   AND (d.started_at=0 OR d.started_at + (COALESCE(json_extract(c.data,'$.timeout_secs'),60)+60)*1000 < ?)
+                   AND (d.started_at IS NULL OR d.started_at + (COALESCE(json_extract(c.data,'$.timeout_secs'),60)+60)*1000 < ?)
                  ORDER BY d.seq",
             )
             .map_err(db::error)?;
