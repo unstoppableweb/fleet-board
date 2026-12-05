@@ -2417,7 +2417,8 @@ generation right before they send:
   store call returns. The worker waits until no disable of the receiver is
   pending and notes the epoch before it reads the agent's state and
   `expires_at`. A batch reuses that expiry and notes the epoch again
-  before a retry renews its lease. Shutdown ends a pending epoch wait.
+  before a retry renews its lease. When shutdown begins, a delivery or
+  probe that has not begun to send does not send.
   At handoff the check compares the epoch and stops at or after
   `expires_at`, without waiting for the sweep. The sweep raises the epoch
   of a due agent that has a live entry before its store call. After a
@@ -5068,7 +5069,8 @@ pending | retrying → cancelled
   or nudged recovery; a channel that is `Running` or `Held` is not
   admitted, and no job ever waits for another job of its channel inside a
   slot. A batch of such a channel is not claimed, a `test_delivery`
-  probe answers busy (the retryable `unavailable` error, "the
+  probe that the worker has taken from its request queue answers busy
+  (the retryable `unavailable` error, "the
   channel is busy; retry later"; no new wire value), and a recovery probe
   waits for its next interval. One cap, 64, bounds all outstanding
   reservations (`Running` and `Held` together); at the cap no new one is
@@ -5098,8 +5100,17 @@ pending | retrying → cancelled
   timeout + 2 s, and `REAP_BOUND` after it must fit). A queued probe checks
   its requester's credential when it starts, then checks the remaining time
   and whether the caller still waits just before the transport. A probe of
-  a busy channel answers busy as soon as it takes a probe slot, and never
-  waits for its channel.
+  a busy channel answers busy at once without taking a probe slot, even
+  when the 32 waiting places are full. Past that bound, a probe of a free
+  channel is refused (retryable). The request queue to the worker holds 32
+  requests. While it is full, the retryable `unavailable` error "delivery
+  worker is busy" answers a request whatever the state of its channel. A
+  waiting probe that cannot finish before its caller deadline holds no
+  waiting place; a caller that still waits gets the retrying answer. A pass
+  reads at most eight probe requests. A pass admits at most two probe
+  requests. A pass sends at most two wake-up nudges. After shutdown is
+  requested no queued or carried probe starts, and the worker closes its
+  request queue.
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an

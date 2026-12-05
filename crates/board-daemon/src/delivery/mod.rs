@@ -977,6 +977,30 @@ fn too_late(probe: &Probe) -> bool {
     probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
 }
 
+/// A late probe answers retrying only while its caller waits and the store can supply a cursor.
+async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
+    if !probe.reply.is_closed()
+        && let Ok(cursor) = store.head().await
+    {
+        let fleet_bin = if matches!(
+            &probe.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) {
+            probe.fleet_bin
+        } else {
+            None
+        };
+        let _ = probe.reply.send(Ok(TestDeliveryResult {
+            channel: probe.channel.id,
+            outcome: TestDeliveryOutcome::Retrying,
+            cursor,
+            replayed: false,
+            fleet_bin,
+            failure: None,
+        }));
+    }
+}
+
 /// One `test_delivery` probe. `Some`: a child of the attempt is not reaped
 /// within the bound (as [`deliver_batch`]).
 async fn deliver_probe(
@@ -986,33 +1010,13 @@ async fn deliver_probe(
     probe: Probe,
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
-    let fleet_bin = if matches!(
-        &probe.channel.registration,
-        DeliveryChannelRegistration::Fleet { .. }
-    ) {
-        probe.fleet_bin.clone()
-    } else {
-        None
-    };
-    let retrying = |cursor| {
-        Ok(TestDeliveryResult {
-            channel: probe.channel.id.clone(),
-            outcome: TestDeliveryOutcome::Retrying,
-            cursor,
-            replayed: false,
-            fleet_bin: fleet_bin.clone(),
-            failure: None,
-        })
-    };
     let epoch = if too_late(&probe) {
         None
     } else {
         epochs.settled().await
     };
     let Some(epoch) = epoch else {
-        if let Ok(cursor) = store.head().await {
-            let _ = probe.reply.send(retrying(cursor));
-        }
+        answer_late(&store, probe).await;
         return None;
     };
     let mut payload =
@@ -1036,9 +1040,7 @@ async fn deliver_probe(
         None
     };
     if receiver.is_some() && too_late(&probe) {
-        if let Ok(cursor) = store.head().await {
-            let _ = probe.reply.send(retrying(cursor));
-        }
+        answer_late(&store, probe).await;
         return None;
     }
     let mut overdue = None;
@@ -1103,6 +1105,14 @@ async fn deliver_probe(
         outcome = TestDeliveryOutcome::Retrying;
     }
     if let Ok(cursor) = store.head().await {
+        let fleet_bin = if matches!(
+            &probe.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) {
+            probe.fleet_bin
+        } else {
+            None
+        };
         let _ = probe.reply.send(Ok(TestDeliveryResult {
             channel: probe.channel.id,
             outcome,
@@ -1235,6 +1245,27 @@ async fn claim_channel_probes(
     agent.is_none() && full
 }
 
+/// A pass serves at most [`NUDGES_PER_PASS`] nudges, including the one the wait took.
+async fn serve_nudges(
+    store: &dyn Store,
+    nudges: &mut mpsc::Receiver<AgentId>,
+    carried_nudge: &mut Option<AgentId>,
+    queue: &mut VecDeque<ChannelProbe>,
+    shutdown: &watch::Receiver<bool>,
+) {
+    for _ in 0..NUDGES_PER_PASS {
+        if *shutdown.borrow() {
+            break;
+        }
+        let Some(agent) = carried_nudge.take().or_else(|| nudges.try_recv().ok()) else {
+            break;
+        };
+        #[cfg(test)]
+        step("nudge");
+        claim_channel_probes(store, queue, Some(agent)).await;
+    }
+}
+
 /// Starts queued recovery probes in the free recovery slots. A probe of a
 /// busy channel is dropped, never waited for: the claim advanced its
 /// `next_probe_at`, so it comes back at its next interval.
@@ -1248,12 +1279,20 @@ fn start_channel_probes(
     shutdown: &watch::Receiver<bool>,
 ) {
     while tasks.len() < RECOVERY_SLOTS {
+        // The shutdown guard is held during a start.
+        let stopping = shutdown.borrow();
+        if *stopping {
+            queue.clear();
+            break;
+        }
         let Some(probe) = queue.pop_front() else {
             break;
         };
         if reservations.busy(&probe.channel.id) {
             continue;
         }
+        #[cfg(test)]
+        step("recovery");
         let channel = probe.channel.id.clone();
         let epochs = disables.watch(probe.agent.id, shutdown.clone());
         reservations.start(
@@ -1267,78 +1306,162 @@ fn start_channel_probes(
                 epochs,
             ),
         );
+        drop(stopping);
+        #[cfg(test)]
+        if let Some(shutdown) = process::seams().shutdown_after_probe_start {
+            shutdown.send_replace(true);
+        }
     }
 }
 
-/// Starts a `test_delivery` probe taken in a free probe slot. A probe of a
-/// busy channel is answered at once ([`busy`]): it never waits for its
-/// channel.
-fn start_probe(
+/// Starts waiting `test_delivery` probes in the free probe slots, in order.
+/// Returns probes that cannot finish by their deadlines without starting
+/// them or answering busy. A live probe of a busy channel is
+/// answered at once; a started probe keeps its reservation until it ends.
+fn start_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
     reservations: &mut Reservations,
-    probe: Probe,
+    waiting: &mut VecDeque<Probe>,
     tasks: &mut Jobs,
     disables: &Disables,
     shutdown: &watch::Receiver<bool>,
-) {
+) -> Vec<Probe> {
+    let mut late = Vec::new();
+    for probe in std::mem::take(waiting) {
+        // The shutdown guard is held during a start.
+        let stopping = shutdown.borrow();
+        if *stopping {
+            waiting.clear();
+            break;
+        }
+        if too_late(&probe) {
+            late.push(probe);
+            continue;
+        }
+        if reservations.busy(&probe.channel.id) {
+            let _ = probe.reply.send(Err(busy()));
+        } else if tasks.len() < PROBE_SLOTS {
+            let channel = probe.channel.id.clone();
+            let epochs = disables.watch(probe.agent.id, shutdown.clone());
+            reservations.start(
+                tasks,
+                channel,
+                deliver_probe(
+                    Arc::clone(store),
+                    transports.webhook.clone(),
+                    Arc::clone(&transports.fleet),
+                    probe,
+                    epochs,
+                ),
+            );
+            drop(stopping);
+            #[cfg(test)]
+            if let Some(shutdown) = process::seams().shutdown_after_probe_start {
+                shutdown.send_replace(true);
+            }
+        } else {
+            waiting.push_back(probe);
+        }
+    }
+    late
+}
+
+/// Admits one `test_delivery` request from the request queue. A probe of a
+/// busy channel is answered at once ([`busy`]), also when the waiting queue
+/// is full; past [`PROBE_QUEUE`] waiting probes another probe is refused at
+/// once (retryable), as a full request queue refuses it.
+fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: Probe) {
     #[cfg(test)]
     step("probe");
     if reservations.busy(&probe.channel.id) {
         let _ = probe.reply.send(Err(busy()));
-        return;
+    } else if waiting.len() < PROBE_QUEUE {
+        waiting.push_back(probe);
+    } else {
+        let refused = ApiError::unavailable("delivery worker is busy", true);
+        let _ = probe.reply.send(Err(refused));
     }
-    let channel = probe.channel.id.clone();
-    let epochs = disables.watch(probe.agent.id, shutdown.clone());
-    reservations.start(
-        tasks,
-        channel,
-        deliver_probe(
-            Arc::clone(store),
-            transports.webhook.clone(),
-            Arc::clone(&transports.fleet),
-            probe,
-            epochs,
-        ),
-    );
 }
 
-/// Takes `test_delivery` probes while a probe slot is free, at most
-/// [`PROBE_SLOTS`] in one scheduler pass: first the probe that the wait
-/// took (`carried`), then queued ones. Each probe taken counts once toward
-/// that bound, also a busy answer, which takes no slot. After shutdown no
-/// probe is taken.
+/// A waiting probe that cannot finish before its caller's deadline holds no waiting place.
+async fn drop_late(store: &Arc<dyn Store>, waiting: &mut VecDeque<Probe>) {
+    for _ in 0..waiting.len() {
+        let Some(probe) = waiting.pop_front() else {
+            break;
+        };
+        if too_late(&probe) {
+            answer_late(store, probe).await;
+        } else {
+            waiting.push_back(probe);
+        }
+    }
+}
+
+/// Reads at most [`PROBES_INSPECTED_PER_PASS`] requests and admits at most
+/// [`PROBE_SLOTS`] live ones per pass, including busy answers and refusals.
+/// Dead or late requests hold no place; a late caller still waiting gets the
+/// retrying answer. No waiting probe starts after shutdown.
 #[expect(
     clippy::too_many_arguments,
     reason = "probe admission uses both queues, the receiver registry and shutdown"
 )]
-fn drain_probes(
+async fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
     reservations: &mut Reservations,
-    carried: &mut Option<Probe>,
-    probes: &mut mpsc::Receiver<Probe>,
+    incoming: impl Iterator<Item = Probe>,
+    waiting: &mut VecDeque<Probe>,
     tasks: &mut Jobs,
     shutdown: &watch::Receiver<bool>,
     disables: &Disables,
 ) {
-    for _ in 0..PROBE_SLOTS {
-        if tasks.len() >= PROBE_SLOTS || *shutdown.borrow() {
+    if *shutdown.borrow() {
+        return;
+    }
+    drop_late(store, waiting).await;
+    let mut admitted = 0;
+    for (offset, probe) in incoming.enumerate() {
+        let inspected = offset + 1;
+        if too_late(&probe) {
+            answer_late(store, probe).await;
+        } else {
+            admit(reservations, waiting, probe);
+            admitted += 1;
+        }
+        if admitted == PROBE_SLOTS || inspected == PROBES_INSPECTED_PER_PASS {
             break;
         }
-        let Some(probe) = carried.take().or_else(|| probes.try_recv().ok()) else {
-            break;
-        };
-        start_probe(
-            store,
-            transports,
-            reservations,
-            probe,
-            tasks,
-            disables,
-            shutdown,
-        );
     }
+    let late = start_probes(
+        store,
+        transports,
+        reservations,
+        waiting,
+        tasks,
+        disables,
+        shutdown,
+    );
+    for probe in late {
+        answer_late(store, probe).await;
+    }
+}
+
+/// The test pause in the maintenance await: taken once, at a pass where a
+/// waiting manual probe can start; that pass runs its maintenance.
+#[cfg(test)]
+fn maintenance_pause(
+    waiting: &VecDeque<Probe>,
+    tasks: &Jobs,
+) -> Option<(oneshot::Sender<()>, oneshot::Receiver<()>)> {
+    if waiting.is_empty() || tasks.len() >= PROBE_SLOTS {
+        return None;
+    }
+    process::seams()
+        .maintenance?
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 /// Concurrent outbox deliveries.
@@ -1346,11 +1469,21 @@ const DELIVERY_SLOTS: usize = 8;
 /// Concurrent `test_delivery` probes. Probes have their own slots, so no
 /// number of probes can hold back outbox deliveries.
 const PROBE_SLOTS: usize = 2;
+/// A pass reads at most this many probe requests, live or not.
+const PROBES_INSPECTED_PER_PASS: usize = 8;
+/// A pass serves at most this many ready recovery nudges, as it admits at
+/// most [`PROBE_SLOTS`] manual requests.
+const NUDGES_PER_PASS: usize = 2;
 /// Concurrent recovery probes of degraded channels, separate from the
 /// `test_delivery` slots so neither holds the other back. Due probes are
 /// claimed again as soon as the queue drains, not only once a minute, so
 /// the 15-minute interval holds as long as probes finish within it.
 const RECOVERY_SLOTS: usize = 4;
+/// `test_delivery` probes that wait in the worker for a probe slot. The
+/// worker reads its request queue (as many again) at all times: past this, a
+/// probe of a free channel is refused, and a probe of a busy one gets its
+/// busy answer at once.
+const PROBE_QUEUE: usize = 32;
 
 /// The most outstanding reservations, `Running` and `Held` together. The
 /// slots allow at most 14 `Running` ones, so the cap is reached only with
@@ -1528,8 +1661,9 @@ const fn with_seams<F: Future>(job: F) -> F {
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
 /// Each pass joins ready completions, runs maintenance (when due), claims
-/// deliveries, starts recovery and manual probes, then queries due work and
-/// waits. A channel freed with a due batch runs that batch before another probe.
+/// deliveries, serves recovery nudges, starts recovery and manual probes,
+/// then queries due work and waits. A channel freed with a due batch runs
+/// that batch before another probe.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
@@ -1564,12 +1698,14 @@ pub(crate) async fn run(
             .await;
     }
     let mut recovery_queue = VecDeque::new();
+    let mut waiting = VecDeque::new();
     let mut nudges_open = true;
     // Whether due probes may be waiting: set by each maintenance tick, and
     // kept while scheduled claims come back full.
     let mut probes_due = false;
     // The manual probe that the wait took, for the next pass's probe step.
     let mut carried: Option<Probe> = None;
+    let mut carried_nudge: Option<AgentId> = None;
     let mut maintenance = Timestamp(0);
     while !*shutdown.borrow() {
         while let Some(ended) = reservations.reaps.try_join_next_with_id() {
@@ -1581,10 +1717,20 @@ pub(crate) async fn run(
             }
         }
         let now = Timestamp::now();
+        #[cfg(test)]
+        let pause = maintenance_pause(&waiting, &probe_tasks);
+        #[cfg(test)]
+        let maintenance_due = now >= maintenance || pause.is_some();
+        #[cfg(not(test))]
         let maintenance_due = now >= maintenance;
         if maintenance_due {
             if store.maintain_deliveries(now).await.is_err() {
                 tracing::error!("delivery.maintenance.failed");
+            }
+            #[cfg(test)]
+            if let Some((paused, go)) = pause {
+                let _ = paused.send(());
+                let _ = go.await;
             }
             maintenance = Timestamp(now.0.saturating_add(60_000));
         }
@@ -1629,9 +1775,17 @@ pub(crate) async fn run(
             }
         }
         probes_due |= maintenance_due;
-        if probes_due && recovery_queue.is_empty() {
+        if probes_due && recovery_queue.is_empty() && !*shutdown.borrow() {
             probes_due = claim_channel_probes(store.as_ref(), &mut recovery_queue, None).await;
         }
+        serve_nudges(
+            store.as_ref(),
+            &mut nudges,
+            &mut carried_nudge,
+            &mut recovery_queue,
+            &shutdown,
+        )
+        .await;
         start_channel_probes(
             &store,
             &transports,
@@ -1645,12 +1799,13 @@ pub(crate) async fn run(
             &store,
             &transports,
             &mut reservations,
-            &mut carried,
-            &mut probes,
+            std::iter::from_fn(|| carried.take().or_else(|| probes.try_recv().ok())),
+            &mut waiting,
             &mut probe_tasks,
             &shutdown,
             &disables,
-        );
+        )
+        .await;
         #[cfg(test)]
         if let Some(seed) = &scheduler {
             seed.observe(&reservations, &recovery_tasks);
@@ -1710,6 +1865,19 @@ pub(crate) async fn run(
                 let _ = go.await;
             }
         }
+        #[cfg(test)]
+        if probe_tasks.len() == PROBE_SLOTS
+            && let Some(gap) = process::seams().full_probe_wait
+        {
+            let pause = gap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((paused, go)) = pause {
+                let _ = paused.send(());
+                let _ = go.await;
+            }
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
@@ -1717,28 +1885,26 @@ pub(crate) async fn run(
             Some(ended) = probe_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = recovery_tasks.join_next_with_id() => reservations.job_ended(ended),
             Some(ended) = reservations.reaps.join_next_with_id() => reservations.reap_ended(ended),
+            agent = nudges.recv(), if nudges_open && carried_nudge.is_none() => match agent {
+                Some(agent) => carried_nudge = Some(agent),
+                None => nudges_open = false,
+            },
             // Only takes the probe: the next pass admits it after its claims.
-            probe = probes.recv(), if carried.is_none() && probe_tasks.len() < PROBE_SLOTS => {
+            probe = probes.recv(), if carried.is_none() => {
                 if probe.is_none() {
                     break;
                 }
                 carried = probe;
             }
-            agent = nudges.recv(), if nudges_open => match agent {
-                Some(agent) => {
-                    claim_channel_probes(store.as_ref(), &mut recovery_queue, Some(agent)).await;
-                }
-                None => nudges_open = false,
-            },
             result = inbox.recv() => { if result.is_err() { inbox = store.inbox_feed(); } },
             result = events.recv() => { if result.is_err() { events = store.feed(); } },
             () = tokio::time::sleep(delay) => {},
         }
     }
-    // Stop claiming, finish the active jobs (each is bounded: no job waits
-    // for a channel) and their outcome transactions. Overdue reaps are not
-    // joined: they end with the process. If the process itself is killed,
-    // startup recovery requeues all leases.
+    // Drop the carried probe, waiting probes and request queue before joining active jobs.
+    drop(carried);
+    drop(waiting);
+    drop(probes);
     while tasks.join_next().await.is_some() {}
     while probe_tasks.join_next().await.is_some() {}
     while recovery_tasks.join_next().await.is_some() {}
@@ -1750,7 +1916,7 @@ impl crate::Board {
         &self,
         config: DeliveryConfig,
     ) -> Result<tokio::task::JoinHandle<()>, ApiError> {
-        let (sender, receiver) = mpsc::channel(32);
+        let (sender, receiver) = mpsc::channel(PROBE_QUEUE);
         let (nudge_sender, nudges) = mpsc::channel(64);
         self.delivery
             .set(sender)
