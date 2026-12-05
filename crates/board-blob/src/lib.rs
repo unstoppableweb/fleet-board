@@ -19,7 +19,10 @@ pub mod sniff;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 #[cfg(feature = "conformance")]
-pub use local::{after_leaf_check, directory_syncs, last_directory_sync, sync_clock};
+pub use local::{
+    after_leaf_check, directory_syncs, fail_directory_sync, last_directory_sync, links_unsupported,
+    sync_clock,
+};
 
 pub use local::LocalBlobStore;
 pub use lock::{BlobLock, ExclusiveGuard, SharedGuard};

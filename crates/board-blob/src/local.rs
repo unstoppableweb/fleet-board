@@ -1,11 +1,3 @@
-#[cfg(feature = "conformance")]
-use std::{
-    collections::HashMap,
-    sync::{
-        LazyLock,
-        atomic::{AtomicU64, Ordering},
-    },
-};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
@@ -14,6 +6,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
+};
+#[cfg(feature = "conformance")]
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -114,9 +114,7 @@ impl BlobStore for LocalBlobStore {
             size = next_size;
         }
 
-        file.sync_all()
-            .await
-            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        file.sync_all().await.map_err(sync_failed)?;
         drop(file);
         let sha256 = lower_hex(&hasher.finalize());
         let staged = Staged::new(size, sha256, head, cleanup);
@@ -511,7 +509,7 @@ fn write_store_id_at(root: &File, id: StoreId) -> Result<(), BlobError> {
     if recorded != Some(id) {
         return Err(BlobError::Corrupt("store_id does not match".to_owned()));
     }
-    root.sync_all().map_err(map_io)
+    root.sync_all().map_err(sync_failed)
 }
 
 pub(crate) fn install_store_id(root: &File, id: StoreId) -> Result<bool, BlobError> {
@@ -524,17 +522,15 @@ pub(crate) fn install_store_id(root: &File, id: StoreId) -> Result<bool, BlobErr
             Err(Errno::EEXIST) => continue,
             Err(error) => return Err(map_io(error.into())),
         };
-        let installed = file
-            .write_all(id.to_string().as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(map_io)
-            .and_then(|()| {
-                match linkat(root, name.as_str(), root, STORE_ID_MARKER, AtFlags::empty()) {
-                    Ok(()) => Ok(true),
-                    Err(Errno::EEXIST) => Ok(false),
-                    Err(error) => Err(map_io(error.into())),
-                }
-            });
+        let written = write_marker(&mut file, id);
+        let installed = written.and_then(|()| match link_marker(root, &name) {
+            Ok(()) => Ok(true),
+            Err(Errno::EEXIST) => Ok(false),
+            Err(error) if hard_link_unsupported(&io::Error::from(error)) => {
+                install_store_id_direct(root, id, flags)
+            }
+            Err(error) => Err(map_io(error.into())),
+        });
         let cleanup = unlinkat(root, name.as_str(), UnlinkatFlags::NoRemoveDir);
         let installed = installed?;
         cleanup.map_err(|error| map_io(error.into()))?;
@@ -543,6 +539,44 @@ pub(crate) fn install_store_id(root: &File, id: StoreId) -> Result<bool, BlobErr
     Err(BlobError::Unavailable(
         "could not allocate a temporary marker file".to_owned(),
     ))
+}
+
+fn write_marker(file: &mut File, id: StoreId) -> Result<(), BlobError> {
+    file.write_all(id.to_string().as_bytes()).map_err(map_io)?;
+    file.sync_all().map_err(sync_failed)
+}
+
+fn install_store_id_direct(root: &File, id: StoreId, flags: OFlag) -> Result<bool, BlobError> {
+    let mut file = match openat(root, STORE_ID_MARKER, flags, Mode::S_IRUSR | Mode::S_IWUSR) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::EEXIST) => return Ok(false),
+        Err(error) => return Err(map_io(error.into())),
+    };
+    if let Err(error) = write_marker(&mut file, id) {
+        let _ = unlinkat(root, STORE_ID_MARKER, UnlinkatFlags::NoRemoveDir);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "conformance")]
+fn link_marker(root: &File, name: &str) -> Result<(), Errno> {
+    if let Ok(metadata) = root.metadata()
+        && let Ok(mut links) = UNSUPPORTED_LINKS.lock()
+        && let Entry::Occupied(mut entry) = links.entry((metadata.dev(), metadata.ino()))
+    {
+        *entry.get_mut() -= 1;
+        if *entry.get() == 0 {
+            entry.remove();
+        }
+        return Err(Errno::EOPNOTSUPP);
+    }
+    linkat(root, name, root, STORE_ID_MARKER, AtFlags::empty())
+}
+
+#[cfg(not(feature = "conformance"))]
+fn link_marker(root: &File, name: &str) -> Result<(), Errno> {
+    linkat(root, name, root, STORE_ID_MARKER, AtFlags::empty())
 }
 
 fn publish_at(root: &File, lock: &Mutex<()>, staged: Staged) -> Result<BlobRef, BlobError> {
@@ -554,7 +588,7 @@ fn publish_at(root: &File, lock: &Mutex<()>, staged: Staged) -> Result<BlobRef, 
     let (objects, _) = ensure_dir_at(root, "sha256")?;
     let (shard, created) = ensure_dir_at(&objects, &key.digest_hex()[..2])?;
     if created {
-        objects.sync_all().map_err(map_io)?;
+        objects.sync_all().map_err(sync_failed)?;
     }
     renameat(
         &staged.directory,
@@ -563,7 +597,7 @@ fn publish_at(root: &File, lock: &Mutex<()>, staged: Staged) -> Result<BlobRef, 
         key.digest_hex(),
     )
     .map_err(|error| map_io(error.into()))?;
-    shard.sync_all().map_err(map_io)?;
+    shard.sync_all().map_err(sync_failed)?;
     Ok(BlobRef { key, size, sha256 })
 }
 
@@ -652,13 +686,47 @@ pub fn after_leaf_check(digest_hex: &str, hook: impl FnOnce() + Send + 'static) 
 }
 
 #[cfg(feature = "conformance")]
-type DirectorySyncs = HashMap<(u64, u64), (u64, u64)>;
+type DirectoryKey = (u64, u64);
+
+#[cfg(feature = "conformance")]
+type DirectorySyncs = HashMap<DirectoryKey, (u64, u64)>;
 
 #[cfg(feature = "conformance")]
 static DIRECTORY_SYNCS: LazyLock<Mutex<DirectorySyncs>> = LazyLock::new(Mutex::default);
 
 #[cfg(feature = "conformance")]
+static DIRECTORY_SYNC_FAILURES: LazyLock<Mutex<BTreeSet<DirectoryKey>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(feature = "conformance")]
+static UNSUPPORTED_LINKS: LazyLock<Mutex<HashMap<DirectoryKey, u32>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(feature = "conformance")]
 static SYNC_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "conformance")]
+pub fn fail_directory_sync(path: &Path) {
+    if let Ok(metadata) = fs::metadata(path)
+        && let Ok(mut failures) = DIRECTORY_SYNC_FAILURES.lock()
+    {
+        failures.insert((metadata.dev(), metadata.ino()));
+    }
+}
+
+#[cfg(feature = "conformance")]
+pub fn links_unsupported(path: &Path, times: u32) {
+    if let Ok(metadata) = fs::metadata(path)
+        && let Ok(mut links) = UNSUPPORTED_LINKS.lock()
+    {
+        let key = (metadata.dev(), metadata.ino());
+        if times == 0 {
+            links.remove(&key);
+        } else {
+            links.insert(key, times);
+        }
+    }
+}
 
 #[cfg(feature = "conformance")]
 /// Returns the number of successful delete directory syncs for the path.
@@ -688,8 +756,27 @@ fn directory_sync_stats(path: &Path) -> (u64, u64) {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "conformance")]
+fn sync_failure_injected(directory: &File) -> bool {
+    directory.metadata().is_ok_and(|metadata| {
+        DIRECTORY_SYNC_FAILURES
+            .lock()
+            .is_ok_and(|mut failures| failures.remove(&(metadata.dev(), metadata.ino())))
+    })
+}
+
+#[cfg(not(feature = "conformance"))]
+fn sync_failure_injected(_directory: &File) -> bool {
+    false
+}
+
 fn sync_directory(directory: &File) -> Result<(), BlobError> {
-    directory.sync_all().map_err(map_io)?;
+    let synced = if sync_failure_injected(directory) {
+        Err(io::ErrorKind::NotFound.into())
+    } else {
+        directory.sync_all()
+    };
+    synced.map_err(sync_failed)?;
     #[cfg(feature = "conformance")]
     if let Ok(metadata) = directory.metadata()
         && let Ok(mut counts) = DIRECTORY_SYNCS.lock()
@@ -709,7 +796,7 @@ fn delete_at(root: &File, key: &BlobKey) -> Result<(), BlobError> {
     };
     let shard = match open_dir_at(&objects, &key.digest_hex()[..2]) {
         Ok(shard) => shard,
-        Err(BlobError::NotFound) => return sync_directory(&objects),
+        Err(BlobError::NotFound) => return sync_directory(&objects).and(sync_directory(root)),
         Err(error) => return Err(error),
     };
     delete_leaf_at(&shard, key.digest_hex())?;
@@ -763,7 +850,7 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
             first_error.get_or_insert(error);
         }
     }
-    if missing_shard && let Err(error) = sync_directory(&objects) {
+    if missing_shard && let Err(error) = sync_directory(&objects).and(sync_directory(root)) {
         first_error.get_or_insert(error);
     }
     first_error.map_or(Ok(removed), Err)
@@ -947,6 +1034,14 @@ fn map_io(error: io::Error) -> BlobError {
     } else {
         BlobError::Unavailable(error.to_string())
     }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "consumes I/O errors at the backend-neutral error boundary"
+)]
+fn sync_failed(error: io::Error) -> BlobError {
+    BlobError::Unavailable(error.to_string())
 }
 
 fn lower_hex(bytes: &[u8]) -> String {

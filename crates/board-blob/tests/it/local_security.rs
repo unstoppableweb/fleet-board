@@ -18,7 +18,7 @@ use std::{
 
 use board_blob::{
     BlobError, BlobKey, BlobStore, LocalBlobStore, after_leaf_check, directory_syncs,
-    last_directory_sync, sync_clock,
+    fail_directory_sync, last_directory_sync, links_unsupported, sync_clock,
 };
 use board_core::StoreId;
 use nix::{sys::stat::Mode, unistd::mkfifo};
@@ -155,8 +155,12 @@ async fn a_delete_of_a_missing_blob_syncs_its_directory() -> Result<(), Box<dyn 
         (&root, "a missing objects directory syncs the root"),
     ] {
         let before = directory_syncs(path);
+        let root_before = directory_syncs(&root);
         store.delete(&blob).await?;
         assert_eq!(directory_syncs(path) - before, 1, "{label}");
+        if path == &objects {
+            assert_eq!(directory_syncs(&root) - root_before, 1);
+        }
 
         let before = directory_syncs(path);
         assert_eq!(store.delete_many(std::slice::from_ref(&blob)).await?, 0);
@@ -202,10 +206,29 @@ async fn a_batch_syncs_the_objects_directory_after_a_later_missing_shard() -> Te
         clock.store(sync_clock(), Ordering::Relaxed);
     });
 
-    assert_eq!(store.delete_many(&[first, middle, last]).await?, 1);
     let objects = root.join("sha256");
+    let before = directory_syncs(&objects);
+    assert_eq!(store.delete_many(&[first, middle, last]).await?, 1);
     assert!(last_directory_sync(&objects) > hook_clock.load(Ordering::Relaxed));
-    assert!(directory_syncs(&objects) >= 1);
+    assert_eq!(directory_syncs(&objects) - before, 1);
+    assert!(last_directory_sync(&root) > hook_clock.load(Ordering::Relaxed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_directory_sync_is_unavailable_not_absent() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    publish_bytes(&store, b"blob to keep").await?;
+    let missing = key(&"f".repeat(64));
+
+    fail_directory_sync(&root.join("sha256"));
+    assert!(matches!(
+        store.delete(&missing).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(store.delete(&missing).await, Ok(()));
     Ok(())
 }
 
@@ -510,6 +533,48 @@ async fn store_id_refuses_noncanonical_markers() {
             "{label}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_marker_installs_without_hard_links() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let pinned = store.pin_root().await?;
+    let id = StoreId::new();
+
+    links_unsupported(&root, 2);
+    pinned.write_store_id(id).await?;
+    assert_eq!(pinned.read_store_id().await?, Some(id));
+    assert_eq!(fs::read_to_string(root.join("store_id"))?, id.to_string());
+    for entry in fs::read_dir(&root)? {
+        let name = entry?.file_name();
+        assert!(!name.as_encoded_bytes().starts_with(b".store_id."));
+    }
+
+    assert!(pinned.write_store_id(StoreId::new()).await.is_err());
+    assert_eq!(pinned.read_store_id().await?, Some(id));
+    links_unsupported(&root, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_short_or_empty_marker_is_not_an_owner() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let pinned = store.pin_root().await?;
+    let marker = root.join("store_id");
+    let id = StoreId::new().to_string();
+
+    for contents in [b"".as_slice(), &id.as_bytes()[..id.len() / 2]] {
+        fs::write(&marker, contents)?;
+        assert!(matches!(
+            pinned.read_store_id().await,
+            Err(BlobError::Corrupt(_))
+        ));
+    }
+    Ok(())
 }
 
 #[tokio::test]
