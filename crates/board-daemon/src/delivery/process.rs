@@ -179,14 +179,15 @@ pub(super) struct Seams {
     /// When set, the worker pauses once in its maintenance await, at a pass
     /// where a waiting manual probe can start.
     pub(super) maintenance: Option<Gap>,
-    /// Sets the shutdown flag after each manual probe starts.
+    /// Sets the shutdown flag after each manual or recovery probe starts.
     pub(super) shutdown_after_probe_start: Option<tokio::sync::watch::Sender<bool>>,
     /// Pauses once before the wait when all manual probe slots are occupied.
     pub(super) full_probe_wait: Option<Gap>,
     /// Gets one message when the reap of a dropped child has ended.
     pub(super) reaped: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-    /// Records `claims` at the start of claims, `recovery` at each recovery
-    /// start, and `probe` for each manual probe counted in the pass's budget.
+    /// Records `claims` at the start of claims, `nudge` for each nudge served
+    /// in the pass, `recovery` at each recovery start, and `probe` for each
+    /// manual probe counted in the pass's budget.
     pub(super) steps: Option<std::sync::mpsc::Sender<&'static str>>,
     pub(super) lookup_timeout: Option<Duration>,
     pub(super) lookup_reap:

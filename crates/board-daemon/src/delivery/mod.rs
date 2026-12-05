@@ -1003,6 +1003,25 @@ async fn claim_channel_probes(
     agent.is_none() && full
 }
 
+async fn serve_nudges(
+    store: &dyn Store,
+    nudges: &mut mpsc::Receiver<AgentId>,
+    queue: &mut VecDeque<ChannelProbe>,
+    shutdown: &watch::Receiver<bool>,
+) {
+    for _ in 0..NUDGES_PER_PASS {
+        if *shutdown.borrow() {
+            break;
+        }
+        let Ok(agent) = nudges.try_recv() else {
+            break;
+        };
+        #[cfg(test)]
+        step("nudge");
+        claim_channel_probes(store, queue, Some(agent)).await;
+    }
+}
+
 /// Starts queued recovery probes in the free recovery slots. A probe of a
 /// busy channel is dropped, never waited for: the claim advanced its
 /// `next_probe_at`, so it comes back at its next interval.
@@ -1012,8 +1031,15 @@ fn start_channel_probes(
     reservations: &mut Reservations,
     queue: &mut VecDeque<ChannelProbe>,
     tasks: &mut Jobs,
+    shutdown: &watch::Receiver<bool>,
 ) {
     while tasks.len() < RECOVERY_SLOTS {
+        // The shutdown guard is held during a start.
+        let stopping = shutdown.borrow();
+        if *stopping {
+            queue.clear();
+            break;
+        }
         let Some(probe) = queue.pop_front() else {
             break;
         };
@@ -1033,12 +1059,19 @@ fn start_channel_probes(
                 probe,
             ),
         );
+        drop(stopping);
+        #[cfg(test)]
+        if let Some(shutdown) = process::seams().shutdown_after_probe_start {
+            shutdown.send_replace(true);
+        }
     }
 }
 
 /// Starts waiting `test_delivery` probes in the free probe slots, in order.
 /// A probe of a busy channel is answered at once ([`busy`]): it never waits
 /// for a slot or for its channel.
+/// A waiting probe whose caller left does not reserve a channel. A probe
+/// whose transport started keeps its reservation until it ends.
 fn start_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
@@ -1048,10 +1081,14 @@ fn start_probes(
     shutdown: &watch::Receiver<bool>,
 ) {
     for probe in std::mem::take(waiting) {
+        // The shutdown guard is held during a start.
         let stopping = shutdown.borrow();
         if *stopping {
             waiting.clear();
             break;
+        }
+        if probe.reply.is_closed() {
+            continue;
         }
         if reservations.busy(&probe.channel.id) {
             let _ = probe.reply.send(Err(busy()));
@@ -1098,6 +1135,7 @@ fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: 
 /// Admits at most [`PROBE_SLOTS`] requests per pass: first the probe taken
 /// by the wait, then requests from the receiver. Busy answers and refusals
 /// count toward the bound. No waiting probe starts after shutdown.
+/// A waiting probe whose caller left does not hold a waiting place.
 fn drain_probes(
     store: &Arc<dyn Store>,
     transports: &Transports,
@@ -1110,6 +1148,7 @@ fn drain_probes(
     if *shutdown.borrow() {
         return;
     }
+    waiting.retain(|probe| !probe.reply.is_closed());
     for probe in incoming.take(PROBE_SLOTS) {
         admit(reservations, waiting, probe);
     }
@@ -1138,6 +1177,9 @@ const DELIVERY_SLOTS: usize = 8;
 /// Concurrent `test_delivery` probes. Probes have their own slots, so no
 /// number of probes can hold back outbox deliveries.
 const PROBE_SLOTS: usize = 2;
+/// A pass serves at most this many ready recovery nudges, as it admits at
+/// most [`PROBE_SLOTS`] manual requests.
+const NUDGES_PER_PASS: usize = 2;
 /// Concurrent recovery probes of degraded channels, separate from the
 /// `test_delivery` slots so neither holds the other back. Due probes are
 /// claimed again as soon as the queue drains, not only once a minute, so
@@ -1325,8 +1367,9 @@ const fn with_seams<F: Future>(job: F) -> F {
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
 /// Each pass joins ready completions, runs maintenance (when due), claims
-/// deliveries, starts recovery and manual probes, then queries due work and
-/// waits. A channel freed with a due batch runs that batch before another probe.
+/// deliveries, serves recovery nudges, starts recovery and manual probes,
+/// then queries due work and waits. A channel freed with a due batch runs
+/// that batch before another probe.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
@@ -1434,15 +1477,17 @@ pub(crate) async fn run(
             }
         }
         probes_due |= maintenance_due;
-        if probes_due && recovery_queue.is_empty() {
+        if probes_due && recovery_queue.is_empty() && !*shutdown.borrow() {
             probes_due = claim_channel_probes(store.as_ref(), &mut recovery_queue, None).await;
         }
+        serve_nudges(store.as_ref(), &mut nudges, &mut recovery_queue, &shutdown).await;
         start_channel_probes(
             &store,
             &transports,
             &mut reservations,
             &mut recovery_queue,
             &mut recovery_tasks,
+            &shutdown,
         );
         drain_probes(
             &store,
@@ -1550,12 +1595,10 @@ pub(crate) async fn run(
             () = tokio::time::sleep(delay) => {},
         }
     }
-    // Stop claiming, finish the active jobs (each is bounded: no job waits
-    // for a channel) and their outcome transactions. Overdue reaps are not
-    // joined: they end with the process. If the process itself is killed,
-    // startup recovery requeues all leases.
+    // Drop the carried probe, waiting probes and request queue before joining active jobs.
     drop(carried);
     drop(waiting);
+    drop(probes);
     while tasks.join_next().await.is_some() {}
     while probe_tasks.join_next().await.is_some() {}
     while recovery_tasks.join_next().await.is_some() {}
