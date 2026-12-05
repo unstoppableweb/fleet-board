@@ -1398,6 +1398,25 @@ unauthenticated local-administrator Unix socket.
   `invalid_request` (see "Attachment transport and blob I/O"). `ErrorCode`
   is a leaf enum with
   `#[serde(other)]`.
+- The same decode error applies to a body that is not JSON or does not fit the
+  method's params, an invalid upload header (including `Content-Length`), a
+  malformed inbox query, an event-stream query parameter, or an attachment id
+  in a path. It also applies to an MCP tool argument (including a missing or
+  null required argument), Events poll or stream parameters, and the `/mcp`
+  toolsets query. The reply is
+  `invalid_request` with a fixed message and `details: {"reason":
+  "malformed_request"}`, plus `details.field` when the position is known
+  to the schema: a header name (`X-Board-Item`), a query parameter
+  (`board`), the path parameter `id`, or an MCP argument's schema path
+  (`fields`, `idempotency_key`, `maxEvents`). The message and the details hold
+  no part of the input. A caller's map key or
+  an unknown argument name is caller text, so the field stops at the object
+  that holds it. An unknown method is `unsupported` with a fixed message that
+  does not repeat the name. MCP Events answer the same decode errors as
+  JSON-RPC `-32602` with this message and `data`.
+  A bad or conflicting Content-Length is refused before the router. The reply
+  does not cover the CLI's local parse of its own arguments, or a request body
+  to `/mcp` that is not valid JSON.
 - `conflict` carries a machine-readable `details.reason`:
   `version_mismatch` (with `current_version`),
   `instructions_version_mismatch` (with `current_version`), `status_mismatch`,

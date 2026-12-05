@@ -31,7 +31,10 @@ use std::{
 use axum::{
     Extension, Json, Router,
     body::{Body, Bytes},
-    extract::{Path as AxumPath, Query, State, rejection::BytesRejection},
+    extract::{
+        Path as AxumPath, Query, State,
+        rejection::{BytesRejection, PathRejection},
+    },
     http::{self, HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -797,7 +800,19 @@ fn protocol_error(
     if !api {
         return None;
     }
-    let query = if matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
+    let header = headers.get("board-protocol");
+    let query = if header.is_none() && matches!(uri.path(), PATH_EVENTS | PATH_INBOX_EVENTS) {
+        // Only the protocol parameter is read before authentication.
+        let undecodable_protocol = uri.query().is_some_and(|query| {
+            query.split('&').any(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                percent_decode_utf8(key).as_deref() == Some("protocol")
+                    && percent_decode_utf8(value).is_none()
+            })
+        });
+        if undecodable_protocol {
+            return Some((StatusCode::BAD_REQUEST, ApiError::malformed_request(None)));
+        }
         Query::<Vec<(String, String)>>::try_from_uri(uri)
             .ok()
             .and_then(|q| {
@@ -808,8 +823,7 @@ fn protocol_error(
     } else {
         None
     };
-    let value = headers
-        .get("board-protocol")
+    let value = header
         .map(|value| value.to_str().unwrap_or_default())
         .or(query.as_deref());
     if let Some(value) = value
@@ -1261,8 +1275,14 @@ async fn upload_attachment(
 async fn download_attachment(
     State(state): State<Arc<HttpState>>,
     Extension(identity): Extension<Identity>,
-    AxumPath(id): AxumPath<AttachmentId>,
+    id: Result<AxumPath<String>, PathRejection>,
 ) -> Response {
+    let id = id
+        .ok()
+        .and_then(|AxumPath(id)| id.parse::<AttachmentId>().ok());
+    let Some(id) = id else {
+        return api_error(ApiError::malformed_request(Some("id")));
+    };
     let Some(attachments) = state.board.attachments() else {
         return api_error(ApiError::unsupported(
             "attachment storage is not configured",
@@ -1353,28 +1373,28 @@ async fn download_attachment(
 fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, ApiError> {
     let item = required_header(headers, HEADER_X_BOARD_ITEM)?
         .parse::<ItemRef>()
-        .map_err(|error| ApiError::invalid_request(format!("invalid item reference: {error}")))?;
+        .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_ITEM)))?;
     let comment = optional_header(headers, HEADER_X_BOARD_COMMENT)?
         .map(|value| {
             value
                 .parse::<CommentId>()
-                .map_err(|error| ApiError::invalid_request(format!("invalid comment id: {error}")))
+                .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_COMMENT)))
         })
         .transpose()?;
-    let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)?;
-    let content_type = optional_header(headers, header::CONTENT_TYPE.as_str())?.map(str::to_owned);
+    let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)
+        .ok_or_else(|| ApiError::malformed_request(Some(HEADER_X_BOARD_ATTACHMENT_NAME)))?;
+    let content_type = optional_header(headers, "Content-Type")?.map(str::to_owned);
     let content_length = optional_header(headers, header::CONTENT_LENGTH.as_str())?
         .map(|value| {
-            value.parse::<u64>().map_err(|_| {
-                ApiError::invalid_request("Content-Length must be an unsigned byte count")
-            })
+            value
+                .parse::<u64>()
+                .map_err(|_| ApiError::malformed_request(Some(header::CONTENT_LENGTH.as_str())))
         })
         .transpose()?;
     let idempotency_key = optional_header(headers, HEADER_X_BOARD_IDEMPOTENCY_KEY)?
         .map(|value| {
-            IdempotencyKey::parse(value).map_err(|error| {
-                ApiError::invalid_request(format!("invalid idempotency key: {error}"))
-            })
+            IdempotencyKey::parse(value)
+                .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_IDEMPOTENCY_KEY)))
         })
         .transpose()?;
     let if_owner = optional_header(headers, HEADER_X_BOARD_IF_OWNER)?
@@ -1382,9 +1402,10 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
             if value == "none" {
                 Ok(None)
             } else {
-                value.parse::<AgentLookup>().map(Some).map_err(|error| {
-                    ApiError::invalid_request(format!("invalid owner reference: {error}"))
-                })
+                value
+                    .parse::<AgentLookup>()
+                    .map(Some)
+                    .map_err(|_| ApiError::malformed_request(Some(HEADER_X_BOARD_IF_OWNER)))
             }
         })
         .transpose()?;
@@ -1400,40 +1421,32 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
 }
 
 fn required_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
-    optional_header(headers, name)?
-        .ok_or_else(|| ApiError::invalid_request(format!("missing required {name} header")))
+    optional_header(headers, name)?.ok_or_else(|| ApiError::malformed_request(Some(name)))
 }
 
 fn optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ApiError> {
     let values = headers.get_all(name).iter().collect::<Vec<_>>();
     if values.len() > 1 {
-        return Err(ApiError::invalid_request(format!(
-            "{name} header must not appear more than once"
-        )));
+        return Err(ApiError::malformed_request(Some(name)));
     }
     values
         .first()
         .map(|value| {
-            value.to_str().map_err(|_| {
-                ApiError::invalid_request(format!("{name} header must be valid ASCII"))
-            })
+            value
+                .to_str()
+                .map_err(|_| ApiError::malformed_request(Some(name)))
         })
         .transpose()
 }
 
-fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
+fn percent_decode_utf8(encoded: &str) -> Option<String> {
     let input = encoded.as_bytes();
     let mut output = Vec::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
         if input[index] == b'%' {
-            let high = input.get(index + 1).and_then(|byte| hex_nibble(*byte));
-            let low = input.get(index + 2).and_then(|byte| hex_nibble(*byte));
-            let (Some(high), Some(low)) = (high, low) else {
-                return Err(ApiError::invalid_request(
-                    "attachment name contains an invalid percent escape",
-                ));
-            };
+            let high = hex_nibble(*input.get(index + 1)?)?;
+            let low = hex_nibble(*input.get(index + 2)?)?;
             output.push(high << 4 | low);
             index += 3;
         } else {
@@ -1441,8 +1454,7 @@ fn percent_decode_utf8(encoded: &str) -> Result<String, ApiError> {
             index += 1;
         }
     }
-    String::from_utf8(output)
-        .map_err(|_| ApiError::invalid_request("attachment name is not valid UTF-8"))
+    String::from_utf8(output).ok()
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -1508,17 +1520,16 @@ pub fn needs_credential_recheck(
 }
 
 fn decode_request(body: &[u8]) -> Result<Request, ApiError> {
-    let mut value: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| ApiError::invalid_request(format!("malformed request: {error}")))?;
+    let mut value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::malformed_request(None))?;
     // Presence is response-only: a client echoing an agent ref must not change
     // the request's fingerprint or reach the store.
     board_core::strip_agent_presence(&mut value);
     if let Some(method) = value.get("method").and_then(serde_json::Value::as_str)
         && !board_protocol::rpc::METHOD_NAMES.contains(&method)
     {
-        return Err(ApiError::unsupported(format!(
-            "unsupported method: {method}"
-        )));
+        // The reply never repeats the method name.
+        return Err(ApiError::unsupported("unsupported method"));
     }
     // Schema 2 rotates the timeline and renames its prefix. A saved cursor
     // from the reset timeline needs a fresh snapshot, even with a v2 client.
@@ -1532,17 +1543,31 @@ fn decode_request(body: &[u8]) -> Result<Request, ApiError> {
             "cursor predates the identity reset",
         ));
     }
-    serde_json::from_value(value)
-        .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))
+    serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))
 }
 
 fn request_has_on_behalf_of(body: &[u8]) -> Result<bool, ApiError> {
-    let value: serde_json::Value = serde_json::from_slice(body)
-        .map_err(|error| ApiError::invalid_request(format!("malformed request: {error}")))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ApiError::malformed_request(None))?;
     Ok(value
         .get("meta")
         .and_then(serde_json::Value::as_object)
         .is_some_and(|meta| meta.contains_key("on_behalf_of")))
+}
+
+/// Checks for invalid percent escapes or invalid UTF-8 in the query.
+fn query_has_invalid_encoding(uri: &http::Uri) -> bool {
+    uri.query()
+        .is_some_and(|query| query.contains('%') && percent_decode_utf8(query).is_none())
+}
+
+fn event_query(uri: &http::Uri) -> Result<Vec<(String, String)>, ApiError> {
+    if query_has_invalid_encoding(uri) {
+        return Err(ApiError::malformed_request(None));
+    }
+    Query::<Vec<(String, String)>>::try_from_uri(uri)
+        .map(|params| params.0)
+        .map_err(|_| ApiError::malformed_request(None))
 }
 
 async fn events(
@@ -1556,9 +1581,9 @@ async fn events(
     };
     let revoked = authentication.revoked;
     let stream_revoked = revoked.clone();
-    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
-        Ok(params) => params.0,
-        Err(_) => return api_error(ApiError::invalid_request("invalid event query")),
+    let params = match event_query(&uri) {
+        Ok(params) => params,
+        Err(error) => return api_error(error),
     };
     let presence_opt_in = params
         .iter()
@@ -1602,7 +1627,7 @@ async fn events(
                     .await
                     .map(|id| filter.boards.push(id))
                     .map_err(map_store_error),
-                Err(error) => Err(ApiError::invalid_request(format!("board: {error}"))),
+                Err(_) => Err(ApiError::malformed_request(Some("board"))),
             },
             "item" => match value.parse::<ItemRef>() {
                 Ok(ItemRef::Id(id)) => {
@@ -1616,7 +1641,7 @@ async fn events(
                     .await
                     .map(|id| filter.item = Some(id))
                     .map_err(map_store_error),
-                Err(error) => Err(ApiError::invalid_request(format!("item: {error}"))),
+                Err(_) => Err(ApiError::malformed_request(Some("item"))),
             },
             _ => Ok(()),
         };
@@ -1709,9 +1734,9 @@ async fn inbox_events(
     let Some(auth) = identity.0 else {
         return api_error(ApiError::unauthorized("an agent token is required"));
     };
-    let params = match Query::<Vec<(String, String)>>::try_from_uri(&uri) {
-        Ok(p) => p.0,
-        Err(_) => return api_error(ApiError::invalid_request("invalid inbox query")),
+    let params = match event_query(&uri) {
+        Ok(params) => params,
+        Err(error) => return api_error(error),
     };
     let presence_opt_in = params
         .iter()

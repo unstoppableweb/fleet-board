@@ -211,7 +211,7 @@ pub(crate) async fn run<B: Backend, P: Send>(
     timing: StreamTiming,
     permit: P,
 ) -> Result<Value, ErrorData> {
-    let request = Request::parse("events/stream", params)?;
+    let request = Request::parse(params)?;
     // The stream is bound to the credential it starts with: the epoch is
     // noted before the startup reads, so a credential change during them
     // ends the stream (#174 gate, item 3).

@@ -1333,6 +1333,515 @@ async fn malformed_rpc_media_type_and_unknown_method() -> TestResult {
     h.finish().await
 }
 
+/// What a rejected request's reply must carry: a fixed text, a stable code
+/// and `details.reason`, and no part of the rejected input.
+enum Refusal {
+    /// An RPC, upload or event-stream error envelope, with `details.field`.
+    Api(u16, Option<&'static str>),
+    /// An unknown RPC method: `unsupported`, 501.
+    Method,
+    /// An MCP tool execution error, with `details.field`.
+    Tool(Option<&'static str>),
+    /// An MCP JSON-RPC `-32602` error, with `data.field`.
+    JsonRpc(Option<&'static str>),
+    /// An MCP JSON-RPC `-32601` error for an undecodable tool call.
+    Protocol,
+    /// A tokenless call on TCP: 401 before any decode.
+    Unauthorized,
+}
+
+/// Every surface that decodes a request answers a rejected body, header,
+/// query or argument with the fixed reply, which holds no part of the input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
+    // Attachments on, for the upload rows; MCP and MCP Events on.
+    let h = Box::pin(Harness::start_inner(
+        Some(1024),
+        None,
+        "127.0.0.1:0",
+        McpMode::Events,
+    ))
+    .await?;
+    let item = create_item(&h, "web").await?;
+    // Built at run time: no reply may repeat any of it.
+    let marker = format!("decode-marker-{}", std::process::id());
+    let token = guard_token("plain");
+    let rpc = |tcp: bool, body: String| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v1/rpc")
+            .header("Content-Type", "application/json");
+        builder = if tcp {
+            builder.header("Host", h.address.to_string())
+        } else {
+            builder.header("Host", "localhost")
+        };
+        Ok((tcp, builder.body(Full::new(Bytes::from(body)))?))
+    };
+    let upload = |headers: &[(&str, &str)]| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/attachments")
+            .header("Host", "localhost")
+            .header("Content-Length", "1");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        for (name, value) in [
+            ("X-Board-Attachment-Name", "note.txt"),
+            ("Content-Type", "text/plain"),
+        ] {
+            if !headers.iter().any(|(given, _)| *given == name) {
+                builder = builder.header(name, value);
+            }
+        }
+        Ok((false, builder.body(Full::new(Bytes::from_static(b"x")))?))
+    };
+    // Params of the wrong type.
+    let create = |params: &str| json!({"method":"create_item","params":params}).to_string();
+    let bad_item = format!("{marker}#!");
+    let bad_key = format!("{marker} !");
+    let bad_owner = format!("{marker}!!");
+    let bad_escape = format!("{marker}%zz");
+    let bad_utf8 = format!("{marker}%FF");
+    let mut non_ascii = marker.as_bytes().to_vec();
+    non_ascii.push(0xff);
+    let mut upload_non_ascii = upload(&[("X-Board-Item", &item)])?;
+    upload_non_ascii.1.headers_mut().insert(
+        "x-board-attachment-name",
+        http::HeaderValue::from_bytes(&non_ascii)?,
+    );
+    let mut http_rows = vec![
+        (
+            "rpc syntax",
+            rpc(
+                false,
+                format!(r#"{{"method":"create_board","params":{{"slug":"{marker}"#),
+            )?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc value",
+            rpc(false, create(&marker))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc token",
+            rpc(false, create(&token))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc tokenless tcp",
+            rpc(true, create(&marker))?,
+            Refusal::Unauthorized,
+        ),
+        (
+            "rpc method",
+            rpc(false, json!({"method":marker,"params":{}}).to_string())?,
+            Refusal::Method,
+        ),
+        (
+            "upload missing item",
+            upload(&[])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload duplicate item",
+            upload(&[("X-Board-Item", &item), ("X-Board-Item", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload non-ASCII name",
+            upload_non_ascii,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload item",
+            upload(&[("X-Board-Item", &bad_item)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload comment",
+            upload(&[("X-Board-Item", &item), ("X-Board-Comment", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Comment")),
+        ),
+        (
+            "upload key",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Idempotency-Key", &bad_key),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Idempotency-Key")),
+        ),
+        (
+            "upload owner",
+            upload(&[("X-Board-Item", &item), ("X-Board-If-Owner", &bad_owner)])?,
+            Refusal::Api(400, Some("X-Board-If-Owner")),
+        ),
+        (
+            "upload type",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &marker)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload duplicate type",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("Content-Type", "text/plain"),
+                ("Content-Type", "text/html"),
+            ])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload type without subtype",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &token)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload name escape",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_escape),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload name utf8",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_utf8),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "inbox query",
+            (
+                false,
+                get(&format!("/api/v1/inbox/events?after={bad_escape}"))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query escape",
+            (false, get(&format!("/api/v1/events?after={bad_escape}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query utf8",
+            (false, get(&format!("/api/v1/events?after={bad_utf8}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events protocol query utf8",
+            (
+                false,
+                get(&format!("/api/v1/events?protocol=%{:02X}", u8::MAX))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+    ];
+    for (param, value) in [
+        ("board", format!("{marker}!")),
+        ("item", format!("{marker}%23x")),
+    ] {
+        http_rows.push((
+            if param == "board" {
+                "events board"
+            } else {
+                "events item"
+            },
+            (
+                false,
+                get(&format!("/api/v1/events?{param}={value}&protocol=4"))?,
+            ),
+            Refusal::Api(400, Some(if param == "board" { "board" } else { "item" })),
+        ));
+    }
+    for (label, id) in [("download id", &marker), ("download id utf8", &bad_utf8)] {
+        http_rows.push((
+            label,
+            (false, get(&format!("/api/v1/attachments/{id}/content"))?),
+            Refusal::Api(400, Some("id")),
+        ));
+    }
+    let mut replies = Vec::new();
+    for (label, (tcp, request), refusal) in http_rows {
+        let response = if tcp {
+            send(TcpStream::connect(h.address).await?, request).await?
+        } else {
+            h.uds(request).await?
+        };
+        let status = response.status().as_u16();
+        let bytes = if response.headers().get(http::header::CONTENT_TYPE)
+            == Some(&http::HeaderValue::from_static("text/event-stream"))
+        {
+            Bytes::new()
+        } else {
+            response.into_body().collect().await?.to_bytes()
+        };
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        replies.push((label, status, bytes, body, refusal));
+    }
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "PUT /api/v1/attachments HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\n\
+         X-Board-Item: {item}\r\nX-Board-Attachment-Name: note.txt\r\n\
+         Content-Type: text/plain\r\nContent-Length: {marker}\r\nConnection: close\r\n\r\n",
+        h.address, h.bearer,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (headers, body) = reply
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP/1 content length: complete headers: false")?;
+    assert!(
+        headers.starts_with("HTTP/1.1 400 "),
+        "HTTP/1 content length: status 400: false"
+    );
+    assert!(
+        !headers.to_ascii_lowercase().contains("application/json")
+            && serde_json::from_str::<Value>(body).is_err(),
+        "HTTP/1 content length: JSON envelope absent: false"
+    );
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "GET /api/v1/events?after={bad_escape} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        h.address,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 401 "),
+        "events query without a token: status 401: false"
+    );
+    let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
+    let poll = |params: Value| mcp_events(1, "events/poll", &params);
+    let malformed_call = |arguments: &str| {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"board_item_create","arguments":arguments}})
+    };
+    for (label, message, refusal) in [
+        (
+            "mcp value",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":marker})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp token",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":token})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp unknown argument",
+            tool(json!({"board":"web","kind":"task","title":"t",marker.as_str():1})),
+            Refusal::Tool(None),
+        ),
+        (
+            "mcp missing required argument",
+            mcp_call(
+                1,
+                "board_item_query",
+                &json!({"all_boards":true,marker.as_str():1}),
+            ),
+            Refusal::Tool(Some("filter")),
+        ),
+        (
+            "mcp missing title",
+            tool(json!({"board":"web","kind":"task"})),
+            Refusal::Tool(Some("title")),
+        ),
+        (
+            "mcp missing link target",
+            tool(json!({"board":"web","kind":"task","title":"t","links":[{"kind":"url"}]})),
+            Refusal::Tool(Some("links[0].target")),
+        ),
+        (
+            "mcp map key",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":{marker.as_str():1}})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp idempotency key",
+            tool(json!({"board":"web","kind":"task","title":"t","idempotency_key":bad_key})),
+            Refusal::Tool(Some("idempotency_key")),
+        ),
+        (
+            "mcp position variant type",
+            mcp_call(
+                1,
+                "board_item_move",
+                &json!({"item":item,"to":{"status":"Queued","position":{"before":[marker]}}}),
+            ),
+            Refusal::Tool(Some("to.position.before")),
+        ),
+        (
+            "events arguments",
+            poll(json!({"name":"fleet_board.board_event","arguments":{"boards":marker}})),
+            Refusal::JsonRpc(Some("boards")),
+        ),
+        (
+            "events params",
+            poll(json!({"name":"fleet_board.board_event","maxEvents":marker})),
+            Refusal::JsonRpc(Some("maxEvents")),
+        ),
+        (
+            "mcp call params",
+            malformed_call(&marker),
+            Refusal::Protocol,
+        ),
+        ("mcp call token", malformed_call(&token), Refusal::Protocol),
+    ] {
+        let reply = h.mcp(true, Some(&h.token), &message).await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            refusal,
+        ));
+    }
+    for (label, path, field) in [
+        (
+            "mcp duplicate toolsets",
+            format!("/mcp?toolsets=core&toolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp encoded duplicate toolsets",
+            format!("/mcp?toolsets=core&%74oolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp invalid toolsets",
+            format!("/mcp?toolsets=core,{marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp toolsets query key utf8",
+            format!("/mcp?{bad_utf8}=1"),
+            None,
+        ),
+    ] {
+        let reply = h
+            .mcp_send(McpRequest {
+                path: &path,
+                token: Some(&h.token),
+                message: Some(&mcp_list(1)),
+                ..McpRequest::default()
+            })
+            .await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            Refusal::Api(400, field),
+        ));
+    }
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
+    let token_body = &GUARD_BODY.as_bytes()[..20];
+    // Every row runs; a failure names each wrong row and check, never a body.
+    let mut wrong = Vec::new();
+    for (label, status, bytes, body, refusal) in replies {
+        if label == "mcp encoded duplicate toolsets"
+            && bytes.windows(b"core".len()).any(|part| part == b"core")
+        {
+            wrong.push(format!("{label}: holds the first value"));
+        }
+        if bytes
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
+        {
+            wrong.push(format!("{label}: holds the marker"));
+        }
+        if bytes
+            .windows(token_body.len())
+            .any(|part| part.eq_ignore_ascii_case(token_body))
+        {
+            wrong.push(format!("{label}: holds the token body"));
+        }
+        let (code, error, details, field) = match refusal {
+            Refusal::Api(want, field) => {
+                if status != want {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                (
+                    body["error"]["code"] == "invalid_request",
+                    &body["error"],
+                    &body["error"]["details"],
+                    field,
+                )
+            }
+            Refusal::Method => {
+                if status != 501 || body["error"]["code"] != "unsupported" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["error"]["message"] != "unsupported method" {
+                    wrong.push(format!("{label}: message"));
+                }
+                continue;
+            }
+            Refusal::Protocol => {
+                if status != 200 {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["jsonrpc"] != "2.0"
+                    || body["id"] != 1
+                    || body.get("result").is_some()
+                    || body["error"]["code"] != -32601
+                    || !body["error"]["message"].is_string()
+                {
+                    wrong.push(format!("{label}: JSON-RPC error"));
+                }
+                continue;
+            }
+            Refusal::Unauthorized => {
+                if status != 401 || body["error"]["code"] != "unauthorized" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                continue;
+            }
+            Refusal::Tool(field) => {
+                let error = &body["result"]["structuredContent"]["error"];
+                (
+                    body["result"]["isError"] == true && error["code"] == "invalid_request",
+                    error,
+                    &error["details"],
+                    field,
+                )
+            }
+            Refusal::JsonRpc(field) => (
+                body["error"]["code"] == -32602,
+                &body["error"],
+                &body["error"]["data"],
+                field,
+            ),
+        };
+        if !code {
+            wrong.push(format!("{label}: code"));
+        }
+        if error["message"] != fixed_message {
+            wrong.push(format!("{label}: message"));
+        }
+        if details["reason"] != "malformed_request" {
+            wrong.push(format!("{label}: reason"));
+        }
+        let field_matches = match field {
+            Some(name) => details.get("field") == Some(&Value::from(name)),
+            None => details.get("field").is_none(),
+        };
+        if !field_matches {
+            wrong.push(format!("{label}: field"));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong rows: {wrong:?}");
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     let h = Harness::start().await?;
@@ -4094,11 +4603,12 @@ mod ui_assets {
     }
 }
 
-/// One `/mcp` exchange as the reply's status, headers and JSON-RPC message
-/// (from a JSON body or the first SSE `data:` line).
+/// One `/mcp` exchange as the reply's status, headers, raw body bytes and
+/// JSON-RPC message (from a JSON body or the first SSE `data:` line).
 struct McpReply {
     status: StatusCode,
     headers: http::HeaderMap,
+    bytes: Bytes,
     body: Value,
 }
 
@@ -4201,11 +4711,11 @@ impl Harness {
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();
-        let text = String::from_utf8_lossy(&bytes);
         let body = serde_json::from_slice(&bytes)
             .ok()
             .or_else(|| {
-                text.lines()
+                String::from_utf8_lossy(&bytes)
+                    .lines()
                     .filter_map(|line| line.strip_prefix("data:"))
                     .find_map(|data| serde_json::from_str(data.trim()).ok())
             })
@@ -4213,6 +4723,7 @@ impl Harness {
         Ok(McpReply {
             status,
             headers,
+            bytes,
             body,
         })
     }

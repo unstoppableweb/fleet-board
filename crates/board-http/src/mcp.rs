@@ -43,7 +43,10 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
-use super::{LastCheck, api_error, needs_credential_recheck, wait_revoked, wait_shutdown};
+use super::{
+    LastCheck, api_error, needs_credential_recheck, percent_decode_utf8, wait_revoked,
+    wait_shutdown,
+};
 
 /// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -960,23 +963,25 @@ fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
         return Ok(Toolsets::default());
     };
     let mut found = None;
+    let mut repeated = false;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_utf8(key).ok_or_else(|| ApiError::malformed_request(None))?;
         if key == "toolsets" {
-            if found.is_some() {
-                return Err(ApiError::invalid_request("give toolsets once"));
-            }
-            found = Some(value.replace("%2C", ",").replace("%2c", ","));
+            repeated |= found.replace(value).is_some();
         }
+    }
+    if repeated {
+        return Err(ApiError::malformed_request(Some("toolsets")));
     }
     match found {
         None => Ok(Toolsets::default()),
         // The error never repeats the value: a query can carry anything.
-        Some(list) => list.parse::<Toolsets>().map_err(|_| {
-            ApiError::invalid_request(
-                "toolsets: give a comma-separated list of core, items, board_admin, agents or all",
-            )
-        }),
+        Some(list) => list
+            .replace("%2C", ",")
+            .replace("%2c", ",")
+            .parse::<Toolsets>()
+            .map_err(|_| ApiError::malformed_request(Some("toolsets"))),
     }
 }
 
@@ -1884,8 +1889,8 @@ impl Backend for HttpBackend {
         let mut value = serde_json::to_value(&body)
             .map_err(|error| ApiError::internal(format!("encode request: {error}")))?;
         board_core::strip_agent_presence(&mut value);
-        let body: RequestBody = serde_json::from_value(value)
-            .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))?;
+        let body: RequestBody =
+            serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
         self.calls
             .note(self.board.store().redaction_generation().finished);

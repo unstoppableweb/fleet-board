@@ -239,7 +239,10 @@ fn answer_wait_requires_wait() {
     }] {
         let error = spec.check(missing.as_object().unwrap()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidRequest);
-        assert!(error.message.contains("`wait`"), "{}", error.message);
+        assert!(
+            error.details == Some(json!({ "reason": "malformed_request", "field": "wait" })),
+            "details match: false"
+        );
     }
     let mut given = answer;
     given["wait"] = json!("wqt_00000000000000000000000000");
@@ -837,8 +840,8 @@ mod served {
     }
 
     /// M2: an events validation error never echoes an agent token on
-    /// stdio (ADR 0002): serde diagnostics quote the rejected value, and
-    /// stdio has no HTTP response filter after the server.
+    /// stdio (ADR 0002): the error is the fixed decode error, and stdio has
+    /// no HTTP response filter after the server.
     #[tokio::test]
     async fn events_errors_never_echo_a_token() {
         let mut manifest = Manifest::current();
@@ -848,13 +851,29 @@ mod served {
         let mut client = start_full(manifest, false, false, None).await;
         let fake = "bat_ab12cd34ef56gh78";
         let cases = [
-            json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
-            json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
-            json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
+                Some("maxEvents"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
+                Some("kinds"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+                Some("topics"),
+            ),
+            ("events/poll", json!({}), Some("name")),
+            ("events/stream", json!({}), Some("name")),
         ];
-        for (id, params) in (1_u64..).zip(cases) {
+        let fixed_message =
+            "the request does not match the method's schema; compare it with the schema";
+        for (id, (method, params, field)) in (1_u64..).zip(cases) {
             client
-                .send(json!({ "jsonrpc": "2.0", "id": id, "method": "events/poll", "params": params }))
+                .send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
                 .await;
             let reply = client.next(Duration::from_secs(5)).await;
             assert_eq!(reply["id"], id);
@@ -865,12 +884,29 @@ mod served {
                 "case {id}: an events error echoed a token"
             );
             assert!(
-                reply["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("<redacted>")),
-                "case {id}: the message was not the redacted diagnostic"
+                reply["error"]["message"] == fixed_message,
+                "case {id}: message matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["reason"] == "malformed_request",
+                "case {id}: reason matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["field"].as_str() == field,
+                "case {id}: field matches: false"
             );
         }
+        assert!(
+            matches!(
+                crate::events::Request::parse(Some(json!(false))),
+                Err(error) if error.code.0 == -32602
+                    && error.message == fixed_message
+                    && error.data.as_ref().is_some_and(|data| {
+                        data["reason"] == "malformed_request" && data.get("field").is_none()
+                    })
+            ),
+            "non-object Events params: fixed reply without field: false"
+        );
     }
 
     /// A stalled unread refresh never holds a wait past its deadline: a
@@ -2244,10 +2280,9 @@ fn event_cursors_are_bound_to_stream_agent_and_filter() {
 /// arrives, so a stream's live events never expire while it is open.
 #[test]
 fn the_max_age_floor_is_fixed_when_the_request_arrives() {
-    let request = crate::events::Request::parse(
-        "events/stream",
-        Some(json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 })),
-    )
+    let request = crate::events::Request::parse(Some(
+        json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 }),
+    ))
     .unwrap();
     let first = request.floor();
     // Wait until the clock moves (a condition, not a sleep).
