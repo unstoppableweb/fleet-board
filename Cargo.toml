@@ -61,7 +61,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 url = "2.5"
 hmac = "0.13"
 httpdate = "1"
-nix = { version = "0.31", default-features = false, features = ["signal", "process", "user", "fs"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "process", "user", "fs", "dir"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 hyper = { version = "1.12", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1"] }

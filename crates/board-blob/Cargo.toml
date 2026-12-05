@@ -13,6 +13,7 @@ doctest = false
 
 [dependencies]
 async-trait.workspace = true
+board-core.workspace = true
 nix.workspace = true
 rand.workspace = true
 serde.workspace = true

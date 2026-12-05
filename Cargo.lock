@@ -240,6 +240,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "board-blob",
+ "board-core",
  "nix",
  "rand",
  "serde",

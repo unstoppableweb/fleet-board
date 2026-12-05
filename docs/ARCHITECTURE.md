@@ -76,7 +76,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -88,9 +88,9 @@ departs from it.
 Later, additive crates: `board-store-postgres`.
 
 **Dependency rule.** `board-core` ← everything. `board-protocol` ← core.
-`board-store` ← core. `board-store-sqlite` ← store, core. `board-blob` has no
-internal dependencies; `board-store` does not depend on it (the `BlobDigest`
-the store takes is defined in core). `board-daemon` ← core, protocol, store,
+`board-store` ← core. `board-store-sqlite` ← store, core. `board-blob` ← core
+for the canonical `StoreId`. `board-store` does not depend on `board-blob`
+(the `BlobDigest` the store takes is defined in core). `board-daemon` ← core, protocol, store,
 blob (the traits, never a backend). `board-mcp` ← core, protocol (never the
 daemon, a store or `board-client`; transports plug in through its `Backend`
 trait). `board-http` ← daemon, protocol, ui, mcp. `board-client` ← core,
@@ -2141,15 +2141,14 @@ of every deleted item (below, "What an item or board delete clears").
   so a client that drops the request after the commit does not stop it. A
   file that the blob store cannot delete keeps its record. Each record
   names the deletes that made it (`blob_erasure_sources`, ids only: a
-  comment, or a deleted item or board), and a delete answers `unavailable` only
-  while one of its own records stays pending: the delete committed. The
-  answer is `retryable: true` when a retry acts on the same deleted object:
+  comment, or a deleted item or board). The `unavailable` answer of a delete is
+  `retryable: true` when a retry acts on the same deleted object:
   a keyed retry replays the result and runs the erase again, and an
   unkeyed second comment delete (by the comment id) changes nothing and
   runs it too; the retry answers success once the file is gone. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
-  which can now name another item or board (R4-D03). The daemon erases the
+  which can now name another item or board. The daemon tries to erase the
   file at its next start or collector pass. A keyed retry of an item or board delete that
   named its target by number, key or slug cannot resolve that reference
   any more: it reads the deleted id from the delete's own `item_deleted`
@@ -3597,7 +3596,8 @@ One database file `$BOARD_HOME/board.db`.
      (include each sidecar that exists). Keep this copy separate from the restore.
      Only then remove the original `board.db-wal` and `board.db-shm`, if present.
      Replace `board.db` with `board.db.pre-32.bak`.
-  3. Restore the retained attachments, including `attachments/store_id`, that
+  3. Stop the daemon before you replace `attachments/` or its `store_id`.
+     Restore the retained attachments, including `attachments/store_id`, that
      match the restored database. Check every referenced blob's digest and size.
      Move blobs written after the backup to a separate archive, outside
      `attachments/`. Do not delete a blob that the restored database references.
@@ -4297,6 +4297,17 @@ under the lock.
   alone, while a live store whose last attachment was deleted still
   reclaims its blobs. The grace rule above covers an older `board.db` with
   the same id.
+  Each erase, collection pass, upload adoption and delete request pins the
+  attachments directory once and checks the owner of the blob root through that
+  handle. When the owner of the blob root is not proven, an erase pass, a
+  collection pass and a delete request refuse and change nothing. The answer is
+  a retryable `unavailable` while the owner can still be proven, and a
+  non-retryable `unavailable` when another database owns the root. An upload
+  checks the owner before it reads its body, and publishes through the pin that
+  it checked. An upload to a root that another database owns is refused with a
+  non-retryable `unavailable`. A delete request gives a retryable refusal when
+  the attachments directory does not open. A root with no marker is adopted by
+  this database when the database references attachment bytes.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,
@@ -6093,7 +6104,8 @@ default is a later step.
     verified with `symlink_metadata` at open. A symlink or any other file type is
     refused. Staged and published files are 0600, created with `create_new`;
     every open of an object uses `O_NOFOLLOW` and refuses non-regular files.
-    Staging is emptied at open.
+    Staging is emptied at open. A delete of a missing blob syncs the
+    directory that holds or would hold it before it returns success.
   - Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
     sandbox; default-src 'none'`, the stored type, and `Content-Disposition:
     attachment` with the name in RFC 5987 form (`filename*=UTF-8''…`). A raw name

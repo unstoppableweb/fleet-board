@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use board_core::StoreId;
 use sha2::Digest as _;
 use tokio::io::AsyncReadExt;
 
@@ -162,11 +163,114 @@ pub async fn delete_many_contract(store: Arc<dyn BlobStore>) -> Result<(), BlobE
 
 /// Verifies persistent store identities on backends that support them.
 pub async fn store_id_contract(store: Arc<dyn BlobStore>) -> Result<(), BlobError> {
-    let expected = "board-blob-conformance-store-id";
+    let expected = StoreId::new();
+    assert_eq!(store.read_store_id().await?, None);
     store.write_store_id(expected).await?;
     if let Some(actual) = store.read_store_id().await? {
         assert_eq!(actual, expected);
+        store.write_store_id(expected).await?;
+        assert!(store.write_store_id(StoreId::new()).await.is_err());
+        assert_eq!(store.read_store_id().await?, Some(expected));
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn default_backend_refuses_pin() {
+    use crate::{BlobObject, BlobRef, BlobStat, Staged};
+
+    #[derive(Debug)]
+    struct Unpinned;
+
+    #[async_trait::async_trait]
+    impl BlobStore for Unpinned {
+        async fn stage(
+            &self,
+            _body: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            _max_bytes: u64,
+        ) -> Result<Staged, BlobError> {
+            unreachable!()
+        }
+
+        async fn publish(&self, _staged: Staged) -> Result<BlobRef, BlobError> {
+            unreachable!()
+        }
+
+        async fn discard(&self, _staged: Staged) {
+            unreachable!()
+        }
+
+        async fn get(&self, _key: &BlobKey) -> Result<BlobObject, BlobError> {
+            unreachable!()
+        }
+
+        async fn stat(&self, _key: &BlobKey) -> Result<BlobStat, BlobError> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _key: &BlobKey) -> Result<(), BlobError> {
+            unreachable!()
+        }
+
+        async fn list(
+            &self,
+            _after: Option<&BlobKey>,
+            _limit: u32,
+        ) -> Result<Vec<BlobKey>, BlobError> {
+            unreachable!()
+        }
+
+        async fn presign_get(
+            &self,
+            _key: &BlobKey,
+            _ttl: std::time::Duration,
+        ) -> Result<Option<url::Url>, BlobError> {
+            unreachable!()
+        }
+    }
+
+    assert!(matches!(
+        Unpinned.pin_root().await,
+        Err(BlobError::Unavailable(_))
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn store_id_refuses_read_errors() {
+    use std::io;
+
+    struct Unreadable;
+
+    impl io::Read for Unreadable {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    assert!(matches!(
+        crate::local::read_marker_contents(Unreadable),
+        Err(BlobError::Unavailable(_))
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn store_id_install_keeps_existing_marker() -> std::io::Result<()> {
+    use std::fs::{self, File};
+
+    let directory = tempfile::tempdir()?;
+    let root = File::open(directory.path())?;
+    let marker = directory.path().join("store_id");
+    let owner = StoreId::new().to_string();
+    fs::write(&marker, &owner)?;
+
+    assert_eq!(
+        crate::local::install_store_id(&root, StoreId::new()),
+        Ok(false)
+    );
+    assert_eq!(fs::read(&marker)?, owner.as_bytes());
     Ok(())
 }
 

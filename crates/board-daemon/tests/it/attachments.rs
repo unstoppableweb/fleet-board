@@ -1,21 +1,27 @@
 //! Attachment publication, collection and backup races.
 
 use std::{
-    io::Cursor,
+    fmt, fs,
+    io::{self, Cursor},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    task::{Context, Poll},
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
 use board_blob::{
-    BlobError, BlobKey, BlobLock, BlobObject, BlobRef, BlobSpace, BlobStat, BlobStore,
-    LocalBlobStore, Staged,
+    BlobError, BlobKey, BlobLock, BlobObject, BlobPage, BlobRef, BlobSpace, BlobStat, BlobStore,
+    LocalBlobStore, Marker, PinnedBlobRoot, Staged,
 };
-use board_core::{ActorRef, IdempotencyKey, ItemId, ItemRef, Timestamp};
+use board_core::{
+    ActorRef, Attachment, IdempotencyKey, ItemId, ItemRef, PageRequest, StoreId, Timestamp,
+};
 use board_daemon::{AttachmentLimits, Board, DaemonMeta, attachments::UploadRequest};
 use board_protocol::{ApiError, ErrorCode, Request};
 use board_store::Store;
@@ -23,12 +29,18 @@ use board_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
-    io::AsyncRead,
+    io::{AsyncRead, ReadBuf},
     sync::Notify,
     time::{sleep, timeout},
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+const OWNER_UNKNOWN: &str = "attachment storage owner is unknown; retry later";
+const ANOTHER: &str = "attachment storage belongs to another database; see the daemon log";
+const UNAVAILABLE: &str = "attachment storage is unavailable";
+const UNINSPECTABLE: &str = "attachment storage could not be inspected; retry later";
+const UNADOPTED: &str = "attachment storage cannot be used by this database; see the daemon log";
 
 #[derive(Debug, Default)]
 struct Gate {
@@ -43,20 +55,58 @@ impl Gate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Default)]
+struct BeforePublish(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl fmt::Debug for BeforePublish {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("BeforePublish").finish_non_exhaustive()
+    }
+}
+
+impl BeforePublish {
+    fn run(&self) -> Result<(), BlobError> {
+        let hook = self
+            .0
+            .lock()
+            .map_err(|_| BlobError::Internal("publish hook lock failed".to_owned()))?
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(())
+    }
+}
+
 struct ControlledBlobStore {
     inner: Arc<LocalBlobStore>,
     publish_gate: Option<Arc<Gate>>,
+    before_publish: Arc<BeforePublish>,
     copy_gate: Option<Arc<Gate>>,
     space: Option<Arc<SpaceScript>>,
     /// Stops each delete before it runs.
     delete_gate: Option<Arc<Gate>>,
     /// The number of deletes that fail before they run.
     failing_deletes: Arc<AtomicU64>,
+    fail_delete_many_once: Arc<AtomicBool>,
+    store_deletes: AtomicU64,
     /// Keys whose every delete fails (a file that keeps failing).
     failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
     /// The number of publications.
     published: Arc<AtomicU64>,
+    marker_read: Arc<std::sync::Mutex<MarkerRead>>,
+    fail_pin: Arc<AtomicBool>,
+    fail_listing: Arc<AtomicBool>,
+    fail_write: Arc<AtomicBool>,
+    pin_budget: Arc<AtomicU64>,
+    internal: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for ControlledBlobStore {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("ControlledBlobStore")
+            .finish_non_exhaustive()
+    }
 }
 
 impl ControlledBlobStore {
@@ -64,14 +114,38 @@ impl ControlledBlobStore {
         Self {
             inner,
             publish_gate: None,
+            before_publish: Arc::default(),
             copy_gate: None,
             space: None,
             delete_gate: None,
             failing_deletes: Arc::new(AtomicU64::new(0)),
+            fail_delete_many_once: Arc::default(),
+            store_deletes: AtomicU64::new(0),
             failing_keys: Arc::new(std::sync::Mutex::new(Vec::new())),
             published: Arc::new(AtomicU64::new(0)),
+            marker_read: Arc::new(std::sync::Mutex::new(MarkerRead::Real)),
+            fail_pin: Arc::new(AtomicBool::new(false)),
+            fail_listing: Arc::new(AtomicBool::new(false)),
+            fail_write: Arc::new(AtomicBool::new(false)),
+            pin_budget: Arc::new(AtomicU64::new(u64::MAX)),
+            internal: Arc::new(AtomicBool::new(false)),
         }
     }
+}
+
+fn scripted_failure(internal: &AtomicBool, message: &str) -> BlobError {
+    if internal.load(Ordering::Acquire) {
+        BlobError::Internal("scripted internal failure".to_owned())
+    } else {
+        BlobError::Unavailable(message.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MarkerRead {
+    Real,
+    Hidden,
+    Fail,
 }
 
 /// Scripted free space: `available` is read when `space()` is called, and
@@ -87,6 +161,31 @@ struct SpaceScript {
 
 #[async_trait]
 impl BlobStore for ControlledBlobStore {
+    async fn pin_root(&self) -> Result<Arc<dyn PinnedBlobRoot>, BlobError> {
+        if self.fail_pin.load(Ordering::Acquire) {
+            return Err(scripted_failure(&self.internal, "scripted pin failure"));
+        }
+        match self.pin_budget.load(Ordering::Acquire) {
+            u64::MAX => {}
+            0 => return Err(scripted_failure(&self.internal, "scripted pin failure")),
+            left => self.pin_budget.store(left - 1, Ordering::Release),
+        }
+        Ok(Arc::new(ControlledBlobRoot {
+            inner: self.inner.pin_root().await?,
+            publish_gate: self.publish_gate.clone(),
+            before_publish: Arc::clone(&self.before_publish),
+            published: Arc::clone(&self.published),
+            delete_gate: self.delete_gate.clone(),
+            failing_deletes: Arc::clone(&self.failing_deletes),
+            fail_delete_many_once: Arc::clone(&self.fail_delete_many_once),
+            failing_keys: Arc::clone(&self.failing_keys),
+            marker_read: Arc::clone(&self.marker_read),
+            fail_listing: Arc::clone(&self.fail_listing),
+            fail_write: Arc::clone(&self.fail_write),
+            internal: Arc::clone(&self.internal),
+        }))
+    }
+
     async fn stage(
         &self,
         body: &mut (dyn AsyncRead + Send + Unpin),
@@ -96,6 +195,7 @@ impl BlobStore for ControlledBlobStore {
     }
 
     async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
+        self.before_publish.run()?;
         let blob = self.inner.publish(staged).await?;
         self.published.fetch_add(1, Ordering::AcqRel);
         if let Some(gate) = &self.publish_gate {
@@ -114,6 +214,132 @@ impl BlobStore for ControlledBlobStore {
 
     async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
         self.inner.stat(key).await
+    }
+
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        self.store_deletes.fetch_add(1, Ordering::Relaxed);
+        self.pin_root().await?.delete(key).await
+    }
+
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
+        self.store_deletes.fetch_add(1, Ordering::Relaxed);
+        self.inner.delete_many(keys).await
+    }
+
+    async fn space(&self) -> Result<Option<BlobSpace>, BlobError> {
+        let Some(script) = &self.space else {
+            return self.inner.space().await;
+        };
+        let available = script.available.load(Ordering::Acquire);
+        if script.armed.swap(false, Ordering::AcqRel) {
+            script.gate.stop().await;
+        }
+        Ok(Some(BlobSpace {
+            available_bytes: available,
+            total_bytes: script.total,
+        }))
+    }
+
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
+        self.inner.read_store_id().await
+    }
+
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
+        self.inner.write_store_id(id).await
+    }
+
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+        self.inner.list(after, limit).await
+    }
+
+    async fn copy_to_dir(&self, key: &BlobKey, dest_root: &Path) -> Result<u64, BlobError> {
+        if let Some(gate) = &self.copy_gate {
+            gate.stop().await;
+        }
+        self.inner.copy_to_dir(key, dest_root).await
+    }
+
+    async fn presign_get(
+        &self,
+        key: &BlobKey,
+        ttl: Duration,
+    ) -> Result<Option<url::Url>, BlobError> {
+        self.inner.presign_get(key, ttl).await
+    }
+}
+
+struct ControlledBlobRoot {
+    inner: Arc<dyn PinnedBlobRoot>,
+    publish_gate: Option<Arc<Gate>>,
+    before_publish: Arc<BeforePublish>,
+    published: Arc<AtomicU64>,
+    delete_gate: Option<Arc<Gate>>,
+    failing_deletes: Arc<AtomicU64>,
+    fail_delete_many_once: Arc<AtomicBool>,
+    failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
+    marker_read: Arc<std::sync::Mutex<MarkerRead>>,
+    fail_listing: Arc<AtomicBool>,
+    fail_write: Arc<AtomicBool>,
+    internal: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for ControlledBlobRoot {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("ControlledBlobRoot")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl PinnedBlobRoot for ControlledBlobRoot {
+    async fn confirm_marker(&self, expected: StoreId) -> Result<Marker, BlobError> {
+        let mode = *self
+            .marker_read
+            .lock()
+            .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
+        match mode {
+            MarkerRead::Real => self.inner.confirm_marker(expected).await,
+            MarkerRead::Hidden => Ok(Marker::Absent),
+            MarkerRead::Fail => Err(scripted_failure(
+                &self.internal,
+                "scripted marker read failure",
+            )),
+        }
+    }
+
+    async fn install_marker(&self, id: StoreId) -> Result<(), BlobError> {
+        if self.fail_write.load(Ordering::Acquire) {
+            return Err(scripted_failure(
+                &self.internal,
+                "scripted marker write failure",
+            ));
+        }
+        self.inner.install_marker(id).await
+    }
+
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
+        let mode = *self
+            .marker_read
+            .lock()
+            .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
+        match mode {
+            MarkerRead::Real => self.inner.read_store_id().await,
+            MarkerRead::Hidden => Ok(None),
+            MarkerRead::Fail => Err(scripted_failure(
+                &self.internal,
+                "scripted marker read failure",
+            )),
+        }
+    }
+
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
+        if self.fail_write.load(Ordering::Acquire) {
+            return Err(scripted_failure(
+                &self.internal,
+                "scripted marker write failure",
+            ));
+        }
+        self.inner.write_store_id(id).await
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
@@ -141,48 +367,36 @@ impl BlobStore for ControlledBlobStore {
     }
 
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
+        if self
+            .fail_delete_many_once
+            .fetch_and(false, Ordering::AcqRel)
+        {
+            return Err(BlobError::Unavailable(
+                "scripted batch delete failure".to_owned(),
+            ));
+        }
         self.inner.delete_many(keys).await
     }
 
-    async fn space(&self) -> Result<Option<BlobSpace>, BlobError> {
-        let Some(script) = &self.space else {
-            return self.inner.space().await;
-        };
-        let available = script.available.load(Ordering::Acquire);
-        if script.armed.swap(false, Ordering::AcqRel) {
-            script.gate.stop().await;
+    async fn list_page(&self, after: Option<&BlobKey>, limit: u32) -> Result<BlobPage, BlobError> {
+        if self.fail_listing.load(Ordering::Acquire) {
+            return Err(scripted_failure(&self.internal, "scripted listing failure"));
         }
-        Ok(Some(BlobSpace {
-            available_bytes: available,
-            total_bytes: script.total,
-        }))
+        self.inner.list_page(after, limit).await
     }
 
-    async fn read_store_id(&self) -> Result<Option<String>, BlobError> {
-        self.inner.read_store_id().await
+    async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
+        self.inner.stat(key).await
     }
 
-    async fn write_store_id(&self, id: &str) -> Result<(), BlobError> {
-        self.inner.write_store_id(id).await
-    }
-
-    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
-        self.inner.list(after, limit).await
-    }
-
-    async fn copy_to_dir(&self, key: &BlobKey, dest_root: &Path) -> Result<u64, BlobError> {
-        if let Some(gate) = &self.copy_gate {
+    async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
+        self.before_publish.run()?;
+        let blob = self.inner.publish(staged).await?;
+        self.published.fetch_add(1, Ordering::AcqRel);
+        if let Some(gate) = &self.publish_gate {
             gate.stop().await;
         }
-        self.inner.copy_to_dir(key, dest_root).await
-    }
-
-    async fn presign_get(
-        &self,
-        key: &BlobKey,
-        ttl: Duration,
-    ) -> Result<Option<url::Url>, BlobError> {
-        self.inner.presign_get(key, ttl).await
+        Ok(blob)
     }
 }
 
@@ -201,6 +415,18 @@ async fn dispatch(board: &Board, actor: &ActorRef, request: Value) -> Result<Val
     let request = serde_json::from_value::<Request>(request)
         .map_err(|error| ApiError::invalid_request(error.to_string()))?;
     board.dispatch(request, actor).await
+}
+
+fn assert_storage_refusal<T>(
+    result: Result<T, ApiError>,
+    retryable: bool,
+    message: &str,
+) -> TestResult {
+    let error = result.err().ok_or("expected storage refusal")?;
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert_eq!(error.retryable, retryable);
+    assert_eq!(error.message, message);
+    Ok(())
 }
 
 async fn setup(blobs: Arc<dyn BlobStore>) -> TestResult<(TempDir, Arc<Board>, ActorRef, ItemId)> {
@@ -286,9 +512,7 @@ async fn collector_waits_for_deduplicating_upload_to_commit_its_row() -> TestRes
     // The blob store already belongs to this database (the restore guard
     // would otherwise refuse the pass before it ever waits for the lock),
     // and no grace period: only the lock can keep the old blob alive.
-    local
-        .write_store_id(&board.store().store_id().to_string())
-        .await?;
+    local.write_store_id(board.store().store_id()).await?;
     service.set_collection_grace_for_testing(Duration::ZERO);
     let upload_actor = actor.clone();
     let upload_size = u64::try_from(bytes.len())?;
@@ -437,18 +661,54 @@ async fn collector_refuses_a_blob_store_recorded_for_another_database() -> TestR
         .read_store_id()
         .await?
         .ok_or("the upload recorded no store id")?;
-    let foreign_id = board_core::StoreId::new().to_string();
-    local.write_store_id(&foreign_id).await?;
+    let marker = temp.path().join("attachments/store_id");
+    let other_id = StoreId::new().to_string();
+    tokio::fs::write(&marker, &other_id).await?;
 
     // Two passes past the grace: the orphan would be eligible, but the store
     // belongs to another database.
-    service.collect_garbage().await?;
+    assert_storage_refusal(service.collect_garbage().await, false, ANOTHER)?;
     sleep(Duration::from_millis(25)).await;
-    assert_eq!(service.collect_garbage().await?.deleted, 0);
+    assert_storage_refusal(service.collect_garbage().await, false, ANOTHER)?;
+    let mut warm_body = Cursor::new(b"new upload".to_vec());
+    let warm_upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut warm_body)
+        .await;
+    assert!(matches!(
+        warm_upload,
+        Err(ApiError {
+            code: ErrorCode::Unavailable,
+            retryable: false,
+            ..
+        })
+    ));
     assert_eq!(local.stat(&orphan.key).await?.size, 6);
+    assert_eq!(tokio::fs::read_to_string(&marker).await?, other_id);
+
+    let restarted = Board::new(Arc::clone(board.store()), meta()).with_attachments(
+        local.clone(),
+        BlobLock::default(),
+        AttachmentLimits::new(1024 * 1024, 4 * 1024 * 1024)?,
+    );
+    let service_after_restart = restarted
+        .attachments()
+        .ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"new upload".to_vec());
+    let upload = service_after_restart
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert!(matches!(
+        upload,
+        Err(ApiError {
+            code: ErrorCode::Unavailable,
+            retryable: false,
+            ..
+        })
+    ));
+    assert_eq!(tokio::fs::read_to_string(&marker).await?, other_id);
 
     // Control: with this database's id back, the same passes collect it.
-    local.write_store_id(&own_id).await?;
+    tokio::fs::write(&marker, own_id.to_string()).await?;
     service.collect_garbage().await?;
     sleep(Duration::from_millis(25)).await;
     service.collect_garbage().await?;
@@ -456,6 +716,23 @@ async fn collector_refuses_a_blob_store_recorded_for_another_database() -> TestR
         local.stat(&orphan.key).await,
         Err(BlobError::NotFound)
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_lists_the_detached_directory() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = LocalBlobStore::open(&root).await?;
+    let staged = local.stage(&mut Cursor::new(b"old blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let pinned = local.pin_root().await?;
+
+    tokio::fs::rename(&root, temp.path().join("saved")).await?;
+    tokio::fs::create_dir(&root).await?;
+
+    assert_eq!(pinned.list(None, 10).await?, vec![blob.key]);
+    assert_eq!(local.list(None, 10).await?, Vec::<BlobKey>::new());
     Ok(())
 }
 
@@ -508,6 +785,36 @@ async fn keyed_upload_retry_replays_when_its_own_bytes_fill_the_quota() -> TestR
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_retry_replays_after_the_marker_changed() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let key = IdempotencyKey::parse("retry-upload")?;
+    let keyed = || UploadRequest {
+        idempotency_key: Some(key.clone()),
+        ..upload_request(item, 10)
+    };
+    let mut body = Cursor::new(b"keyed blob");
+    let first = service.upload(keyed(), &actor, None, &mut body).await?;
+    assert!(!first.replayed);
+
+    fs::write(root.join("store_id"), StoreId::new().to_string())?;
+    let mut body = Cursor::new(b"keyed blob");
+    let retry = service.upload(keyed(), &actor, None, &mut body).await?;
+    assert!(retry.replayed);
+    assert_eq!(retry.attachment.id, first.attachment.id);
+    let page = board
+        .store()
+        .list_attachments(item, None, PageRequest::first())
+        .await?;
+    assert_eq!(page.items, vec![first.attachment]);
+    assert_eq!(local.list(None, 100).await?.len(), 1);
+    Ok(())
+}
+
 /// An upload into a blob root that holds blobs but records no store id must
 /// not make an empty database that root's owner: it is refused, the root
 /// stays unadopted, and the restored blob survives collection.
@@ -537,10 +844,130 @@ async fn an_upload_cannot_adopt_a_restored_root_for_an_empty_database() -> TestR
     ));
     assert_eq!(local.read_store_id().await?, None);
 
-    service.collect_garbage().await?;
+    assert_storage_refusal(service.collect_garbage().await, false, UNADOPTED)?;
     sleep(Duration::from_millis(25)).await;
-    service.collect_garbage().await?;
+    assert_storage_refusal(service.collect_garbage().await, false, UNADOPTED)?;
     assert_eq!(local.stat(&restored.key).await?.size, 13);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_shard_is_not_an_empty_root() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let staged = local
+        .stage(&mut Cursor::new(b"restored blob"), 1024)
+        .await?;
+    let blob = local.publish(staged).await?;
+    let digest = &blob.key.as_str()[7..];
+    let shard = root.join("sha256").join(&digest[..2]);
+    let (_board_home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000))?;
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(upload, true, UNINSPECTABLE)?;
+
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000))?;
+    let collection = service.collect_garbage().await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(collection, true, UNINSPECTABLE)?;
+    assert!(!root.join("store_id").exists());
+    assert!(shard.join(digest).is_file());
+    assert_eq!(board.store().attachment_bytes_total().await?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_shard_beside_a_blob_blocks_adoption() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"first blob");
+    let uploaded = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let uploaded_key = format!("sha256/{}", uploaded.attachment.sha256).parse()?;
+    let marker = root.join("store_id");
+    fs::remove_file(&marker)?;
+    let staged = local
+        .stage(&mut Cursor::new(b"restored blob"), 1024)
+        .await?;
+    let blob = local.publish(staged).await?;
+    assert!(&blob.key.as_str()[7..9] > "00");
+    let shard = root.join("sha256/00");
+    fs::DirBuilder::new().mode(0o000).create(&shard)?;
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(upload, true, UNINSPECTABLE)?;
+    assert!(!marker.exists());
+    assert_eq!(local.stat(&uploaded_key).await?.size, 10);
+    assert_eq!(local.stat(&blob.key).await?.size, 13);
+
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000))?;
+    let collection = service.collect_garbage().await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(collection, true, UNINSPECTABLE)?;
+    assert!(!marker.exists());
+    assert_eq!(local.stat(&uploaded_key).await?.size, 10);
+    assert_eq!(local.stat(&blob.key).await?.size, 13);
+
+    let mut body = Cursor::new(b"new upload");
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    assert!(marker.is_file());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inaccessible_empty_shard_is_retryable_not_final() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    assert_eq!(board.store().attachment_bytes_total().await?, 0);
+    let marker = root.join("store_id");
+    let shard = root.join("sha256/ab");
+    fs::DirBuilder::new().mode(0o000).create(&shard)?;
+    let mut body = Cursor::new(b"new upload");
+    let refused = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(refused, true, UNINSPECTABLE)?;
+    assert!(!marker.exists());
+    assert_eq!(board.store().attachment_bytes_total().await?, 0);
+
+    body.set_position(0);
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    assert_eq!(
+        fs::read_to_string(&marker)?,
+        board.store().store_id().to_string()
+    );
     Ok(())
 }
 
@@ -847,6 +1274,772 @@ async fn holds_file(local: &LocalBlobStore, bytes: &[u8]) -> TestResult<bool> {
         }
     }
     Ok(false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_erase_pass_and_the_collector_delete_through_the_checked_handle() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = Arc::new(ControlledBlobStore::plain(Arc::clone(&local)));
+    let (_board_home, board, _, _) = Box::pin(setup(controlled.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    local.write_store_id(store.store_id()).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let pending = local.publish(staged).await?;
+    store.record_blob_erasure(pending.key.to_string()).await?;
+    let staged = local
+        .stage(&mut Cursor::new(b"unreferenced blob"), 1024)
+        .await?;
+    let orphan = local.publish(staged).await?;
+
+    assert_eq!(service.erase_pending_blobs().await?.erased, 1);
+    assert!(matches!(
+        local.stat(&pending.key).await,
+        Err(BlobError::NotFound)
+    ));
+    assert_eq!(service.collect_garbage().await?.deleted, 1);
+    assert!(matches!(
+        local.stat(&orphan.key).await,
+        Err(BlobError::NotFound)
+    ));
+    assert_eq!(controlled.store_deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_collector_fallback_deletes_through_the_checked_handle() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = Arc::new(ControlledBlobStore::plain(Arc::clone(&local)));
+    let (_board_home, board, _, _) = Box::pin(setup(controlled.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    local.write_store_id(board.store().store_id()).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+    let staged = local
+        .stage(&mut Cursor::new(b"unreferenced blob"), 1024)
+        .await?;
+    let orphan = local.publish(staged).await?;
+
+    controlled
+        .fail_delete_many_once
+        .store(true, Ordering::Release);
+    assert_eq!(service.collect_garbage().await?.deleted, 1);
+    assert!(matches!(
+        local.stat(&orphan.key).await,
+        Err(BlobError::NotFound)
+    ));
+    assert!(!controlled.fail_delete_many_once.load(Ordering::Acquire));
+    assert_eq!(controlled.store_deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erase_keeps_files_and_records_when_the_owner_is_unknown() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, _, _) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let pending = vec![blob.key.to_string()];
+    store.record_blob_erasure(blob.key.to_string()).await?;
+    let marker = root.join("store_id");
+    for (label, contents, retryable, message) in [
+        ("other", Some(StoreId::new().to_string()), false, ANOTHER),
+        ("empty", Some(String::new()), true, OWNER_UNKNOWN),
+        ("malformed", Some("invalid id".to_owned()), false, ANOTHER),
+        ("missing", None, true, OWNER_UNKNOWN),
+    ] {
+        if let Some(contents) = &contents {
+            tokio::fs::write(&marker, contents).await?;
+        } else {
+            tokio::fs::remove_file(&marker).await?;
+        }
+        assert!(
+            matches!(
+                service.erase_pending_blobs().await,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: actual,
+                    message: text,
+                    ..
+                }) if actual == retryable && text == message
+            ),
+            "marker: {label}"
+        );
+        if let Some(contents) = contents {
+            assert_eq!(tokio::fs::read_to_string(&marker).await?, contents);
+        } else {
+            assert!(!marker.exists());
+        }
+        assert_eq!(local.stat(&blob.key).await?.size, 12, "marker: {label}");
+        assert_eq!(
+            store.pending_blob_erasures().await?,
+            pending,
+            "marker: {label}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deletes_keep_rows_when_the_owner_differs() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = erase_case_upload(&board, &actor, item, &comment, b"retained blob").await?;
+    let attachment = upload.attachment.id;
+    let board_ref = board_core::BoardRef::Id(upload.attachment.board_id);
+    let marker = root.join("store_id");
+    let other_id = StoreId::new().to_string();
+    fs::write(&marker, &other_id)?;
+
+    for (method, params) in [
+        ("delete_comment", json!({"comment":comment})),
+        ("delete_item", json!({"item":item})),
+        ("delete_board", json!({"board":board_ref})),
+        ("delete_attachment", json!({"attachment":attachment})),
+    ] {
+        let result = dispatch(&board, &actor, json!({"method":method,"params":params})).await;
+        assert!(
+            matches!(
+                result,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: false,
+                    message,
+                    ..
+                }) if message == ANOTHER
+            ),
+            "method: {method}"
+        );
+    }
+    let store = board.store();
+    store.resolve_board(&board_ref).await?;
+    store.resolve_item(&ItemRef::Id(item)).await?;
+    let comments = store.list_comments(item, PageRequest::first()).await?;
+    assert_eq!(comments.items.len(), 1);
+    assert_eq!(comments.items[0].id.to_string(), comment);
+    assert_eq!(store.get_attachment(attachment).await?.value.id, attachment);
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    assert!(holds_file(&local, b"retained blob").await?);
+    assert_eq!(fs::read_to_string(&marker)?, other_id);
+    Ok(())
+}
+
+async fn assert_deletes_refused(
+    board: &Board,
+    actor: &ActorRef,
+    item: ItemId,
+    comment: &str,
+    attachment: &Attachment,
+    retryable: bool,
+    message: &str,
+) -> TestResult {
+    let board_ref = board_core::BoardRef::Id(attachment.board_id);
+    let id = attachment.id;
+    for (method, params) in [
+        ("delete_comment", json!({"comment":comment})),
+        ("delete_item", json!({"item":item})),
+        ("delete_board", json!({"board":board_ref})),
+        ("delete_attachment", json!({"attachment":id})),
+    ] {
+        let result = dispatch(board, actor, json!({"method":method,"params":params})).await;
+        assert!(
+            matches!(
+                result,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: actual,
+                    message: text,
+                    ..
+                }) if actual == retryable && text == message
+            ),
+            "method: {method}"
+        );
+    }
+    let store = board.store();
+    store.resolve_board(&board_ref).await?;
+    store.resolve_item(&ItemRef::Id(item)).await?;
+    let comments = store.list_comments(item, PageRequest::first()).await?;
+    assert_eq!(comments.items.len(), 1);
+    assert_eq!(comments.items[0].id.to_string(), comment);
+    assert_eq!(store.get_attachment(id).await?.value.id, id);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marker_errors_refuse_by_class() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let marker_read = Arc::clone(&controlled.marker_read);
+    let (_board_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = erase_case_upload(&board, &actor, item, &comment, b"retained blob").await?;
+    let attachment = upload.attachment;
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let pending = vec![blob.key.to_string()];
+    store.record_blob_erasure(blob.key.to_string()).await?;
+
+    *marker_read.lock().map_err(|_| "marker read lock failed")? = MarkerRead::Fail;
+    assert_deletes_refused(
+        &board,
+        &actor,
+        item,
+        &comment,
+        &attachment,
+        true,
+        OWNER_UNKNOWN,
+    )
+    .await?;
+    assert_storage_refusal(service.erase_pending_blobs().await, true, OWNER_UNKNOWN)?;
+    assert_eq!(local.stat(&blob.key).await?.size, 12);
+    assert_eq!(store.pending_blob_erasures().await?, pending);
+    assert_storage_refusal(service.collect_garbage().await, true, UNAVAILABLE)?;
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert_storage_refusal(upload, true, UNAVAILABLE)?;
+
+    let marker = root.join("store_id");
+    let other_id = StoreId::new().to_string();
+    tokio::fs::write(&marker, &other_id).await?;
+    *marker_read.lock().map_err(|_| "marker read lock failed")? = MarkerRead::Hidden;
+    assert_storage_refusal(service.collect_garbage().await, true, OWNER_UNKNOWN)?;
+    assert_eq!(tokio::fs::read_to_string(&marker).await?, other_id);
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert_storage_refusal(upload, true, OWNER_UNKNOWN)?;
+    assert_eq!(tokio::fs::read_to_string(&marker).await?, other_id);
+
+    *marker_read.lock().map_err(|_| "marker read lock failed")? = MarkerRead::Real;
+    tokio::fs::write(&marker, [b'a'; 129]).await?;
+    assert_storage_refusal(service.collect_garbage().await, false, ANOTHER)?;
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert_storage_refusal(upload, false, ANOTHER)?;
+    assert_storage_refusal(service.erase_pending_blobs().await, false, ANOTHER)?;
+    assert_deletes_refused(&board, &actor, item, &comment, &attachment, false, ANOTHER).await?;
+    assert_eq!(tokio::fs::read(&marker).await?, [b'a'; 129]);
+    assert_eq!(local.stat(&blob.key).await?.size, 12);
+    assert_eq!(store.pending_blob_erasures().await?, pending);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let pending = vec![blob.key.to_string()];
+    store.record_blob_erasure(blob.key.to_string()).await?;
+    let marker = root.join("store_id");
+    fs::write(&marker, b"")?;
+
+    for (retryable, message) in [(true, OWNER_UNKNOWN), (false, ANOTHER)] {
+        if !retryable {
+            fs::File::options()
+                .write(true)
+                .open(&marker)?
+                .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+        }
+        let mut body = Cursor::new(b"new upload");
+        let upload = service
+            .upload(upload_request(item, 10), &actor, None, &mut body)
+            .await;
+        assert_storage_refusal(upload, retryable, message)?;
+        assert_storage_refusal(service.check_blob_root_owner().await, retryable, message)?;
+        assert_storage_refusal(service.erase_pending_blobs().await, retryable, message)?;
+        assert_storage_refusal(service.collect_garbage().await, retryable, message)?;
+        assert_eq!(store.pending_blob_erasures().await?, pending);
+        let attachments = store
+            .list_attachments(item, None, PageRequest::first())
+            .await?;
+        assert_eq!(attachments.items, Vec::<Attachment>::new());
+        assert_eq!(local.list(None, 100).await?, vec![blob.key.clone()]);
+        assert_eq!(local.stat(&blob.key).await?.size, 12);
+        assert_eq!(fs::read(&marker)?, Vec::<u8>::new());
+    }
+
+    fs::write(&marker, store.store_id().to_string())?;
+    let mut body = Cursor::new(b"new upload");
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_against_an_unsynced_marker_commits_nothing() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"first blob");
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+
+    board_blob::fail_marker_sync(&root);
+    let mut body = Cursor::new(b"second blob");
+    let refused = service
+        .upload(upload_request(item, 11), &actor, None, &mut body)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(ApiError {
+            code: ErrorCode::Unavailable,
+            retryable: true,
+            ..
+        })
+    ));
+    let page = board
+        .store()
+        .list_attachments(item, None, PageRequest::first())
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(local.list(None, 100).await?.len(), 1);
+
+    let mut body = Cursor::new(b"second blob");
+    service
+        .upload(upload_request(item, 11), &actor, None, &mut body)
+        .await?;
+    assert_eq!(local.list(None, 100).await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsynced_marker_stops_every_destructive_path() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+    let staged = local
+        .stage(&mut Cursor::new(b"unreferenced blob"), 1024)
+        .await?;
+    let orphan = local.publish(staged).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+
+    let pinned = local.pin_root().await?;
+    let store_id = store.store_id();
+    board_blob::links_unsupported(&root, 1);
+    board_blob::fail_marker_sync(&root);
+    assert!(matches!(
+        pinned.write_store_id(store_id).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(root.join("store_id"))?,
+        store_id.to_string()
+    );
+
+    board_blob::fail_marker_sync(&root);
+    let refused = dispatch(&board, &actor, delete.clone()).await;
+    assert_storage_refusal(refused, true, OWNER_UNKNOWN)?;
+    let comments = store.list_comments(item, PageRequest::first()).await?;
+    assert_eq!(comments.items.len(), 1);
+    assert_eq!(comments.items[0].body.as_str(), "erase case");
+
+    board_blob::fail_marker_sync(&root);
+    assert_storage_refusal(service.collect_garbage().await, true, UNAVAILABLE)?;
+    assert_eq!(local.stat(&orphan.key).await?.size, 17);
+
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let pending = vec![blob.key.to_string()];
+    store.record_blob_erasure(blob.key.to_string()).await?;
+    board_blob::fail_marker_sync(&root);
+    assert_storage_refusal(service.erase_pending_blobs().await, true, OWNER_UNKNOWN)?;
+    assert_eq!(store.pending_blob_erasures().await?, pending);
+    assert_eq!(local.stat(&blob.key).await?.size, 12);
+
+    assert_eq!(service.erase_pending_blobs().await?.erased, 1);
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    assert!(matches!(
+        local.stat(&blob.key).await,
+        Err(BlobError::NotFound)
+    ));
+    dispatch(&board, &actor, delete).await?;
+    assert_eq!(service.collect_garbage().await?.deleted, 1);
+    assert!(matches!(
+        local.stat(&orphan.key).await,
+        Err(BlobError::NotFound)
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_marker_answers_non_retryable_even_when_a_sync_would_fail() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, _, _) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let foreign_id = StoreId::new();
+    let marker = root.join("store_id");
+    fs::write(&marker, foreign_id.to_string())?;
+
+    board_blob::fail_marker_sync(&root);
+    assert_storage_refusal(service.check_blob_root_owner().await, false, ANOTHER)?;
+    assert_eq!(fs::read_to_string(&marker)?, foreign_id.to_string());
+    let pinned = local.pin_root().await?;
+    assert!(matches!(
+        pinned.confirm_marker(foreign_id).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_collector_returns_an_owner_refusal_from_its_erase() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, _, _) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    local.write_store_id(store.store_id()).await?;
+    let key = format!("sha256/{}", "0".repeat(64));
+    store.record_blob_erasure(key.clone()).await?;
+
+    board_blob::fail_marker_sync(&root);
+    assert_storage_refusal(service.collect_garbage().await, true, OWNER_UNKNOWN)?;
+    assert_eq!(store.pending_blob_erasures().await?, vec![key]);
+
+    service.collect_garbage().await?;
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_does_not_recreate_a_vanished_marker() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    *controlled
+        .marker_read
+        .lock()
+        .map_err(|_| "marker read lock failed")? = MarkerRead::Hidden;
+    let marker_read = Arc::clone(&controlled.marker_read);
+    let admitted: board_daemon::attachments::UploadHook = Arc::new(move || {
+        *marker_read
+            .lock()
+            .unwrap_or_else(|_| panic!("marker read lock failed")) = MarkerRead::Real;
+        Box::pin(std::future::ready(()))
+    });
+    let (_board_home, board, actor, item) =
+        Box::pin(setup_with(Arc::new(controlled), Some(admitted))).await?;
+    local.write_store_id(board.store().store_id()).await?;
+    let marker = root.join("store_id");
+    let marker_to_remove = marker.clone();
+    board_blob::after_marker_parse(&root, move || {
+        fs::remove_file(&marker_to_remove)
+            .unwrap_or_else(|error| panic!("could not remove the marker: {error}"));
+    });
+
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    assert!(!marker.exists());
+    let row = board.store().get_attachment(upload.attachment.id).await?;
+    assert_eq!(row.value, upload.attachment);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pin_failure_refuses_the_deletes_before_the_commit() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(local);
+    let fail_pin = Arc::clone(&controlled.fail_pin);
+    let (_board_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = erase_case_upload(&board, &actor, item, &comment, b"retained blob").await?;
+
+    fail_pin.store(true, Ordering::Release);
+    assert_deletes_refused(
+        &board,
+        &actor,
+        item,
+        &comment,
+        &upload.attachment,
+        true,
+        OWNER_UNKNOWN,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_internal_failure_answers_retryable_at_every_gate() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let marker_read = Arc::clone(&controlled.marker_read);
+    let fail_pin = Arc::clone(&controlled.fail_pin);
+    let fail_listing = Arc::clone(&controlled.fail_listing);
+    let fail_write = Arc::clone(&controlled.fail_write);
+    let pin_budget = Arc::clone(&controlled.pin_budget);
+    controlled.internal.store(true, Ordering::Release);
+    let (_board_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let mut body = Cursor::new(b"first blob");
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let pending = vec![blob.key.to_string()];
+    store.record_blob_erasure(blob.key.to_string()).await?;
+
+    let marker = root.join("store_id");
+    for (label, mode, pin, listing) in [
+        ("marker read", MarkerRead::Fail, false, false),
+        ("root pin", MarkerRead::Real, true, false),
+        ("adoption list", MarkerRead::Real, false, true),
+    ] {
+        *marker_read.lock().map_err(|_| "marker read lock failed")? = mode;
+        fail_pin.store(pin, Ordering::Release);
+        fail_listing.store(listing, Ordering::Release);
+        if listing {
+            fs::remove_file(&marker)?;
+        }
+        if pin {
+            assert!(matches!(
+                service.erase_pending_blobs().await,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: true,
+                    ..
+                })
+            ));
+            assert_eq!(store.pending_blob_erasures().await?, pending);
+        }
+        assert!(
+            matches!(
+                service.collect_garbage().await,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: true,
+                    ..
+                })
+            ),
+            "collection: {label}"
+        );
+        let mut body = Cursor::new(b"new upload");
+        let upload = service
+            .upload(upload_request(item, 10), &actor, None, &mut body)
+            .await;
+        assert!(
+            matches!(
+                upload,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: true,
+                    ..
+                })
+            ),
+            "upload: {label}"
+        );
+    }
+    fail_listing.store(false, Ordering::Release);
+    fail_write.store(true, Ordering::Release);
+    assert!(
+        matches!(
+            service.collect_garbage().await,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "collection: marker write"
+    );
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert!(
+        matches!(
+            upload,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "upload: marker write"
+    );
+    assert!(!marker.exists());
+
+    fail_write.store(false, Ordering::Release);
+    local.write_store_id(store.store_id()).await?;
+    pin_budget.store(1, Ordering::Release);
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert!(
+        matches!(
+            upload,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "upload: second pin"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_publishes_into_the_root_that_it_checked() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let original = temp.path().join("original");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let before_publish = Arc::clone(&controlled.before_publish);
+    let (_board_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let store_id = board.store().store_id();
+    local.write_store_id(store_id).await?;
+
+    let current_root = root.clone();
+    let original_root = original.clone();
+    let replace_root = move || -> io::Result<()> {
+        fs::rename(&current_root, original_root)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&current_root)?;
+        builder.create(current_root.join("staging"))?;
+        builder.create(current_root.join("sha256"))?;
+        fs::write(current_root.join("store_id"), store_id.to_string())
+    };
+    let hook = move || {
+        replace_root().unwrap_or_else(|error| panic!("could not replace the root: {error}"));
+    };
+    *before_publish
+        .0
+        .lock()
+        .map_err(|_| "publish hook lock failed")? = Some(Box::new(hook));
+
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let bytes = b"new upload";
+    let mut body = Cursor::new(bytes);
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let mut shards = tokio::fs::read_dir(root.join("sha256")).await?;
+    while let Some(shard) = shards.next_entry().await? {
+        let mut files = tokio::fs::read_dir(shard.path()).await?;
+        assert!(files.next_entry().await?.is_none());
+    }
+    let original = LocalBlobStore::open(original).await?;
+    assert!(holds_file(&original, bytes).await?);
+    Ok(())
+}
+
+struct PollFlag(Arc<AtomicBool>);
+
+impl AsyncRead for PollFlag {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+        _buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.0.store(true, Ordering::Release);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_to_an_unproven_root_reads_no_body() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(local);
+    let marker_read = Arc::clone(&controlled.marker_read);
+    let (_board_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store_id = board.store().store_id().to_string();
+    let other_id = StoreId::new().to_string();
+    let marker = root.join("store_id");
+    let staging = root.join("staging");
+    let polled = Arc::new(AtomicBool::new(false));
+    let mut body = PollFlag(Arc::clone(&polled));
+
+    for (contents, mode, retryable) in [
+        (&other_id, MarkerRead::Real, false),
+        (&store_id, MarkerRead::Fail, true),
+    ] {
+        tokio::fs::write(&marker, contents).await?;
+        *marker_read.lock().map_err(|_| "marker read lock failed")? = mode;
+        let upload = service
+            .upload(upload_request(item, 1), &actor, None, &mut body)
+            .await;
+        assert!(
+            matches!(
+                upload,
+                Err(ApiError {
+                    code: ErrorCode::Unavailable,
+                    retryable: actual,
+                    ..
+                }) if actual == retryable
+            ),
+            "marker: {mode:?}"
+        );
+        assert!(!polled.load(Ordering::Acquire), "marker: {mode:?}");
+        let mut files = tokio::fs::read_dir(&staging).await?;
+        assert!(files.next_entry().await?.is_none());
+    }
+
+    *marker_read.lock().map_err(|_| "marker read lock failed")? = MarkerRead::Real;
+    let upload = service
+        .upload(upload_request(item, 1), &actor, None, &mut body)
+        .await;
+    assert!(polled.load(Ordering::Acquire));
+    assert!(matches!(
+        upload,
+        Err(ApiError {
+            code: ErrorCode::InvalidRequest,
+            message,
+            ..
+        }) if message == "Content-Length does not match the request body"
+    ));
+    Ok(())
 }
 
 /// Security boundary: an upload that passed its admission before
