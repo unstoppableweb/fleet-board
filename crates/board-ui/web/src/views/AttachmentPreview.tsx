@@ -23,8 +23,8 @@ import { uid } from "../ui/ids";
 import { isTypingTarget } from "../ui/shortcuts";
 import { download, type AttachmentsEnv } from "./Attachments";
 import { Markdown } from "./Markdown";
-import { PREVIEW_OVERREAD, withheldTail } from "./previewCut";
-import { redactText, redactTracked } from "../safeLinks";
+import { PREVIEW_OVERREAD, redactShown, withheldTail } from "./previewCut";
+import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { writeClipboard } from "../egress";
 
@@ -117,7 +117,7 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; raw: Accessor<bo
     // daemon shows no token here either. Both readings, as the daemon reads
     // all text: a body that inline marks split is hidden here too.
     const read = value.whole ? value.text : withheldTail(value.text, kind);
-    return redactTracked(kind === "json" && !p.raw() ? prettyJson(read, value.whole) : read, true).text;
+    return redactShown(kind === "json" && !p.raw() ? prettyJson(read, value.whole) : read, value.whole);
   };
   const cut = (): boolean => {
     const value = loaded();

@@ -95,3 +95,9 @@ export function withheldTail(text: string, kind: PreviewKind): string {
   const shown = redacted.slice(0, at).replace(/\r\n?/g, "\n");
   return shown.slice(0, markdownCut(shown, shown.length));
 }
+
+/** The text the page shows. */
+export function redactShown(read: string, whole: boolean): string {
+  const once = redactTracked(read, true).text;
+  return whole ? redactTracked(once, true).text : once;
+}
