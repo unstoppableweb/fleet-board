@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    os::unix::fs::{FileTypeExt, MetadataExt, symlink},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -18,7 +18,8 @@ use std::{
 
 use board_blob::{
     BlobError, BlobKey, BlobStore, LocalBlobStore, after_leaf_check, directory_syncs,
-    fail_directory_sync, last_directory_sync, links_unsupported, sync_clock,
+    fail_directory_sync, fail_marker_sync, last_directory_sync, links_unsupported,
+    short_marker_write, sync_clock,
 };
 use board_core::StoreId;
 use nix::{sys::stat::Mode, unistd::mkfifo};
@@ -43,6 +44,19 @@ fn blob_path(root: &Path, key: &BlobKey) -> PathBuf {
 async fn publish_bytes(store: &dyn BlobStore, mut bytes: &[u8]) -> Result<BlobKey, BlobError> {
     let staged = store.stage(&mut bytes, 1024).await?;
     Ok(store.publish(staged).await?.key)
+}
+
+async fn publish_in_two_shards(store: &dyn BlobStore) -> Result<[BlobKey; 2], BlobError> {
+    let first = publish_bytes(store, &[u8::MAX]).await?;
+    for byte in (0..u8::MAX).rev() {
+        let next = publish_bytes(store, &[byte]).await?;
+        if first.as_str()[7..9] != next.as_str()[7..9] {
+            let mut blobs = [first, next];
+            blobs.sort_unstable();
+            return Ok(blobs);
+        }
+    }
+    Err(BlobError::Internal("need two shards".to_owned()))
 }
 
 #[tokio::test]
@@ -261,6 +275,36 @@ async fn a_leaf_that_vanishes_before_its_unlink_still_syncs_its_shard() -> TestR
 }
 
 #[tokio::test]
+async fn a_leaf_found_absent_syncs_every_level() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let [first, second] = publish_in_two_shards(&store).await?;
+    let objects = root.join("sha256");
+
+    for (blob, many) in [(first, false), (second, true)] {
+        let leaf = blob_path(&root, &blob);
+        let hook_clock = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&hook_clock);
+        after_leaf_check(&blob.as_str()[7..], move || {
+            let shard = leaf.parent().expect("shard path");
+            assert!(fs::remove_dir_all(shard).is_ok(), "remove the shard");
+            clock.store(sync_clock(), Ordering::Relaxed);
+        });
+
+        if many {
+            store.delete_many(std::slice::from_ref(&blob)).await?;
+        } else {
+            store.delete(&blob).await?;
+        }
+        let clock = hook_clock.load(Ordering::Relaxed);
+        assert!(last_directory_sync(&objects) > clock);
+        assert!(last_directory_sync(&root) > clock);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn refuses_symlinked_root_and_required_directories() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let real = directory.path().join("real");
@@ -380,6 +424,28 @@ async fn list_skips_unexpected_entries_and_continues() {
         store.list(None, 10).await.expect("list valid blobs"),
         vec![reference.key]
     );
+}
+
+#[tokio::test]
+async fn a_listing_skips_an_inaccessible_shard() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let [first, second] = publish_in_two_shards(&store).await?;
+    let leaf = blob_path(&root, &first);
+    let shard = leaf.parent().ok_or("shard path")?;
+
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o000))?;
+    let listed = store.list(None, 100).await;
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o700))?;
+
+    let listed = listed?;
+    assert!(listed.contains(&second));
+    assert!(!listed.contains(&first));
+    Ok(())
 }
 
 #[tokio::test]
@@ -555,6 +621,50 @@ async fn a_marker_installs_without_hard_links() -> TestResult {
     assert!(pinned.write_store_id(StoreId::new()).await.is_err());
     assert_eq!(pinned.read_store_id().await?, Some(id));
     links_unsupported(&root, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_marker_sync_keeps_the_marker() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let pinned = store.pin_root().await?;
+    let id = StoreId::new();
+
+    links_unsupported(&root, 1);
+    fail_marker_sync(&root);
+    assert!(matches!(
+        pinned.write_store_id(id).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(fs::read_to_string(root.join("store_id"))?, id.to_string());
+    assert_eq!(pinned.read_store_id().await?, Some(id));
+    for entry in fs::read_dir(&root)? {
+        let name = entry?.file_name();
+        assert!(!name.as_encoded_bytes().starts_with(b".store_id."));
+    }
+    assert_eq!(pinned.write_store_id(id).await, Ok(()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_short_marker_write_removes_the_marker() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let pinned = store.pin_root().await?;
+    let id = StoreId::new();
+
+    links_unsupported(&root, 1);
+    short_marker_write(&root);
+    assert!(pinned.write_store_id(id).await.is_err());
+    assert!(!root.join("store_id").exists());
+    assert_eq!(pinned.read_store_id().await?, None);
+    for entry in fs::read_dir(&root)? {
+        let name = entry?.file_name();
+        assert!(!name.as_encoded_bytes().starts_with(b".store_id."));
+    }
     Ok(())
 }
 

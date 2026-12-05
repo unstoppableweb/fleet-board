@@ -440,10 +440,17 @@ fn open_required_root(root: &Path) -> Result<File, BlobError> {
 }
 
 fn open_dir_at(parent: &File, name: &str) -> Result<File, BlobError> {
+    open_dir_at_with(parent, name, map_directory_open)
+}
+
+fn open_dir_at_with(
+    parent: &File,
+    name: &str,
+    map_open_error: impl FnOnce(io::Error) -> BlobError,
+) -> Result<File, BlobError> {
     let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let directory = File::from(
-        openat(parent, name, flags, Mode::empty())
-            .map_err(|error| map_directory_open(error.into()))?,
+        openat(parent, name, flags, Mode::empty()).map_err(|error| map_open_error(error.into()))?,
     );
     verify_private_dir(Path::new(name), &directory.metadata().map_err(map_io)?)?;
     Ok(directory)
@@ -552,10 +559,22 @@ fn install_store_id_direct(root: &File, id: StoreId, flags: OFlag) -> Result<boo
         Err(Errno::EEXIST) => return Ok(false),
         Err(error) => return Err(map_io(error.into())),
     };
-    if let Err(error) = write_marker(&mut file, id) {
+    let bytes = id.to_string();
+    let written = match file.write(&bytes.as_bytes()[..marker_write_len(root, bytes.len())]) {
+        Ok(written) if written == bytes.len() => Ok(()),
+        Ok(_) => Err(BlobError::Unavailable("marker write was short".to_owned())),
+        Err(error) => Err(map_io(error)),
+    };
+    if let Err(error) = written {
         let _ = unlinkat(root, STORE_ID_MARKER, UnlinkatFlags::NoRemoveDir);
         return Err(error);
     }
+    let synced = if marker_sync_failure_injected(root) {
+        Err(io::Error::other("injected marker sync failure"))
+    } else {
+        file.sync_all()
+    };
+    synced.map_err(sync_failed)?;
     Ok(true)
 }
 
@@ -703,6 +722,13 @@ static UNSUPPORTED_LINKS: LazyLock<Mutex<HashMap<DirectoryKey, u32>>> =
     LazyLock::new(Mutex::default);
 
 #[cfg(feature = "conformance")]
+static MARKER_SYNC_FAILURES: LazyLock<Mutex<BTreeSet<DirectoryKey>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(feature = "conformance")]
+static SHORT_MARKER_WRITES: LazyLock<Mutex<BTreeSet<DirectoryKey>>> = LazyLock::new(Mutex::default);
+
+#[cfg(feature = "conformance")]
 static SYNC_CLOCK: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "conformance")]
@@ -726,6 +752,58 @@ pub fn links_unsupported(path: &Path, times: u32) {
             links.insert(key, times);
         }
     }
+}
+
+#[cfg(feature = "conformance")]
+pub fn fail_marker_sync(path: &Path) {
+    set_marker_hook(path, &MARKER_SYNC_FAILURES);
+}
+
+#[cfg(feature = "conformance")]
+pub fn short_marker_write(path: &Path) {
+    set_marker_hook(path, &SHORT_MARKER_WRITES);
+}
+
+#[cfg(feature = "conformance")]
+fn set_marker_hook(path: &Path, entries: &Mutex<BTreeSet<DirectoryKey>>) {
+    if let Ok(metadata) = fs::metadata(path)
+        && let Ok(mut entries) = entries.lock()
+    {
+        entries.insert((metadata.dev(), metadata.ino()));
+    }
+}
+
+#[cfg(feature = "conformance")]
+fn take_marker_hook(root: &File, entries: &Mutex<BTreeSet<DirectoryKey>>) -> bool {
+    root.metadata().is_ok_and(|metadata| {
+        entries
+            .lock()
+            .is_ok_and(|mut entries| entries.remove(&(metadata.dev(), metadata.ino())))
+    })
+}
+
+#[cfg(feature = "conformance")]
+fn marker_sync_failure_injected(root: &File) -> bool {
+    take_marker_hook(root, &MARKER_SYNC_FAILURES)
+}
+
+#[cfg(not(feature = "conformance"))]
+fn marker_sync_failure_injected(_root: &File) -> bool {
+    false
+}
+
+#[cfg(feature = "conformance")]
+fn marker_write_len(root: &File, len: usize) -> usize {
+    if take_marker_hook(root, &SHORT_MARKER_WRITES) {
+        len / 2
+    } else {
+        len
+    }
+}
+
+#[cfg(not(feature = "conformance"))]
+fn marker_write_len(_root: &File, len: usize) -> usize {
+    len
 }
 
 #[cfg(feature = "conformance")]
@@ -788,6 +866,16 @@ fn sync_directory(directory: &File) -> Result<(), BlobError> {
     Ok(())
 }
 
+fn sync_levels(levels: &[&File]) -> Result<(), BlobError> {
+    let mut first_error = None;
+    for directory in levels {
+        if let Err(error) = sync_directory(directory) {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 fn delete_at(root: &File, key: &BlobKey) -> Result<(), BlobError> {
     let objects = match open_dir_at(root, "sha256") {
         Ok(objects) => objects,
@@ -796,11 +884,14 @@ fn delete_at(root: &File, key: &BlobKey) -> Result<(), BlobError> {
     };
     let shard = match open_dir_at(&objects, &key.digest_hex()[..2]) {
         Ok(shard) => shard,
-        Err(BlobError::NotFound) => return sync_directory(&objects).and(sync_directory(root)),
+        Err(BlobError::NotFound) => return sync_levels(&[&objects, root]),
         Err(error) => return Err(error),
     };
-    delete_leaf_at(&shard, key.digest_hex())?;
-    sync_directory(&shard)
+    if delete_leaf_at(&shard, key.digest_hex())? {
+        sync_directory(&shard)
+    } else {
+        sync_levels(&[&shard, &objects, root])
+    }
 }
 
 fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
@@ -821,12 +912,12 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
     }
     let mut removed = 0_u64;
     let mut first_error = None;
-    let mut missing_shard = false;
+    let mut absent_level = false;
     for (name, digests) in groups {
         let shard = match open_dir_at(&objects, name) {
             Ok(shard) => shard,
             Err(BlobError::NotFound) => {
-                missing_shard = true;
+                absent_level = true;
                 continue;
             }
             Err(error) => {
@@ -840,6 +931,7 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
                 Ok(was_removed) => {
                     removed = removed.saturating_add(u64::from(was_removed));
                     needs_sync = true;
+                    absent_level |= !was_removed;
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -850,7 +942,7 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
             first_error.get_or_insert(error);
         }
     }
-    if missing_shard && let Err(error) = sync_directory(&objects).and(sync_directory(root)) {
+    if absent_level && let Err(error) = sync_levels(&[&objects, root]) {
         first_error.get_or_insert(error);
     }
     first_error.map_or(Ok(removed), Err)
@@ -887,8 +979,12 @@ fn list_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobK
         if keys.len() >= limit {
             break;
         }
-        let shard = match open_dir_at(&objects, &name) {
+        let shard = match open_dir_at_with(&objects, &name, map_listing_directory_open) {
             Ok(shard) => shard,
+            Err(BlobError::Corrupt(message)) if message == SHARD_NOT_ACCESSIBLE => {
+                tracing::warn!("blob.list.shard_not_accessible");
+                continue;
+            }
             Err(BlobError::NotFound | BlobError::Corrupt(_)) => {
                 warn_unexpected_entry(&name);
                 continue;
@@ -1011,6 +1107,16 @@ fn map_directory_open(error: io::Error) -> BlobError {
             BlobError::Corrupt("blob directory is not valid".to_owned())
         }
         _ => map_io(error),
+    }
+}
+
+const SHARD_NOT_ACCESSIBLE: &str = "blob shard is not accessible";
+
+fn map_listing_directory_open(error: io::Error) -> BlobError {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        BlobError::Corrupt(SHARD_NOT_ACCESSIBLE.to_owned())
+    } else {
+        map_directory_open(error)
     }
 }
 

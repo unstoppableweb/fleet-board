@@ -2086,10 +2086,8 @@ of every deleted item (below, "What an item or board delete clears").
   so a client that drops the request after the commit does not stop it. A
   file that the blob store cannot delete keeps its record. Each record
   names the deletes that made it (`blob_erasure_sources`, ids only: a
-  comment, or a deleted item or board), and a delete that passed the owner check
-  answers `unavailable` only while one of its own records stays pending: the
-  delete committed. The
-  answer is `retryable: true` when a retry acts on the same deleted object:
+  comment, or a deleted item or board). The `unavailable` answer of a delete is
+  `retryable: true` when a retry acts on the same deleted object:
   a keyed retry replays the result and runs the erase again, and an
   unkeyed second comment delete (by the comment id) changes nothing and
   runs it too; the retry answers success once the file is gone. An unkeyed
