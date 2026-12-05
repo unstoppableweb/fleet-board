@@ -4158,6 +4158,9 @@ async fn a_small_set_reads_only_the_counted_range() -> TestResult {
 
     let dir = tempfile::tempdir()?;
     let store = SqliteStore::open(&dir.path().join("counted-range.db"))?;
+    // The test counts steps, not time: a loaded machine must not stop a page
+    // at the production budget.
+    test_support::set_query_budget(&store, std::time::Duration::from_secs(60));
     let actor = test_actor(&store).await?;
     let ctx = |actor: &ActorRef, now: i64| WriteCtx {
         actor: actor.clone(),
