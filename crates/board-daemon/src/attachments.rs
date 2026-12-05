@@ -193,6 +193,11 @@ pub struct EraseReport {
     pub failed: u64,
 }
 
+enum ErasePassError {
+    Owner(ApiError),
+    Other(ApiError),
+}
+
 impl AttachmentService {
     /// Creates an attachment service over backend-neutral traits.
     pub fn new(
@@ -630,12 +635,18 @@ impl AttachmentService {
     /// delete answers, after a failed upload commit, at start, and at the
     /// start of each collector pass. Logs carry the error kind, never a key.
     pub async fn erase_pending_blobs(&self) -> Result<EraseReport, ApiError> {
+        self.erase_pass().await.map_err(|error| match error {
+            ErasePassError::Owner(error) | ErasePassError::Other(error) => error,
+        })
+    }
+
+    async fn erase_pass(&self) -> Result<EraseReport, ErasePassError> {
         let _guard = self.lock.exclusive().await;
         let keys = self
             .store
             .pending_blob_erasures()
             .await
-            .map_err(map_store_error)?;
+            .map_err(|error| ErasePassError::Other(map_store_error(error)))?;
         let mut report = EraseReport::default();
         if keys.is_empty() {
             return Ok(report);
@@ -644,16 +655,16 @@ impl AttachmentService {
             .blobs
             .pin_root()
             .await
-            .map_err(|_| gate_unavailable())?;
+            .map_err(|_| ErasePassError::Other(gate_unavailable()))?;
         match prove_owner(&pinned, self.store.store_id()).await {
             OwnerProof::Same => {}
-            proof => return Err(refuse(proof, Gate::Erase)),
+            proof => return Err(ErasePassError::Owner(refuse(proof, Gate::Erase))),
         }
         let used = self
             .store
             .attachment_keys_referenced(&keys)
             .await
-            .map_err(map_store_error)?;
+            .map_err(|error| ErasePassError::Other(map_store_error(error)))?;
         let mut done = Vec::with_capacity(keys.len());
         for key in keys {
             if used.contains(key.as_str()) {
@@ -683,24 +694,31 @@ impl AttachmentService {
         self.store
             .finish_blob_erasures(done)
             .await
-            .map_err(map_store_error)?;
+            .map_err(|error| ErasePassError::Other(map_store_error(error)))?;
         Ok(report)
     }
 
     pub async fn collect_garbage(&self) -> Result<CollectionStats, ApiError> {
-        match self.erase_pending_blobs().await {
+        let mut kept_refusal = None;
+        match self.erase_pass().await {
             Ok(report) if report.failed > 0 => {
                 tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
+            Err(ErasePassError::Owner(error)) => {
+                tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                kept_refusal = Some(error);
+            }
+            Err(ErasePassError::Other(error)) => {
+                tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+            }
         }
         if self
             .collector_running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Ok(CollectionStats::default());
+            return kept_refusal.map_or(Ok(CollectionStats::default()), Err);
         }
         let _pass = CollectorPass(&self.collector_running);
         self.deleted_since_pass.swap(0, Ordering::AcqRel);
@@ -829,7 +847,7 @@ impl AttachmentService {
             deleted = stats.deleted,
             "attachment.collector.finished"
         );
-        Ok(stats)
+        kept_refusal.map_or(Ok(stats), Err)
     }
 
     fn collection_grace(&self) -> Duration {
@@ -1130,19 +1148,19 @@ impl AttachmentService {
             .list_page(None, 1)
             .await
             .map_err(|_| gate_unavailable())?;
-        if page.keys.is_empty() {
-            if page.skipped {
-                return Err(ApiError::unavailable(
-                    "attachment storage could not be inspected; retry later",
-                    true,
-                ));
-            }
-        } else if self
-            .store
-            .attachment_bytes_total()
-            .await
-            .map_err(map_store_error)?
-            == 0
+        if page.skipped {
+            return Err(ApiError::unavailable(
+                "attachment storage could not be inspected; retry later",
+                true,
+            ));
+        }
+        if !page.keys.is_empty()
+            && self
+                .store
+                .attachment_bytes_total()
+                .await
+                .map_err(map_store_error)?
+                == 0
         {
             match path {
                 Gate::Collection => {
@@ -1367,7 +1385,7 @@ enum OwnerProof {
 }
 
 async fn prove_owner(pin: &Arc<dyn PinnedBlobRoot>, store_id: StoreId) -> OwnerProof {
-    match pin.confirm_marker().await {
+    match pin.confirm_marker(store_id).await {
         Ok(Marker::Present(recorded)) if recorded == store_id => OwnerProof::Same,
         Ok(Marker::Present(_)) | Err(BlobError::Corrupt(_) | BlobError::TooLarge { .. }) => {
             OwnerProof::Other

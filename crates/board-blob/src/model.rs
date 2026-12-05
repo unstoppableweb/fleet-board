@@ -232,8 +232,8 @@ pub enum Marker {
 /// Operations bound to one open blob root.
 #[async_trait]
 pub trait PinnedBlobRoot: Send + Sync + fmt::Debug + 'static {
-    /// Reads the marker and syncs a valid marker and its root.
-    async fn confirm_marker(&self) -> Result<Marker, BlobError>;
+    /// Reads the marker and syncs it and its root if the ID matches.
+    async fn confirm_marker(&self, expected: StoreId) -> Result<Marker, BlobError>;
 
     /// Creates the marker if absent, without checking its contents.
     async fn install_marker(&self, id: StoreId) -> Result<(), BlobError>;

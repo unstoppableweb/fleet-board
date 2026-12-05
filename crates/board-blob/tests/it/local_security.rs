@@ -18,8 +18,8 @@ use std::{
 };
 
 use board_blob::{
-    BlobError, BlobKey, BlobStore, LocalBlobStore, Marker, after_leaf_check, directory_syncs,
-    fail_directory_sync, fail_marker_sync, last_directory_sync, links_unsupported,
+    BlobError, BlobKey, BlobStore, LocalBlobStore, Marker, after_leaf_check, after_marker_parse,
+    directory_syncs, fail_directory_sync, fail_marker_sync, last_directory_sync, links_unsupported,
     short_marker_write, sync_clock,
 };
 use board_core::StoreId;
@@ -716,19 +716,19 @@ async fn confirm_marker_does_not_install() -> TestResult {
     let marker = root.join("store_id");
     let id = StoreId::new();
 
-    assert_eq!(pinned.confirm_marker().await?, Marker::Absent);
+    assert_eq!(pinned.confirm_marker(id).await?, Marker::Absent);
     assert!(!marker.exists());
     pinned.install_marker(id).await?;
-    assert_eq!(pinned.confirm_marker().await?, Marker::Present(id));
+    assert_eq!(pinned.confirm_marker(id).await?, Marker::Present(id));
     fail_marker_sync(&root);
     assert!(matches!(
-        pinned.confirm_marker().await,
+        pinned.confirm_marker(id).await,
         Err(BlobError::Unavailable(_))
     ));
 
     fs::write(&marker, b"")?;
     assert_eq!(
-        pinned.confirm_marker().await?,
+        pinned.confirm_marker(id).await?,
         Marker::Empty { fresh: true }
     );
     fs::File::options()
@@ -736,9 +736,54 @@ async fn confirm_marker_does_not_install() -> TestResult {
         .open(&marker)?
         .set_modified(SystemTime::now() - Duration::from_secs(60))?;
     assert_eq!(
-        pinned.confirm_marker().await?,
+        pinned.confirm_marker(id).await?,
         Marker::Empty { fresh: false }
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_foreign_marker_is_not_synced() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let pinned = store.pin_root().await?;
+    let marker = root.join("store_id");
+    let own_id = StoreId::new();
+    let foreign_id = StoreId::new();
+
+    fs::write(&marker, foreign_id.to_string())?;
+    fail_marker_sync(&root);
+    assert_eq!(
+        pinned.confirm_marker(own_id).await?,
+        Marker::Present(foreign_id)
+    );
+    fs::write(&marker, own_id.to_string())?;
+    assert!(matches!(
+        pinned.confirm_marker(own_id).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirm_marker_syncs_the_descriptor_it_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let pinned = store.pin_root().await?;
+    let marker = root.join("store_id");
+    let id = StoreId::new();
+    pinned.write_store_id(id).await?;
+
+    let marker_to_replace = marker.clone();
+    after_marker_parse(&root, move || {
+        fs::remove_file(&marker_to_replace)
+            .and_then(|()| symlink("missing", &marker_to_replace))
+            .unwrap_or_else(|error| panic!("could not replace the marker: {error}"));
+    });
+    assert_eq!(pinned.confirm_marker(id).await?, Marker::Present(id));
+    assert!(fs::symlink_metadata(marker)?.file_type().is_symlink());
     Ok(())
 }
 

@@ -271,8 +271,9 @@ impl LocalPinnedRoot {
 
 #[async_trait]
 impl PinnedBlobRoot for LocalPinnedRoot {
-    async fn confirm_marker(&self) -> Result<Marker, BlobError> {
-        self.run(confirm_marker_at).await
+    async fn confirm_marker(&self, expected: StoreId) -> Result<Marker, BlobError> {
+        self.run(move |root| confirm_marker_at(root, expected))
+            .await
     }
 
     async fn install_marker(&self, id: StoreId) -> Result<(), BlobError> {
@@ -516,7 +517,7 @@ fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
         .map(Some)
 }
 
-fn confirm_marker_at(root: &File) -> Result<Marker, BlobError> {
+fn confirm_marker_at(root: &File, expected: StoreId) -> Result<Marker, BlobError> {
     let Some((file, metadata)) = open_marker_at(root)? else {
         return Ok(Marker::Absent);
     };
@@ -525,6 +526,11 @@ fn confirm_marker_at(root: &File) -> Result<Marker, BlobError> {
             fresh: marker_is_fresh(&metadata),
         });
     };
+    if id != expected {
+        return Ok(Marker::Present(id));
+    }
+    #[cfg(feature = "conformance")]
+    run_marker_parse_hook(root);
     sync_marker(root, &file)?;
     root.sync_all().map_err(sync_failed)?;
     Ok(Marker::Present(id))
@@ -556,10 +562,10 @@ fn install_marker_at(root: &File, id: StoreId) -> Result<(), BlobError> {
 }
 
 fn write_store_id_at(root: &File, id: StoreId) -> Result<(), BlobError> {
-    let marker = match confirm_marker_at(root)? {
+    let marker = match confirm_marker_at(root, id)? {
         Marker::Absent => {
             install_marker_at(root, id)?;
-            confirm_marker_at(root)?
+            confirm_marker_at(root, id)?
         }
         marker => marker,
     };
@@ -762,6 +768,36 @@ pub fn after_leaf_check(digest_hex: &str, hook: impl FnOnce() + Send + 'static) 
 
 #[cfg(feature = "conformance")]
 type DirectoryKey = (u64, u64);
+
+#[cfg(feature = "conformance")]
+type MarkerParseHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(feature = "conformance")]
+static MARKER_PARSE_HOOKS: LazyLock<Mutex<HashMap<DirectoryKey, MarkerParseHook>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(feature = "conformance")]
+/// Registers a hook that runs after the next matching marker parse for this root.
+pub fn after_marker_parse(path: &Path, hook: impl FnOnce() + Send + 'static) {
+    if let Ok(metadata) = fs::metadata(path)
+        && let Ok(mut hooks) = MARKER_PARSE_HOOKS.lock()
+    {
+        hooks.insert((metadata.dev(), metadata.ino()), Box::new(hook));
+    }
+}
+
+#[cfg(feature = "conformance")]
+fn run_marker_parse_hook(root: &File) {
+    let hook = root.metadata().ok().and_then(|metadata| {
+        MARKER_PARSE_HOOKS
+            .lock()
+            .ok()?
+            .remove(&(metadata.dev(), metadata.ino()))
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 #[cfg(feature = "conformance")]
 type DirectorySyncs = HashMap<DirectoryKey, (u64, u64)>;

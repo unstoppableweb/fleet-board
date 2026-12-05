@@ -35,7 +35,6 @@ use tokio::{
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type AfterConfirm = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
 const OWNER_UNKNOWN: &str = "attachment storage owner is unknown; retry later";
 const ANOTHER: &str = "attachment storage belongs to another database; see the daemon log";
@@ -96,7 +95,6 @@ struct ControlledBlobStore {
     /// The number of publications.
     published: Arc<AtomicU64>,
     marker_read: Arc<std::sync::Mutex<MarkerRead>>,
-    after_confirm: Arc<AfterConfirm>,
     fail_pin: Arc<AtomicBool>,
     fail_listing: Arc<AtomicBool>,
     fail_write: Arc<AtomicBool>,
@@ -126,7 +124,6 @@ impl ControlledBlobStore {
             failing_keys: Arc::new(std::sync::Mutex::new(Vec::new())),
             published: Arc::new(AtomicU64::new(0)),
             marker_read: Arc::new(std::sync::Mutex::new(MarkerRead::Real)),
-            after_confirm: Arc::default(),
             fail_pin: Arc::new(AtomicBool::new(false)),
             fail_listing: Arc::new(AtomicBool::new(false)),
             fail_write: Arc::new(AtomicBool::new(false)),
@@ -183,7 +180,6 @@ impl BlobStore for ControlledBlobStore {
             fail_delete_many_once: Arc::clone(&self.fail_delete_many_once),
             failing_keys: Arc::clone(&self.failing_keys),
             marker_read: Arc::clone(&self.marker_read),
-            after_confirm: Arc::clone(&self.after_confirm),
             fail_listing: Arc::clone(&self.fail_listing),
             fail_write: Arc::clone(&self.fail_write),
             internal: Arc::clone(&self.internal),
@@ -282,7 +278,6 @@ struct ControlledBlobRoot {
     fail_delete_many_once: Arc<AtomicBool>,
     failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
     marker_read: Arc<std::sync::Mutex<MarkerRead>>,
-    after_confirm: Arc<AfterConfirm>,
     fail_listing: Arc<AtomicBool>,
     fail_write: Arc<AtomicBool>,
     internal: Arc<AtomicBool>,
@@ -297,24 +292,13 @@ impl fmt::Debug for ControlledBlobRoot {
 
 #[async_trait]
 impl PinnedBlobRoot for ControlledBlobRoot {
-    async fn confirm_marker(&self) -> Result<Marker, BlobError> {
+    async fn confirm_marker(&self, expected: StoreId) -> Result<Marker, BlobError> {
         let mode = *self
             .marker_read
             .lock()
             .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
         match mode {
-            MarkerRead::Real => {
-                let marker = self.inner.confirm_marker().await?;
-                let hook = self
-                    .after_confirm
-                    .lock()
-                    .map_err(|_| BlobError::Internal("confirm hook lock failed".to_owned()))?
-                    .take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-                Ok(marker)
-            }
+            MarkerRead::Real => self.inner.confirm_marker(expected).await,
             MarkerRead::Hidden => Ok(Marker::Absent),
             MarkerRead::Fail => Err(scripted_failure(
                 &self.internal,
@@ -899,6 +883,57 @@ async fn an_unreadable_shard_is_not_an_empty_root() -> TestResult {
     assert!(!root.join("store_id").exists());
     assert!(shard.join(digest).is_file());
     assert_eq!(board.store().attachment_bytes_total().await?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_shard_beside_a_blob_blocks_adoption() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"first blob");
+    let uploaded = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let uploaded_key = format!("sha256/{}", uploaded.attachment.sha256).parse()?;
+    let marker = root.join("store_id");
+    fs::remove_file(&marker)?;
+    let staged = local
+        .stage(&mut Cursor::new(b"restored blob"), 1024)
+        .await?;
+    let blob = local.publish(staged).await?;
+    assert!(&blob.key.as_str()[7..9] > "00");
+    let shard = root.join("sha256/00");
+    fs::DirBuilder::new().mode(0o000).create(&shard)?;
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(upload, true, UNINSPECTABLE)?;
+    assert!(!marker.exists());
+    assert_eq!(local.stat(&uploaded_key).await?.size, 10);
+    assert_eq!(local.stat(&blob.key).await?.size, 13);
+
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o000))?;
+    let collection = service.collect_garbage().await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(collection, true, UNINSPECTABLE)?;
+    assert!(!marker.exists());
+    assert_eq!(local.stat(&uploaded_key).await?.size, 10);
+    assert_eq!(local.stat(&blob.key).await?.size, 13);
+
+    let mut body = Cursor::new(b"new upload");
+    service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    assert!(marker.is_file());
     Ok(())
 }
 
@@ -1662,6 +1697,49 @@ async fn an_unsynced_marker_stops_every_destructive_path() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_marker_answers_non_retryable_even_when_a_sync_would_fail() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, _, _) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let foreign_id = StoreId::new();
+    let marker = root.join("store_id");
+    fs::write(&marker, foreign_id.to_string())?;
+
+    board_blob::fail_marker_sync(&root);
+    assert_storage_refusal(service.check_blob_root_owner().await, false, ANOTHER)?;
+    assert_eq!(fs::read_to_string(&marker)?, foreign_id.to_string());
+    let pinned = local.pin_root().await?;
+    assert!(matches!(
+        pinned.confirm_marker(foreign_id).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_collector_returns_an_owner_refusal_from_its_erase() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, _, _) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    local.write_store_id(store.store_id()).await?;
+    let key = format!("sha256/{}", "0".repeat(64));
+    store.record_blob_erasure(key.clone()).await?;
+
+    board_blob::fail_marker_sync(&root);
+    assert_storage_refusal(service.collect_garbage().await, true, OWNER_UNKNOWN)?;
+    assert_eq!(store.pending_blob_erasures().await?, vec![key]);
+
+    service.collect_garbage().await?;
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_does_not_recreate_a_vanished_marker() -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("attachments");
@@ -1678,19 +1756,15 @@ async fn an_upload_does_not_recreate_a_vanished_marker() -> TestResult {
             .unwrap_or_else(|_| panic!("marker read lock failed")) = MarkerRead::Real;
         Box::pin(std::future::ready(()))
     });
-    let after_confirm = Arc::clone(&controlled.after_confirm);
     let (_board_home, board, actor, item) =
         Box::pin(setup_with(Arc::new(controlled), Some(admitted))).await?;
     local.write_store_id(board.store().store_id()).await?;
     let marker = root.join("store_id");
     let marker_to_remove = marker.clone();
-    let remove_marker = move || {
+    board_blob::after_marker_parse(&root, move || {
         fs::remove_file(&marker_to_remove)
             .unwrap_or_else(|error| panic!("could not remove the marker: {error}"));
-    };
-    *after_confirm
-        .lock()
-        .map_err(|_| "confirm hook lock failed")? = Some(Box::new(remove_marker));
+    });
 
     let service = board.attachments().ok_or("attachments were not enabled")?;
     let mut body = Cursor::new(b"new upload");
