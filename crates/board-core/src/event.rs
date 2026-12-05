@@ -1541,4 +1541,21 @@ mod tests {
             assert_eq!(reason, Some(HandOffReason::Unknown));
         }
     }
+
+    #[test]
+    fn waiting_on_empty_answers_round_trips_as_empty_array() {
+        let raw = serde_json::json!({
+            "field": "waiting_on",
+            "from": null,
+            "to": null,
+            "answers": []
+        });
+        let decoded: ItemChange = serde_json::from_value(raw).unwrap();
+        let ItemChange::WaitingOn { answers, .. } = &decoded else {
+            panic!("expected waiting_on change");
+        };
+        assert_eq!(answers.as_deref(), Some(&[][..]));
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(encoded.get("answers"), Some(&serde_json::json!([])));
+    }
 }

@@ -1049,7 +1049,7 @@ pub(crate) const WAIT_BOUND_SQL: &str =
     "SELECT seq FROM events WHERE item_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2";
 
 /// The statement of [`ended_wait`] after the bound (the plan test reads it).
-pub(crate) const ENDED_WAIT_SQL: &str = r#"SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND data LIKE '%"field":"waiting_on"%' ORDER BY seq DESC LIMIT 1"#;
+pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
 
 /// `get_wait`: the latest wait of an item.
 pub(crate) fn wait_read(conn: &Connection, timeline: StoreId, item: ItemId) -> Result<WaitRead> {

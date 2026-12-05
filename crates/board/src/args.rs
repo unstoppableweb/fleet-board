@@ -907,7 +907,11 @@ pub(crate) enum Item {
         /// With `--clear`: clear only this wait (the card's `wait_id`);
         /// another wait or no wait is a conflict (`wait_cleared`). With
         /// `--reactivate`: re-activate only this wait.
-        #[arg(long, value_name = "WAIT_ID")]
+        #[arg(
+            long,
+            value_name = "WAIT_ID",
+            conflicts_with_all = ["agent", "question", "questions"]
+        )]
         wait: Option<board_core::WaitId>,
         /// Active agent expected to respond.
         #[arg(required_unless_present_any = ["clear", "reactivate", "questions"])]
@@ -1775,5 +1779,43 @@ mod inbox_tests {
         }
         assert!(Cli::try_parse_from(["board", "inbox", "read", "--unread"]).is_ok());
         assert!(Cli::try_parse_from(["board", "inbox", "mark-read", "--all"]).is_ok());
+    }
+
+    #[test]
+    fn ask_wait_flag_conflicts_with_setting_a_new_wait() {
+        let wait = board_core::WaitId::new().to_string();
+        for args in [
+            vec![
+                "board", "task", "ask", "web#1", "alice", "q?", "--wait", &wait,
+            ],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "alice",
+                "--questions",
+                "q.json",
+                "--wait",
+                &wait,
+            ],
+            vec!["board", "task", "ask", "web#1", "--wait", &wait],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for args in [
+            vec!["board", "task", "ask", "web#1", "--clear", "--wait", &wait],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "--reactivate",
+                "--wait",
+                &wait,
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
     }
 }

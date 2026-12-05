@@ -2627,11 +2627,6 @@ async fn item_command(
             questions,
         } => {
             let item = kind_item(app, &item, kind)?;
-            if wait.is_some() && !clear && !reactivate {
-                return Err(
-                    ApiError::invalid_request("--wait needs --clear or --reactivate").into(),
-                );
-            }
             if reactivate {
                 // An older daemon has no `reactivate_wait`.
                 if !client

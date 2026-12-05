@@ -3796,6 +3796,722 @@ pub async fn wait_reactivate_concurrency_contract(store: Arc<dyn Store>) -> Case
     Ok(())
 }
 
+/// Restoring a wait whose stored text a new wait would refuse is refused with a
+/// fixed text. It holds for tasks, structured options and projects, and nothing
+/// is written.
+pub async fn wait_reactivate_stored_text_contract(store: Arc<dyn Store>) -> CaseResult {
+    const EXPECTED_REFUSAL: &str = "the stored wait text cannot be used again";
+    let refused_text = format!("bat_{}", "a".repeat(52));
+    assert!(
+        board_core::holds_token(&refused_text),
+        "the fixture has the refused shape"
+    );
+    let check_refusal = |what: &str, result: Result<(), StoreError>| -> CaseResult {
+        match result {
+            Err(StoreError::Invalid(message)) => {
+                assert!(
+                    !message.contains(&refused_text),
+                    "refusal must not echo the stored text"
+                );
+                assert!(
+                    !message.contains("prompt") && !message.contains("option"),
+                    "refusal must not echo caller text"
+                );
+                assert_eq!(message, EXPECTED_REFUSAL);
+                Ok(())
+            }
+            Ok(()) => Err(StoreError::Internal(format!(
+                "{what}: accepted refused stored text"
+            ))),
+            Err(error) => {
+                assert!(
+                    !error.to_string().contains(&refused_text),
+                    "error must not echo the stored text"
+                );
+                Err(error)
+            }
+        }
+    };
+
+    let asker = context_as(store.as_ref(), "stored-text-asker", 700).await?;
+    let target = context_as(store.as_ref(), "stored-text-target", 701).await?;
+    let target_id = actor_id(&target)?;
+    let board = make_board(&store, "wait-stored-text", 700).await?.board;
+    store.join_board(&asker, board.id).await?;
+    store.join_board(&target, board.id).await?;
+
+    // Plain task wait whose question text is text that a new wait would refuse.
+    let plain_task = make_item(&store, board.id, None, "Plain stored text wait", 702)
+        .await?
+        .item;
+    let plain_wait = store
+        .set_waiting(
+            &asker,
+            plain_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse(&format!("prompt {refused_text}"))?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .add_comment(
+            &target,
+            plain_task.id,
+            CommentBody::parse("Cleared plain wait")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let before_head = store.head().await?;
+    let before_card = store.get_item(plain_task.id).await?.value.card;
+    check_refusal(
+        "a plain task wait",
+        store
+            .reactivate_wait(&asker, plain_task.id, plain_wait, Precondition::default())
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(store.get_item(plain_task.id).await?.value.card, before_card);
+
+    // Structured task wait whose option label is text that a new wait would refuse.
+    let option_task = make_item(&store, board.id, None, "Option stored text wait", 703)
+        .await?
+        .item;
+    let (opt_questions, opt_rendered) = board_core::render_wait_questions(vec![WaitQuestion {
+        id: "choice".to_owned(),
+        header: "Choice".to_owned(),
+        question: "Pick one option".to_owned(),
+        options: vec![
+            WaitOption {
+                label: format!("option {refused_text}"),
+                description: None,
+            },
+            WaitOption {
+                label: "Safe option".to_owned(),
+                description: None,
+            },
+        ],
+        multi_select: false,
+        recommended: None,
+        context: None,
+    }])?;
+    let option_wait = store
+        .set_waiting(
+            &asker,
+            option_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: opt_rendered,
+                questions: Some(opt_questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .add_comment(
+            &target,
+            option_task.id,
+            CommentBody::parse("Cleared structured wait")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let before_head = store.head().await?;
+    let before_card = store.get_item(option_task.id).await?.value.card;
+    check_refusal(
+        "an option label",
+        store
+            .reactivate_wait(&asker, option_task.id, option_wait, Precondition::default())
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(
+        store.get_item(option_task.id).await?.value.card,
+        before_card
+    );
+
+    // The late answer of the same cleared wait copies its labels into a new
+    // comment: it passes the same check and writes nothing.
+    check_refusal(
+        "the late answer of the option wait",
+        store
+            .answer_wait(
+                &target,
+                option_task.id,
+                board_core::AnswerWait {
+                    wait: option_wait,
+                    answers: vec![WaitAnswer {
+                        question_id: "choice".to_owned(),
+                        selected: vec![1],
+                        freeform: None,
+                    }],
+                },
+                Precondition::default(),
+            )
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, before_head);
+
+    // The answer of an active wait copies its labels into a new comment as well:
+    // it passes the same check, writes nothing, and the wait stays active.
+    let active_task = make_item(
+        &store,
+        board.id,
+        None,
+        "Active option stored text wait",
+        705,
+    )
+    .await?
+    .item;
+    let (active_questions, active_rendered) =
+        board_core::render_wait_questions(vec![WaitQuestion {
+            id: "choice".to_owned(),
+            header: "Choice".to_owned(),
+            question: "Pick one option".to_owned(),
+            options: vec![
+                WaitOption {
+                    label: format!("option {refused_text}"),
+                    description: None,
+                },
+                WaitOption {
+                    label: "Safe option".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            recommended: None,
+            context: None,
+        }])?;
+    let active_wait = store
+        .set_waiting(
+            &asker,
+            active_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: active_rendered,
+                questions: Some(active_questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    let active_head = store.head().await?;
+    let active_card = store.get_item(active_task.id).await?.value.card;
+    check_refusal(
+        "the answer of an active option wait",
+        store
+            .answer_wait(
+                &target,
+                active_task.id,
+                board_core::AnswerWait {
+                    wait: active_wait,
+                    answers: vec![WaitAnswer {
+                        question_id: "choice".to_owned(),
+                        selected: vec![1],
+                        freeform: None,
+                    }],
+                },
+                Precondition::default(),
+            )
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, active_head);
+    assert_eq!(
+        store.get_item(active_task.id).await?.value.card,
+        active_card
+    );
+
+    // Structured task wait whose question id is text that a new wait would refuse.
+    let id_task = make_item(&store, board.id, None, "Question id stored text wait", 704)
+        .await?
+        .item;
+    let (id_questions, id_rendered) = board_core::render_wait_questions(vec![WaitQuestion {
+        id: refused_text.clone(),
+        header: "Choice".to_owned(),
+        question: "Pick one option".to_owned(),
+        options: vec![WaitOption {
+            label: "Safe option".to_owned(),
+            description: None,
+        }],
+        multi_select: false,
+        recommended: None,
+        context: None,
+    }])?;
+    let id_wait = store
+        .set_waiting(
+            &asker,
+            id_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: id_rendered,
+                questions: Some(id_questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .add_comment(
+            &target,
+            id_task.id,
+            CommentBody::parse("Cleared id wait")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let before_head = store.head().await?;
+    let before_card = store.get_item(id_task.id).await?.value.card;
+    check_refusal(
+        "a question id",
+        store
+            .reactivate_wait(&asker, id_task.id, id_wait, Precondition::default())
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(store.get_item(id_task.id).await?.value.card, before_card);
+
+    // Project plain wait goes through the same check.
+    let mut project_input = super::item_input(
+        board.id,
+        None,
+        "Project stored text wait",
+        Position::default(),
+        None,
+        None,
+    )?;
+    project_input.kind = board_core::ItemKind::Project;
+    let project = store
+        .create_item(&asker, project_input, None)
+        .await?
+        .value
+        .item;
+    let project_wait = store
+        .set_waiting(
+            &asker,
+            project.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse(&format!("prompt {refused_text}"))?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .add_comment(
+            &target,
+            project.id,
+            CommentBody::parse("Cleared project wait")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let before_head = store.head().await?;
+    let before_card = store.get_item(project.id).await?.value.card;
+    check_refusal(
+        "a project wait",
+        store
+            .reactivate_wait(&asker, project.id, project_wait, Precondition::default())
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(store.get_item(project.id).await?.value.card, before_card);
+    Ok(())
+}
+
+/// Deleting a structured answer comment removes its text while keeping the
+/// wait answered, so it cannot be reactivated or answered again and a second
+/// delete leaves the rewritten event unchanged.
+pub async fn wait_answered_comment_delete_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context_as(store.as_ref(), "answered-del-asker", 720).await?;
+    let target = context_as(store.as_ref(), "answered-del-target", 721).await?;
+    let target_id = actor_id(&target)?;
+    let board = make_board(&store, "wait-answered-delete", 720).await?.board;
+    store.join_board(&asker, board.id).await?;
+    store.join_board(&target, board.id).await?;
+    let item = make_item(&store, board.id, None, "Answered delete", 722)
+        .await?
+        .item;
+
+    let (questions, rendered) = board_core::render_wait_questions(structured_questions())?;
+    let wait = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: rendered,
+                questions: Some(questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("structured wait has no id".into()))?;
+    let answer_comment = store
+        .answer_wait(
+            &target,
+            item.id,
+            board_core::AnswerWait {
+                wait: Some(wait),
+                answers: structured_answers(),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment
+        .id;
+
+    store.delete_comment(&target, answer_comment).await?;
+
+    let view = store
+        .get_wait(item.id)
+        .await?
+        .wait
+        .ok_or_else(|| StoreError::Internal("answered wait missing after delete".into()))?;
+    assert_eq!(view.state, board_core::WaitState::Answered);
+    assert_eq!(view.wait_id, wait);
+    assert_eq!(view.comment, Some(answer_comment));
+
+    assert!(matches!(
+        store
+            .reactivate_wait(&asker, item.id, None, Precondition::default())
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    assert!(matches!(
+        store
+            .reactivate_wait(&asker, item.id, Some(wait), Precondition::default())
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    assert!(matches!(
+        store
+            .answer_wait(
+                &target,
+                item.id,
+                board_core::AnswerWait {
+                    wait: Some(wait),
+                    answers: structured_answers(),
+                },
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+
+    let find_answer_event = |events: &[board_core::Event]| -> CaseResult<board_core::Event> {
+        events
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.body,
+                    EventBody::ItemUpdated {
+                        changes: Some(changes),
+                        ..
+                    } if changes.iter().any(|change| matches!(
+                        change,
+                        ItemChange::WaitingOn {
+                            comment: Some(comment),
+                            ..
+                        } if *comment == answer_comment
+                    ))
+                )
+            })
+            .cloned()
+            .ok_or_else(|| StoreError::Internal("answer wait-clear event missing".into()))
+    };
+
+    let first_events = store
+        .item_history(item.id, PageRequest::first())
+        .await?
+        .items;
+    let first_event = find_answer_event(&first_events)?;
+    assert!(first_event.redacted);
+    assert!(matches!(
+        &first_event.body,
+        EventBody::ItemUpdated {
+            changes: Some(changes),
+            ..
+        } if changes.iter().any(|change| matches!(
+            change,
+            ItemChange::WaitingOn {
+                comment: Some(comment),
+                answers: Some(answers),
+                ..
+            } if *comment == answer_comment && answers.is_empty()
+        ))
+    ));
+
+    // A second delete leaves the rewritten event identical.
+    store.delete_comment(&target, answer_comment).await?;
+    let second_events = store
+        .item_history(item.id, PageRequest::first())
+        .await?
+        .items;
+    let second_event = find_answer_event(&second_events)?;
+    assert_eq!(second_event, first_event);
+    Ok(())
+}
+
+/// A custom item field named `field` with the value `waiting_on` does not hide
+/// a cleared wait from `get_wait` or `reactivate_wait`.
+pub async fn wait_lookup_ignores_custom_field_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context_as(store.as_ref(), "field-lookup-asker", 740).await?;
+    let target = context_as(store.as_ref(), "field-lookup-target", 741).await?;
+    let target_id = actor_id(&target)?;
+    let board = make_board(&store, "wait-custom-field", 740).await?.board;
+    store.join_board(&asker, board.id).await?;
+    store.join_board(&target, board.id).await?;
+    let item = make_item(&store, board.id, None, "Custom field wait", 742)
+        .await?
+        .item;
+
+    let wait = store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Ready to proceed?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("wait has no id".into()))?;
+    store
+        .clear_waiting(&asker, item.id, Some(wait), Precondition::default())
+        .await?;
+
+    let mut set_fields = board_core::ItemFields::new();
+    set_fields.insert(
+        board_core::FieldKey::parse("field")?,
+        board_core::FieldValue::parse("waiting_on")?,
+    );
+    store
+        .update_item(
+            &asker,
+            item.id,
+            ItemPatch {
+                set_fields,
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+
+    let view = store
+        .get_wait(item.id)
+        .await?
+        .wait
+        .ok_or_else(|| StoreError::Internal("custom field hid cleared wait".into()))?;
+    assert_eq!(view.state, board_core::WaitState::Cleared);
+    assert_eq!(view.wait_id, wait);
+
+    let restored = store
+        .reactivate_wait(&asker, item.id, Some(wait), Precondition::default())
+        .await?
+        .value;
+    assert_eq!(restored.wait_id, Some(wait));
+    assert_eq!(
+        restored.waiting_on.as_ref().map(|agent| agent.id),
+        Some(target_id)
+    );
+    Ok(())
+}
+
+/// A duplicate item is refused by `reactivate_wait` with `wait_cleared` even
+/// when it has an active wait, and nothing is written.
+pub async fn wait_reactivate_duplicate_active_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context_as(store.as_ref(), "dup-wait-asker", 760).await?;
+    let target = context_as(store.as_ref(), "dup-wait-target", 761).await?;
+    let target_id = actor_id(&target)?;
+    let board = make_board(&store, "wait-duplicate-active", 760)
+        .await?
+        .board;
+    store.join_board(&asker, board.id).await?;
+    store.join_board(&target, board.id).await?;
+    let canonical = make_item(&store, board.id, None, "Canonical task", 762)
+        .await?
+        .item;
+    let duplicate = make_item(&store, board.id, None, "Duplicate task", 763)
+        .await?
+        .item;
+
+    store
+        .mark_duplicate(
+            &asker,
+            duplicate.id,
+            canonical.id,
+            board_core::MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    let waiting = store
+        .set_waiting(
+            &asker,
+            duplicate.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Question on duplicate?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    assert!(waiting.duplicate_of.is_some());
+    assert!(waiting.waiting_on.is_some());
+    let wait = waiting.wait_id;
+
+    let before_head = store.head().await?;
+    let before_card = store.get_item(duplicate.id).await?.value.card;
+    assert!(matches!(
+        store
+            .reactivate_wait(&asker, duplicate.id, None, Precondition::default())
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    assert!(matches!(
+        store
+            .reactivate_wait(&asker, duplicate.id, wait, Precondition::default())
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(store.get_item(duplicate.id).await?.value.card, before_card);
+    Ok(())
+}
+
+/// Restoring a structured wait whose attachment context belongs to another
+/// board after the item moved is refused with the same error as `set_waiting`.
+pub async fn wait_reactivate_attachment_context_board_contract(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    let actor = context(store.as_ref(), 780).await?;
+    let target = context_as(store.as_ref(), "att-move-target", 781).await?;
+    let target_id = actor_id(&target)?;
+    let board_a = make_board(&store, "wait-att-board-a", 780).await?.board;
+    let board_b = make_board(&store, "wait-att-board-b", 781).await?.board;
+    store.join_board(&target, board_a.id).await?;
+    store.join_board(&target, board_b.id).await?;
+
+    // Put the attachment on a sibling item on board A so moving `item` to
+    // board B leaves the attachment on board A.
+    let holder = make_item(&store, board_a.id, None, "Attachment holder", 782)
+        .await?
+        .item;
+    let attachment = store
+        .add_attachment(
+            &actor,
+            super::attachments::attachment_input(
+                holder.id,
+                None,
+                "wait-reactivate-cross-board",
+                "spec.txt",
+                12,
+                u64::MAX,
+                None,
+            )?,
+        )
+        .await?
+        .value;
+
+    let item = make_item(&store, board_a.id, None, "Moved wait task", 783)
+        .await?
+        .item;
+    let (questions, rendered) = board_core::render_wait_questions(vec![WaitQuestion {
+        id: "review".to_owned(),
+        header: "Spec".to_owned(),
+        question: "Approve the attached spec?".to_owned(),
+        options: vec![
+            WaitOption {
+                label: "Approve".to_owned(),
+                description: None,
+            },
+            WaitOption {
+                label: "Revise".to_owned(),
+                description: None,
+            },
+        ],
+        multi_select: false,
+        recommended: Some(0),
+        context: Some(attachment.id.to_string()),
+    }])?;
+    let wait = store
+        .set_waiting(
+            &actor,
+            item.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: rendered,
+                questions: Some(questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .clear_waiting(&actor, item.id, wait, Precondition::default())
+        .await?;
+    store
+        .move_item_board(
+            &actor,
+            item.id,
+            board_b.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+
+    let before_head = store.head().await?;
+    let before_card = store.get_item(item.id).await?.value.card;
+    let refused = store
+        .reactivate_wait(&actor, item.id, wait, Precondition::default())
+        .await;
+    assert!(matches!(
+        refused,
+        Err(StoreError::Invalid(message))
+            if message == "question.context must name an attachment on the item's board"
+    ));
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(store.get_item(item.id).await?.value.card, before_card);
+    Ok(())
+}
+
 /// Retention uses injected time, preserves unread rows, and keeps latest cursor valid.
 pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResult {
     let mut a = context_as(store.as_ref(), "sender", 100).await?;

@@ -546,6 +546,29 @@ fn wait_lookup_uses_the_item_event_index() -> TestResult {
 }
 
 #[test]
+fn clear_event_answers_is_idempotent() {
+    let mut change = serde_json::json!({
+        "field": "waiting_on",
+        "comment": "cmt_00000000000000000000000001",
+        "answers": [{"question_id": "q1", "selected": [], "freeform": "secret"}]
+    });
+    let map = change.as_object_mut().expect("change object");
+    assert!(test_support::clear_event_answers(map));
+    assert_eq!(map.get("answers"), Some(&serde_json::json!([])));
+    let after_first = map.clone();
+    assert!(!test_support::clear_event_answers(map));
+    assert_eq!(*map, after_first);
+
+    let mut plain = serde_json::json!({
+        "field": "waiting_on",
+        "comment": "cmt_00000000000000000000000002"
+    });
+    let plain_map = plain.as_object_mut().expect("plain change object");
+    assert!(!test_support::clear_event_answers(plain_map));
+    assert!(plain_map.get("answers").is_none());
+}
+
+#[test]
 fn item_searches_use_their_lookup_indexes() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("search-plan.db");

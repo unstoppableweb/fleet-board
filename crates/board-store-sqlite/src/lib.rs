@@ -1237,6 +1237,12 @@ pub mod test_support {
     /// The wait lookup statement used by the plan test.
     pub const ENDED_WAIT_SQL: &str = crate::queries::ENDED_WAIT_SQL;
 
+    /// Replaces a non-empty `answers` list on a waiting-on event change with
+    /// an empty list, for the redaction idempotency test.
+    pub fn clear_event_answers(map: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+        crate::comment_edits::clear_event_answers(map)
+    }
+
     /// The statement of a newest-first comment read, for the plan test.
     pub fn comments_newest_first_sql(continuation: bool) -> String {
         crate::queries::comments_newest_first_sql(continuation)

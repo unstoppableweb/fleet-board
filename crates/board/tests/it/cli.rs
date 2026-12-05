@@ -2022,6 +2022,28 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     assert_eq!(reactivated["item"]["wait_id"], plain_wait_id.as_str());
     let unchanged = board.json(&["-b", "web", "task", "ask", tid, "--reactivate"])?;
     assert_eq!(unchanged["item"]["version"], reactivated["item"]["version"]);
+    let wait_conflict = board.output(
+        &[
+            "-b",
+            "web",
+            "task",
+            "ask",
+            tid,
+            "wait-owner",
+            "Need an API decision",
+            "--wait",
+            &plain_wait_id,
+        ],
+        64,
+    )?;
+    let wait_conflict: Value = serde_json::from_slice(&wait_conflict.stderr)?;
+    assert_eq!(wait_conflict["error"]["code"], "invalid_request");
+    assert!(
+        wait_conflict["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot be used with")),
+        "{wait_conflict}"
+    );
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     board.json(&["-b", "web", "task", "subscribe", tid])?;
