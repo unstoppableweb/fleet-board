@@ -7725,7 +7725,11 @@ const WAIT_TEXT_REFUSED: &str = "the stored wait text cannot be used again";
 /// matcher as the stored text check before text reaches a card, event or notice.
 fn wait_text_is_refused(snapshot: &WaitingSnapshot) -> bool {
     let check = |text: &str| board_core::holds_token(text.trim());
-    if check(&snapshot.question) {
+    let asker_name = snapshot.asker.as_deref().map(|a| a.name.as_str());
+    if check(&snapshot.question)
+        || check(snapshot.agent.name.as_str())
+        || asker_name.is_some_and(check)
+    {
         return true;
     }
     snapshot
@@ -8061,6 +8065,10 @@ fn reactivate_wait(
     if item.card.waiting_on.is_some() {
         if expected.is_some_and(|wait| item.card.wait_id != Some(wait)) {
             return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+        }
+        let active = waiting_snapshot(&item.card);
+        if active.as_ref().is_some_and(wait_text_is_refused) {
+            return Err(StoreError::Invalid(WAIT_TEXT_REFUSED.into()));
         }
         precondition(&item.card, pre)?;
         return Ok(item.card);

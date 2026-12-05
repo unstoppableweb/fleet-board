@@ -3834,6 +3834,7 @@ pub async fn wait_reactivate_stored_text_contract(store: Arc<dyn Store>) -> Case
     };
 
     let asker = context_as(store.as_ref(), "stored-text-asker", 700).await?;
+    let asker_id = actor_id(&asker)?;
     let target = context_as(store.as_ref(), "stored-text-target", 701).await?;
     let target_id = actor_id(&target)?;
     let board = make_board(&store, "wait-stored-text", 700).await?.board;
@@ -4035,6 +4036,76 @@ pub async fn wait_reactivate_stored_text_contract(store: Arc<dyn Store>) -> Case
         active_card
     );
 
+    let active_key = "reactivate-active-refused";
+    let ctx = keyed(asker.clone(), active_key, "reactivate_wait", 41)?;
+    check_refusal(
+        "an active option wait",
+        store
+            .reactivate_wait(&ctx, active_task.id, active_wait, Precondition::default())
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, active_head);
+    assert_eq!(
+        store.get_item(active_task.id).await?.value.card,
+        active_card
+    );
+    let stored = store
+        .lookup_idempotency(
+            asker_id,
+            &board_core::IdempotencyKey::parse(active_key)?,
+            "reactivate_wait",
+            &board_core::Fingerprint::from_bytes([41; 32]),
+            Timestamp(706),
+        )
+        .await?;
+    assert!(
+        stored.is_none(),
+        "refused active wait must not record an idempotency row"
+    );
+
+    let clean_task = make_item(&store, board.id, None, "Clean active wait", 706)
+        .await?
+        .item;
+    let clean_wait = store
+        .set_waiting(
+            &asker,
+            clean_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Which option should we choose?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    let clean_head = store.head().await?;
+    let clean_card = store.get_item(clean_task.id).await?.value.card;
+    let clean_key = "reactivate-active-clean";
+    let ctx = keyed(asker.clone(), clean_key, "reactivate_wait", 42)?;
+    let clean_result = store
+        .reactivate_wait(&ctx, clean_task.id, clean_wait, Precondition::default())
+        .await?;
+    assert_eq!(clean_result.value.wait_id, clean_wait);
+    assert!(matches!(clean_result.events.as_slice(), []));
+    assert_eq!(store.head().await?, clean_head);
+    assert_eq!(store.get_item(clean_task.id).await?.value.card, clean_card);
+    let clean_stored = store
+        .lookup_idempotency(
+            asker_id,
+            &board_core::IdempotencyKey::parse(clean_key)?,
+            "reactivate_wait",
+            &board_core::Fingerprint::from_bytes([42; 32]),
+            Timestamp(706),
+        )
+        .await?;
+    assert!(
+        clean_stored.is_some(),
+        "a clean keyed no-op records its result"
+    );
+
     // Structured task wait whose question id is text that a new wait would refuse.
     let id_task = make_item(&store, board.id, None, "Question id stored text wait", 704)
         .await?
@@ -4137,6 +4208,91 @@ pub async fn wait_reactivate_stored_text_contract(store: Arc<dyn Store>) -> Case
     )?;
     assert_eq!(store.head().await?, before_head);
     assert_eq!(store.get_item(project.id).await?.value.card, before_card);
+
+    let refused_agent = context_as(store.as_ref(), &refused_text, 707).await?;
+    let refused_agent_id = actor_id(&refused_agent)?;
+    store.join_board(&refused_agent, board.id).await?;
+
+    let asker_task = make_item(&store, board.id, None, "Asker name wait", 708)
+        .await?
+        .item;
+    let asker_wait = store
+        .set_waiting(
+            &refused_agent,
+            asker_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Clean question")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .add_comment(
+            &target,
+            asker_task.id,
+            CommentBody::parse("Cleared asker name wait")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let before_head = store.head().await?;
+    let before_card = store.get_item(asker_task.id).await?.value.card;
+    check_refusal(
+        "a restored asker name",
+        store
+            .reactivate_wait(&asker, asker_task.id, asker_wait, Precondition::default())
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(store.get_item(asker_task.id).await?.value.card, before_card);
+
+    let target_task = make_item(&store, board.id, None, "Waited-on name wait", 709)
+        .await?
+        .item;
+    let target_wait = store
+        .set_waiting(
+            &asker,
+            target_task.id,
+            board_core::SetWaiting {
+                agent: refused_agent_id,
+                question: WaitingQuestion::parse("Clean question")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .add_comment(
+            &refused_agent,
+            target_task.id,
+            CommentBody::parse("Cleared waited-on name wait")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let before_head = store.head().await?;
+    let before_card = store.get_item(target_task.id).await?.value.card;
+    check_refusal(
+        "a waited-on agent name",
+        store
+            .reactivate_wait(&asker, target_task.id, target_wait, Precondition::default())
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(store.head().await?, before_head);
+    assert_eq!(
+        store.get_item(target_task.id).await?.value.card,
+        before_card
+    );
     Ok(())
 }
 

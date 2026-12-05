@@ -467,8 +467,9 @@ that duplicate's board.
     `wait_id`, questions and asker, `waiting_since` now, and one
     `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
     `reactivated: true`. The notice rules read that change, so the waited-on
-    agent gets a "Waiting on you" notice and the "Waiting on you" view reads
-    the card as before. Re-activating the wait that is active already writes
+    agent gets a "Waiting on you" notice, unless that agent re-activated the
+    wait itself, and the "Waiting on you" view reads the card as before.
+    Re-activating the wait that is active already writes
     nothing. Another wait, an answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     `cleared` wait with the same `wait_id`: it records the answer comment and
