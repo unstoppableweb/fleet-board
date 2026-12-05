@@ -13,7 +13,7 @@ import { errorCode } from "../api/client";
 import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { DraftKey } from "../draftKey";
 import { agentLabel } from "../store/agents";
-import type { ItemController } from "../store/itemController";
+import { waitIdentity, type ItemController } from "../store/itemController";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
 import type { MentionDirectory } from "./MentionField";
@@ -78,6 +78,8 @@ export function WaitingSection(p: {
   attach?: AttachmentsEnv;
   /** Opens the Ask form at once: the viewer chose "Ask…" in the panel's light section (`WaitingShell.tsx`). */
   startAsking?: boolean;
+  /** The viewer answered (the questions, the quick reply) or cleared the wait on them. */
+  onAnswered?: () => void;
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [asking, setAsking] = createSignal(p.startAsking ?? false);
@@ -95,10 +97,7 @@ export function WaitingSection(p: {
     return p.controller.reloading;
   };
   /** Which question waits: a re-ask (even of the same agent) is another one. */
-  const waitId = (): string => {
-    const c = card();
-    return `${c?.waiting_on?.id ?? ""}\n${c?.waiting_since ?? ""}\n${c?.waiting_question ?? ""}`;
-  };
+  const waitId = (): string => waitIdentity(card());
   const candidates = (): Agent[] => (p.agents() ?? []).filter((a) => a.state === "active" && a.id !== p.self);
   const ask = (e: SubmitEvent): void => {
     e.preventDefault();
@@ -133,7 +132,8 @@ export function WaitingSection(p: {
   };
   const clear = (): void => {
     setRefused(null);
-    void p.write("clear the question", setBusy, () => p.controller.clearWaiting());
+    const mine = mineToAnswer();
+    void p.write("clear the question", setBusy, () => p.controller.clearWaiting()).then((ok) => ok && mine && p.onAnswered?.());
   };
   const readOnly = (): boolean => p.account !== "signed-in" || p.self === null;
   const questions = (): WaitQuestion[] | undefined => {
@@ -310,6 +310,7 @@ export function WaitingSection(p: {
                   if (h.waitId === undefined) throw new Error("These questions have no wait id.");
                   await p.controller.answerWait(h.waitId, answers, key);
                   setAnswered(h.waitId ?? "");
+                  p.onAnswered?.();
                 }}
               />
               <Show when={isReplaced()}>
@@ -343,12 +344,14 @@ export function WaitingSection(p: {
           frozen={frozen}
           asker={card()?.waiting_by?.name}
           wait={waitId}
+          same={(fresh, wait) => fresh.waiting_on?.id === p.self && waitIdentity(fresh) === wait}
           directory={p.directory}
           waitingOn={() => card()?.waiting_on?.id}
           draftKey={formsKey()}
           superseded={() => questions() !== undefined}
           onText={setReplyHasText}
           attach={p.attach}
+          onPosted={p.onAnswered}
         />
       </Show>
       <Show when={asking() && !readOnly()}>
@@ -419,6 +422,8 @@ function QuickReply(p: {
   frozen: () => boolean;
   asker: string | undefined;
   wait: () => string;
+  /** Whether the item as read now still shows `wait` (the wait the reply was posted for) on the viewer. */
+  same: (fresh: ItemCard, wait: string) => boolean;
   directory?: MentionDirectory;
   waitingOn: () => string | undefined;
   /** Where its text is kept for the page's life (by agent and item). */
@@ -429,6 +434,8 @@ function QuickReply(p: {
   onText: (has: boolean) => void;
   /** The panel's attachments (with the feature): the quick reply attaches files as the comment box does. */
   attach?: AttachmentsEnv;
+  /** The reply was posted (it answers and clears the wait). */
+  onPosted?: () => void;
 }): JSX.Element {
   const kept = replyDrafts.get(p.draftKey);
   const [body, setBodyRaw] = createSignal(kept?.text ?? "");
@@ -462,7 +469,8 @@ function QuickReply(p: {
     const chosen = env === undefined ? [] : files();
     void p
       .write("post the reply", setBusy, async () => {
-        const result = await p.controller.addComment(text, "comment", key);
+        // Read again first: a wait replaced since the pane loaded is not answered by this reply.
+        const result = await p.controller.replyToWait(text, key, (fresh) => p.same(fresh, wait));
         if (chosen.length === 0 || env === undefined) return;
         // The reply first (it answers and clears the wait), then each file on it.
         try {
@@ -478,6 +486,7 @@ function QuickReply(p: {
         setFiles([]);
         setDraftFor(null);
         setPostedFor(wait);
+        p.onPosted?.();
       });
   };
   const status = (): string => {

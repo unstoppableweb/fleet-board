@@ -23,12 +23,15 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   288). This is only a growth alarm: it counts code no user loads at once,
+#   292). This is only a growth alarm: it counts code no user loads at once,
 #   and the overhead of splitting (each chunk compresses alone and carries
 #   import glue: the same code as one bundle measured 205,674 B against
 #   230,954 B split, on 2026-11-15). It does not measure what a user loads.
 #
-# The total cap (the UI budget plan, agreed by the
+# The total cap: 292 KB (299,008 B) from 2026-12-05, for the "Waiting on you"
+# view's lazy chunk (main at 291,000 B; that view adds about 7.7 KB, after a
+# trim of its duplicate CSS), agreed by the orchestrator. Before it (the UI
+# budget plan, agreed by the
 # orchestrator 2026-11-15): 288 KB (294,912 B) from 2026-11-15, raised once
 # for Linear Visual Parity's phases 2 and 3 (about 40 KB), with main at
 # 231,132 B (first load 69,487 B; a typical task open 154,751 B; largest
@@ -47,7 +50,7 @@
 set -euo pipefail
 
 budget_kb="${UI_BUDGET_KB:-80}"
-total_budget_kb="${UI_TOTAL_BUDGET_KB:-288}"
+total_budget_kb="${UI_TOTAL_BUDGET_KB:-292}"
 chunk_budget_kb="${UI_CHUNK_BUDGET_KB:-40}"
 task_panel="${UI_TASK_PANEL:-src/views/ItemPanel.tsx}"
 dist="${1:-$(cd "$(dirname "$0")/.." && pwd)/crates/board-ui/web/dist}"

@@ -1,0 +1,108 @@
+// The Waiting on you view's list: the newest successful list read (P, every
+// page up to the cap), the address item's own read (A) when the list lacks
+// it, the selection's move when the selected row leaves, and the boards the
+// view drops. Read ordering and the reset's generations are race-sensitive,
+// so committed (AGENTS.md, "Test policy" 3).
+import { describe, expect, it } from "vitest";
+import { onCleanup } from "solid-js";
+import type { ItemCard, Rpc } from "../api/types";
+import { Entries } from "../views/entries";
+import { boardsToDrop, nextAfter, PAGE_CAP, rowsOf, WaitingPages } from "./triage";
+
+const card = (i: number, since = i, version = 1): ItemCard =>
+  ({ id: `itm_${i}`, board_id: "brd_a", number: i + 1, title: `t${i}`, version, waiting_since: since }) as unknown as ItemCard;
+const ids = (cards: readonly { card: ItemCard }[]): string[] => cards.map((row) => row.card.id);
+const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** A `find_items` of `all`, one page of 50 per call; each answer waits until `release` while `hold` is on. */
+const pagedRpc = (all: () => ItemCard[]) => {
+  const pending: Array<() => void> = [];
+  let hold = false;
+  const rpc = ((_method: string, params: { after?: string; limit: number }) => {
+    const from = params.after === undefined ? 0 : Number(params.after);
+    const items = all();
+    const next = from + params.limit < items.length ? String(from + params.limit) : undefined;
+    const page = { items: items.slice(from, from + params.limit), cursor: "c", ...(next === undefined ? {} : { next }) };
+    return hold ? new Promise((resolve) => pending.push(() => resolve(page))) : Promise.resolve(page);
+  }) as unknown as Rpc;
+  return { rpc, setHold: (on: boolean) => (hold = on), release: () => pending.splice(0).forEach((go) => go()) };
+};
+
+describe("WaitingPages (P)", () => {
+  it("reads every page up to the cap, newest wait first, and says more wait past it", async () => {
+    const fake = pagedRpc(() => Array.from({ length: 520 }, (_, i) => card(i)));
+    let ok: boolean | null = null;
+    const pages = new WaitingPages(fake.rpc, "me", (r) => (ok = r));
+    pages.refresh();
+    await expect.poll(() => ok).toBe(true);
+    expect(pages.items).toHaveLength(PAGE_CAP * 50);
+    expect(pages.more).toBe(true);
+    expect(pages.items?.[0]?.id).toBe("itm_499");
+    pages.dispose();
+  });
+
+  it("a read that started before a reset never publishes after it; the read after the reset does", async () => {
+    let list = [card(1), card(2)];
+    const fake = pagedRpc(() => list);
+    const told: boolean[] = [];
+    const pages = new WaitingPages(fake.rpc, "me", (ok) => told.push(ok));
+    fake.setHold(true);
+    pages.refresh();
+    await flush();
+    // The reset: the old timeline's read is in flight; a new read is asked for.
+    pages.clear();
+    list = [card(3)];
+    pages.refresh();
+    fake.release();
+    await flush();
+    expect(pages.items).toBeNull();
+    expect(told).toEqual([]);
+    fake.setHold(false);
+    fake.release();
+    await expect.poll(() => told.length).toBe(1);
+    expect(pages.items?.map((c) => c.id)).toEqual(["itm_3"]);
+    pages.dispose();
+  });
+});
+
+describe("rows (P plus A)", () => {
+  it("the address card adds a row only when the list lacks its item, or holds an older card of it", () => {
+    const listed = [card(1, 10), card(2, 20)];
+    expect(ids(rowsOf(listed, null))).toEqual(["itm_2", "itm_1"]);
+    expect(ids(rowsOf(listed, card(9, 30)))).toEqual(["itm_9", "itm_2", "itm_1"]);
+    // An older address card does not replace the listed one; a newer one does.
+    expect(rowsOf(listed, card(1, 5, 0)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(10);
+    expect(rowsOf(listed, card(1, 40, 2)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(40);
+  });
+});
+
+describe("the selection when its row leaves", () => {
+  it("the next row takes it, else the one above, else none", () => {
+    expect(nextAfter(["a", "b", "c"], "b", ["a", "c"])).toBe("c");
+    expect(nextAfter(["a", "b", "c"], "c", ["a", "b"])).toBe("b");
+    expect(nextAfter(["a", "b", "c"], "b", ["a"])).toBe("a");
+    expect(nextAfter(["a"], "a", [])).toBeNull();
+    // A row that was never listed moves nothing.
+    expect(nextAfter(["a", "b"], "z", ["a"])).toBeNull();
+  });
+});
+
+describe("boards the view drops", () => {
+  it("drops a board no row and not the pane use, and releases its entry's cleanups", () => {
+    const listed = [{ card: { ...card(1), board_id: "brd_rows" } as ItemCard }];
+    expect(boardsToDrop(["brd_rows", "brd_pane", "brd_old"], listed, "brd_pane")).toEqual(["brd_old"]);
+    const entries = new Entries<{ id: string }>(null);
+    let released = 0;
+    entries.open("brd_old", () => {
+      onCleanup(() => released++);
+      return { id: "brd_old" };
+    });
+    expect(entries.size).toBe(1);
+    entries.drop("brd_old");
+    expect([entries.size, entries.get("brd_old"), released]).toEqual([0, undefined, 1]);
+    // Opened again, it is a new entry with its own cleanups.
+    entries.open("brd_old", () => ({ id: "brd_old" }));
+    entries.dropAll();
+    expect(entries.size).toBe(0);
+  });
+});

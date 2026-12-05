@@ -300,6 +300,15 @@ export interface Related {
   title: string;
 }
 
+/**
+ * Which wait a card shows, as the quick reply compares it before it posts:
+ * the wait id, the agent it waits on, the asker, when it was asked and the
+ * question (a replacement asked by another agent in the same millisecond with
+ * the same text differs).
+ */
+export const waitIdentity = (card: ItemCard | null | undefined): string =>
+  [card?.wait_id, card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].map((part) => part ?? "").join("\n");
+
 export class ItemController {
   readonly store = new ItemStore();
   private disposed = false;
@@ -1169,6 +1178,23 @@ export class ItemController {
   }
 
   /**
+   * The quick reply: reads the item again and posts the comment only while
+   * the item still shows the wait the reply was written for (`same`); else it
+   * shows the item as read and refuses, keeping the draft (the caller's).
+   * shortcut: the read narrows the window but is not atomic; an optional `if_version` on `add_comment` would close it (a protocol change).
+   */
+  async replyToWait(body: string, key: string, same: (card: ItemCard) => boolean): Promise<CommentWritten> {
+    const id = this.requireId();
+    const timeline = this.timelineCount;
+    const { item } = await this.call("get_item", { item: id });
+    if (!same(item)) {
+      if (this.current(timeline)) this.written(item, timeline);
+      throw new Error("The question changed. Read the new question first.");
+    }
+    return this.addComment(body, "comment", key);
+  }
+
+  /**
    * Sets (an agent id) or clears (null) the owner. With `confirm` (the
    * daemon has `item.owner_guard`), a `conflict/already_owned` answer
    * re-reads the item and asks whether to take it from its owner; yes
@@ -1276,11 +1302,17 @@ export class ItemController {
     this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
   }
 
-  /** Clears the wait (`clear_waiting`); nothing changes when the item is not waiting. */
+  /**
+   * Clears the wait (`clear_waiting`); nothing changes when the item is not
+   * waiting. It carries the `if_version` of the item as loaded here, so a Clear
+   * from a stale panel cannot clear a wait asked after it (every wait change
+   * moves the version).
+   */
   async clearWaiting(): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    this.written((await this.call("clear_waiting", { item: id })).item, timeline);
+    const version = this.store.card?.version;
+    this.written((await this.call("clear_waiting", { item: id, ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */

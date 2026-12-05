@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
 import { ItemStore, MAX_EARLY } from "./item";
-import { COMMENT_PAGE, ItemController, MAX_PENDING, ReloadPendingError, type AttachmentTransport } from "./itemController";
+import { COMMENT_PAGE, ItemController, MAX_PENDING, ReloadPendingError, waitIdentity, type AttachmentTransport } from "./itemController";
 import { BoardController } from "./controller";
 import { mergeFeed } from "./feed";
 
@@ -2149,5 +2149,54 @@ describe("ItemStore: task relations reconcile by seq (phase 16)", () => {
     controller.store.applyDetail(withRelations(3, { duplicates: [rel("tsk_5", 5)] }), cursor(12));
     expect(controller.store.relations.duplicates).toEqual([]);
     expect(controller.store.relations.duplicateOf?.id).toBe("tsk_c");
+  });
+});
+
+describe("ItemController: waits", () => {
+  const me = { id: "agt_me", name: "me" };
+  const reads = (next: () => Partial<ItemDetail>) => ({
+    get_item: () => ({ item: detail(7, "", next()), cursor: cursor(5) }),
+    get_board: () => boardInfo,
+    list_comments: () => page([], 5),
+    item_history: () => page([], 5),
+  });
+
+  it("Clear sends the if_version of the item as this controller loaded it, so it never clears a newer wait", async () => {
+    const fake = fakeRpc({ ...reads(() => ({ waiting_on: me })), clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }) });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await c.clearWaiting();
+    expect(fake.calls.find((x) => x.method === "clear_waiting")?.params).toEqual({ item: itemId, if_version: 7 });
+  });
+
+  it("the quick reply reads the item again and refuses, posting nothing, when the wait changed", async () => {
+    let read = 0;
+    const asked = { waiting_on: me, waiting_since: 100, waiting_question: "Ship it?" };
+    const fake = fakeRpc({
+      ...reads(() => (read++ === 0 ? asked : { ...asked, waiting_since: 200, waiting_question: "Ship it now?" })),
+      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(7) }),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    await expect(c.replyToWait("Yes.", "key-1", (fresh) => fresh.waiting_since === 100)).rejects.toThrow("The question changed");
+    expect(fake.calls.some((x) => x.method === "add_comment")).toBe(false);
+    // The same wait still shown: it posts.
+    read = 0;
+    await c.replyToWait("Yes.", "key-2", (fresh) => fresh.waiting_since !== undefined);
+    expect(fake.calls.filter((x) => x.method === "add_comment")).toHaveLength(1);
+  });
+
+  it("the quick reply refuses a replacement by another asker with the same text in the same millisecond", async () => {
+    let read = 0;
+    const asked = { waiting_on: me, waiting_by: { id: "agt_one", name: "one" }, waiting_since: 100, waiting_question: "Ship it?" };
+    const fake = fakeRpc({
+      ...reads(() => (read++ === 0 ? asked : { ...asked, waiting_by: { id: "agt_two", name: "two" } })),
+      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(7) }),
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await c.load();
+    const shown = waitIdentity(c.store.card);
+    await expect(c.replyToWait("Yes.", "key-1", (fresh) => waitIdentity(fresh) === shown)).rejects.toThrow("The question changed");
+    expect(fake.calls.some((x) => x.method === "add_comment")).toBe(false);
   });
 });

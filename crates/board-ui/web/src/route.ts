@@ -134,16 +134,20 @@ export function unifiedItemHash(slug: string, item: number): string {
   return `${UNIFIED_HASH}/b/${encodeURIComponent(slug)}/i/${item}`;
 }
 
-/** The unified view a hash names (with an open item), or null for any other address. */
-export function parseUnifiedRoute(rawHash: string): UnifiedRoute | null {
+/**
+ * The unified view (`#/unified`), or with `view` "waiting" the "Waiting on
+ * you" view (`#/waiting`), that a hash names, with its item and the
+ * attachment previewed over it; null for any other address.
+ */
+export function parseUnifiedRoute(rawHash: string, view: "unified" | "waiting" = "unified"): UnifiedRoute | null {
   const hash = pathOf(rawHash);
-  const match = /^#\/unified(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
-  if (!match) return null;
-  if (match[1] === undefined || match[2] === undefined) return {};
+  const match = /^#\/(unified|waiting)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
+  if (!match || match[1] !== view) return null;
+  if (match[2] === undefined || match[3] === undefined) return {};
   try {
-    const number = Number(match[2]);
+    const number = Number(match[3]);
     if (!Number.isSafeInteger(number)) return {};
-    return { item: { slug: redactText(decodeURIComponent(match[1])), number, ...(match[3] ? { attachment: match[3] } : {}) } };
+    return { item: { slug: redactText(decodeURIComponent(match[2])), number, ...(match[4] ? { attachment: match[4] } : {}) } };
   } catch {
     return {};
   }

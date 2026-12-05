@@ -134,10 +134,23 @@
   margin: 0;
 }
 
-.waiting-toggle {
+.waiting-toggle,
+.waiting-link {
   display: inline-flex;
   align-items: center;
   gap: var(--space-tight);
+}
+
+/* The split entry: the view's link, then the quick view's chevron, as one control. */
+.waiting-link {
+  text-decoration: none;
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+}
+
+.waiting-link + .waiting-toggle {
+  padding: 0 var(--space-tight);
+  border-left: 0;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
 .waiting-list {
