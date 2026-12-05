@@ -2400,9 +2400,9 @@ generation right before they send:
   of the pending lookup before it settles the repoint or sends a payload.
 
 So, except for the known open paths below, a write or frame that boardd
-starts after a delete commits holds no removed text, and no write or frame
-to a credential starts after its revocation commits. A
-follow-up change closes these open paths:
+starts after a delete commits holds no removed text. Each write or frame
+starts only after a passing check; the next check applies to the later
+bytes. A follow-up change closes these open paths:
 
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
@@ -5243,8 +5243,8 @@ pending | retrying → cancelled
   or removed (an overflow digest superseded by a newer one),
   before it went out, when its channel is removed or replaced, or when the
   agent is disabled. A disable that commits during an attempt stops it at
-  its next check, and an expired agent gets nothing from its expiry time
-  on (§5 "Buffered copies").
+  its next check, and an expired agent's deliveries stop at the next check
+  after its expiry time (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
   row still `in_flight` belongs to a previous process. All of them go back to
   `retrying`, whatever their age. While running, a delivery whose attempt
