@@ -55,7 +55,7 @@ import { mentionLabel } from "./mentionOutcome";
 import { hiddenNote, projectTokens, tokenMarker } from "./tokenProjection";
 import { contextHref } from "./questions";
 import { resolvedExcerpt } from "./views/threadExcerpt";
-import { withheldTail, PREVIEW_OVERREAD } from "./views/previewCut";
+import { redactShown, withheldTail, PREVIEW_OVERREAD } from "./views/previewCut";
 import { TEXT_PREVIEW_MAX } from "./store/attachments";
 import { titleParts } from "./mentions";
 import { buildVector, GAP, gate2Form, gate2Preview, gateForm, gatePreview, gateTitle, PREFIX, seededBody, type VectorStep } from "./testForms";
@@ -2577,6 +2577,8 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     const text = `${"x".repeat(fill)} ${head}${GAP.repeat(500)}${BODY.slice(30)} done\n${"y".repeat(4000)}`;
     const page = (shown: string): string => redactTracked(shown, true).text;
     expect.soft(leaks(page(page(text))), "a token alone after a redaction: whole").toBe(false);
+    // The whole text keeps the same display rule as the cut text.
+    expect.soft(leaks(redactShown(text, true)), "the whole text").toBe(false);
     expect.soft(page(withheldTail(capped(text), "text")), "a token alone after a redaction: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${escaped}${PREFIX.slice(1)}`);
   }, LINEAR_TIMEOUT_MS);
 
