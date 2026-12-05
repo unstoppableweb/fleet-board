@@ -1,3 +1,5 @@
+#[cfg(feature = "conformance")]
+use std::{collections::HashMap, sync::LazyLock};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File, OpenOptions},
@@ -616,24 +618,56 @@ fn delete_leaf_at(shard: &File, digest: &str) -> Result<bool, BlobError> {
     }
 }
 
-fn delete_at(root: &File, key: &BlobKey) -> Result<(), BlobError> {
-    let shard = match open_dir_at(root, "sha256")
-        .and_then(|objects| open_dir_at(&objects, &key.digest_hex()[..2]))
-    {
-        Ok(shard) => shard,
-        Err(BlobError::NotFound) => return Ok(()),
-        Err(error) => return Err(error),
+#[cfg(feature = "conformance")]
+static DIRECTORY_SYNCS: LazyLock<Mutex<HashMap<(u64, u64), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(feature = "conformance")]
+/// Returns the number of successful delete directory syncs for the path.
+pub fn directory_syncs(path: &Path) -> u64 {
+    let Ok(metadata) = fs::metadata(path) else {
+        return 0;
     };
-    if delete_leaf_at(&shard, key.digest_hex())? {
-        shard.sync_all().map_err(map_io)?;
+    DIRECTORY_SYNCS
+        .lock()
+        .ok()
+        .and_then(|counts| counts.get(&(metadata.dev(), metadata.ino())).copied())
+        .unwrap_or(0)
+}
+
+fn sync_directory(directory: &File) -> Result<(), BlobError> {
+    directory.sync_all().map_err(map_io)?;
+    #[cfg(feature = "conformance")]
+    if let Ok(metadata) = directory.metadata()
+        && let Ok(mut counts) = DIRECTORY_SYNCS.lock()
+    {
+        *counts.entry((metadata.dev(), metadata.ino())).or_default() += 1;
     }
     Ok(())
+}
+
+fn delete_at(root: &File, key: &BlobKey) -> Result<(), BlobError> {
+    let objects = match open_dir_at(root, "sha256") {
+        Ok(objects) => objects,
+        Err(BlobError::NotFound) => return sync_directory(root),
+        Err(error) => return Err(error),
+    };
+    let shard = match open_dir_at(&objects, &key.digest_hex()[..2]) {
+        Ok(shard) => shard,
+        Err(BlobError::NotFound) => return sync_directory(&objects),
+        Err(error) => return Err(error),
+    };
+    delete_leaf_at(&shard, key.digest_hex())?;
+    sync_directory(&shard)
 }
 
 fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
     let objects = match open_dir_at(root, "sha256") {
         Ok(objects) => objects,
-        Err(BlobError::NotFound) => return Ok(0),
+        Err(BlobError::NotFound) => {
+            sync_directory(root)?;
+            return Ok(0);
+        }
         Err(error) => return Err(error),
     };
     let mut groups = BTreeMap::<&str, Vec<&str>>::new();
@@ -645,29 +679,37 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
     }
     let mut removed = 0_u64;
     let mut first_error = None;
+    let mut objects_synced = false;
     for (name, digests) in groups {
         let shard = match open_dir_at(&objects, name) {
             Ok(shard) => shard,
-            Err(BlobError::NotFound) => continue,
+            Err(BlobError::NotFound) => {
+                if !objects_synced {
+                    objects_synced = true;
+                    if let Err(error) = sync_directory(&objects) {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                continue;
+            }
             Err(error) => {
                 first_error.get_or_insert(error);
                 continue;
             }
         };
-        let mut touched = false;
+        let mut needs_sync = false;
         for digest in digests {
             match delete_leaf_at(&shard, digest) {
-                Ok(true) => {
-                    removed = removed.saturating_add(1);
-                    touched = true;
+                Ok(was_removed) => {
+                    removed = removed.saturating_add(u64::from(was_removed));
+                    needs_sync = true;
                 }
-                Ok(false) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
             }
         }
-        if touched && let Err(error) = shard.sync_all().map_err(map_io) {
+        if needs_sync && let Err(error) = sync_directory(&shard) {
             first_error.get_or_insert(error);
         }
     }

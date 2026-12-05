@@ -5870,7 +5870,8 @@ default is a later step.
     verified with `symlink_metadata` at open. A symlink or any other file type is
     refused. Staged and published files are 0600, created with `create_new`;
     every open of an object uses `O_NOFOLLOW` and refuses non-regular files.
-    Staging is emptied at open.
+    Staging is emptied at open. A delete of a missing blob syncs the
+    directory that holds or would hold it before it returns success.
   - Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
     sandbox; default-src 'none'`, the stored type, and `Content-Disposition:
     attachment` with the name in RFC 5987 form (`filename*=UTF-8''…`). A raw name

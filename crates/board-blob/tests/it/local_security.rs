@@ -13,7 +13,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use board_blob::{BlobError, BlobKey, BlobStore, LocalBlobStore};
+use board_blob::{BlobError, BlobKey, BlobStore, LocalBlobStore, directory_syncs};
 use board_core::StoreId;
 use nix::{sys::stat::Mode, unistd::mkfifo};
 use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
@@ -123,6 +123,41 @@ async fn pin_operations_use_the_open_root() -> Result<(), Box<dyn std::error::Er
         fs::read(root.join("store_id"))?,
         other_owner.to_string().as_bytes()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delete_of_a_missing_blob_syncs_its_directory() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let blob = publish_bytes(&store, b"blob to delete").await?;
+    let objects = root.join("sha256");
+    let shard = objects.join(&blob.as_str()[7..9]);
+
+    let before = directory_syncs(&shard);
+    store.delete(&blob).await?;
+    let synced = directory_syncs(&shard) - before;
+    assert_eq!(synced, 1, "a removed blob syncs its shard once");
+
+    for (path, label) in [
+        (&shard, "a missing leaf syncs its shard"),
+        (&objects, "a missing shard syncs the objects directory"),
+        (&root, "a missing objects directory syncs the root"),
+    ] {
+        let before = directory_syncs(path);
+        store.delete(&blob).await?;
+        assert_eq!(directory_syncs(path) - before, 1, "{label}");
+
+        let before = directory_syncs(path);
+        assert_eq!(store.delete_many(std::slice::from_ref(&blob)).await?, 0);
+        assert_eq!(directory_syncs(path) - before, 1, "{label}");
+
+        if path != &root {
+            fs::remove_dir(path)?;
+        }
+    }
     Ok(())
 }
 
