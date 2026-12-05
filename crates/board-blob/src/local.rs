@@ -31,7 +31,7 @@ use url::Url;
 
 use crate::{
     BlobError, BlobKey, BlobObject, BlobPage, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore,
-    PinnedBlobRoot, Staged,
+    Marker, PinnedBlobRoot, Staged,
     model::{copy_destination, copy_to_dir_streaming},
 };
 
@@ -271,6 +271,14 @@ impl LocalPinnedRoot {
 
 #[async_trait]
 impl PinnedBlobRoot for LocalPinnedRoot {
+    async fn confirm_marker(&self) -> Result<Marker, BlobError> {
+        self.run(confirm_marker_at).await
+    }
+
+    async fn install_marker(&self, id: StoreId) -> Result<(), BlobError> {
+        self.run(move |root| install_marker_at(root, id)).await
+    }
+
     async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
         self.run(read_store_id_at).await
     }
@@ -472,7 +480,7 @@ fn ensure_dir_at(parent: &File, name: &str) -> Result<(File, bool), BlobError> {
 
 const EMPTY_MARKER_GRACE: Duration = Duration::from_secs(30);
 
-fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
+fn open_marker_at(root: &File) -> Result<Option<(File, fs::Metadata)>, BlobError> {
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let file = match openat(root, STORE_ID_MARKER, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
@@ -485,21 +493,51 @@ fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
             "store_id is not a regular file".to_owned(),
         ));
     }
-    let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
-    if metadata.len() == 0 && age.is_some_and(|age| age >= EMPTY_MARKER_GRACE) {
-        return Err(BlobError::Corrupt("store_id is empty".to_owned()));
-    }
-    read_marker_contents(file).map(Some)
+    Ok(Some((file, metadata)))
 }
 
-pub(crate) fn read_marker_contents(reader: impl io::Read) -> Result<StoreId, BlobError> {
+fn marker_is_fresh(metadata: &fs::Metadata) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_none_or(|age| age < EMPTY_MARKER_GRACE)
+}
+
+fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
+    let Some((file, metadata)) = open_marker_at(root)? else {
+        return Ok(None);
+    };
+    if metadata.len() == 0 && !marker_is_fresh(&metadata) {
+        return Err(BlobError::Corrupt("store_id is empty".to_owned()));
+    }
+    read_marker_contents(file)?
+        .ok_or_else(|| BlobError::Unavailable("marker is empty".to_owned()))
+        .map(Some)
+}
+
+fn confirm_marker_at(root: &File) -> Result<Marker, BlobError> {
+    let Some((file, metadata)) = open_marker_at(root)? else {
+        return Ok(Marker::Absent);
+    };
+    let Some(id) = read_marker_contents(&file)? else {
+        return Ok(Marker::Empty {
+            fresh: marker_is_fresh(&metadata),
+        });
+    };
+    sync_marker(root, &file)?;
+    root.sync_all().map_err(sync_failed)?;
+    Ok(Marker::Present(id))
+}
+
+pub(crate) fn read_marker_contents(reader: impl io::Read) -> Result<Option<StoreId>, BlobError> {
     let mut contents = Vec::with_capacity(STORE_ID_MAX_BYTES + 1);
     reader
         .take((STORE_ID_MAX_BYTES + 1) as u64)
         .read_to_end(&mut contents)
         .map_err(map_io)?;
     if contents.is_empty() {
-        return Err(BlobError::Unavailable("marker is empty".to_owned()));
+        return Ok(None);
     }
     if contents.len() > STORE_ID_MAX_BYTES {
         return Err(BlobError::TooLarge {
@@ -509,30 +547,27 @@ pub(crate) fn read_marker_contents(reader: impl io::Read) -> Result<StoreId, Blo
     let id = std::str::from_utf8(&contents)
         .map_err(|_| BlobError::Corrupt("store_id is not UTF-8".to_owned()))?;
     id.parse()
+        .map(Some)
         .map_err(|_| BlobError::Corrupt("store_id is not a canonical id".to_owned()))
 }
 
+fn install_marker_at(root: &File, id: StoreId) -> Result<(), BlobError> {
+    install_store_id(root, id).map(|_| ())
+}
+
 fn write_store_id_at(root: &File, id: StoreId) -> Result<(), BlobError> {
-    let recorded = match read_store_id_at(root)? {
-        None => {
-            if install_store_id(root, id)? {
-                Some(id)
-            } else {
-                read_store_id_at(root)?
-            }
+    let marker = match confirm_marker_at(root)? {
+        Marker::Absent => {
+            install_marker_at(root, id)?;
+            confirm_marker_at(root)?
         }
-        recorded => recorded,
+        marker => marker,
     };
-    if recorded != Some(id) {
-        return Err(BlobError::Corrupt("store_id does not match".to_owned()));
+    match marker {
+        Marker::Present(recorded) if recorded == id => Ok(()),
+        Marker::Empty { fresh: true } => Err(BlobError::Unavailable("marker is empty".to_owned())),
+        _ => Err(BlobError::Corrupt("store_id does not match".to_owned())),
     }
-    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-    let file = File::from(
-        openat(root, STORE_ID_MARKER, flags, Mode::empty())
-            .map_err(|error| map_object_open_io(error.into()))?,
-    );
-    sync_marker(root, &file)?;
-    root.sync_all().map_err(sync_failed)
 }
 
 pub(crate) fn install_store_id(root: &File, id: StoreId) -> Result<bool, BlobError> {

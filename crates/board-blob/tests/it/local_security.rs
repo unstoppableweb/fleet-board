@@ -14,10 +14,11 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
+    time::{Duration, SystemTime},
 };
 
 use board_blob::{
-    BlobError, BlobKey, BlobStore, LocalBlobStore, after_leaf_check, directory_syncs,
+    BlobError, BlobKey, BlobStore, LocalBlobStore, Marker, after_leaf_check, directory_syncs,
     fail_directory_sync, fail_marker_sync, last_directory_sync, links_unsupported,
     short_marker_write, sync_clock,
 };
@@ -703,6 +704,41 @@ async fn a_short_marker_write_removes_the_marker() -> TestResult {
         let name = entry?.file_name();
         assert!(!name.as_encoded_bytes().starts_with(b".store_id."));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirm_marker_does_not_install() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let pinned = store.pin_root().await?;
+    let marker = root.join("store_id");
+    let id = StoreId::new();
+
+    assert_eq!(pinned.confirm_marker().await?, Marker::Absent);
+    assert!(!marker.exists());
+    pinned.install_marker(id).await?;
+    assert_eq!(pinned.confirm_marker().await?, Marker::Present(id));
+    fail_marker_sync(&root);
+    assert!(matches!(
+        pinned.confirm_marker().await,
+        Err(BlobError::Unavailable(_))
+    ));
+
+    fs::write(&marker, b"")?;
+    assert_eq!(
+        pinned.confirm_marker().await?,
+        Marker::Empty { fresh: true }
+    );
+    fs::File::options()
+        .write(true)
+        .open(&marker)?
+        .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+    assert_eq!(
+        pinned.confirm_marker().await?,
+        Marker::Empty { fresh: false }
+    );
     Ok(())
 }
 

@@ -4299,15 +4299,15 @@ under the lock.
   the same id.
   Each erase, collection pass, upload adoption and delete request pins the
   attachments directory once and checks the owner of the blob root through that
-  handle. When another database owns the blob root, an erase pass and a delete
-  request refuse with a retryable `unavailable` and change nothing. An upload
+  handle. When the owner of the blob root is not proven, an erase pass, a
+  collection pass and a delete request refuse and change nothing. The answer is
+  a retryable `unavailable` while the owner can still be proven, and a
+  non-retryable `unavailable` when another database owns the root. An upload
   checks the owner before it reads its body, and publishes through the pin that
   it checked. An upload to a root that another database owns is refused with a
-  non-retryable `unavailable`. A collection pass over a root that another
-  database owns deletes nothing and reports empty statistics. A delete request
-  gives the same retryable refusal when the attachments directory does not open.
-  A root with no marker is adopted by this database when the database references
-  attachment bytes.
+  non-retryable `unavailable`. A delete request gives a retryable refusal when
+  the attachments directory does not open. A root with no marker is adopted by
+  this database when the database references attachment bytes.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,

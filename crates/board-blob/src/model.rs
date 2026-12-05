@@ -221,9 +221,23 @@ impl fmt::Debug for Staged {
     }
 }
 
+/// The state of a blob root's owner marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    Absent,
+    Present(StoreId),
+    Empty { fresh: bool },
+}
+
 /// Operations bound to one open blob root.
 #[async_trait]
 pub trait PinnedBlobRoot: Send + Sync + fmt::Debug + 'static {
+    /// Reads the marker and syncs a valid marker and its root.
+    async fn confirm_marker(&self) -> Result<Marker, BlobError>;
+
+    /// Creates the marker if absent, without checking its contents.
+    async fn install_marker(&self, id: StoreId) -> Result<(), BlobError>;
+
     /// Reads the canonical store identity from this root.
     async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError>;
 
