@@ -1144,35 +1144,61 @@ impl AttachmentService {
     }
 
     async fn adopt_root(&self, pin: &Arc<dyn PinnedBlobRoot>, path: Gate) -> Result<(), ApiError> {
-        let page = pin
-            .list_page(None, 1)
+        let pending: HashSet<String> = self
+            .store
+            .pending_blob_erasures()
             .await
-            .map_err(|_| gate_unavailable())?;
-        if page.skipped {
-            return Err(ApiError::unavailable(
-                "attachment storage could not be inspected; retry later",
-                true,
-            ));
-        }
-        if !page.keys.is_empty()
-            && self
-                .store
-                .attachment_bytes_total()
+            .map_err(map_store_error)?
+            .into_iter()
+            .collect();
+        let mut after = None;
+        loop {
+            let page = pin
+                .list_page(after.as_ref(), COLLECT_PAGE_SIZE)
                 .await
-                .map_err(map_store_error)?
-                == 0
-        {
-            match path {
-                Gate::Collection => {
-                    tracing::error!("attachment.collector.blobs_without_attachment_rows");
-                }
-                Gate::UploadAdopt => tracing::error!("attachment.upload.unadopted_blob_store"),
-                _ => {}
+                .map_err(|_| gate_unavailable())?;
+            if page.skipped {
+                return Err(ApiError::unavailable(
+                    "attachment storage could not be inspected; retry later",
+                    true,
+                ));
             }
-            return Err(ApiError::unavailable(
-                "attachment storage cannot be used by this database; see the daemon log",
-                false,
-            ));
+            let keys = page.keys;
+            if keys.is_empty() {
+                break;
+            }
+            let strings = keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let referenced = self
+                .store
+                .attachment_keys_referenced(&strings)
+                .await
+                .map_err(map_store_error)?;
+            let unknown = strings
+                .iter()
+                .filter(|key| !referenced.contains(*key) && !pending.contains(*key))
+                .count();
+            if unknown > 0 {
+                match path {
+                    Gate::Collection => {
+                        tracing::error!(
+                            count = unknown,
+                            "attachment.collector.blobs_without_attachment_rows"
+                        );
+                    }
+                    Gate::UploadAdopt => {
+                        tracing::error!(count = unknown, "attachment.upload.unadopted_blob_store");
+                    }
+                    _ => {}
+                }
+                return Err(ApiError::unavailable(
+                    "attachment storage cannot be used by this database; see the daemon log",
+                    false,
+                ));
+            }
+            after = keys.last().cloned();
+            if keys.len() < COLLECT_PAGE_SIZE_USIZE {
+                break;
+            }
         }
         let store_id = self.store.store_id();
         pin.install_marker(store_id)
