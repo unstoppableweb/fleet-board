@@ -879,26 +879,27 @@ async fn task_answer(
     let item = checked_item(app, client, &raw_item, ItemKind::Task).await?;
     let snapshot = client.call::<GetItemMethod>(GetItemParams { item }).await?;
     let card = snapshot.item.card;
-    if expected_wait.is_some() && expected_wait != card.wait_id {
-        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
-    }
-    if card.waiting_on.is_none() {
-        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
-    }
-    let questions = card.waiting_questions.as_deref();
-    if questions.is_none() {
+    let card_id = card.id;
+    let (wait_id, questions) = if card.waiting_on.is_some() {
+        if expected_wait.is_some() && expected_wait != card.wait_id {
+            return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+        }
+        (card.wait_id, card.waiting_questions)
+    } else {
+        let (wait_id, questions) = latest_wait(client, card_id, expected_wait).await?;
+        (Some(wait_id), questions)
+    };
+    let Some(questions) = questions else {
         return Err(ApiError::invalid_request(
             "item is not waiting on a structured question group",
         )
         .into());
-    }
+    };
     let answers = match answers_source {
         Some(source) => answer::read_json::<Vec<WaitAnswer>>(&source).await?,
         None if std::io::stdin().is_terminal() => {
-            let questions = questions
-                .context("structured questions are missing")?
-                .to_vec();
-            tokio::task::spawn_blocking(move || answer::prompt(&questions))
+            let prompt_questions = questions.clone();
+            tokio::task::spawn_blocking(move || answer::prompt(&prompt_questions))
                 .await
                 .context("answer prompt task")??
         }
@@ -909,20 +910,52 @@ async fn task_answer(
             .into());
         }
     };
-    let questions = questions.context("structured questions are missing")?;
-    let resolved = board_core::resolve_wait_answers(questions, answers.clone())?;
-    board_core::render_wait_answers(questions, &resolved)?;
+    let resolved = board_core::resolve_wait_answers(&questions, answers.clone())?;
+    board_core::render_wait_answers(&questions, &resolved)?;
     value::<AnswerWaitMethod>(
         client,
         AnswerWaitParams {
-            item: ItemRef::Id(card.id),
+            item: ItemRef::Id(card_id),
             kind: Some(ItemKind::Task),
-            wait: expected_wait.or(card.wait_id),
+            wait: expected_wait.or(wait_id),
             answers,
             if_version: None,
         },
     )
     .await
+}
+
+/// Reads the latest wait for a task with no active wait so an unkeyed
+/// `task answer` can answer a cleared (or freshly re-activated) wait when the
+/// daemon announces `wait.reactivate`.
+async fn latest_wait(
+    client: &Client,
+    item_id: board_core::ItemId,
+    expected_wait: Option<board_core::WaitId>,
+) -> Result<(board_core::WaitId, Option<Vec<WaitQuestion>>)> {
+    if !client
+        .welcome()
+        .manifest
+        .has_feature(board_protocol::feature::WAIT_REACTIVATE)
+    {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    let latest = client
+        .call::<rpc::GetWaitMethod>(rpc::GetWaitParams {
+            item: ItemRef::Id(item_id),
+            kind: Some(ItemKind::Task),
+        })
+        .await?;
+    let Some(wait) = latest.wait else {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    };
+    if wait.state == board_core::WaitState::Answered {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    if expected_wait.is_some_and(|expected| expected != wait.wait_id) {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    Ok((wait.wait_id, wait.questions))
 }
 
 async fn description(raw: Option<String>) -> Result<Option<Description>> {
