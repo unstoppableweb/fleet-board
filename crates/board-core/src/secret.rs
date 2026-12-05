@@ -59,15 +59,12 @@
 //!    `>`) after it. Blanks between the `\` and the break are left out
 //!    before the hard break is read, as the web's parser trims each line's
 //!    end first (#173 review run 4). Two breaks (a blank line) never join
-//!    two blocks. Two known notes by design, each pinned by a shared vector
-//!    and a control row: a list marker after the break, and a
-//!    Markdown-escaped backslash right before it, stay between the two
-//!    parts, so they do not join them. The raw text holds no whole token
-//!    there; the web hides the second case (it is stricter), so the parity
-//!    rule holds. As the web reads it since #164: blanks right before a
-//!    line break are left out (they hang unseen), and U+2028 and U+2029 are
-//!    left out like invisible characters (any number), with a line start
-//!    after each.
+//!    two blocks. In the Markdown reading, a shown backslash right before a
+//!    break is a hard break too, and a CR and an LF with only omitted
+//!    characters between them are one break. As the web reads it: blanks right
+//!    before a line break are left out (they hang unseen), and U+2028 and
+//!    U+2029 are left out like invisible characters (any number), with a line
+//!    start after each.
 //! 6. The underscore can be Markdown-escaped (`bat\_`). ASCII case is folded.
 //!    In the Markdown reading, an escaped character is shown as itself, so an
 //!    escaped backslash before the underscore (`bat\\_`, shown as `bat\_`)
@@ -95,6 +92,9 @@ use icu_properties::{
 
 /// The number of base32 characters after `bat_` in a token.
 const BODY_LEN: u8 = 52;
+
+/// The most kept backslashes read between the prefix and the body.
+const MAX_SLOT_BACKSLASHES: usize = 4;
 
 const CATEGORY: CodePointMapDataBorrowed<'static, GeneralCategory> =
     CodePointMapData::<GeneralCategory>::new();
@@ -186,13 +186,29 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
         if rest.is_empty() {
             return None;
         }
-        let end = rest.find(is_break).map_or(rest.len(), |at| {
-            at + if rest[at..].starts_with("\r\n") { 2 } else { 1 }
-        });
+        let end = rest
+            .find(is_break)
+            .map_or(rest.len(), |at| at + line_end_len(&rest[at..]));
         let (line, tail) = rest.split_at(end);
         rest = tail;
         Some(line)
     })
+}
+
+/// The length of the line end that `from` starts with (its first character is
+/// a break): CRLF is one, and so is a bare CR with only blanks before an LF, as
+/// the matcher reads it (an LF joins an open CR across blanks).
+fn line_end_len(from: &str) -> usize {
+    if from.starts_with("\r\n") {
+        return 2;
+    }
+    if let Some(after) = from.strip_prefix('\r') {
+        let rest = after.trim_start_matches(is_blank);
+        if rest.starts_with('\n') {
+            return from.len() - rest.len() + 1;
+        }
+    }
+    1
 }
 
 /// For a short field (a name, a key, a label, a subject): the whole
@@ -655,6 +671,9 @@ struct Separator {
     marks: bool,
     /// Underscores the Markdown reading left out (saturating).
     underscores: u8,
+    /// Whether two line breaks have nothing between them but blanks and
+    /// invisible characters: a blank line.
+    blank: bool,
 }
 
 impl Separator {
@@ -684,6 +703,12 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
     let mut made = Vec::with_capacity(symbols.len());
     let mut separator = Separator::default();
     let mut line_start = false;
+    // Whether an unmatched CR is open before the next kept character: omitted
+    // classes keep it open so a following LF joins it as one break.
+    let mut cr_open = false;
+    // Whether the last thing read was a line break (blanks and invisible
+    // characters do not change that).
+    let mut after_break = false;
     // Blanks held back, each with the separator before it: left out before a
     // line break or a line separator (they hang unseen at a line's end, the
     // web's rule since #164), else kept as characters. Each blank is held
@@ -716,10 +741,14 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
             // A hard break: the break is read next. Blanks between the `\`
             // and the break hang at the line's end and are left out first, as
             // the web's parser trims each line's end before it reads a hard
-            // break (#173 review run 4). The `\` is shown, so blanks held
-            // before it stay.
-            if let Some(index) = break_after_blanks(symbols, at) {
-                keep_held(&mut held, &mut chars, &mut separators, &mut made);
+            // break. Blanks held before the `\` hang at
+            // the line's end too, so they are left out. Applies only with no
+            // prior break in `separator`; after a break, the `\` stays kept so
+            // a prefix slot can match it.
+            if separator.breaks == 0
+                && let Some(index) = break_after_blanks(symbols, at)
+            {
+                drop_held(&mut held, &mut separator);
                 separator.gap |= index > at;
                 at = index;
                 continue;
@@ -729,6 +758,7 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
                 separator.gap |= index > at;
                 separator.underscores = separator.underscores.saturating_add(1);
                 line_start = false;
+                after_break = false;
                 at = index + 1;
                 continue;
             }
@@ -748,12 +778,24 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
         }
         if is_break(character) {
             drop_held(&mut held, &mut separator);
+            // An LF joins an open CR separated only by omitted characters.
+            if character == '\n' && cr_open {
+                cr_open = false;
+                after_break = true;
+                line_start = true;
+                continue;
+            }
             if character == '\r'
                 && let Some((index, '\n', _)) = next
             {
                 separator.gap |= index > at;
                 at = index + 1;
+                cr_open = false;
+            } else {
+                cr_open = character == '\r';
             }
+            separator.blank |= after_break;
+            after_break = true;
             separator.breaks = separator.breaks.saturating_add(1);
             line_start = true;
             continue;
@@ -779,6 +821,7 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
                 separator.marks = true;
             }
             line_start = false;
+            after_break = false;
             continue;
         }
         keep_held(&mut held, &mut chars, &mut separators, &mut made);
@@ -792,6 +835,8 @@ fn kept(symbols: &[Symbol], reading: Reading) -> (Vec<u8>, Vec<Separator>, Vec<b
         separators.push(separator);
         separator = Separator::default();
         line_start = false;
+        cr_open = false;
+        after_break = false;
     }
     keep_held(&mut held, &mut chars, &mut separators, &mut made);
     (chars, separators, made)
@@ -837,54 +882,131 @@ fn drop_held(held: &mut Vec<Separator>, separator: &mut Separator) {
 fn reading_holds_token(symbols: &[Symbol], reading: Reading) -> bool {
     let (chars, separators, made) = kept(symbols, reading);
     let len = chars.len();
+    let markdown = reading == Reading::Markdown;
+    // One optional break after `pos`: at most one break in `separators[pos + 1]`.
+    let plain_join = |pos: usize| -> Option<usize> {
+        (pos + 1 < len && separators[pos + 1].joins()).then_some(pos + 1)
+    };
+    // In the Markdown reading, a kept `\` with no break before it and one break
+    // after it is a hard break that joins `pos` to `pos + 2`.
+    let hard_break = |pos: usize| -> Option<usize> {
+        (markdown
+            && pos + 2 < len
+            && chars[pos + 1] == b'\\'
+            && separators[pos + 1].breaks == 0
+            && separators[pos + 2].breaks == 1)
+            .then_some(pos + 2)
+    };
+    // The kept indices one optional break (plain or Markdown hard break) can
+    // reach after `pos`.
+    let step_break = |pos: usize| [plain_join(pos), hard_break(pos)];
+    // The next kept `byte` after `pos` across one optional break.
+    let step_char = |pos: usize, byte: u8| -> Option<usize> {
+        plain_join(pos)
+            .filter(|&next| chars[next] == byte)
+            .or_else(|| hard_break(pos).filter(|&next| chars[next] == byte))
+    };
+    // The next kept body character after `pos` across one optional break.
+    let next_body = |pos: usize| -> Option<usize> {
+        plain_join(pos)
+            .filter(|&next| is_body(chars[next]))
+            .or_else(|| hard_break(pos).filter(|&next| is_body(chars[next])))
+    };
     // `run[j]`: how many body characters go on from `j` (at most 53).
     let mut run = vec![0_u8; len];
     for j in (0..len).rev() {
         if is_body(chars[j]) {
-            let next = if j + 1 < len && separators[j + 1].joins() {
-                run[j + 1]
-            } else {
-                0
-            };
+            let next = next_body(j).map_or(0, |k| run[k]);
             run[j] = next.saturating_add(1).min(BODY_LEN + 1);
         }
     }
     let joined = |at: usize, byte: u8| chars.get(at) == Some(&byte) && separators[at].joins();
     (0..len).any(|start| {
-        if chars[start] != b'b' || !joined(start + 1, b'a') || !joined(start + 2, b't') {
+        if chars[start] != b'b' {
             return false;
         }
+        let Some(a_idx) = step_char(start, b'a') else {
+            return false;
+        };
+        let Some(t_idx) = step_char(a_idx, b't') else {
+            return false;
+        };
         let body = match reading {
             Reading::Plain => {
-                let mut at = start + 3;
+                let mut at = t_idx + 1;
                 if joined(at, b'\\') {
                     at += 1;
                 }
                 if !joined(at, b'_') {
                     return false;
                 }
+                if at + 1 >= len || !separators[at + 1].joins() {
+                    return false;
+                }
                 at + 1
             }
             Reading::Markdown => {
-                // `bat`, an optional backslash (shown: an escaped one), and
-                // a mark run that holds the underscore (the web's `\\?_`).
-                let mut at = start + 3;
-                if joined(at, b'\\') {
-                    at += 1;
-                }
-                if separators
-                    .get(at)
-                    .is_none_or(|separator| separator.underscores == 0)
+                // After `t`, match an optional `(break, kept backslash)` slot
+                // and a break before the first body character. Kept characters
+                // between `t_idx` and `body` are backslashes, so `body` is unique.
+                // The page also reads a break on each side of the underscore, so
+                // a run of kept backslashes with at most two breaks in all is read
+                // too (more than the web reads, never less).
+                let exact = next_body(t_idx).or_else(|| {
+                    step_break(t_idx)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&slot| chars[slot] == b'\\')
+                        .find_map(next_body)
+                });
+                let body = if let Some(body) = exact {
+                    body
+                } else {
+                    let run = chars[t_idx + 1..]
+                        .iter()
+                        .take(MAX_SLOT_BACKSLASHES)
+                        .take_while(|&&byte| byte == b'\\')
+                        .count();
+                    let body = t_idx + 1 + run;
+                    let gaps = &separators[t_idx + 1..=body.min(len - 1)];
+                    let breaks: usize = gaps
+                        .iter()
+                        .map(|separator| usize::from(separator.breaks))
+                        .sum();
+                    // A blank line never joins: no two breaks side by side.
+                    if run == 0
+                        || body >= len
+                        || !is_body(chars[body])
+                        || breaks > 2
+                        || gaps.iter().any(|separator| separator.blank)
+                    {
+                        return false;
+                    }
+                    body
+                };
+                // At least one omitted underscore must sit between `t` and `body`.
+                if !separators[t_idx + 1..=body]
+                    .iter()
+                    .any(|separator| separator.underscores > 0)
                 {
                     return false;
                 }
-                at
+                body
             }
         };
-        if body >= len || !separators[body].joins() || run[body] < BODY_LEN {
+        if run[body] < BODY_LEN {
             return false;
         }
-        let end = body + usize::from(BODY_LEN);
+        // Walk 51 body steps to find the 52nd body character; kept hard-break
+        // backslashes shift its index past `body + 51`.
+        let mut last = body;
+        for _ in 1..BODY_LEN {
+            let Some(next) = next_body(last) else {
+                return false;
+            };
+            last = next;
+        }
+        let end = last + 1;
         // The shape's edges, the same in each decoding: none at the start
         // (what comes before `bat_` does not matter, #173 review run 2), and
         // no letter or digit as written right after the 52nd character. One
@@ -1475,6 +1597,20 @@ mod tests {
             redact_tokens(&cr) == format!("keep\rthis\r\r{TOKEN_REMOVED}\r\rkeep"),
             "a bare CR blank line does not split two blocks"
         );
+        // A CR, blanks and an LF are one line end in the matcher, so they are
+        // no blank line: the token's block stays whole and the others stay.
+        let (head, tail) = token.split_at(20);
+        for blanks in [" ", "  ", "\t"] {
+            let split = format!("keep one\n\nsee {head}\r{blanks}\n{tail} here\n\nkeep two");
+            assert!(
+                holds_token(&split),
+                "the matcher joins a CR, blanks and an LF"
+            );
+            assert!(
+                redact_tokens(&split) == format!("keep one\n\n{TOKEN_REMOVED}\n\nkeep two"),
+                "a CR, blanks and an LF split a block"
+            );
+        }
     }
 
     #[test]
@@ -1511,7 +1647,13 @@ mod tests {
     #[test]
     fn the_marker_holds_no_token_and_clean_text_is_unchanged() {
         assert!(!holds_token(TOKEN_REMOVED));
-        for text in ["", "no token here", "bat_ alone\n\n\nbat_xxx", "\n\n"] {
+        for text in [
+            "",
+            "no token here",
+            "bat_ alone\n\n\nbat_xxx",
+            "\n\n",
+            "one\r \ntwo",
+        ] {
             assert!(matches!(redact_tokens(text), Cow::Borrowed(same) if same == text));
             assert!(matches!(redact_short(text), Cow::Borrowed(same) if same == text));
         }
