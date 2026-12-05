@@ -16,7 +16,7 @@ use std::{
 };
 
 use crate::map_store_error;
-use board_blob::{BlobError, BlobKey, BlobLock, BlobObject, BlobStore, sniff};
+use board_blob::{BlobError, BlobKey, BlobLock, BlobObject, BlobStore, PinnedBlobRoot, sniff};
 use board_core::{
     AgentId, AgentLookup, Attachment, AttachmentId, AttachmentName, BlobDigest, CommentId,
     ConflictReason, ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, StoreId,
@@ -322,6 +322,7 @@ impl AttachmentService {
         let space_reservation = self
             .reserve_space(request.content_length.unwrap_or(self.limits.max_bytes))
             .await?;
+        self.precheck_owner().await?;
         // The slot is held only while the body keeps arriving: a stall or the
         // overall deadline cancels staging, whose guard removes the partial
         // file, and returning releases the slot.
@@ -447,13 +448,15 @@ impl AttachmentService {
             Ok(()) => self.ensure_store_id_recorded().await,
             Err(error) => Err(error),
         };
-        if let Err(error) = checked {
-            drop(blob_guard);
-            self.blobs.discard(staged).await;
-            return Err(error);
-        }
-        let blob = self
-            .blobs
+        let pinned = match checked {
+            Ok(pinned) => pinned,
+            Err(error) => {
+                drop(blob_guard);
+                self.blobs.discard(staged).await;
+                return Err(error);
+            }
+        };
+        let blob = pinned
             .publish(staged)
             .await
             .map_err(|error| map_blob_error(&error))?;
@@ -601,11 +604,10 @@ impl AttachmentService {
 
     /// Checks the marker before a delete changes the database.
     pub async fn check_blob_root_owner(&self) -> Result<(), ApiError> {
-        let pinned = self
-            .blobs
-            .pin_root()
-            .await
-            .map_err(|error| map_blob_error(&error))?;
+        let pinned = self.blobs.pin_root().await.map_err(|error| {
+            tracing::error!(error = %blob_error_kind(&error), "attachment.delete_gate.pin_failed");
+            ApiError::unavailable("attachment storage owner is unknown; retry later", true)
+        })?;
         match classify_owner(pinned.read_store_id().await, self.store.store_id()).0 {
             OwnerState::Same | OwnerState::Absent => Ok(()),
             OwnerState::Other | OwnerState::Transient(_) => Err(ApiError::unavailable(
@@ -1144,13 +1146,27 @@ impl AttachmentService {
         ))
     }
 
+    async fn precheck_owner(&self) -> Result<(), ApiError> {
+        let pinned = self
+            .blobs
+            .pin_root()
+            .await
+            .map_err(|error| map_blob_error(&error))?;
+        let (owner, kind) = classify_owner(pinned.read_store_id().await, self.store.store_id());
+        match owner {
+            OwnerState::Same | OwnerState::Absent => Ok(()),
+            OwnerState::Other => Err(upload_owner_refusal(kind)),
+            OwnerState::Transient(error) => Err(map_blob_error(&error)),
+        }
+    }
+
     /// Makes sure the blob store records this database's `store_id` before
     /// anything is published to it. A fresh root (no id, no blobs) is
     /// adopted here, so a store whose first attachments are deleted before
     /// the first collection pass still collects them. A root that records
     /// another database's id refuses uploads, and so does one with blobs but
     /// no id while this database references no attachment bytes.
-    async fn ensure_store_id_recorded(&self) -> Result<(), ApiError> {
+    async fn ensure_store_id_recorded(&self) -> Result<Arc<dyn PinnedBlobRoot>, ApiError> {
         let store_id = self.store.store_id();
         let pinned = self
             .blobs
@@ -1158,7 +1174,7 @@ impl AttachmentService {
             .await
             .map_err(|error| map_blob_error(&error))?;
         let (owner, kind) = match classify_owner(pinned.read_store_id().await, store_id) {
-            (OwnerState::Same, _) => return Ok(()),
+            (OwnerState::Same, _) => return Ok(pinned),
             (OwnerState::Absent, _) => {
                 // The collector's adoption rule: a root with blobs but no id
                 // is adopted only by a database that already references
@@ -1194,19 +1210,9 @@ impl AttachmentService {
             classified => classified,
         };
         match owner {
-            OwnerState::Same => Ok(()),
+            OwnerState::Same => Ok(pinned),
             OwnerState::Transient(error) => Err(map_blob_error(&error)),
-            OwnerState::Other | OwnerState::Absent => {
-                if let Some(error) = kind {
-                    tracing::error!(error = %error, "attachment.upload.owner_unknown");
-                } else {
-                    tracing::error!("attachment.upload.store_id_mismatch");
-                }
-                Err(ApiError::unavailable(
-                    "attachment storage belongs to another database; see the daemon log",
-                    false,
-                ))
-            }
+            OwnerState::Other | OwnerState::Absent => Err(upload_owner_refusal(kind)),
         }
     }
 
@@ -1412,9 +1418,23 @@ fn classify_owner(
         Ok(Some(recorded)) if recorded == store_id => (OwnerState::Same, None),
         Ok(Some(_)) => (OwnerState::Other, None),
         Ok(None) => (OwnerState::Absent, None),
-        Err(error @ BlobError::Corrupt(_)) => (OwnerState::Other, Some(blob_error_kind(&error))),
+        Err(error @ (BlobError::Corrupt(_) | BlobError::TooLarge { .. })) => {
+            (OwnerState::Other, Some(blob_error_kind(&error)))
+        }
         Err(error) => (OwnerState::Transient(error), None),
     }
+}
+
+fn upload_owner_refusal(kind: Option<&str>) -> ApiError {
+    if let Some(error) = kind {
+        tracing::error!(error = %error, "attachment.upload.owner_unknown");
+    } else {
+        tracing::error!("attachment.upload.store_id_mismatch");
+    }
+    ApiError::unavailable(
+        "attachment storage belongs to another database; see the daemon log",
+        false,
+    )
 }
 
 fn blob_error_kind(error: &BlobError) -> &'static str {

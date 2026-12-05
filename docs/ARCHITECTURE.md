@@ -4217,14 +4217,16 @@ under the lock.
   alone, while a live store whose last attachment was deleted still
   reclaims its blobs. The grace rule above covers an older `board.db` with
   the same id.
-  Each erase, collection pass and upload adoption pins the attachments directory
-  once; the marker check and the delete use that handle. An erase pass and each
-  of the four delete requests (comment, item, board and attachment) refuse an
-  owner that is not proven: nothing is deleted or retired, and the answer is a
-  retryable `unavailable`. A collection pass that does not prove the owner logs
-  it, deletes nothing and returns empty statistics; an upload refuses with a
-  non-retryable `unavailable`. A root with no marker is adopted by this database
-  when the database references attachment bytes.
+  Each erase, collection pass, upload adoption and delete request pins the
+  attachments directory once and checks the owner of the blob root through that
+  handle. When the owner is not proven, the operation refuses with a retryable
+  `unavailable` and changes nothing. An upload checks the owner before it reads
+  its body, and publishes through the pin that it checked. An upload to a root
+  that another database owns is refused with a non-retryable `unavailable`. A
+  collection pass over a root that another database owns deletes nothing and
+  reports empty statistics. A delete request gives the same retryable refusal
+  when the attachments directory does not open. A root with no marker is adopted
+  by this database when the database references attachment bytes.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,
