@@ -711,8 +711,7 @@ pub enum DeliveryFailureReason {
     Timeout,
     /// The process could not start.
     SpawnFailed,
-    /// The process may have started; it was stopped and reaped before the
-    /// retry.
+    /// The process may have started; the same messages may arrive again.
     MaybeStarted,
     /// No `fleet` executable was found when boardd started.
     FleetNotFound,

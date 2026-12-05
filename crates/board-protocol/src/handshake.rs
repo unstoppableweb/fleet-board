@@ -149,8 +149,8 @@ pub mod feature {
     /// finished batch) for the local administrator, the agent itself and an
     /// agent that shares a board with it.
     pub const DELIVERY_SUMMARY: &str = "delivery.summary";
-    /// The failure reason `maybe_started` (the process may have started; it
-    /// was stopped and reaped before the retry) and the private inbox event
+    /// The failure reason `maybe_started` (the process may have started and the
+    /// same messages may arrive again) and the private inbox event
     /// `delivery_maybe_started` with the attempt.
     pub const DELIVERY_MAYBE_STARTED: &str = "delivery.maybe_started";
     /// Daemon status reports held delivery channels and unresolved reaps.
