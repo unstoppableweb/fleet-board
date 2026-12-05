@@ -3516,7 +3516,8 @@ One database file `$BOARD_HOME/board.db`.
      (include each sidecar that exists). Keep this copy separate from the restore.
      Only then remove the original `board.db-wal` and `board.db-shm`, if present.
      Replace `board.db` with `board.db.pre-32.bak`.
-  3. Restore the retained attachments, including `attachments/store_id`, that
+  3. Stop the daemon before you replace `attachments/` or its `store_id`.
+     Restore the retained attachments, including `attachments/store_id`, that
      match the restored database. Check every referenced blob's digest and size.
      Move blobs written after the backup to a separate archive, outside
      `attachments/`. Do not delete a blob that the restored database references.
@@ -4216,6 +4217,10 @@ under the lock.
   alone, while a live store whose last attachment was deleted still
   reclaims its blobs. The grace rule above covers an older `board.db` with
   the same id.
+  Each erase, collection pass and upload adoption pins the attachments directory
+  once; the marker check and the delete use that handle. An erase, a collection
+  pass or a delete refuses an unknown owner: nothing is deleted, and the answer
+  is retryable.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,

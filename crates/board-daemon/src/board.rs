@@ -1997,6 +1997,9 @@ impl Board {
                     .resolve_board(&params.board)
                     .await
                     .map_err(map_store_error)?;
+                if let Some(attachments) = self.attachments.as_ref() {
+                    attachments.check_blob_root_owner().await?;
+                }
                 let written = self
                     .store
                     .delete_board(ctx, board)
@@ -3547,6 +3550,9 @@ impl Board {
             }
             RequestBody::DeleteItem(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
+                if let Some(attachments) = self.attachments.as_ref() {
+                    attachments.check_blob_root_owner().await?;
+                }
                 let written = self
                     .store
                     .delete_item(
@@ -3816,6 +3822,9 @@ impl Board {
                 })
             }
             RequestBody::DeleteComment(params) => {
+                if let Some(attachments) = self.attachments.as_ref() {
+                    attachments.check_blob_root_owner().await?;
+                }
                 let written = self
                     .store
                     .delete_comment(ctx, params.comment)
@@ -3982,6 +3991,7 @@ impl Board {
                     .attachments
                     .as_ref()
                     .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
+                attachments.check_blob_root_owner().await?;
                 let written = attachments
                     .delete(
                         ctx,

@@ -601,6 +601,23 @@ impl AttachmentService {
         }
     }
 
+    /// Checks the marker before a delete changes the database.
+    pub async fn check_blob_root_owner(&self) -> Result<(), ApiError> {
+        let pinned = self
+            .blobs
+            .pin_root()
+            .await
+            .map_err(|error| map_blob_error(&error))?;
+        match pinned.read_store_id().await {
+            Ok(None) => Ok(()),
+            Ok(Some(recorded)) if recorded == self.store.store_id() => Ok(()),
+            _ => Err(ApiError::unavailable(
+                "attachment storage owner is unknown; retry later",
+                true,
+            )),
+        }
+    }
+
     /// Erases the blob files left for erasure: files that no
     /// attachment used any more when a comment delete committed, and files
     /// that an upload published before its attachment commit failed. It
@@ -623,6 +640,24 @@ impl AttachmentService {
         if keys.is_empty() {
             return Ok(report);
         }
+        let pinned = self
+            .blobs
+            .pin_root()
+            .await
+            .map_err(|error| map_blob_error(&error))?;
+        let owner_error = match pinned.read_store_id().await {
+            Ok(Some(recorded)) if recorded == self.store.store_id() => None,
+            Ok(Some(_)) => Some("store_id_mismatch"),
+            Ok(None) => Some("store_id_missing"),
+            Err(error) => Some(blob_error_kind(&error)),
+        };
+        if let Some(error) = owner_error {
+            tracing::error!(error, "attachment.erase.owner_unknown");
+            return Err(ApiError::unavailable(
+                "attachment storage owner is unknown; retry later",
+                true,
+            ));
+        }
         let used = self
             .store
             .attachment_keys_referenced(&keys)
@@ -639,7 +674,7 @@ impl AttachmentService {
                 done.push(BlobErasure::Erased(key));
                 continue;
             };
-            match self.blobs.delete(&blob).await {
+            match pinned.delete(&blob).await {
                 Ok(()) => {
                     report.erased = report.erased.saturating_add(1);
                     done.push(BlobErasure::Erased(key));
@@ -679,18 +714,25 @@ impl AttachmentService {
         let _pass = CollectorPass(&self.collector_running);
         self.deleted_since_pass.swap(0, Ordering::AcqRel);
         let store_id = self.store.store_id();
-        match self
+        let pinned = self
             .blobs
-            .read_store_id()
+            .pin_root()
             .await
-            .map_err(|error| map_blob_error(&error))?
-        {
-            Some(recorded) if recorded != store_id => {
+            .map_err(|error| map_blob_error(&error))?;
+        match pinned.read_store_id().await {
+            Err(error) => {
+                tracing::error!(
+                    error = %blob_error_kind(&error),
+                    "attachment.collector.owner_unknown"
+                );
+                return Ok(CollectionStats::default());
+            }
+            Ok(Some(recorded)) if recorded != store_id => {
                 tracing::error!("attachment.collector.store_id_mismatch");
                 return Ok(CollectionStats::default());
             }
-            Some(_) => {}
-            None => {
+            Ok(Some(_)) => {}
+            Ok(None) => {
                 // First pass over a blob store that records no owner: adopt
                 // it, unless blobs exist while this database references no
                 // attachment bytes. That is a fresh or wrong `board.db` (for
@@ -703,8 +745,7 @@ impl AttachmentService {
                     .attachment_bytes_total()
                     .await
                     .map_err(map_store_error)?;
-                let any_blob = !self
-                    .blobs
+                let any_blob = !pinned
                     .list(None, 1)
                     .await
                     .map_err(|error| map_blob_error(&error))?
@@ -716,7 +757,7 @@ impl AttachmentService {
                     );
                     return Ok(CollectionStats::default());
                 }
-                self.blobs
+                pinned
                     .write_store_id(store_id)
                     .await
                     .map_err(|error| map_blob_error(&error))?;
@@ -728,8 +769,7 @@ impl AttachmentService {
         let mut after = None;
         loop {
             let _page_guard = self.lock.exclusive().await;
-            let keys = self
-                .blobs
+            let keys = pinned
                 .list(after.as_ref(), COLLECT_PAGE_SIZE)
                 .await
                 .map_err(|error| map_blob_error(&error))?;
@@ -765,7 +805,7 @@ impl AttachmentService {
                 if first_unreferenced.elapsed() < grace {
                     continue;
                 }
-                let stat = match self.blobs.stat(key).await {
+                let stat = match pinned.stat(key).await {
                     Ok(stat) => stat,
                     Err(BlobError::NotFound) => {
                         self.forget_pending(&key_string)?;
@@ -791,7 +831,7 @@ impl AttachmentService {
             }
 
             if !eligible.is_empty() {
-                match self.blobs.delete_many(&eligible).await {
+                match pinned.delete_many(&eligible).await {
                     Ok(deleted) => {
                         stats.deleted = stats.deleted.saturating_add(deleted);
                         for key in &eligible {
@@ -804,7 +844,7 @@ impl AttachmentService {
                             "attachment.collector.batch_delete_failed"
                         );
                         for key in &eligible {
-                            match self.blobs.delete(key).await {
+                            match pinned.delete(key).await {
                                 Ok(()) => {
                                     stats.deleted = stats.deleted.saturating_add(1);
                                     self.forget_pending(&key.to_string())?;
@@ -1113,29 +1153,21 @@ impl AttachmentService {
             return Ok(());
         }
         let store_id = self.store.store_id();
-        match self
+        let pinned = self
             .blobs
-            .read_store_id()
+            .pin_root()
             .await
-            .map_err(|error| map_blob_error(&error))?
-        {
-            Some(recorded) if recorded != store_id => {
-                tracing::error!("attachment.upload.store_id_mismatch");
-                return Err(ApiError::unavailable(
-                    "attachment storage belongs to another database; see the daemon log",
-                    false,
-                ));
-            }
-            Some(_) => {}
-            None => {
+            .map_err(|error| map_blob_error(&error))?;
+        match pinned.read_store_id().await {
+            Ok(Some(recorded)) if recorded == store_id => {}
+            Ok(None) => {
                 // The collector's adoption rule: a root with blobs but no id
                 // is adopted only by a database that already references
                 // attachment bytes. Refusing the upload otherwise matters:
                 // its row would make an empty or wrong `board.db` look like
                 // the root's owner, and restored blobs it doesn't reference
                 // would then be collected.
-                let fresh = self
-                    .blobs
+                let fresh = pinned
                     .list(None, 1)
                     .await
                     .map_err(|error| map_blob_error(&error))?
@@ -1157,10 +1189,24 @@ impl AttachmentService {
                         ));
                     }
                 }
-                self.blobs
+                pinned
                     .write_store_id(store_id)
                     .await
                     .map_err(|error| map_blob_error(&error))?;
+            }
+            owner => {
+                if let Err(error) = owner {
+                    tracing::error!(
+                        error = %blob_error_kind(&error),
+                        "attachment.upload.owner_unknown"
+                    );
+                } else {
+                    tracing::error!("attachment.upload.store_id_mismatch");
+                }
+                return Err(ApiError::unavailable(
+                    "attachment storage belongs to another database; see the daemon log",
+                    false,
+                ));
             }
         }
         self.store_id_recorded.store(true, Ordering::Release);
