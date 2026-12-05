@@ -258,6 +258,23 @@ describe("stripToken", () => {
 // compare-and-set never overwrites a token another tab wrote under the lock
 // first. Two "tabs" share one storage and one fake lock manager here.
 describe("token writes under the same-origin lock", () => {
+  it("a token store writes nothing when storage already holds a token", () => {
+    const writes: string[] = [];
+    const data = new Map<string, string>([["board.token", "fake-tab-a"]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => void (writes.push(v), data.set(k, v)),
+      removeItem: (k: string) => void data.delete(k),
+    });
+    vi.stubGlobal("navigator", undefined);
+    keepTokenIf(null, "fake-tab-a");
+    data.set("board.token", "fake-tab-b");
+    keepTokenIf(null, "fake-tab-a");
+    keepTokenIf("fake-tab-b", "fake-tab-b");
+    expect(writes, "no write").toEqual([]);
+    vi.stubGlobal("localStorage", undefined);
+  });
+
   it("a compare-and-set queued behind another tab's write sees it and does not overwrite it", async () => {
     const data = new Map<string, string>();
     vi.stubGlobal("localStorage", {
