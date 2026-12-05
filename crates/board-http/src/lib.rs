@@ -1350,7 +1350,7 @@ fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, Ap
         .transpose()?;
     let name = percent_decode_utf8(required_header(headers, HEADER_X_BOARD_ATTACHMENT_NAME)?)
         .ok_or_else(|| ApiError::malformed_request(Some(HEADER_X_BOARD_ATTACHMENT_NAME)))?;
-    let content_type = optional_header(headers, header::CONTENT_TYPE.as_str())?.map(str::to_owned);
+    let content_type = optional_header(headers, "Content-Type")?.map(str::to_owned);
     let content_length = optional_header(headers, header::CONTENT_LENGTH.as_str())?
         .map(|value| {
             value

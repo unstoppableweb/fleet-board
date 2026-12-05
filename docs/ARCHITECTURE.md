@@ -1412,7 +1412,9 @@ unauthenticated local-administrator Unix socket.
   that holds it. An unknown method is `unsupported` with a fixed message that
   does not repeat the name. MCP Events answer the same decode errors as
   JSON-RPC `-32602` with this message and `data`.
-  A bad or conflicting Content-Length is refused before the router.
+  A bad or conflicting Content-Length is refused before the router. The reply
+  does not cover the CLI's local parse of its own arguments, or a request body
+  to `/mcp` that is not valid JSON.
 - `conflict` carries a machine-readable `details.reason`:
   `version_mismatch` (with `current_version`),
   `instructions_version_mismatch` (with `current_version`), `status_mismatch`,

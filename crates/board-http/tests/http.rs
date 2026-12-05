@@ -1484,6 +1484,15 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
             Refusal::Api(400, Some("Content-Type")),
         ),
         (
+            "upload duplicate type",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("Content-Type", "text/plain"),
+                ("Content-Type", "text/html"),
+            ])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
             "upload type without subtype",
             upload(&[("X-Board-Item", &item), ("Content-Type", &token)])?,
             Refusal::Api(400, Some("Content-Type")),
