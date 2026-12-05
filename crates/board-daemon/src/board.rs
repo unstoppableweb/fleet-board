@@ -1363,7 +1363,7 @@ impl Board {
             "retry the delete".to_owned()
         } else {
             format!(
-                "the daemon erases it at its next collector pass; do not repeat the delete \
+                "the daemon tries to erase it at its next collector pass; do not repeat the delete \
                  without an idempotency key, because the reference can now name another {what}"
             )
         };

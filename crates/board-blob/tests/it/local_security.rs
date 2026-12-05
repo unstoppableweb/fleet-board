@@ -449,6 +449,39 @@ async fn a_listing_skips_an_inaccessible_shard() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_listing_reports_a_skipped_shard() -> TestResult {
+    check_skipped_shard(0o000).await
+}
+
+#[tokio::test]
+async fn a_listing_skips_a_shard_without_search_access() -> TestResult {
+    check_skipped_shard(0o600).await
+}
+
+async fn check_skipped_shard(mode: u32) -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let [first, second] = publish_in_two_shards(&store).await?;
+    let pinned = store.pin_root().await?;
+    let leaf = blob_path(&root, &first);
+    let shard = leaf.parent().ok_or("shard path")?;
+
+    fs::set_permissions(shard, fs::Permissions::from_mode(mode))?;
+    let page = pinned.list_page(None, 100).await;
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o700))?;
+
+    let page = page?;
+    assert_eq!(page.keys, vec![second]);
+    assert!(page.skipped);
+    assert!(!pinned.list_page(None, 100).await?.skipped);
+    Ok(())
+}
+
+#[tokio::test]
 async fn publish_replaces_same_size_damaged_object() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let root = directory.path().join("blobs");
@@ -625,7 +658,7 @@ async fn a_marker_installs_without_hard_links() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_failed_marker_sync_keeps_the_marker() -> TestResult {
+async fn a_matching_marker_is_synced_before_it_is_trusted() -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("blobs");
     let store = open_store(&root).await?;
@@ -644,6 +677,11 @@ async fn a_failed_marker_sync_keeps_the_marker() -> TestResult {
         let name = entry?.file_name();
         assert!(!name.as_encoded_bytes().starts_with(b".store_id."));
     }
+    fail_marker_sync(&root);
+    assert!(matches!(
+        pinned.write_store_id(id).await,
+        Err(BlobError::Unavailable(_))
+    ));
     assert_eq!(pinned.write_store_id(id).await, Ok(()));
     Ok(())
 }
@@ -677,13 +715,25 @@ async fn a_short_or_empty_marker_is_not_an_owner() -> TestResult {
     let marker = root.join("store_id");
     let id = StoreId::new().to_string();
 
-    for contents in [b"".as_slice(), &id.as_bytes()[..id.len() / 2]] {
-        fs::write(&marker, contents)?;
-        assert!(matches!(
-            pinned.read_store_id().await,
-            Err(BlobError::Corrupt(_))
-        ));
-    }
+    fs::write(&marker, b"")?;
+    assert!(matches!(
+        pinned.read_store_id().await,
+        Err(BlobError::Unavailable(_))
+    ));
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    fs::File::options()
+        .write(true)
+        .open(&marker)?
+        .set_modified(old)?;
+    assert!(matches!(
+        pinned.read_store_id().await,
+        Err(BlobError::Corrupt(_))
+    ));
+    fs::write(&marker, &id.as_bytes()[..id.len() / 2])?;
+    assert!(matches!(
+        pinned.read_store_id().await,
+        Err(BlobError::Corrupt(_))
+    ));
     Ok(())
 }
 

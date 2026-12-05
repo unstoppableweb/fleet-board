@@ -27,6 +27,6 @@ pub use local::{
 pub use local::LocalBlobStore;
 pub use lock::{BlobLock, ExclusiveGuard, SharedGuard};
 pub use model::{
-    BlobError, BlobKey, BlobObject, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore,
+    BlobError, BlobKey, BlobObject, BlobPage, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore,
     PinnedBlobRoot, Staged,
 };

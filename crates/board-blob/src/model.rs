@@ -124,6 +124,12 @@ pub struct BlobStat {
     pub modified: Option<std::time::SystemTime>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlobPage {
+    pub keys: Vec<BlobKey>,
+    pub skipped: bool,
+}
+
 /// Available and total capacity reported by a blob backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlobSpace {
@@ -231,7 +237,11 @@ pub trait PinnedBlobRoot: Send + Sync + fmt::Debug + 'static {
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError>;
 
     /// Returns a key-sorted page in this root after `after`.
-    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError>;
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+        self.list_page(after, limit).await.map(|page| page.keys)
+    }
+
+    async fn list_page(&self, after: Option<&BlobKey>, limit: u32) -> Result<BlobPage, BlobError>;
 
     /// Returns blob metadata in this root without reading its contents.
     async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError>;

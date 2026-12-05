@@ -76,7 +76,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -2148,7 +2148,7 @@ of every deleted item (below, "What an item or board delete clears").
   runs it too; the retry answers success once the file is gone. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
-  which can now name another item or board (R4-D03). The daemon erases the
+  which can now name another item or board. The daemon tries to erase the
   file at its next start or collector pass. A keyed retry of an item or board delete that
   named its target by number, key or slug cannot resolve that reference
   any more: it reads the deleted id from the delete's own `item_deleted`

@@ -30,7 +30,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use crate::{
-    BlobError, BlobKey, BlobObject, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore,
+    BlobError, BlobKey, BlobObject, BlobPage, BlobReader, BlobRef, BlobSpace, BlobStat, BlobStore,
     PinnedBlobRoot, Staged,
     model::{copy_destination, copy_to_dir_streaming},
 };
@@ -184,7 +184,7 @@ impl BlobStore for LocalBlobStore {
         let root = self.root.clone();
         let after = after.cloned();
         tokio::task::spawn_blocking(move || match open_root(&root) {
-            Ok(root) => list_at(&root, after.as_ref(), limit),
+            Ok(root) => list_page_at(&root, after.as_ref(), limit).map(|page| page.keys),
             Err(BlobError::NotFound) => Ok(Vec::new()),
             Err(error) => Err(error),
         })
@@ -289,9 +289,9 @@ impl PinnedBlobRoot for LocalPinnedRoot {
         self.run(move |root| delete_many_at(root, &keys)).await
     }
 
-    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+    async fn list_page(&self, after: Option<&BlobKey>, limit: u32) -> Result<BlobPage, BlobError> {
         let after = after.cloned();
-        self.run(move |root| list_at(root, after.as_ref(), limit))
+        self.run(move |root| list_page_at(root, after.as_ref(), limit))
             .await
     }
 
@@ -470,6 +470,8 @@ fn ensure_dir_at(parent: &File, name: &str) -> Result<(File, bool), BlobError> {
     Ok((open_dir_at(parent, name)?, created))
 }
 
+const EMPTY_MARKER_GRACE: Duration = Duration::from_secs(30);
+
 fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let file = match openat(root, STORE_ID_MARKER, flags, Mode::empty()) {
@@ -477,10 +479,15 @@ fn read_store_id_at(root: &File) -> Result<Option<StoreId>, BlobError> {
         Err(Errno::ENOENT) => return Ok(None),
         Err(error) => return Err(map_object_open_io(error.into())),
     };
-    if !file.metadata().map_err(map_io)?.is_file() {
+    let metadata = file.metadata().map_err(map_io)?;
+    if !metadata.is_file() {
         return Err(BlobError::Corrupt(
             "store_id is not a regular file".to_owned(),
         ));
+    }
+    let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
+    if metadata.len() == 0 && age.is_some_and(|age| age >= EMPTY_MARKER_GRACE) {
+        return Err(BlobError::Corrupt("store_id is empty".to_owned()));
     }
     read_marker_contents(file).map(Some)
 }
@@ -491,6 +498,9 @@ pub(crate) fn read_marker_contents(reader: impl io::Read) -> Result<StoreId, Blo
         .take((STORE_ID_MAX_BYTES + 1) as u64)
         .read_to_end(&mut contents)
         .map_err(map_io)?;
+    if contents.is_empty() {
+        return Err(BlobError::Unavailable("marker is empty".to_owned()));
+    }
     if contents.len() > STORE_ID_MAX_BYTES {
         return Err(BlobError::TooLarge {
             limit: STORE_ID_MAX_BYTES as u64,
@@ -516,6 +526,12 @@ fn write_store_id_at(root: &File, id: StoreId) -> Result<(), BlobError> {
     if recorded != Some(id) {
         return Err(BlobError::Corrupt("store_id does not match".to_owned()));
     }
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = File::from(
+        openat(root, STORE_ID_MARKER, flags, Mode::empty())
+            .map_err(|error| map_object_open_io(error.into()))?,
+    );
+    sync_marker(root, &file)?;
     root.sync_all().map_err(sync_failed)
 }
 
@@ -569,13 +585,17 @@ fn install_store_id_direct(root: &File, id: StoreId, flags: OFlag) -> Result<boo
         let _ = unlinkat(root, STORE_ID_MARKER, UnlinkatFlags::NoRemoveDir);
         return Err(error);
     }
+    sync_marker(root, &file)?;
+    Ok(true)
+}
+
+fn sync_marker(root: &File, file: &File) -> Result<(), BlobError> {
     let synced = if marker_sync_failure_injected(root) {
         Err(io::Error::other("injected marker sync failure"))
     } else {
         file.sync_all()
     };
-    synced.map_err(sync_failed)?;
-    Ok(true)
+    synced.map_err(sync_failed)
 }
 
 #[cfg(feature = "conformance")]
@@ -654,9 +674,10 @@ fn ensure_existing_private_dir(path: &Path) -> Result<(), BlobError> {
 fn check_regular_at<Name: nix::NixPath + ?Sized>(
     directory: &File,
     name: &Name,
+    map_error: fn(io::Error) -> BlobError,
 ) -> Result<(), BlobError> {
     let metadata = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)
-        .map_err(|error| map_io(error.into()))?;
+        .map_err(|error| map_error(error.into()))?;
     if SFlag::from_bits_truncate(metadata.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
         return Err(BlobError::Corrupt(
             "blob object is not a regular file".to_owned(),
@@ -666,7 +687,7 @@ fn check_regular_at<Name: nix::NixPath + ?Sized>(
 }
 
 fn delete_leaf_at(shard: &File, digest: &str) -> Result<bool, BlobError> {
-    match check_regular_at(shard, digest) {
+    match check_regular_at(shard, digest, map_io) {
         Ok(()) => {
             #[cfg(feature = "conformance")]
             {
@@ -948,10 +969,10 @@ fn delete_many_at(root: &File, keys: &[BlobKey]) -> Result<u64, BlobError> {
     first_error.map_or(Ok(removed), Err)
 }
 
-fn list_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+fn list_page_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<BlobPage, BlobError> {
     let objects = match open_dir_at(root, "sha256") {
         Ok(objects) => objects,
-        Err(BlobError::NotFound) => return Ok(Vec::new()),
+        Err(BlobError::NotFound) => return Ok(BlobPage::default()),
         Err(error) => return Err(error),
     };
     let mut stream = Dir::from_fd(objects.try_clone().map_err(map_io)?.into())
@@ -975,6 +996,7 @@ fn list_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobK
     }
     let limit = limit as usize;
     let mut keys = BTreeSet::new();
+    let mut skipped = false;
     for name in shards {
         if keys.len() >= limit {
             break;
@@ -983,10 +1005,12 @@ fn list_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobK
             Ok(shard) => shard,
             Err(BlobError::Corrupt(message)) if message == SHARD_NOT_ACCESSIBLE => {
                 tracing::warn!("blob.list.shard_not_accessible");
+                skipped = true;
                 continue;
             }
-            Err(BlobError::NotFound | BlobError::Corrupt(_)) => {
+            Err(error @ (BlobError::NotFound | BlobError::Corrupt(_))) => {
                 warn_unexpected_entry(&name);
+                skipped |= matches!(error, BlobError::Corrupt(_));
                 continue;
             }
             Err(error) => return Err(error),
@@ -1007,19 +1031,27 @@ fn list_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobK
                 warn_unexpected_entry(leaf);
                 continue;
             }
-            match check_regular_at(&shard, leaf) {
+            match check_regular_at(&shard, leaf, map_listing_leaf_check) {
                 Ok(()) => {
                     let key = BlobKey::from_sha256_hex(digest)?;
                     if after.is_none_or(|after| key > *after) {
                         keys.insert(key);
                     }
                 }
+                Err(BlobError::Corrupt(message)) if message == SHARD_NOT_ACCESSIBLE => {
+                    tracing::warn!("blob.list.shard_not_accessible");
+                    skipped = true;
+                    break;
+                }
                 Err(BlobError::NotFound | BlobError::Corrupt(_)) => warn_unexpected_entry(leaf),
                 Err(error) => return Err(error),
             }
         }
     }
-    Ok(keys.into_iter().take(limit).collect())
+    Ok(BlobPage {
+        keys: keys.into_iter().take(limit).collect(),
+        skipped,
+    })
 }
 
 fn try_hard_link(root: &Path, key: &BlobKey, dest_root: &Path) -> Result<HardLink, BlobError> {
@@ -1117,6 +1149,14 @@ fn map_listing_directory_open(error: io::Error) -> BlobError {
         BlobError::Corrupt(SHARD_NOT_ACCESSIBLE.to_owned())
     } else {
         map_directory_open(error)
+    }
+}
+
+fn map_listing_leaf_check(error: io::Error) -> BlobError {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        BlobError::Corrupt(SHARD_NOT_ACCESSIBLE.to_owned())
+    } else {
+        map_io(error)
     }
 }
 

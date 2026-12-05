@@ -322,7 +322,9 @@ impl AttachmentService {
         let space_reservation = self
             .reserve_space(request.content_length.unwrap_or(self.limits.max_bytes))
             .await?;
-        self.precheck_owner().await?;
+        if !known_key {
+            self.precheck_owner().await?;
+        }
         // The slot is held only while the body keeps arriving: a stall or the
         // overall deadline cancels staging, whose guard removes the partial
         // file, and returning releases the slot.
@@ -744,11 +746,11 @@ impl AttachmentService {
                     .attachment_bytes_total()
                     .await
                     .map_err(map_store_error)?;
-                let any_blob = !pinned
-                    .list(None, 1)
+                let page = pinned
+                    .list_page(None, 1)
                     .await
-                    .map_err(|_| gate_unavailable())?
-                    .is_empty();
+                    .map_err(|_| gate_unavailable())?;
+                let any_blob = !page.keys.is_empty() || page.skipped;
                 if total_used == 0 && any_blob {
                     tracing::error!(
                         store_id = %store_id,
@@ -1173,8 +1175,8 @@ impl AttachmentService {
             .pin_root()
             .await
             .map_err(|_| gate_unavailable())?;
-        let (owner, kind) = match classify_owner(pinned.read_store_id().await, store_id) {
-            (OwnerState::Same, _) => return Ok(pinned),
+        match classify_owner(pinned.read_store_id().await, store_id) {
+            (OwnerState::Same, _) => {}
             (OwnerState::Absent, _) => {
                 // The collector's adoption rule: a root with blobs but no id
                 // is adopted only by a database that already references
@@ -1182,11 +1184,11 @@ impl AttachmentService {
                 // its row would make an empty or wrong `board.db` look like
                 // the root's owner, and restored blobs it doesn't reference
                 // would then be collected.
-                let fresh = pinned
-                    .list(None, 1)
+                let page = pinned
+                    .list_page(None, 1)
                     .await
-                    .map_err(|_| gate_unavailable())?
-                    .is_empty();
+                    .map_err(|_| gate_unavailable())?;
+                let fresh = page.keys.is_empty() && !page.skipped;
                 if !fresh {
                     let total_used = self
                         .store
@@ -1204,11 +1206,12 @@ impl AttachmentService {
                         ));
                     }
                 }
-                let written = pinned.write_store_id(store_id).await;
-                classify_owner(written.map(|()| Some(store_id)), store_id)
             }
-            classified => classified,
-        };
+            (OwnerState::Other, kind) => return Err(upload_owner_refusal(kind)),
+            (OwnerState::Transient(_), _) => return Err(gate_unavailable()),
+        }
+        let written = pinned.write_store_id(store_id).await;
+        let (owner, kind) = classify_owner(written.map(|()| Some(store_id)), store_id);
         match owner {
             OwnerState::Same => Ok(pinned),
             OwnerState::Transient(_) => Err(gate_unavailable()),
