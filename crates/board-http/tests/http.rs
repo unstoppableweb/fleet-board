@@ -1333,6 +1333,515 @@ async fn malformed_rpc_media_type_and_unknown_method() -> TestResult {
     h.finish().await
 }
 
+/// What a rejected request's reply must carry: a fixed text, a stable code
+/// and `details.reason`, and no part of the rejected input.
+enum Refusal {
+    /// An RPC, upload or event-stream error envelope, with `details.field`.
+    Api(u16, Option<&'static str>),
+    /// An unknown RPC method: `unsupported`, 501.
+    Method,
+    /// An MCP tool execution error, with `details.field`.
+    Tool(Option<&'static str>),
+    /// An MCP JSON-RPC `-32602` error, with `data.field`.
+    JsonRpc(Option<&'static str>),
+    /// An MCP JSON-RPC `-32601` error for an undecodable tool call.
+    Protocol,
+    /// A tokenless call on TCP: 401 before any decode.
+    Unauthorized,
+}
+
+/// Every surface that decodes a request answers a rejected body, header,
+/// query or argument with the fixed reply, which holds no part of the input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
+    // Attachments on, for the upload rows; MCP and MCP Events on.
+    let h = Box::pin(Harness::start_inner(
+        Some(1024),
+        None,
+        "127.0.0.1:0",
+        McpMode::Events,
+    ))
+    .await?;
+    let item = create_item(&h, "web").await?;
+    // Built at run time: no reply may repeat any of it.
+    let marker = format!("decode-marker-{}", std::process::id());
+    let token = guard_token("plain");
+    let rpc = |tcp: bool, body: String| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v1/rpc")
+            .header("Content-Type", "application/json");
+        builder = if tcp {
+            builder.header("Host", h.address.to_string())
+        } else {
+            builder.header("Host", "localhost")
+        };
+        Ok((tcp, builder.body(Full::new(Bytes::from(body)))?))
+    };
+    let upload = |headers: &[(&str, &str)]| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/attachments")
+            .header("Host", "localhost")
+            .header("Content-Length", "1");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        for (name, value) in [
+            ("X-Board-Attachment-Name", "note.txt"),
+            ("Content-Type", "text/plain"),
+        ] {
+            if !headers.iter().any(|(given, _)| *given == name) {
+                builder = builder.header(name, value);
+            }
+        }
+        Ok((false, builder.body(Full::new(Bytes::from_static(b"x")))?))
+    };
+    // Params of the wrong type.
+    let create = |params: &str| json!({"method":"create_item","params":params}).to_string();
+    let bad_item = format!("{marker}#!");
+    let bad_key = format!("{marker} !");
+    let bad_owner = format!("{marker}!!");
+    let bad_escape = format!("{marker}%zz");
+    let bad_utf8 = format!("{marker}%FF");
+    let mut non_ascii = marker.as_bytes().to_vec();
+    non_ascii.push(0xff);
+    let mut upload_non_ascii = upload(&[("X-Board-Item", &item)])?;
+    upload_non_ascii.1.headers_mut().insert(
+        "x-board-attachment-name",
+        http::HeaderValue::from_bytes(&non_ascii)?,
+    );
+    let mut http_rows = vec![
+        (
+            "rpc syntax",
+            rpc(
+                false,
+                format!(r#"{{"method":"create_board","params":{{"slug":"{marker}"#),
+            )?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc value",
+            rpc(false, create(&marker))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc token",
+            rpc(false, create(&token))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc tokenless tcp",
+            rpc(true, create(&marker))?,
+            Refusal::Unauthorized,
+        ),
+        (
+            "rpc method",
+            rpc(false, json!({"method":marker,"params":{}}).to_string())?,
+            Refusal::Method,
+        ),
+        (
+            "upload missing item",
+            upload(&[])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload duplicate item",
+            upload(&[("X-Board-Item", &item), ("X-Board-Item", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload non-ASCII name",
+            upload_non_ascii,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload item",
+            upload(&[("X-Board-Item", &bad_item)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload comment",
+            upload(&[("X-Board-Item", &item), ("X-Board-Comment", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Comment")),
+        ),
+        (
+            "upload key",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Idempotency-Key", &bad_key),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Idempotency-Key")),
+        ),
+        (
+            "upload owner",
+            upload(&[("X-Board-Item", &item), ("X-Board-If-Owner", &bad_owner)])?,
+            Refusal::Api(400, Some("X-Board-If-Owner")),
+        ),
+        (
+            "upload type",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &marker)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload duplicate type",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("Content-Type", "text/plain"),
+                ("Content-Type", "text/html"),
+            ])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload type without subtype",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &token)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload name escape",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_escape),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload name utf8",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_utf8),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "inbox query",
+            (
+                false,
+                get(&format!("/api/v1/inbox/events?after={bad_escape}"))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query escape",
+            (false, get(&format!("/api/v1/events?after={bad_escape}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query utf8",
+            (false, get(&format!("/api/v1/events?after={bad_utf8}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events protocol query utf8",
+            (
+                false,
+                get(&format!("/api/v1/events?protocol=%{:02X}", u8::MAX))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+    ];
+    for (param, value) in [
+        ("board", format!("{marker}!")),
+        ("item", format!("{marker}%23x")),
+    ] {
+        http_rows.push((
+            if param == "board" {
+                "events board"
+            } else {
+                "events item"
+            },
+            (
+                false,
+                get(&format!("/api/v1/events?{param}={value}&protocol=4"))?,
+            ),
+            Refusal::Api(400, Some(if param == "board" { "board" } else { "item" })),
+        ));
+    }
+    for (label, id) in [("download id", &marker), ("download id utf8", &bad_utf8)] {
+        http_rows.push((
+            label,
+            (false, get(&format!("/api/v1/attachments/{id}/content"))?),
+            Refusal::Api(400, Some("id")),
+        ));
+    }
+    let mut replies = Vec::new();
+    for (label, (tcp, request), refusal) in http_rows {
+        let response = if tcp {
+            send(TcpStream::connect(h.address).await?, request).await?
+        } else {
+            h.uds(request).await?
+        };
+        let status = response.status().as_u16();
+        let bytes = if response.headers().get(http::header::CONTENT_TYPE)
+            == Some(&http::HeaderValue::from_static("text/event-stream"))
+        {
+            Bytes::new()
+        } else {
+            response.into_body().collect().await?.to_bytes()
+        };
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        replies.push((label, status, bytes, body, refusal));
+    }
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "PUT /api/v1/attachments HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\n\
+         X-Board-Item: {item}\r\nX-Board-Attachment-Name: note.txt\r\n\
+         Content-Type: text/plain\r\nContent-Length: {marker}\r\nConnection: close\r\n\r\n",
+        h.address, h.bearer,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (headers, body) = reply
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP/1 content length: complete headers: false")?;
+    assert!(
+        headers.starts_with("HTTP/1.1 400 "),
+        "HTTP/1 content length: status 400: false"
+    );
+    assert!(
+        !headers.to_ascii_lowercase().contains("application/json")
+            && serde_json::from_str::<Value>(body).is_err(),
+        "HTTP/1 content length: JSON envelope absent: false"
+    );
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "GET /api/v1/events?after={bad_escape} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        h.address,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 401 "),
+        "events query without a token: status 401: false"
+    );
+    let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
+    let poll = |params: Value| mcp_events(1, "events/poll", &params);
+    let malformed_call = |arguments: &str| {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"board_item_create","arguments":arguments}})
+    };
+    for (label, message, refusal) in [
+        (
+            "mcp value",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":marker})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp token",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":token})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp unknown argument",
+            tool(json!({"board":"web","kind":"task","title":"t",marker.as_str():1})),
+            Refusal::Tool(None),
+        ),
+        (
+            "mcp missing required argument",
+            mcp_call(
+                1,
+                "board_item_query",
+                &json!({"all_boards":true,marker.as_str():1}),
+            ),
+            Refusal::Tool(Some("filter")),
+        ),
+        (
+            "mcp missing title",
+            tool(json!({"board":"web","kind":"task"})),
+            Refusal::Tool(Some("title")),
+        ),
+        (
+            "mcp missing link target",
+            tool(json!({"board":"web","kind":"task","title":"t","links":[{"kind":"url"}]})),
+            Refusal::Tool(Some("links[0].target")),
+        ),
+        (
+            "mcp map key",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":{marker.as_str():1}})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp idempotency key",
+            tool(json!({"board":"web","kind":"task","title":"t","idempotency_key":bad_key})),
+            Refusal::Tool(Some("idempotency_key")),
+        ),
+        (
+            "mcp position variant type",
+            mcp_call(
+                1,
+                "board_item_move",
+                &json!({"item":item,"to":{"status":"Queued","position":{"before":[marker]}}}),
+            ),
+            Refusal::Tool(Some("to.position.before")),
+        ),
+        (
+            "events arguments",
+            poll(json!({"name":"fleet_board.board_event","arguments":{"boards":marker}})),
+            Refusal::JsonRpc(Some("boards")),
+        ),
+        (
+            "events params",
+            poll(json!({"name":"fleet_board.board_event","maxEvents":marker})),
+            Refusal::JsonRpc(Some("maxEvents")),
+        ),
+        (
+            "mcp call params",
+            malformed_call(&marker),
+            Refusal::Protocol,
+        ),
+        ("mcp call token", malformed_call(&token), Refusal::Protocol),
+    ] {
+        let reply = h.mcp(true, Some(&h.token), &message).await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            refusal,
+        ));
+    }
+    for (label, path, field) in [
+        (
+            "mcp duplicate toolsets",
+            format!("/mcp?toolsets=core&toolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp encoded duplicate toolsets",
+            format!("/mcp?toolsets=core&%74oolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp invalid toolsets",
+            format!("/mcp?toolsets=core,{marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp toolsets query key utf8",
+            format!("/mcp?{bad_utf8}=1"),
+            None,
+        ),
+    ] {
+        let reply = h
+            .mcp_send(McpRequest {
+                path: &path,
+                token: Some(&h.token),
+                message: Some(&mcp_list(1)),
+                ..McpRequest::default()
+            })
+            .await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            Refusal::Api(400, field),
+        ));
+    }
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
+    let token_body = &GUARD_BODY.as_bytes()[..20];
+    // Every row runs; a failure names each wrong row and check, never a body.
+    let mut wrong = Vec::new();
+    for (label, status, bytes, body, refusal) in replies {
+        if label == "mcp encoded duplicate toolsets"
+            && bytes.windows(b"core".len()).any(|part| part == b"core")
+        {
+            wrong.push(format!("{label}: holds the first value"));
+        }
+        if bytes
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
+        {
+            wrong.push(format!("{label}: holds the marker"));
+        }
+        if bytes
+            .windows(token_body.len())
+            .any(|part| part.eq_ignore_ascii_case(token_body))
+        {
+            wrong.push(format!("{label}: holds the token body"));
+        }
+        let (code, error, details, field) = match refusal {
+            Refusal::Api(want, field) => {
+                if status != want {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                (
+                    body["error"]["code"] == "invalid_request",
+                    &body["error"],
+                    &body["error"]["details"],
+                    field,
+                )
+            }
+            Refusal::Method => {
+                if status != 501 || body["error"]["code"] != "unsupported" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["error"]["message"] != "unsupported method" {
+                    wrong.push(format!("{label}: message"));
+                }
+                continue;
+            }
+            Refusal::Protocol => {
+                if status != 200 {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["jsonrpc"] != "2.0"
+                    || body["id"] != 1
+                    || body.get("result").is_some()
+                    || body["error"]["code"] != -32601
+                    || !body["error"]["message"].is_string()
+                {
+                    wrong.push(format!("{label}: JSON-RPC error"));
+                }
+                continue;
+            }
+            Refusal::Unauthorized => {
+                if status != 401 || body["error"]["code"] != "unauthorized" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                continue;
+            }
+            Refusal::Tool(field) => {
+                let error = &body["result"]["structuredContent"]["error"];
+                (
+                    body["result"]["isError"] == true && error["code"] == "invalid_request",
+                    error,
+                    &error["details"],
+                    field,
+                )
+            }
+            Refusal::JsonRpc(field) => (
+                body["error"]["code"] == -32602,
+                &body["error"],
+                &body["error"]["data"],
+                field,
+            ),
+        };
+        if !code {
+            wrong.push(format!("{label}: code"));
+        }
+        if error["message"] != fixed_message {
+            wrong.push(format!("{label}: message"));
+        }
+        if details["reason"] != "malformed_request" {
+            wrong.push(format!("{label}: reason"));
+        }
+        let field_matches = match field {
+            Some(name) => details.get("field") == Some(&Value::from(name)),
+            None => details.get("field").is_none(),
+        };
+        if !field_matches {
+            wrong.push(format!("{label}: field"));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong rows: {wrong:?}");
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     let h = Harness::start().await?;
@@ -1592,6 +2101,7 @@ async fn presence_frames_are_global_ephemeral_and_share_streams_across_listeners
             last_seen_at: None,
             delivery_channels: Vec::new(),
             delivery: None,
+            delivery_prefs: board_core::DeliveryPrefs::default(),
         };
         let (guard, _receiver) = h.board.presence_stream(&agent, Timestamp::now());
         drop(guard);
@@ -1610,6 +2120,7 @@ async fn presence_frames_are_global_ephemeral_and_share_streams_across_listeners
         last_seen_at: None,
         delivery_channels: Vec::new(),
         delivery: None,
+        delivery_prefs: board_core::DeliveryPrefs::default(),
     };
     let (post_lag_guard, _receiver) = h.board.presence_stream(&post_lag_agent, Timestamp::now());
     let post_lag_id = post_lag_agent.id.to_string();
@@ -2035,6 +2546,18 @@ impl Harness {
         token: Option<&str>,
         value: Value,
     ) -> TestResult<(StatusCode, Value)> {
+        let response = self.rpc_response(tcp, token, value).await?;
+        let status = response.status();
+        let value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        Ok((status, value))
+    }
+
+    async fn rpc_response(
+        &self,
+        tcp: bool,
+        token: Option<&str>,
+        value: Value,
+    ) -> TestResult<Response<Incoming>> {
         let mut builder = Request::builder()
             .method("POST")
             .uri("/api/v1/rpc")
@@ -2051,14 +2574,11 @@ impl Harness {
             builder = builder.header("Authorization", format!("Bearer {token}"));
         }
         let request = builder.body(Full::new(Bytes::from(serde_json::to_vec(&value)?)))?;
-        let response = if tcp {
-            send(TcpStream::connect(self.address).await?, request).await?
+        if tcp {
+            send(TcpStream::connect(self.address).await?, request).await
         } else {
-            send(UnixStream::connect(&self.socket).await?, request).await?
-        };
-        let status = response.status();
-        let value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
-        Ok((status, value))
+            send(UnixStream::connect(&self.socket).await?, request).await
+        }
     }
 }
 
@@ -2271,6 +2791,10 @@ async fn agent_access_matrix_on_both_listeners() -> TestResult {
                     json!({"method":"update_agent","params":{"agent":"second","harness_ref":null}}),
                     admin || token == &Some(second),
                 ),
+                (
+                    json!({"method":"update_agent","params":{"agent":"second","delivery_prefs":{"digest_secs":1800}}}),
+                    admin || token == &Some(second),
+                ),
             ] {
                 let (status, _) = h.rpc_as(tcp, *token, request.clone()).await?;
                 let expected = if allowed {
@@ -2281,9 +2805,11 @@ async fn agent_access_matrix_on_both_listeners() -> TestResult {
                     StatusCode::UNAUTHORIZED
                 };
                 assert_eq!(
-                    status, expected,
-                    "tcp={tcp} method={} authenticated={authenticated}: unexpected status",
-                    request["method"]
+                    status,
+                    expected,
+                    "tcp={tcp} method={} authenticated={authenticated} delivery_prefs={}",
+                    request["method"],
+                    request["params"].get("delivery_prefs").is_some()
                 );
             }
             let (status,_)=h.rpc_as(tcp,*token,json!({"method":"register_agent","params":{"name":if tcp {"tcp-register"} else {"uds-register"}}})).await?;
@@ -4077,11 +4603,12 @@ mod ui_assets {
     }
 }
 
-/// One `/mcp` exchange as the reply's status, headers and JSON-RPC message
-/// (from a JSON body or the first SSE `data:` line).
+/// One `/mcp` exchange as the reply's status, headers, raw body bytes and
+/// JSON-RPC message (from a JSON body or the first SSE `data:` line).
 struct McpReply {
     status: StatusCode,
     headers: http::HeaderMap,
+    bytes: Bytes,
     body: Value,
 }
 
@@ -4184,11 +4711,11 @@ impl Harness {
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();
-        let text = String::from_utf8_lossy(&bytes);
         let body = serde_json::from_slice(&bytes)
             .ok()
             .or_else(|| {
-                text.lines()
+                String::from_utf8_lossy(&bytes)
+                    .lines()
                     .filter_map(|line| line.strip_prefix("data:"))
                     .find_map(|data| serde_json::from_str(data.trim()).ok())
             })
@@ -4196,6 +4723,7 @@ impl Harness {
         Ok(McpReply {
             status,
             headers,
+            bytes,
             body,
         })
     }
@@ -4568,14 +5096,17 @@ async fn mcp_waits_match_share_a_cap_and_end_on_revocation() -> TestResult {
     assert_eq!(status, StatusCode::OK, "rotate_agent_token failed");
     for wait in open {
         let ended = tokio::time::timeout(Duration::from_secs(5), wait).await???;
-        // A token revoked during a call ends it with a tool error (HTTP
-        // 200), not a 401 (ADR 0002, "Errors").
+        // A token revoked during a call gets 401 with the challenge at the
+        // reply's last check (ADR 0002, "Errors").
         assert_eq!(
             ended.status,
-            StatusCode::OK,
-            "the wait did not end with a tool error"
+            StatusCode::UNAUTHORIZED,
+            "the wait did not end with a 401"
         );
-        assert_eq!(ended.tool_error_code(), "unauthorized", "{}", ended.body);
+        assert!(
+            ended.headers.contains_key("www-authenticate"),
+            "no challenge on a revocation during a wait"
+        );
     }
     let old = h
         .mcp(
@@ -4859,8 +5390,90 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(error["details"]["field"] == "body", "{context}: field");
     assert!(error["retryable"] == false, "{context}: retryable");
     assert_no_echo(&refused.body.to_string(), context);
+    // A task wait whose page read meets a stored event that does not decode
+    // logs a fixed error class, never the store error's text. The first
+    // page read waits for a query
+    // permit while an event after the wait's cursor is added and spoiled.
+    let stored_text = "stored-text-that-must-never-be-logged";
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"wait-log"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board wait-log");
+    let (status, _) = h
+        .rpc(json!({"method":"create_item","params":{"board":"wait-log","kind":"task","title":"Wait target"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_item wait-log");
+    let held = board_store_sqlite::test_support::hold_query_permits(&h.sqlite).await?;
+    let waited = mcp_call(
+        6,
+        "board_task_wait",
+        &json!({ "item": "wait-log#1", "status": "Done", "timeout_secs": 30 }),
+    );
+    let spoil = async {
+        until("the wait's read waited for a query permit", || {
+            std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+                &h.sqlite,
+            ) > 1))
+        })
+        .await?;
+        let head = h.board.store().head().await?;
+        let (status, _) = h
+            .rpc(json!({"method":"add_comment","params":{"item":"wait-log#1","body":"note"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "add_comment wait-log");
+        let db = h.temp.path().join("board.db");
+        let after = i64::try_from(head.seq.0)?;
+        // A JSON string where an event belongs, so the read fails to decode.
+        let spoil_sql = format!("UPDATE events SET data = '\"{stored_text}\"' WHERE seq > ?1");
+        tokio::task::spawn_blocking(move || -> TestResult {
+            let connection = board_store_sqlite::test_support::Connection::open(db)?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            let changed = connection.execute(&spoil_sql, [after])?;
+            assert!(changed >= 1, "no event to spoil");
+            Ok(())
+        })
+        .await??;
+        drop(held);
+        TestResult::Ok(head)
+    };
+    let (ended, spoiled) = tokio::join!(h.mcp(true, Some(&h.token), &waited), spoil);
+    let head = spoiled?.to_string();
+    assert_eq!(
+        ended?.tool_error_code(),
+        "unavailable",
+        "the failed read did not end the wait as unavailable"
+    );
+    // The same spoiled row through an `events_after` read (the store's
+    // internal error) and through the event stream's replay (the hub).
+    let (status, _) = h
+        .rpc(json!({"method":"events_after","params":{"after":head}}))
+        .await?;
+    assert_ne!(status, StatusCode::OK, "events_after read the spoiled row");
+    let request = Request::builder()
+        .uri("/api/v1/events")
+        .header("Last-Event-ID", head.as_str())
+        .body(Full::new(Bytes::new()))?;
+    let response = h.uds(request).await?;
+    // The replay meets the row and ends the stream; the body is not checked.
+    let _ = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect()).await;
     h.finish().await?;
     let text = String::from_utf8(log.0.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(
+        text.contains("budgeted page read failed"),
+        "the subscriber did not see the failed page read"
+    );
+    assert!(
+        text.contains("daemon.store.failed"),
+        "the subscriber did not see the internal store error"
+    );
+    assert!(
+        text.contains("event hub store read failed"),
+        "the subscriber did not see the failed replay"
+    );
+    assert!(
+        !text.contains(stored_text),
+        "the log carried stored text from a store error"
+    );
     let refusals: Vec<&str> = text
         .lines()
         .filter(|line| line.contains("write.token_refused"))
@@ -5275,6 +5888,39 @@ async fn mcp_a_revoked_token_cannot_cancel_during_a_slow_upload() -> TestResult 
         .await
 }
 
+/// A task wait whose budgeted page read finds that its cursor left the
+/// retained log (`snapshot_required`, here from a test hook) takes a new
+/// snapshot; when it then times out, the result says so with
+/// `may_have_missed: true` (#217 review run 5, R5-D02).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_task_wait_timeout_after_snapshot_required_says_so() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    let item = create_item(&h, "resnap").await?;
+    board_store_sqlite::test_support::fail_next_events_after_budgeted(
+        &h.sqlite,
+        board_store::StoreError::SnapshotRequired,
+    );
+    let ended = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(
+                1,
+                "board_task_wait",
+                &json!({ "item": item, "status": "Done", "timeout_secs": 1 }),
+            ),
+        )
+        .await?;
+    let result = ended.tool_ok();
+    assert_eq!(result["matched"], false, "the wait matched");
+    assert_eq!(result["reason"], "timeout", "the wait did not time out");
+    assert_eq!(
+        result["may_have_missed"], true,
+        "a timeout after snapshot_required does not say so"
+    );
+    h.finish().await
+}
+
 /// The HTTP MCP task wait reads the log in budgeted pages
 /// (the store's query probe counts each one) and holds no hub subscription
 /// (the daemon status shows 0 subscribers while it waits), so no catch-up
@@ -5353,12 +5999,18 @@ async fn mcp_task_wait_reads_only_budgeted_pages() -> TestResult {
 /// already applied costs no read. The store commits a batch before it
 /// publishes its events, so a page read can apply an event whose feed copy
 /// comes later, at or behind the cursor. The test holds the publication of
-/// a title change of the task (a relevant event that does not match) in the
-/// commit probe until the wait has read its page and caught up.
+/// a claim of the task by a subscribed agent (three relevant events in one
+/// batch that do not match: copies strictly behind the cursor and at it)
+/// in the commit probe until the wait has read its page and caught up. The
+/// read count is taken after the final match, so a late extra read fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
     let h = Arc::new(Harness::start_with_mcp().await?);
     let item = create_item(&h, "dup").await?;
+    let (code, _) = h
+        .rpc(json!({"method":"add_subscribers","params":{"item":item,"agents":["test-agent"]}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "add_subscribers failed");
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let probe: board_store_sqlite::test_support::Probe = Arc::new(move |step, _| {
@@ -5388,14 +6040,17 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
     let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let in_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let commit_probe: board_store_sqlite::CommitProbe = {
         let gate = Arc::clone(&gate);
         let armed = Arc::clone(&armed);
         let in_probe = Arc::clone(&in_probe);
+        let held_events = Arc::clone(&held_events);
         Arc::new(move |_, events| {
             if events.is_empty() || !armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
+            held_events.store(events.len(), std::sync::atomic::Ordering::SeqCst);
             in_probe.store(true, std::sync::atomic::Ordering::SeqCst);
             let (lock, ready) = &*gate;
             let mut open = lock
@@ -5409,18 +6064,24 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
         })
     };
     board_store_sqlite::test_support::set_commit_probe(&h.sqlite, Some(commit_probe));
-    let renamed = {
+    let claimed = {
         let h = Arc::clone(&h);
         let item = item.clone();
         tokio::spawn(async move {
-            h.rpc(json!({"method":"update_item","params":{"item":item,"title":"renamed"}}))
+            h.rpc(json!({"method":"claim_item","params":{"item":item,"steal":false,"owner":"test-agent"}}))
                 .await
         })
     };
-    until("the title change committed", || {
+    until("the claim committed", || {
         std::future::ready(Ok(in_probe.load(std::sync::atomic::Ordering::SeqCst)))
     })
     .await?;
+    // Precondition: the held batch has a copy behind the last one.
+    let batch = held_events.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        batch >= 2,
+        "the held batch has {batch} event(s), not 2 or more"
+    );
     let before = reads.load(std::sync::atomic::Ordering::SeqCst);
     drop(held);
     // The page read applies the committed change; the next read finds
@@ -5431,7 +6092,8 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
         ))
     })
     .await?;
-    // Now the change is published: its feed copy is at the wait's cursor.
+    // Now the claim is published: its feed copies are behind the wait's
+    // cursor and at it.
     {
         let (lock, ready) = &*gate;
         *lock
@@ -5439,21 +6101,22 @@ async fn mcp_task_wait_skips_feed_events_it_already_read() -> TestResult {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         ready.notify_all();
     }
-    let (code, _) = renamed.await??;
-    assert_eq!(code, StatusCode::OK, "update_item failed");
+    let (code, _) = claimed.await??;
+    assert_eq!(code, StatusCode::OK, "claim_item failed");
     board_store_sqlite::test_support::set_commit_probe(&h.sqlite, None);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let after = reads.load(std::sync::atomic::Ordering::SeqCst) - before;
-    assert_eq!(
-        after, 2,
-        "{after} budgeted reads after the permits came back (expected 2)"
-    );
+    // The move comes after the claim's feed copies, so the wait's match
+    // proves that it took them: the read count after the match is final.
     let (code, _) = h
         .rpc(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
         .await?;
     assert_eq!(code, StatusCode::OK, "move_item failed");
     let matched = tokio::time::timeout(Duration::from_secs(10), waiting).await???;
     assert_eq!(matched.tool_ok()["matched"], true, "the wait did not match");
+    let after = reads.load(std::sync::atomic::Ordering::SeqCst) - before;
+    assert_eq!(
+        after, 2,
+        "{after} budgeted reads after the permits came back (expected 2)"
+    );
     board_store_sqlite::test_support::set_query_probe(&h.sqlite, None);
     Arc::try_unwrap(h)
         .map_err(|_| "harness still shared")?
@@ -5584,6 +6247,113 @@ async fn mcp_task_wait_reads_again_after_a_budget_stop() -> TestResult {
         pages, 2,
         "{pages} budgeted page reads after the permits came back (expected 2)"
     );
+    board_store_sqlite::test_support::set_query_probe(&h.sqlite, None);
+    Arc::try_unwrap(h)
+        .map_err(|_| "harness still shared")?
+        .finish()
+        .await
+}
+
+/// A short task wait whose first budgeted read stopped still reads again
+/// before its deadline: the backoff after a stopped read is cut to the time
+/// left. The wait has 1 s; its first read waits 500 ms for a query permit
+/// and stops. The task meets the condition in the meantime, and the
+/// permits come back at once, so the next read finds the match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_task_wait_reads_again_before_a_short_deadline() -> TestResult {
+    let h = Arc::new(Harness::start_with_mcp().await?);
+    let item = create_item(&h, "short").await?;
+    let held = board_store_sqlite::test_support::hold_query_permits(&h.sqlite).await?;
+    let message = mcp_call(
+        1,
+        "board_task_wait",
+        &json!({ "item": item, "status": "Done", "timeout_secs": 1 }),
+    );
+    let waiting = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.mcp(true, Some(&h.token), &message).await })
+    };
+    until("the wait's read waited for a query permit", || {
+        std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+            &h.sqlite,
+        ) > 1))
+    })
+    .await?;
+    let (code, _) = h
+        .rpc(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "move_item failed");
+    until("the wait's read stopped without a permit", || {
+        std::future::ready(Ok(board_store_sqlite::test_support::query_permit_users(
+            &h.sqlite,
+        ) == 1))
+    })
+    .await?;
+    drop(held);
+    let ended = tokio::time::timeout(Duration::from_secs(10), waiting).await???;
+    assert_eq!(
+        ended.tool_ok()["matched"],
+        true,
+        "the wait timed out in its backoff"
+    );
+    Arc::try_unwrap(h)
+        .map_err(|_| "harness still shared")?
+        .finish()
+        .await
+}
+
+/// A gap in the store feed starts a page read, whatever event comes after
+/// it. The feed copy of the task's move is left out (a test hook), and the
+/// next feed event is a comment on another board, which cannot change the
+/// task: the wait reads a page from its cursor and finds the move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_task_wait_reads_a_page_after_a_feed_gap() -> TestResult {
+    let h = Arc::new(Harness::start_with_mcp().await?);
+    let item = create_item(&h, "gap").await?;
+    let other = create_item(&h, "elsewhere").await?;
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let probe: board_store_sqlite::test_support::Probe = Arc::new(move |step, _| {
+        if matches!(step, board_store_sqlite::test_support::Step::End) {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    board_store_sqlite::test_support::set_query_probe(&h.sqlite, Some(probe));
+    let message = mcp_call(
+        1,
+        "board_task_wait",
+        &json!({ "item": item, "status": "Done", "timeout_secs": 5 }),
+    );
+    let waiting = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.mcp(true, Some(&h.token), &message).await })
+    };
+    until("the wait read a budgeted page", || {
+        std::future::ready(Ok(reads.load(std::sync::atomic::Ordering::SeqCst) > 0))
+    })
+    .await?;
+    // The wait is caught up and waits on the feed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before_gap = reads.load(std::sync::atomic::Ordering::SeqCst);
+    board_store_sqlite::test_support::drop_next_feed_batch(&h.sqlite);
+    let (code, _) = h
+        .rpc(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "move_item failed");
+    let (code, _) = h
+        .rpc(json!({"method":"add_comment","params":{"item":other,"body":"after the gap"}}))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "add_comment failed");
+    let ended = tokio::time::timeout(Duration::from_secs(10), waiting).await???;
+    assert_eq!(
+        ended.tool_ok()["matched"],
+        true,
+        "the wait missed the move behind a feed gap"
+    );
+    // The match came from a page read after the gap, not from a feed copy
+    // of the move (#234 review run 1, R1-D02).
+    let after_gap = reads.load(std::sync::atomic::Ordering::SeqCst) - before_gap;
+    assert!(after_gap >= 1, "no page read after the gap");
     board_store_sqlite::test_support::set_query_probe(&h.sqlite, None);
     Arc::try_unwrap(h)
         .map_err(|_| "harness still shared")?
@@ -7751,23 +8521,46 @@ impl StreamHold {
         tokio::time::timeout(Duration::from_secs(10), async {
             while self.count(method) < at_least {
                 let chunk = self.queued.recv().await.ok_or("the egress hold closed")?;
-                self.buffer.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(end) = self.buffer.find("\n\n") {
-                    let event: String = self.buffer.drain(..end + 2).collect();
-                    let data: Vec<&str> = event
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("data:"))
-                        .map(str::trim_start)
-                        .collect();
-                    if data.iter().any(|line| !line.is_empty()) {
-                        self.messages.push(serde_json::from_str(&data.join("\n"))?);
-                    }
-                }
+                self.push(&chunk)?;
             }
             TestResult::Ok(())
         })
         .await
         .map_err(|_| format!("{failure} (held: {} messages)", self.messages.len()))?
+    }
+
+    /// Reads every frame that the producer queued so far, with no wait.
+    fn take_queued(&mut self) -> TestResult {
+        while let Ok(chunk) = self.queued.try_recv() {
+            self.push(&chunk)?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> TestResult {
+        self.buffer.push_str(&String::from_utf8_lossy(chunk));
+        while let Some(end) = self.buffer.find("\n\n") {
+            let event: String = self.buffer.drain(..end + 2).collect();
+            let data: Vec<&str> = event
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim_start)
+                .collect();
+            if data.iter().any(|line| !line.is_empty()) {
+                self.messages.push(serde_json::from_str(&data.join("\n"))?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the producer queued an end of the stream: `terminated`, an
+    /// `unauthorized` error, or a final response.
+    fn ended(&self) -> bool {
+        self.messages.iter().any(|message| {
+            notification(message) == "notifications/events/terminated"
+                || message["error"]["code"] == -32024
+                || message.get("id").is_some()
+        })
     }
 }
 
@@ -8570,13 +9363,14 @@ async fn mcp_events_a_stream_goes_on_after_a_pending_change_is_refused() -> Test
 
 /// A credential change that is pending before its store commit and then
 /// commits: while it is pending, the held frames wait at the credential
-/// lock and the stream does not end; after the confirmed revocation no held
-/// frame leaves, and the stream ends with `terminated` (`unauthorized`).
+/// lock and the stream does not end; the producer queues no end before the
+/// change is released; after the confirmed revocation no held frame leaves, and
+/// the stream ends with `terminated` (`unauthorized`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_events_no_frame_leaves_after_a_pending_change_is_confirmed() -> TestResult {
     let (gate, queued) = board_http::test_support::EgressGate::new();
     let h = Harness::start_with_mcp_events_gated(Arc::clone(&gate)).await?;
-    let (mut stream, held) = held_backlog(&h, queued).await?;
+    let (mut stream, mut held) = held_backlog(&h, queued).await?;
     let before = held.count("notifications/events/event");
     let (pending, release) = board_daemon::test_support::hold_next_credential_change(&h.board);
     {
@@ -8594,6 +9388,12 @@ async fn mcp_events_no_frame_leaves_after_a_pending_change_is_confirmed() -> Tes
             early.is_err(),
             "a frame or the end left while the change was pending (end: {})",
             matches!(early, Ok(None))
+        );
+        held.take_queued()?;
+        assert!(
+            !held.ended(),
+            "the producer queued an end while the change was pending ({} held messages)",
+            held.messages.len()
         );
         release
             .send(())
@@ -8620,21 +9420,47 @@ async fn mcp_events_no_frame_leaves_after_a_pending_change_is_confirmed() -> Tes
 }
 
 /// An `events/stream` during a credential change that stays pending past
-/// the bound (here 300 ms) ends retryable: the response ends with no
-/// `terminated` and no `unauthorized`, and the token, which the refused
+/// the bound (here 2 s) ends retryable. The producer queues no `terminated`
+/// and no `unauthorized` end; its final message is the retryable pending-change
+/// JSON-RPC error. The change ends (refused) while that final frame waits at
+/// the lock, so the frame leaves: the client gets that error as the last
+/// message, and a bare EOF fails this row. The token, which the refused
 /// change leaves valid, works again at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_events_a_change_pending_past_the_bound_ends_the_stream_retryable() -> TestResult {
+    let bound = Duration::from_secs(2);
     let tuning = board_http::test_support::McpTuning {
-        credential_wait: Duration::from_millis(300),
+        credential_wait: bound,
         ..board_http::test_support::McpTuning::default()
     };
-    let h = Harness::start_with_mcp_tuning(tuning).await?;
+    let (gate, queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let h = Harness::start_with_mcp_tuning_gated(tuning, Arc::clone(&gate)).await?;
+    let mut held = StreamHold {
+        queued,
+        buffer: String::new(),
+        messages: Vec::new(),
+    };
     let params = json!({ "name": "fleet_board.board_event", "cursor": null });
     let mut stream = h.open_stream(&h.token, &params).await?;
     stream
         .next_where(|m| notification(m) == "notifications/events/active")
         .await?;
+    // As in the next row: the change starts only after the stream has sent
+    // the event of a write made now, so no read of the stream adds a frame
+    // at the lock during the change.
+    create_item(&h, "pb").await?;
+    stream
+        .next_where(|m| {
+            notification(m) == "notifications/events/event"
+                && m["params"]["data"]["kind"] == "item_created"
+        })
+        .await?;
+    let mut at_lock = gate.watch_lock();
+    // The stream's bound starts only when it sees the change's flag, after
+    // this instant, so the final message cannot be queued before this
+    // instant plus the full bound.
+    let before_change = std::time::Instant::now();
     board_daemon::test_support::refuse_next_credential_change(&h.board);
     let (pending, release) = board_daemon::test_support::hold_next_credential_change(&h.board);
     {
@@ -8646,22 +9472,50 @@ async fn mcp_events_a_change_pending_past_the_bound_ends_the_stream_retryable() 
             }
             signal = tokio::time::timeout(Duration::from_secs(10), pending) => signal??,
         }
-        let left = tokio::select! {
+        // The producer queues its final message only at the bound.
+        tokio::select! {
             returned = &mut rotate => {
                 return Err(format!("the change returned while it was held: {}", rotation_outcome(&returned)).into());
             }
-            left = tokio::time::timeout(Duration::from_secs(5), drain(&mut stream)) => {
-                left.map_err(|_| "the stream did not end past the bound")??
+            queued = held.until("", 1, "the stream did not end at the bound") => queued?,
+        }
+        // The instant that the producer queued the final frame.
+        let queued_at = gate
+            .queued_at("a credential change is in progress")
+            .ok_or("the final frame was not queued")?;
+        let queued_after = queued_at.saturating_duration_since(before_change);
+        assert!(
+            queued_after >= bound,
+            "the producer queued its final message {} ms after the change began, before the bound ({} ms)",
+            queued_after.as_millis(),
+            bound.as_millis()
+        );
+        // The bound ends the stream: its final frame waits at the lock.
+        tokio::select! {
+            returned = &mut rotate => {
+                return Err(format!("the change returned while it was held: {}", rotation_outcome(&returned)).into());
             }
-        };
-        let terminated = left
-            .iter()
-            .any(|message| notification(message) == "notifications/events/terminated");
-        assert!(!terminated, "a terminated end on a pending change");
-        let unauthorized = left.iter().any(|message| {
-            message["params"]["error"]["code"] == -32024 || message["error"]["code"] == -32024
+            waits = tokio::time::timeout(Duration::from_secs(10), at_lock.recv()) => {
+                let ends = waits.map_err(|_| "the stream did not end at the bound")?;
+                assert_eq!(ends, Some(true), "a frame other than the final one waited at the lock");
+            }
+        }
+        held.take_queued()?;
+        let early = held.messages.iter().any(|message| {
+            notification(message) == "notifications/events/terminated"
+                || message["params"]["error"]["code"] == -32024
+                || message["error"]["code"] == -32024
         });
-        assert!(!unauthorized, "an unauthorized end on a pending change");
+        assert!(!early, "the producer queued an unauthorized end");
+        let last = held
+            .messages
+            .last()
+            .filter(|message| message["id"] == 1)
+            .ok_or("the producer queued no final response")?;
+        assert!(
+            last["error"] == pending_change_stream_error(),
+            "the queued final message is not the exact pending-change error"
+        );
         release
             .send(())
             .map_err(|()| "the change stopped waiting")?;
@@ -8672,6 +9526,25 @@ async fn mcp_events_a_change_pending_past_the_bound_ends_the_stream_retryable() 
             "the store did not refuse the change"
         );
     }
+    let left = tokio::time::timeout(Duration::from_secs(10), drain(&mut stream))
+        .await
+        .map_err(|_| "the stream did not end after the change")??;
+    let terminated = left
+        .iter()
+        .any(|message| notification(message) == "notifications/events/terminated");
+    assert!(!terminated, "a terminated end on a pending change");
+    let unauthorized = left.iter().any(|message| {
+        message["params"]["error"]["code"] == -32024 || message["error"]["code"] == -32024
+    });
+    assert!(!unauthorized, "an unauthorized end on a pending change");
+    let last = left
+        .last()
+        .filter(|message| message["id"] == 1)
+        .ok_or("the stream ended with a bare EOF, not the retryable error")?;
+    assert!(
+        last["error"] == pending_change_stream_error(),
+        "the final message is not the exact pending-change error"
+    );
     let again = h
         .mcp(
             true,
@@ -10172,6 +11045,1545 @@ async fn download_after_a_rotation_during_the_last_row_read_is_refused() -> Test
     h.finish().await
 }
 
+/// A daemon that serves `/mcp` with the credential wait `bound`, and an
+/// open egress gate, for the holds on single `/mcp` replies.
+async fn start_mcp_held(
+    bound: Duration,
+) -> TestResult<(Arc<Harness>, Arc<board_http::test_support::EgressGate>)> {
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let tuning = board_http::test_support::McpTuning {
+        credential_wait: bound,
+        ..board_http::test_support::McpTuning::default()
+    };
+    let h = Harness::start_with_mcp_tuning_gated(tuning, Arc::clone(&gate)).await?;
+    Ok((Arc::new(h), gate))
+}
+
+/// Stops a shared harness.
+async fn finish_shared(h: Arc<Harness>) -> TestResult {
+    Arc::try_unwrap(h)
+        .map_err(|_| "harness still shared")?
+        .finish()
+        .await
+}
+
+fn spawn_rpc_reply(h: &Arc<Harness>, request: Value) -> JoinHandle<TestResult<Response<Incoming>>> {
+    let h = Arc::clone(h);
+    tokio::spawn(async move { h.rpc_response(true, Some(&h.token), request).await })
+}
+
+/// A `/mcp` call of `tool` with the harness's token, on its own task.
+fn spawn_mcp_call(
+    h: &Arc<Harness>,
+    id: u64,
+    tool: &'static str,
+    arguments: Value,
+) -> JoinHandle<TestResult<McpReply>> {
+    let h = Arc::clone(h);
+    tokio::spawn(async move {
+        h.mcp(true, Some(&h.token), &mcp_call(id, tool, &arguments))
+            .await
+    })
+}
+
+/// A rotation of the harness agent's token by the local administrator, on
+/// its own task.
+fn spawn_rotation(h: &Arc<Harness>) -> JoinHandle<TestResult<(StatusCode, Value)>> {
+    let h = Arc::clone(h);
+    tokio::spawn(async move { h.rpc_as(false, None, rotate_test_agent()).await })
+}
+
+/// Holds a credential change of the harness agent pending (refused by the
+/// store when it goes on, if `refuse`), and returns once it is pending.
+async fn pending_change(
+    h: &Arc<Harness>,
+    refuse: bool,
+) -> TestResult<(
+    JoinHandle<TestResult<(StatusCode, Value)>>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    if refuse {
+        board_daemon::test_support::refuse_next_credential_change(&h.board);
+    }
+    let (pending, release) = board_daemon::test_support::hold_next_credential_change(&h.board);
+    let rotate = spawn_rotation(h);
+    tokio::time::timeout(Duration::from_secs(10), pending).await??;
+    Ok((rotate, release))
+}
+
+/// Lets a held change go on, and checks that the store refused it.
+async fn refused_change(
+    rotate: JoinHandle<TestResult<(StatusCode, Value)>>,
+    release: tokio::sync::oneshot::Sender<()>,
+) -> TestResult {
+    release
+        .send(())
+        .map_err(|()| "the change stopped waiting")?;
+    let (status, _) = rotate.await??;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "the store did not refuse the change"
+    );
+    Ok(())
+}
+
+/// The status, the error code and the challenge of a `/mcp` reply, for
+/// failure messages that hold no body.
+fn reply_shape(reply: &McpReply) -> String {
+    format!(
+        "status {}, error {}, tool error {}, challenge {}",
+        reply.status,
+        reply.body["error"]["code"],
+        reply.body["result"]["structuredContent"]["error"]["code"],
+        reply.headers.contains_key("www-authenticate")
+    )
+}
+
+/// Whether `reply` is the retryable pending-change answer at HTTP 503, with
+/// no challenge.
+fn is_pending_change(reply: &McpReply) -> bool {
+    reply.status == StatusCode::SERVICE_UNAVAILABLE
+        && !reply.headers.contains_key("www-authenticate")
+        && reply.body == pending_change_reply()
+}
+
+/// A `/mcp` tool reply that waits in the request guard (after its result
+/// and its redaction, before the unread count) while a comment delete
+/// commits: its last check is a retryable `unavailable` at HTTP 503, and it
+/// holds no deleted text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_tool_reply_after_a_delete_during_the_request_guard_is_not_sent() -> TestResult {
+    const SECRET: &str = "ghp_McpGuardDeleteSecret0123456";
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let item = create_item(&h, "mcp-guard-delete").await?;
+    let comment = add_comment(&h, &item, &format!("pasted {SECRET}")).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_comment_list", json!({ "item": item }));
+    delete_while_held(&h, held, release, &comment).await?;
+    let reply = call.await??;
+    assert!(
+        !reply.body.to_string().contains(SECRET),
+        "the reply holds the deleted text ({})",
+        reply_shape(&reply)
+    );
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply_shape(&reply)
+    );
+    assert_eq!(reply.body["error"]["code"], "unavailable");
+    assert_eq!(reply.body["error"]["retryable"], true);
+    assert!(
+        !reply.headers.contains_key("www-authenticate"),
+        "a challenge on a redaction refusal"
+    );
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply that waits in the request guard while a rotation of
+/// its token commits: its last check is 401 with the challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_tool_reply_after_a_rotation_during_the_request_guard_is_refused() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, rotated) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_eq!(status, StatusCode::OK, "the rotation failed");
+    drop(rotated);
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = call.await??;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        reply_shape(&reply)
+    );
+    assert!(
+        reply.headers.contains_key("www-authenticate"),
+        "no challenge on a confirmed revocation"
+    );
+    finish_shared(h).await
+}
+
+/// A `notifications/cancelled` whose token is rotated after rmcp accepted
+/// it, before its effect: it answers 401 with the challenge and cancels
+/// nothing. A wait of the new token with the id that it names goes on and
+/// matches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_after_a_rotation_of_its_token_cancels_nothing() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let sender = h.register("cancel-sender").await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let (held, release) = gate.hold_next_cancel();
+    let cancelling = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move {
+            let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 9 } });
+            h.mcp(true, Some(&h.token), &cancel).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let fresh = rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+    let wait = {
+        let h = Arc::clone(&h);
+        let fresh = fresh.clone();
+        tokio::spawn(async move {
+            let message = mcp_call(
+                9,
+                "board_inbox_wait",
+                &json!({ "from": "cancel-sender", "timeout_secs": 30 }),
+            );
+            h.mcp(true, Some(&fresh), &message).await
+        })
+    };
+    until("the wait of the new token is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let cancelled = cancelling.await??;
+    assert_eq!(
+        cancelled.status,
+        StatusCode::UNAUTHORIZED,
+        "the cancel of a rotated token"
+    );
+    assert!(
+        cancelled.headers.contains_key("www-authenticate"),
+        "no challenge on a confirmed revocation"
+    );
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&sender),
+            json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"go","body":"after the cancel"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the message was not sent");
+    let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+    assert_eq!(
+        reply.body["result"]["structuredContent"]["matched"],
+        true,
+        "{}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// An inbox wait over `/mcp` that waits on the inbox stream while a delete
+/// of other text commits, and then gets a matching message: the reply is the
+/// message (HTTP 200). The redaction generation that the last check compares
+/// is the one of the read that found the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_an_inbox_wait_across_an_unrelated_delete_gives_its_message() -> TestResult {
+    let (h, _gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let other = h.register("delete-sender").await?;
+    let as_other = |body: Value| {
+        let h = Arc::clone(&h);
+        let other = other.clone();
+        async move { h.rpc_as(true, Some(&other), body).await }
+    };
+    // Text that the test agent never sees: its own board, item and comment.
+    let (status, _) =
+        as_other(json!({"method":"create_board","params":{"slug":"elsewhere"}})).await?;
+    assert_eq!(status, StatusCode::OK, "the board was not created");
+    let (status, item) = as_other(json!({"method":"create_item","params":{"board":"elsewhere","kind":"task","title":"Other text"}})).await?;
+    assert_eq!(status, StatusCode::OK, "the item was not created");
+    let item = item["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    let (status, comment) =
+        as_other(json!({"method":"add_comment","params":{"item":item,"body":"text to delete"}}))
+            .await?;
+    assert_eq!(status, StatusCode::OK, "the comment was not added");
+    let comment = comment["result"]["comment"]["id"]
+        .as_str()
+        .ok_or("missing comment id")?
+        .to_owned();
+    // A wait from the inbox head on: no filter, so it reads nothing before
+    // it follows the inbox stream.
+    let (status, listed) = h
+        .rpc(json!({"method":"list_inbox","params":{"unread_only":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the inbox was not listed");
+    let after = listed["result"]["cursor"].clone();
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let wait = spawn_mcp_call(
+        &h,
+        6,
+        "board_inbox_wait",
+        json!({ "after": after, "timeout_secs": 30 }),
+    );
+    until("the inbox wait is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    let (status, _) =
+        as_other(json!({"method":"delete_comment","params":{"comment":comment}})).await?;
+    assert_eq!(status, StatusCode::OK, "the delete failed");
+    let (status, _) = as_other(json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"after the delete","body":"a fresh message"}})).await?;
+    assert_eq!(status, StatusCode::OK, "the message was not sent");
+    let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply_shape(&reply));
+    assert_eq!(
+        reply.body["result"]["structuredContent"]["matched"],
+        true,
+        "{}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// The JSON-RPC error that ends an `events/stream` for a credential change
+/// that stays pending past the bound: the same for every token.
+fn pending_change_stream_error() -> Value {
+    json!({
+        "code": -32603,
+        "message": "a credential change is in progress; send the request again",
+        "data": { "reason": "unavailable", "retryable": true },
+    })
+}
+
+/// A comment by `other` on its own board `slug`: text that the test agent
+/// never sees. Returns the comment id.
+async fn unrelated_comment(h: &Harness, other: &str, slug: &str) -> TestResult<String> {
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(other),
+            json!({"method":"create_board","params":{"slug":slug}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the board was not created");
+    let (status, item) = h
+        .rpc_as(
+            true,
+            Some(other),
+            json!({"method":"create_item","params":{"board":slug,"kind":"task","title":"Other text"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the item was not created");
+    let item = item["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    let (status, comment) = h
+        .rpc_as(
+            true,
+            Some(other),
+            json!({"method":"add_comment","params":{"item":item,"body":"text to delete"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the comment was not added");
+    Ok(comment["result"]["comment"]["id"]
+        .as_str()
+        .ok_or("missing comment id")?
+        .to_owned())
+}
+
+/// An open `/mcp` wait (it has no result yet) during a credential change
+/// that stays pending: it ends within the credential bound (here 4 s) plus
+/// a margin of 2 s after the change began, with the exact retryable
+/// pending-change answer at HTTP 503. Its own wait for the outcome reaches
+/// the bound; the reply's last check then answers at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_an_open_wait_during_a_pending_change_answers_within_the_bound() -> TestResult {
+    let bound = Duration::from_secs(4);
+    let (h, _gate) = start_mcp_held(bound).await?;
+    // A wait from the inbox head on, with no filter: it reads nothing and
+    // waits on the inbox stream.
+    let (status, listed) = h
+        .rpc(json!({"method":"list_inbox","params":{"unread_only":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the inbox was not listed");
+    let after = listed["result"]["cursor"].clone();
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let wait = spawn_mcp_call(
+        &h,
+        10,
+        "board_inbox_wait",
+        json!({ "after": after, "timeout_secs": 60 }),
+    );
+    until("the inbox wait is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    let pending_at = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .map_err(|_| "the open wait did not answer within 30 s")???;
+    let elapsed = pending_at.elapsed();
+    let limit = bound + Duration::from_secs(2);
+    assert!(
+        elapsed <= limit,
+        "the open wait answered {} ms after the change began, past the bound + margin ({} ms)",
+        elapsed.as_millis(),
+        limit.as_millis()
+    );
+    assert!(is_pending_change(&reply), "{}", reply_shape(&reply));
+    refused_change(rotate, release_change).await?;
+    finish_shared(h).await
+}
+
+/// A `/mcp` wait that times out (here after 1 s) while a delete of other
+/// text commits: the reply is its timeout result (HTTP 200, `matched:
+/// false`, `reason: "timeout"`). A timeout holds no
+/// stored text, and the reads before the wait hold none of the reply's
+/// data. The inbox wait and the task wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_wait_timeout_across_an_unrelated_delete_is_its_timeout_result() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let other = h.register("timeout-other").await?;
+    let first = unrelated_comment(&h, &other, "elsewhere-a").await?;
+    let second = unrelated_comment(&h, &other, "elsewhere-b").await?;
+    let item = create_item(&h, "timeout-task").await?;
+    let waits = [
+        (
+            11,
+            "board_inbox_wait",
+            json!({ "from": "timeout-other", "timeout_secs": 1 }),
+            first,
+        ),
+        (
+            12,
+            "board_task_wait",
+            json!({ "item": item, "status": "done", "timeout_secs": 1 }),
+            second,
+        ),
+    ];
+    for (id, tool, arguments, comment) in waits {
+        let (held, release) = gate.hold_next_guard();
+        let wait = spawn_mcp_call(&h, id, tool, arguments);
+        // The timeout reply waits in the request guard; the delete commits.
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let (status, _) = h
+            .rpc_as(
+                true,
+                Some(&other),
+                json!({"method":"delete_comment","params":{"comment":comment}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "the delete failed");
+        release.send(()).map_err(|()| "the reply stopped waiting")?;
+        let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{tool}: {}",
+            reply_shape(&reply)
+        );
+        assert!(
+            reply.body["result"]["structuredContent"]["reason"] == "timeout",
+            "{tool}: {}",
+            reply_shape(&reply)
+        );
+    }
+    finish_shared(h).await
+}
+
+/// Fails when `answered` came 2 s or more after `released` (the
+/// credential bound is 10 s): the answer must come at once.
+fn assert_at_once(what: &str, released: std::time::Instant) {
+    let elapsed = released.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "{what} did not answer at once: {} ms after its check met the pending change",
+        elapsed.as_millis()
+    );
+}
+
+/// No `/mcp` path waits at the credential lock for a pending credential
+/// change: while a change stays pending (held), a tool reply (at its last
+/// check in the request guard), a poll reply (at the store-backed check of
+/// its read), an ordinary wait's result (at its credential check) and a
+/// cancellation (at its check before its effect) each answer at once with
+/// the exact retryable pending-change answer at HTTP 503; the cancellation
+/// takes no effect. The credential bound is the default 10 s; each answer
+/// must come within 2 s of its check (a fair margin for a loaded machine).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_no_path_waits_at_the_credential_lock_for_a_pending_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let sender = h.register("no-wait-sender").await?;
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&sender),
+            json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"ready","body":"a ready result"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the message was not sent");
+
+    // A tool reply, held in the request guard before its last check.
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let released = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert_at_once("a tool reply", released);
+    assert!(
+        is_pending_change(&reply),
+        "tool reply: {}",
+        reply_shape(&reply)
+    );
+    refused_change(rotate, release_change).await?;
+
+    // A poll reply, held at the store-backed check of its read.
+    let (held, release) = gate.hold_next_store_check();
+    let poll = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move {
+            let message = mcp_events(
+                2,
+                "events/poll",
+                &json!({ "name": "fleet_board.board_event", "cursor": null }),
+            );
+            h.mcp(true, Some(&h.token), &message).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release.send(()).map_err(|()| "the poll stopped waiting")?;
+    let released = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), poll).await???;
+    assert_at_once("a poll reply", released);
+    assert!(
+        is_pending_change(&reply),
+        "poll reply: {}",
+        reply_shape(&reply)
+    );
+    refused_change(rotate, release_change).await?;
+
+    // An ordinary wait's result, held before its credential check.
+    let (held, release) = gate.hold_next_wait_check();
+    let wait = spawn_mcp_call(
+        &h,
+        3,
+        "board_inbox_wait",
+        json!({ "from": "no-wait-sender", "timeout_secs": 30 }),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release.send(()).map_err(|()| "the wait stopped waiting")?;
+    let released = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), wait).await???;
+    assert_at_once("a wait result", released);
+    assert!(
+        is_pending_change(&reply),
+        "wait result: {}",
+        reply_shape(&reply)
+    );
+    assert!(
+        reply.body.get("result").is_none(),
+        "a wait result with a change pending"
+    );
+    refused_change(rotate, release_change).await?;
+
+    // A cancellation of a live wait, held before its check and its effect:
+    // during the pending change it answers the 503 and takes no effect.
+    let (status, listed) = h
+        .rpc(json!({"method":"list_inbox","params":{"unread_only":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "list_inbox failed");
+    let after = listed["result"]["cursor"].clone();
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = spawn_mcp_call(
+        &h,
+        99,
+        "board_inbox_wait",
+        json!({ "after": after, "timeout_secs": 30 }),
+    );
+    until("the live wait is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    let (held, release) = gate.hold_next_cancel();
+    let cancelling = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move {
+            let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 99 } });
+            h.mcp(true, Some(&h.token), &cancel).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let released = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
+    assert_at_once("a cancellation", released);
+    assert!(
+        is_pending_change(&reply),
+        "cancellation: {}",
+        reply_shape(&reply)
+    );
+    refused_change(rotate, release_change).await?;
+    // The wait is still live: a message arrives, and it matches.
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&sender),
+            json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"later","body":"after the change"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "send_message failed");
+    let reply = tokio::time::timeout(Duration::from_secs(10), live).await???;
+    assert!(
+        reply.body["result"]["structuredContent"]["matched"] == true,
+        "the live wait did not match after the change ({})",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// A `/mcp` wait whose tool deadline (here 1 s) passes during a read before
+/// it waits (held at that read's credential check), while a delete of other
+/// text then commits: the reply is its timeout result (HTTP 200,
+/// `reason: "timeout"`). The dropped wait leaves no
+/// read of the reply's data behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_wait_timeout_during_a_setup_read_is_its_timeout_result() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let other = h.register("setup-other").await?;
+    let comment = unrelated_comment(&h, &other, "elsewhere-setup").await?;
+    let item = create_item(&h, "setup-task").await?;
+    // The task wait's first read (its item) holds at its credential check,
+    // past the tool deadline (the hold is never let go).
+    let (held_read, _stalled) = gate.hold_next_store_check();
+    let (held_reply, release_reply) = gate.hold_next_guard();
+    let wait = spawn_mcp_call(
+        &h,
+        15,
+        "board_task_wait",
+        json!({ "item": item, "status": "done", "timeout_secs": 1 }),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held_read).await??;
+    // The timeout reply waits in the request guard; the delete commits.
+    tokio::time::timeout(Duration::from_secs(10), held_reply).await??;
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&other),
+            json!({"method":"delete_comment","params":{"comment":comment}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the delete failed");
+    release_reply
+        .send(())
+        .map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply_shape(&reply));
+    assert!(
+        reply.body["result"]["structuredContent"]["reason"] == "timeout",
+        "{}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// An ordinary `/mcp` wait whose result is held before its credential check
+/// while a rotation of its token commits: the reply is 401 with the
+/// challenge, and holds no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_wait_result_after_a_revocation_is_refused() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let sender = h.register("revoked-sender").await?;
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&sender),
+            json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"ready","body":"a held result"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the message was not sent");
+    let (held, release) = gate.hold_next_wait_check();
+    let wait = spawn_mcp_call(
+        &h,
+        5,
+        "board_inbox_wait",
+        json!({ "from": "revoked-sender", "timeout_secs": 30 }),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, rotated) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_eq!(status, StatusCode::OK, "the rotation failed");
+    drop(rotated);
+    release.send(()).map_err(|()| "the wait stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+    assert_eq!(
+        reply.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        reply_shape(&reply)
+    );
+    assert!(
+        reply.headers.contains_key("www-authenticate"),
+        "no challenge on a confirmed revocation"
+    );
+    assert!(
+        reply.body.get("result").is_none(),
+        "a result after the revocation"
+    );
+    finish_shared(h).await
+}
+
+/// An ordinary `/mcp` wait that is open when a credential change starts,
+/// and whose result (a matching message) arrives while the change stays
+/// pending: the result goes through the wait's credential check, which
+/// never waits, so the reply is the exact retryable pending-change answer
+/// at HTTP 503 within 2 s of the message (the credential bound is 10 s),
+/// and it holds no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_an_open_wait_result_during_a_pending_change_is_the_503_at_once() -> TestResult {
+    let (h, _gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let sender = h.register("open-sender").await?;
+    // A wait from the inbox head on, with no filter: it reads nothing and
+    // waits on the inbox stream.
+    let (status, listed) = h
+        .rpc(json!({"method":"list_inbox","params":{"unread_only":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the inbox was not listed");
+    let after = listed["result"]["cursor"].clone();
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let wait = spawn_mcp_call(
+        &h,
+        16,
+        "board_inbox_wait",
+        json!({ "after": after, "timeout_secs": 30 }),
+    );
+    until("the inbox wait is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    // The change starts and stays pending; then the wait's result arrives.
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&sender),
+            json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"now","body":"a result during the change"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "the message was not sent");
+    let sent = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), wait).await???;
+    assert_at_once("an open wait's result", sent);
+    assert!(is_pending_change(&reply), "{}", reply_shape(&reply));
+    assert!(
+        reply.body.get("result").is_none(),
+        "a wait result with a change pending"
+    );
+    refused_change(rotate, release_change).await?;
+    finish_shared(h).await
+}
+
+/// A wait result whose credential check meets a pending change (the backend
+/// answers the retryable pending-change error), and the store then refuses
+/// the change before the reply's last check: the reply stays the exact
+/// retryable pending-change answer at HTTP 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_pending_refusal_stays_the_503_after_the_change_is_refused() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let sender = h.register("refusal-sender").await?;
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&sender),
+            json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"ready","body":"a held result"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "send_message failed");
+    let (held_wait, release_wait) = gate.hold_next_wait_check();
+    let wait = spawn_mcp_call(
+        &h,
+        18,
+        "board_inbox_wait",
+        json!({ "from": "refusal-sender", "timeout_secs": 30 }),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held_wait).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    // The reply then waits in the request guard, before its last check.
+    let (held_reply, release_reply) = gate.hold_next_guard();
+    release_wait
+        .send(())
+        .map_err(|()| "the wait stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), held_reply).await??;
+    // The store refuses the change: the flag clears before the last check.
+    refused_change(rotate, release_change).await?;
+    release_reply
+        .send(())
+        .map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+    assert!(is_pending_change(&reply), "{}", reply_shape(&reply));
+    finish_shared(h).await
+}
+
+/// A `notifications/cancelled` of the old token whose credential check
+/// passed, and a rotation of that token around its effect: it never cancels
+/// a call that the new token started with the same request id. The cancel
+/// is held between its check and its effect. The cancel holds the
+/// credential decision across both, so the rotation waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_across_a_rotation_does_not_reach_a_new_call() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let sender = h.register("rotation-sender").await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let (held, release) = gate.hold_next_cancel_effect();
+    let mut release = Some(release);
+    let cancelling = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move {
+            let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 19 } });
+            h.mcp(true, Some(&h.token), &cancel).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let mut rotate = spawn_rotation(&h);
+    let fresh = if let Ok(joined) = tokio::time::timeout(Duration::from_secs(2), &mut rotate).await
+    {
+        // The rotation ended while the cancel was held: the cancel must then
+        // cancel nothing (checked below).
+        rotated_token(&joined?)?
+    } else {
+        // The cancel holds the credential decision: the rotation waits for
+        // it. Let the cancel take its effect first.
+        if let Some(release) = release.take() {
+            release
+                .send(())
+                .map_err(|()| "the cancel stopped waiting")?;
+        }
+        rotated_token(&tokio::time::timeout(Duration::from_secs(10), rotate).await??)?
+    };
+    // A wait of the new token with the request id that the cancel names.
+    let wait = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move {
+            let message = mcp_call(
+                19,
+                "board_inbox_wait",
+                &json!({ "from": "rotation-sender", "timeout_secs": 30 }),
+            );
+            h.mcp(true, Some(&fresh), &message).await
+        })
+    };
+    until("the wait of the new token is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    if let Some(release) = release.take() {
+        release
+            .send(())
+            .map_err(|()| "the cancel stopped waiting")?;
+    }
+    let cancelled = tokio::time::timeout(Duration::from_secs(10), cancelling).await???;
+    assert_eq!(cancelled.status, StatusCode::ACCEPTED, "the cancel reply");
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&sender),
+            json!({"method":"send_message","params":{"recipients":["test-agent"],"subject":"go","body":"after the rotation"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "send_message failed");
+    let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+    assert!(
+        reply.body["result"]["structuredContent"]["matched"] == true,
+        "the new call was cancelled ({})",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// A wait cancelled during a read before it waits (held at that read's
+/// credential check), while a delete of other text committed after that
+/// read: the reply is its cancel answer (HTTP 200, the retryable
+/// `unavailable` tool error). A cancelled wait leaves no read of the reply's
+/// data behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancelled_wait_across_an_unrelated_delete_is_its_cancel_answer() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let other = h.register("cancel-other").await?;
+    let comment = unrelated_comment(&h, &other, "elsewhere-cancel").await?;
+    let item = create_item(&h, "cancel-task").await?;
+    // The task wait's first read holds at its credential check (never let
+    // go: the cancel ends the wait).
+    let (held_read, _stalled) = gate.hold_next_store_check();
+    let wait = spawn_mcp_call(
+        &h,
+        20,
+        "board_task_wait",
+        json!({ "item": item, "status": "done", "timeout_secs": 30 }),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held_read).await??;
+    // The read noted its generation; the delete commits after it.
+    let (status, _) = h
+        .rpc_as(
+            true,
+            Some(&other),
+            json!({"method":"delete_comment","params":{"comment":comment}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_comment failed");
+    let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 20 } });
+    let cancelled = h.mcp(true, Some(&h.token), &cancel).await?;
+    assert_eq!(cancelled.status, StatusCode::ACCEPTED, "the cancel reply");
+    let reply = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply_shape(&reply));
+    assert!(
+        reply.body["result"]["structuredContent"]["error"]["code"] == "unavailable",
+        "not the cancel answer ({})",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// A live inbox wait of the harness agent with request `id`, which follows
+/// the inbox stream from its head; returns once it is open.
+async fn open_live_wait(h: &Arc<Harness>, id: u64) -> TestResult<JoinHandle<TestResult<McpReply>>> {
+    let (status, listed) = h
+        .rpc(json!({"method":"list_inbox","params":{"unread_only":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "list_inbox failed");
+    let after = listed["result"]["cursor"].clone();
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = spawn_mcp_call(
+        h,
+        id,
+        "board_inbox_wait",
+        json!({ "after": after, "timeout_secs": 30 }),
+    );
+    until("the live wait is open", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+    })
+    .await?;
+    Ok(live)
+}
+
+/// A `notifications/cancelled` of request `id` with the harness's token, on
+/// its own task.
+fn spawn_cancel(h: &Arc<Harness>, id: u64) -> JoinHandle<TestResult<McpReply>> {
+    let h = Arc::clone(h);
+    tokio::spawn(async move {
+        let cancel = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": id } });
+        h.mcp(true, Some(&h.token), &cancel).await
+    })
+}
+
+/// Checks that `live` ends with its cancel answer (HTTP 200, the retryable
+/// `unavailable` tool error) within 10 s.
+async fn assert_cancelled(live: JoinHandle<TestResult<McpReply>>) -> TestResult {
+    let reply = tokio::time::timeout(Duration::from_secs(10), live)
+        .await
+        .map_err(|_| "the cancelled wait did not end")???;
+    assert!(
+        reply.status == StatusCode::OK && reply.tool_error_code() == "unavailable",
+        "not the cancel answer ({})",
+        reply_shape(&reply)
+    );
+    Ok(())
+}
+
+/// A cancel during a credential change answers the exact retryable
+/// pending-change answer at HTTP 503 at once and takes no effect: the call
+/// that it names goes on. After the change ends, a cancel of that call takes
+/// effect: it answers 202, and the call ends with its cancel answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_during_a_credential_change_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 30).await?;
+    // The cancel is held before its decision while the change starts.
+    let (held, release) = gate.hold_next_cancel();
+    let cancelling = spawn_cancel(&h, 30);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let released = std::time::Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(30), cancelling).await???;
+    assert_at_once("a cancellation", released);
+    assert!(
+        is_pending_change(&reply),
+        "the cancel during the change: {}",
+        reply_shape(&reply)
+    );
+    assert!(!live.is_finished(), "the named call ended");
+    refused_change(rotate, release_change).await?;
+    let again = spawn_cancel(&h, 30).await??;
+    assert_eq!(
+        again.status,
+        StatusCode::ACCEPTED,
+        "the cancel after the change"
+    );
+    assert_cancelled(live).await?;
+    finish_shared(h).await
+}
+
+/// A cancel whose decision lock another cancel of the agent holds for a
+/// short time waits for it (at most the decision bound) and then takes
+/// effect: it answers 202, and the call that it names ends with its cancel
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_waits_briefly_for_another_decision_and_takes_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 31).await?;
+    // Another cancel (of a request that does not run) holds the decision.
+    let (holding, release_holder) = gate.hold_next_cancel_effect();
+    let holder = spawn_cancel(&h, 51);
+    tokio::time::timeout(Duration::from_secs(10), holding).await??;
+    let (retrying, release_retry) = gate.hold_next_cancel_retry();
+    let cancelling = spawn_cancel(&h, 31);
+    tokio::time::timeout(Duration::from_secs(10), retrying).await??;
+    // The holder lets go before the cancel tries again.
+    release_holder
+        .send(())
+        .map_err(|()| "the holder stopped waiting")?;
+    let held = tokio::time::timeout(Duration::from_secs(10), holder).await???;
+    assert_eq!(held.status, StatusCode::ACCEPTED, "the holder's cancel");
+    release_retry
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), cancelling).await???;
+    assert_eq!(
+        reply.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        reply_shape(&reply)
+    );
+    assert_cancelled(live).await?;
+    finish_shared(h).await
+}
+
+/// A cancel whose decision lock another cancel of the agent holds past the
+/// decision bound answers the retryable `unavailable` at HTTP 503 (not the
+/// pending-change answer, no challenge) and takes no effect: the call that
+/// it names goes on. After the holder ends, a cancel of that call takes
+/// effect: it answers 202, and the call ends with its cancel answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_past_the_decision_bound_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let live = open_live_wait(&h, 32).await?;
+    // Another cancel (of a request that does not run) holds the decision.
+    let (holding, release_holder) = gate.hold_next_cancel_effect();
+    let holder = spawn_cancel(&h, 52);
+    tokio::time::timeout(Duration::from_secs(10), holding).await??;
+    let (retrying, release_retry) = gate.hold_next_cancel_retry();
+    let cancelling = spawn_cancel(&h, 32);
+    tokio::time::timeout(Duration::from_secs(10), retrying).await??;
+    release_retry
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(10), cancelling).await???;
+    assert!(
+        reply.status == StatusCode::SERVICE_UNAVAILABLE
+            && reply.body["error"]["code"] == "unavailable"
+            && reply.body["error"]["retryable"] == true
+            && !reply.headers.contains_key("www-authenticate")
+            && !is_pending_change(&reply),
+        "the cancel past the bound: {}",
+        reply_shape(&reply)
+    );
+    assert!(!live.is_finished(), "the named call ended");
+    release_holder
+        .send(())
+        .map_err(|()| "the holder stopped waiting")?;
+    let held = tokio::time::timeout(Duration::from_secs(10), holder).await???;
+    assert_eq!(held.status, StatusCode::ACCEPTED, "the holder's cancel");
+    let again = spawn_cancel(&h, 32).await??;
+    assert_eq!(
+        again.status,
+        StatusCode::ACCEPTED,
+        "the cancel after the holder"
+    );
+    assert_cancelled(live).await?;
+    finish_shared(h).await
+}
+
+/// Sets the harness agent's credential to expire `after_ms` from now (the
+/// store's column and its JSON copy): a request that authenticates after
+/// this carries the expiry. Returns the expiry in milliseconds.
+async fn expire_test_agent_in(h: &Harness, after_ms: i64) -> TestResult<i64> {
+    let expires_at = board_core::Timestamp::now().millis() + after_ms;
+    let db = h.temp.path().join("board.db");
+    tokio::task::spawn_blocking(move || -> TestResult {
+        let connection = board_store_sqlite::test_support::Connection::open(db)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let changed = connection.execute(
+            "UPDATE agents SET expires_at=?1, data=json_set(data,'$.expires_at',?1) WHERE name='test-agent'",
+            [expires_at],
+        )?;
+        assert_eq!(changed, 1, "the test agent row");
+        Ok(())
+    })
+    .await??;
+    Ok(expires_at)
+}
+
+/// Returns once the clock has passed `expires_at` (milliseconds).
+async fn until_past(expires_at: i64) {
+    while board_core::Timestamp::now().millis() <= expires_at {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether an answer is the read-first `unavailable` at HTTP 503
+/// (`retryable: false`, `details.read_first`).
+fn is_read_first(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && body["error"]["code"] == "unavailable"
+        && body["error"]["retryable"] == false
+        && body["error"]["details"]["read_first"] == true
+}
+
+/// The number of tasks on board `slug`.
+async fn task_count(h: &Harness, slug: &str) -> TestResult<usize> {
+    let (status, listed) = h
+        .rpc(json!({"method":"list_items","params":{"board":slug,"kind":"task"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "list_items failed");
+    Ok(listed["result"]["items"]
+        .as_array()
+        .ok_or("missing items")?
+        .len())
+}
+
+/// A keyed `create_item` replay whose stored result a delete removed while
+/// the request guard holds it, with a credential change of the caller
+/// pending at the reply's last check: the answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not run
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"replay-pending","kind":"task","title":"keyed","key":"pending"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = {
+        let h = Arc::clone(&h);
+        let keyed = keyed.clone();
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A keyed `/mcp` `board_item_create` replay whose stored result a delete
+/// removed while the request guard holds it, with a credential change of
+/// the caller pending at the reply's last check: the answer is the
+/// read-first `unavailable` at HTTP 503 (`retryable: false`,
+/// `details.read_first`, no challenge), which comes before the retryable
+/// pending-change answer, and the mutation does not run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"mcp-replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let arguments = json!({
+        "board": "mcp-replay-pending",
+        "kind": "task",
+        "title": "keyed",
+        "key": "pending"
+    });
+    let first = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(1, "board_item_create", &arguments),
+        )
+        .await?;
+    let item = first.tool_ok()["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = spawn_mcp_call(&h, 2, "board_item_create", arguments);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(reply.status, &reply.body) && !reply.headers.contains_key("www-authenticate"),
+        "the replay during the change: {}, retryable {}, read_first {}",
+        reply_shape(&reply),
+        reply.body["error"]["retryable"],
+        reply.body["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "mcp-replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply that waits in the request guard while its credential
+/// expires and a change of it ends with an unknown outcome: its last check
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_reply_with_an_expired_credential_answers_401_during_an_unknown_change() -> TestResult
+{
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    // The change commits and its revocation read fails: the outcome is
+    // unknown.
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    until_past(expires_at).await;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// A cancel that must take no effect: the call that it names stays open.
+async fn refused_cancel_answer(
+    cancelling: JoinHandle<TestResult<McpReply>>,
+    mut effect: tokio::sync::oneshot::Receiver<()>,
+    agent: board_core::AgentId,
+) -> TestResult<McpReply> {
+    let reply = tokio::select! {
+        reply = tokio::time::timeout(Duration::from_secs(30), cancelling) => reply???,
+        _ = &mut effect => return Err("the cancel took effect".into()),
+    };
+    assert!(effect.try_recv().is_err(), "the cancel took effect");
+    assert_eq!(
+        board_http::test_support::mcp_open_waits(agent),
+        1,
+        "the named call ended"
+    );
+    Ok(reply)
+}
+
+async fn assert_rpc_unauthorized(reply: Response<Incoming>) -> TestResult {
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert!(!reply.headers().contains_key("www-authenticate"));
+    let body: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+    assert_eq!(body["error"]["code"], "unauthorized");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_reply_with_an_expired_credential_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (at_read, release_read) = gate.hold_next_credential_read();
+    let call = spawn_rpc_reply(&h, json!({"method":"whoami","params":{}}));
+    tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+    until_past(expires_at).await;
+    release_read
+        .send(())
+        .map_err(|()| "the check did not wait")?;
+    assert_rpc_unauthorized(tokio::time::timeout(Duration::from_secs(30), call).await???).await?;
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let marker = h.temp.path().join("probe-count");
+    let worker = h
+        .board
+        .start_delivery(board_daemon::delivery::DeliveryConfig {
+            home: h.socket.parent().ok_or("socket directory")?.to_path_buf(),
+            allow_remote_https: false,
+            fleet_bin: None,
+        })?;
+    let (status, updated) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"update_agent","params":{"agent":"test-agent","delivery_channels":[
+                {"kind":"exec","argv":["/bin/sh","-c","printf x >> \"$1\"","sh",marker]}
+            ]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let channel = updated["result"]["agent"]["delivery_channels"][0]["id"]
+        .as_str()
+        .ok_or("channel id")?;
+    let (held, release) = gate.hold_next_guard();
+    let probe = spawn_rpc_reply(
+        &h,
+        json!({"method":"test_delivery","params":{"channel":channel}}),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), probe).await???;
+    assert_eq!(
+        tokio::fs::read(marker).await?.as_slice(),
+        b"x",
+        "the probe runs once"
+    );
+    assert_rpc_unauthorized(reply).await?;
+    h.board.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(30), worker).await??;
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply after a confirmed revocation answers 401 with the challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let auth = h.board.authenticate(&h.token).await?;
+    // Arrange: a revocation.
+    let (rotate, release_change) = pending_change(&h, false).await?;
+    let (at_read, release_read) = gate.hold_next_credential_read();
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+    release_change
+        .send(())
+        .map_err(|()| "the change stopped waiting")?;
+    rotated_token(&tokio::time::timeout(Duration::from_secs(10), rotate).await??)?;
+    let reads_before = board_daemon::test_support::refusal_reads(&auth);
+    // Act: the reply reaches its last check.
+    release_read
+        .send(())
+        .map_err(|()| "the check did not wait")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert_eq!(
+        board_daemon::test_support::refusal_reads(&auth) - reads_before,
+        1,
+        "the last credential check reads the revocation flag once"
+    );
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply after the confirmed revocation: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn successful_replies_check_the_credential_once() -> TestResult {
+    for mcp in [false, true] {
+        let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+        let auth = h.board.authenticate(&h.token).await?;
+        let (at_read, release_read) = gate.hold_next_credential_read();
+        let caller = Arc::clone(&h);
+        let call = tokio::spawn(async move {
+            let status = if mcp {
+                let reply = caller
+                    .mcp(
+                        true,
+                        Some(&caller.token),
+                        &mcp_call(1, "board_whoami", &json!({})),
+                    )
+                    .await?;
+                reply.tool_ok();
+                reply.status
+            } else {
+                let (status, reply) = caller
+                    .rpc_as(
+                        true,
+                        Some(&caller.token),
+                        json!({"method":"whoami","params":{}}),
+                    )
+                    .await?;
+                assert_eq!(reply["ok"], true);
+                status
+            };
+            TestResult::Ok(status)
+        });
+        tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+        let reads_before = board_daemon::test_support::refusal_reads(&auth);
+        release_read
+            .send(())
+            .map_err(|()| "the check did not wait")?;
+        let status = tokio::time::timeout(Duration::from_secs(30), call).await???;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            board_daemon::test_support::refusal_reads(&auth) - reads_before,
+            1,
+            "the last credential check reads the revocation flag once"
+        );
+        rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+        finish_shared(h).await?;
+    }
+    Ok(())
+}
+
+/// A cancel whose credential expires while a change of it is pending
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer, and takes no effect: the call that it names goes
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_with_an_expired_credential_answers_401_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 40).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    // The cancel is held before its decision while the change starts.
+    let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let cancelling = spawn_cancel(&h, 40);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    until_past(expires_at).await;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the cancel of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    refused_change(rotate, release_change).await?;
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_early_cancel_refusals_give_expiry_priority() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 43).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (held, release) = gate.hold_next_store_check();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let parsed = spawn_cancel(&h, 43);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (at_body, release_body) = gate.hold_next_body_read();
+    let (body, reading) = stalled_upload(&h).await?;
+    let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":43}});
+    let bytes = Bytes::from(serde_json::to_vec(&notification)?);
+    body.send(Ok(Frame::data(bytes))).await?;
+    tokio::time::timeout(Duration::from_secs(10), at_body).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    until_past(expires_at).await;
+    release_body
+        .send(())
+        .map_err(|()| "the body read did not wait")?;
+    release.send(()).map_err(|()| "the check did not wait")?;
+
+    let body_reply = tokio::time::timeout(Duration::from_secs(10), reading).await???;
+    assert_eq!(board_http::test_support::mcp_open_waits(agent), 1);
+    drop(body);
+
+    let reply = refused_cancel_answer(parsed, effect, agent).await?;
+    assert_eq!(
+        [body_reply.status(), reply.status],
+        [StatusCode::UNAUTHORIZED; 2],
+        "both early cancellation refusals answer 401"
+    );
+    assert!(body_reply.headers().contains_key("www-authenticate"));
+    assert!(reply.headers.contains_key("www-authenticate"));
+    refused_change(rotate, release_change).await?;
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
+/// A cancel whose credential's change ends with an unknown outcome after the
+/// cancel was accepted (the change sets no flag, so only the unknown count
+/// tells) answers the retryable pending-change answer at HTTP 503 and takes
+/// no effect: the call that it names goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_during_an_unknown_change_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 41).await?;
+    // The cancel is held before its decision while the change runs.
+    let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let cancelling = spawn_cancel(&h, 41);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    board_daemon::test_support::skip_precommit_revocation(&h.board);
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
+    assert!(
+        is_pending_change(&reply),
+        "the cancel during the unknown change: {}",
+        reply_shape(&reply)
+    );
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
 /// The answer of a first-run reply that a delete overtook: the read-first
 /// `unavailable` (`retryable: false`, `details.read_first`) that says the
 /// change committed, with none of the removed text, and the row's own
@@ -10587,4 +12999,110 @@ async fn first_run_reply_after_an_unread_count_failure_is_sent() -> TestResult {
         .len();
     assert_eq!(count, 1, "U2: the comment count");
     h.finish().await
+}
+
+/// A token rotation and an agent update answer HTTP 200, and the rotation's new token works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_and_update_reply_shape() -> TestResult {
+    let (h, gate) = start_reply_gated(1024).await?;
+    // The rotation comes last: it replaces the harness token.
+    for request in [
+        json!({"method":"update_agent","params":{"display_name":"Unread Failure"}}),
+        json!({"method":"rotate_agent_token","params":{}}),
+    ] {
+        let method = request["method"].clone();
+        gate.fail_next_unread();
+        let response = h
+            .uds(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Host", "localhost")
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&request)?)))?,
+            )
+            .await?;
+        let status = response.status();
+        let unread_header = response.headers().contains_key("x-board-unread");
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "U3 {method}: the reply is not HTTP 200 (error code {}, retryable {})",
+            reply["error"]["code"],
+            reply["error"]["retryable"]
+        );
+        assert!(
+            !unread_header,
+            "U3 {method}: the reply has an unread header"
+        );
+        if method == "rotate_agent_token" {
+            let rotated = reply["result"]["token"]
+                .as_str()
+                .ok_or("U3: the reply has no new token")?;
+            let (new, _) = h
+                .rpc_as(true, Some(rotated), json!({"method":"whoami","params":{}}))
+                .await?;
+            assert_eq!(new, StatusCode::OK, "U3: the new token does not work");
+            let (old, _) = h
+                .rpc_as(true, Some(&h.token), json!({"method":"whoami","params":{}}))
+                .await?;
+            assert_eq!(old, StatusCode::UNAUTHORIZED, "U3: the old token works");
+        }
+    }
+    h.finish().await
+}
+
+/// The backoff after a stopped task-wait read never reaches the wait's
+/// deadline, also with less than the 50 ms floor left, so one more read
+/// always starts before the timeout (#234 review run 1, R1-D01).
+#[test]
+fn a_task_wait_backoff_never_reaches_its_deadline() {
+    use board_http::test_support::{TASK_WAIT_BACKOFF, task_wait_backoff};
+    let now = tokio::time::Instant::now();
+    for left_ms in [1_u64, 20, 49, 60, 99, 400, 1_000, 3_000] {
+        let left = Duration::from_millis(left_ms);
+        let backoff = task_wait_backoff(now + left);
+        assert!(
+            backoff < left,
+            "{left_ms} ms left: a {backoff:?} backoff reaches the deadline"
+        );
+        assert!(backoff <= TASK_WAIT_BACKOFF, "{left_ms} ms left");
+    }
+}
+
+/// A count that completes after the time left of the request's unread
+/// budget takes the timeout path, also when the timer let it through.
+#[test]
+fn a_late_unread_count_is_a_timeout() {
+    use board_http::test_support::unread_count_in_time;
+    let left = Duration::from_millis(250);
+    assert_eq!(
+        unread_count_in_time(7, Duration::from_millis(251), left),
+        None,
+        "a count after its time left was accepted"
+    );
+    assert_eq!(
+        unread_count_in_time(7, Duration::from_millis(249), left),
+        Some(7),
+        "a count in time was not accepted"
+    );
+}
+
+/// The once-a-second summary limit compares full-precision times: two
+/// checks 999.2 ms apart are not a second apart, whatever the millisecond
+/// digits say.
+#[test]
+fn the_unread_summary_limit_compares_full_precision() {
+    use board_http::test_support::unread_log_due;
+    assert!(unread_log_due(u64::MAX, 5), "the first line");
+    assert!(
+        !unread_log_due(1_000_900_000, 2_000_100_000),
+        "a line 999.2 ms after the last one"
+    );
+    assert!(
+        unread_log_due(1_000_900_000, 2_000_900_000),
+        "a line a full second after the last one"
+    );
 }

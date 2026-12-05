@@ -3,7 +3,9 @@
 // rides in the item panel's lazy chunk; the page and the peek share every
 // section below it (ItemPanel.tsx), only the layout differs.
 import { createMemo, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import type { ItemKind } from "../api/types";
 import type { Openable, PageWalk } from "./itemOpener";
+import { itemHash, parseRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { registerShortcut } from "../ui/shortcuts";
 import { IconButton } from "../ui/Button";
@@ -87,8 +89,7 @@ export interface PageHeaderProps {
   middle?: { text: string; href: string } | undefined;
   itemRef: string;
   title: string;
-  /** This item's address (copy link). */
-  hash: string;
+  kind: ItemKind;
   number: number;
   siblings: PageSiblings | null;
   close: () => void;
@@ -115,7 +116,10 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
     const name = branchName(props.slug, props.number, redactText(props.title));
     void copy(name).then((ok) => props.notify(ok ? `Copied branch ${name}` : "Could not copy the branch name", ok));
   };
-  const copyLink = (): void => void copy(pageLink(props.hash)).then((ok) => props.notify(ok ? "Copied the link" : "Could not copy the link", ok));
+  const copyLink = (): void => {
+    const hash = itemHash(props.slug, props.kind, props.number, parseRoute(location.hash)?.tab);
+    void copy(pageLink(hash)).then((ok) => props.notify(ok ? "Copied the link" : "Could not copy the link", ok));
+  };
   const step = (to: (() => void) | null | undefined): void => to?.();
   // Linear's keys: ⌘. copies the ID, ⌘⇧. the branch, ⌘⇧, the link. A shifted
   // `.` arrives as `>` on most layouts (`,` as `<`), so the shifted spellings

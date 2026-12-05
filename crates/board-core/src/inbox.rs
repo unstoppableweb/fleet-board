@@ -138,6 +138,8 @@ pub enum Topic {
     MemberRemoved,
     /// An agent reacted to the recipient's comment.
     Reaction,
+    /// The recipient's role on a board changed.
+    RoleChanged,
     /// A topic this build does not know.
     #[serde(other)]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
@@ -145,6 +147,17 @@ pub enum Topic {
 }
 
 impl Topic {
+    /// The delivery health topics: always delivered at once.
+    pub const fn is_delivery_health(self) -> bool {
+        matches!(
+            self,
+            Self::DeliveryDegraded
+                | Self::DeliveryRecovered
+                | Self::DeliveryRepointed
+                | Self::DeliveryRepointRefused
+        )
+    }
+
     /// Stable wire spelling for this topic.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -160,6 +173,7 @@ impl Topic {
             Self::Board => "board",
             Self::MemberRemoved => "member_removed",
             Self::Reaction => "reaction",
+            Self::RoleChanged => "role_changed",
             Self::BoardJoined => "board_joined",
             Self::InstructionsChanged => "instructions_changed",
             Self::Overflow => "overflow",
@@ -316,8 +330,18 @@ pub enum MessageRemovalReason {
 }
 
 /// A change to one agent's private inbox stream.
+///
+/// The derive (`remote = "Self"`) gives the wire form of the known kinds;
+/// the trait impls below use it, and decode a kind that this build does
+/// not know as [`InboxEventBody::Unknown`] (serde's `other` rejects such a
+/// kind's `data` object in this adjacently tagged form).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+#[serde(
+    remote = "Self",
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case"
+)]
 pub enum InboxEventBody {
     /// A batch exhausted retries or was permanently refused.
     DeliveryFailed {
@@ -325,6 +349,19 @@ pub enum InboxEventBody {
         channel: String,
         /// Stable batch key.
         batch: String,
+        /// Original frozen member ids.
+        message_ids: Vec<MessageId>,
+    },
+    /// An attempt failed after its process may have started; boardd stopped
+    /// and reaped it, and a later attempt may deliver the same messages
+    /// again.
+    DeliveryMaybeStarted {
+        /// Channel id.
+        channel: String,
+        /// Stable batch key.
+        batch: String,
+        /// The attempt that may have started.
+        attempt: u32,
         /// Original frozen member ids.
         message_ids: Vec<MessageId>,
     },
@@ -352,6 +389,43 @@ pub enum InboxEventBody {
         /// Why the rows were removed.
         reason: MessageRemovalReason,
     },
+    /// A stored event of a kind that this build does not know (a newer
+    /// boardd wrote it). Readers skip it and move their cursor past it, so
+    /// the stream does not stop at the row. Never written and never sent on
+    /// the wire.
+    Unknown,
+}
+
+/// The kinds that this build decodes; any other is `Unknown`.
+const INBOX_KINDS: [&str; 6] = [
+    "message_received",
+    "messages_read",
+    "messages_removed",
+    "delivery_failed",
+    "delivery_maybe_started",
+    "hook_acknowledged",
+];
+
+impl Serialize for InboxEventBody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The derived (remote) form: unchanged for every known kind.
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InboxEventBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Tagged {
+            kind: String,
+            #[serde(default)]
+            data: serde_json::Value,
+        }
+        let Tagged { kind, data } = Tagged::deserialize(deserializer)?;
+        Self::decode(&kind, data)
+            .map(|body| body.unwrap_or(Self::Unknown))
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl InboxEventBody {
@@ -359,23 +433,18 @@ impl InboxEventBody {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::DeliveryFailed { .. } => "delivery_failed",
+            Self::DeliveryMaybeStarted { .. } => "delivery_maybe_started",
             Self::HookAcknowledged { .. } => "hook_acknowledged",
             Self::MessageReceived { .. } => "message_received",
             Self::MessagesRead { .. } => "messages_read",
             Self::MessagesRemoved { .. } => "messages_removed",
+            Self::Unknown => "unknown",
         }
     }
 
     /// Decodes a known event payload, returning `None` for future kinds.
     pub fn decode(kind: &str, data: serde_json::Value) -> Result<Option<Self>, serde_json::Error> {
-        if !matches!(
-            kind,
-            "message_received"
-                | "messages_read"
-                | "messages_removed"
-                | "delivery_failed"
-                | "hook_acknowledged"
-        ) {
+        if !INBOX_KINDS.contains(&kind) {
             return Ok(None);
         }
         let mut map = serde_json::Map::with_capacity(2);
@@ -384,7 +453,8 @@ impl InboxEventBody {
             serde_json::Value::String(kind.to_owned()),
         );
         map.insert("data".to_owned(), data);
-        serde_json::from_value(serde_json::Value::Object(map)).map(Some)
+        // The derived (remote) form, not the trait impl that calls this.
+        Self::deserialize(serde_json::Value::Object(map)).map(Some)
     }
 }
 
@@ -1466,6 +1536,38 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                 },
             );
         }
+        EventBody::MemberRoleChanged {
+            board_id,
+            agent,
+            role,
+            previous_role,
+            ..
+        } if *board_id == change.board.id && role != previous_role => {
+            let recipients = filter_recipients(&change, [agent.id]);
+            let body = format!(
+                "Your role on board {} changed from {} to {}.",
+                change.board.slug,
+                board_role_name(*previous_role),
+                board_role_name(*role)
+            );
+            push_notifications(
+                &mut out,
+                targets(
+                    &change,
+                    Topic::RoleChanged,
+                    recipients,
+                    Roles::All(RecipientRole::Member),
+                ),
+                Topic::RoleChanged,
+                &format!("Role changed on board {}", change.board.slug),
+                &body,
+                &MessageRef {
+                    board: Some(change.board.id),
+                    seq: Some(change.seq),
+                    ..MessageRef::default()
+                },
+            );
+        }
         _ => {}
     }
     out
@@ -1794,6 +1896,14 @@ fn item_roles(change: &NotificationChange<'_>, recipient: AgentId) -> [Option<Re
         participant.then_some(RecipientRole::Participant),
         subscriber.then_some(RecipientRole::Subscriber),
     ]
+}
+
+const fn board_role_name(role: crate::BoardRole) -> &'static str {
+    match role {
+        crate::BoardRole::Admin => "admin",
+        crate::BoardRole::Member => "member",
+        crate::BoardRole::Unknown => "unknown",
+    }
 }
 
 /// The explicit roles of an owner change: the new and the previous owner.
@@ -2441,6 +2551,56 @@ mod tests {
     }
 
     #[test]
+    fn a_role_change_notifies_only_the_affected_member() {
+        let board = board();
+        let member = agent("member");
+        let other = agent("other");
+        let mut active = [member.id, other.id];
+        active.sort_unstable();
+        let changed = EventBody::MemberRoleChanged {
+            board_id: board.id,
+            agent: member.clone(),
+            role: crate::BoardRole::Admin,
+            previous_role: crate::BoardRole::Member,
+            auto: false,
+        };
+        let notices = notifications(change(
+            &changed,
+            &board,
+            None,
+            None,
+            (&[], &active),
+            Some(other.id),
+            false,
+        ));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].recipient, member.id);
+        assert_eq!(notices[0].topic, Topic::RoleChanged);
+        assert_eq!(notices[0].role, RecipientRole::Member);
+        assert!(notices[0].body.as_str().contains("from member to admin"));
+        let same = EventBody::MemberRoleChanged {
+            board_id: board.id,
+            agent: member.clone(),
+            role: crate::BoardRole::Admin,
+            previous_role: crate::BoardRole::Admin,
+            auto: false,
+        };
+        assert_eq!(
+            notifications(change(
+                &same,
+                &board,
+                None,
+                None,
+                (&[], &active),
+                Some(other.id),
+                false,
+            ))
+            .len(),
+            0
+        );
+    }
+
+    #[test]
     fn topics_serialize_as_their_wire_spelling() {
         for topic in [
             Topic::Comment,
@@ -2454,6 +2614,7 @@ mod tests {
             Topic::BoardJoined,
             Topic::InstructionsChanged,
             Topic::Overflow,
+            Topic::RoleChanged,
         ] {
             let json = serde_json::to_value(topic).unwrap();
             assert_eq!(json, serde_json::json!(topic.as_str()));

@@ -458,10 +458,10 @@ load them. `ItemPanel` 39,780 B -> **35,488 B**. New chunks: `Dependencies`
 2,631 B, `ItemFields` 2,325 B and `capped` 2,291 B (the item picker, the
 combobox and `capped.tsx`, shared by Relations and Dependencies). Relations
 loads `capped` on a typical open, and `TokenNote` now loads with the Fields
-section only. The shell imports the menu kit (`ui/Menu`) only for the
-chunk graph. Without it, the bundler splits `Popover` out of the `Menu`
-chunk, and each preload list in the entry names one more file (+35 B on
-the first load). First load 69,581 B -> 69,585 B: the difference comes
+section only. The shell then imported the menu kit (`ui/Menu`) only for
+the chunk graph (until the lazy due picker below). Without it, the bundler
+splits `Popover` out of the `Menu` chunk, and each preload list in the
+entry names one more file (+35 B on the first load). First load 69,581 B -> 69,585 B: the difference comes
 from the hashed chunk names in the entry's preload lists, and with the
 hashes masked the entry is 4 B smaller. Total 254,275 B -> **257,189 B**.
 The typical task open 161,251 B -> **158,646 B** (25 files on both).
@@ -503,6 +503,20 @@ files). `ItemPanel` 35,854 B -> **35,493 B**; `Relations` 4,105 B ->
 4,637 B; `capped` 2,297 B -> 408 B (`capped.tsx` only); new chunks
 `ItemPicker` 2,082 B and `QuestionSummary` 842 B (+ its 733 B stylesheet).
 First load 70,255 B -> 70,247 B. Total 260,262 B -> 261,438 B.
+
+Lazy due picker (the UI budget plan, measured against main at 86f53856): the
+menu kit (`ui/Menu`, `ui/Popover`, `menuFilter.ts` and their stylesheets)
+leaves the task open. The due picker's popover (`DuePopover`) moves into
+the lazy `DuePicker` chunk, and `DependenciesShell.tsx` no longer imports
+`ui/Menu`. The Relations, Dependencies and due pickers load the kit with
+their own chunk, and their buttons start that load on pointer-enter or
+focus (`lazyPanel`'s `preload` for the due button), so a picker opens with
+no "Loading …" frame. `item-detail.css` carries the icon primitive's base
+rule (`.ui-icon`), which the panel got from `popover.css` before.
+`Popover` is now a chunk of its own (the due picker needs only it). The
+typical task open 163,175 B -> **156,222 B** (-6,953 B; 21 files). First
+load 75,016 B -> 75,098 B; `ItemPanel` 36,177 B -> 36,217 B; total
+274,944 B -> 276,090 B.
 
 History of the first load: about 34 KB before the item panel; 50 KB with
 it (phase 9); 54 KB with pull-request references; 61 KB with activity
@@ -565,9 +579,16 @@ Every UI response carries
 - No cookies. The token is a human agent's (ARCHITECTURE §9): it comes
   from the `#token=` fragment of `board web --as <human>`, lives in
   `localStorage` (`board.token`) and is sent as `Authorization: Bearer`
-  with `Board-Protocol: 2` on every request, including the `fetch`-based
+  with `Board-Protocol: 4` on every request, including the `fetch`-based
   event stream (no `EventSource`). The header shows the agent `hello`
   resolved it to (display name, else name, and kind).
+- Across tabs, the UI keeps at most four SSE requests open per origin. The
+  same limit covers board and inbox feeds. Extra feeds read events from their
+  cursor about once per second and check for a free slot every five seconds.
+  A failed stream releases its slot and reads from the same cursor. The UI
+  aborts a short read or a wait for SSE headers after five seconds. An open
+  stream that sends no bytes for 30 seconds (two heartbeats) has failed.
+  Polling feeds refresh presence every 15 seconds.
 - **A `#token=` link never switches identity on its own**.
   Every token parameter leaves the address at once (`stripToken`, before
   anything else reads it; `linkToken.ts` finds them in the fragment and
@@ -1730,10 +1751,14 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   nothing), and it also comes before any token that the read ends inside
   (`openToken`, `views/previewCut.ts`: the redactor itself decides, on the
   text's tail with a probe for each length of missing body after it, in a
-  window that each reading counts in its own view, so the cut never
-  shows part of what it would hide, however long the invisible runs or the
-  indentation are; the #148 gate, gate G5), so a token that the
-  read itself cuts is never shown, not even in part (PR #106 gate); Markdown
+  window whose start and end each reading takes from its own view, so the
+  cut never shows part of what it would hide, however long the invisible
+  runs or the indentation are), so a token that the read itself cuts is
+  never shown, not even in part. The text
+  is redacted as it was read, and the cut comes before any token that the
+  read ends inside both as the read reads it (mapped into the redacted
+  text) and as the redacted text reads it; the earlier cut wins. Markdown
+  line endings are unified to LF after the redaction, and Markdown
   is cut right after the last blank line before that point, so no paragraph
   is cut in two: a construct that markup makes (a link, a code span,
   emphasis) never crosses a blank line, so one that would cross the cut,

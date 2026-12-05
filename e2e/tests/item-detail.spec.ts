@@ -1,7 +1,7 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { gzipSync } from "node:zlib";
-import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
+import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
 import { adminRpc, SEED, type Credential } from "../rpc";
 
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
@@ -744,7 +744,7 @@ test("a parent pick undone before its event arrives is still sent", async ({ pag
   const created = await createTask(state, board, "Child");
   const ref = `${board}#${created.item.number}`;
   // The stream is held: the answers come, the item's events do not.
-  const stream = await gapStream(page);
+  const stream = await holdBoardStream(page);
   await openItemQuiet(page, state, board, created.item.number);
   const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
   await itemPanel(page).getByTestId("parent-edit").click();
@@ -1083,6 +1083,34 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
   const button = panel.getByTestId("item-due");
   await expect(button).toContainText("No date");
 
+  // Focusing the due button loads the picker, so Enter opens it with no loading line.
+  await button.focus();
+  const chunk = (): Promise<string | undefined> =>
+    page.evaluate(() => performance.getEntriesByType("resource").find((entry) => /\/DuePicker-[\w-]+\.js$/.test(new URL(entry.name).pathname))?.name);
+  await expect.poll(chunk, { message: "focusing the due button loads the picker's chunk" }).toBeDefined();
+  await page.evaluate(async (url) => {
+    await import(url);
+    await new Promise((settled) => requestAnimationFrame(() => setTimeout(settled)));
+  }, (await chunk()) as string);
+  await page.evaluate(() => {
+    document.addEventListener(
+      "keydown",
+      () =>
+        requestAnimationFrame(() => {
+          const row = document.querySelector('[data-testid="item-due"]')?.closest("dd");
+          const shown = row?.querySelector('[data-testid="lazy-loading"]') ? "loading" : document.querySelector('[data-testid="due-picker"]') ? "picker" : "nothing";
+          document.body.dataset.dueFirstFrame = shown;
+        }),
+      { capture: true, once: true },
+    );
+  });
+  await page.keyboard.press("Enter");
+  await expect(page.locator("body")).toHaveAttribute("data-due-first-frame", "picker");
+  await expect(page.getByTestId("due-input")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(button).toBeFocused();
+
   // Shift D opens the picker; "fri" and Enter set the date; focus returns to the row.
   await panel.click({ position: { x: 5, y: 5 } });
   await page.keyboard.press("Shift+D");
@@ -1118,6 +1146,125 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
   await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.due).toBeUndefined();
   await expect(cardDate).toHaveCount(0);
   await expect(button).toContainText("No date");
+});
+
+// Escape, an outside press or focus leaving the due row cancels a pending open.
+// Focus returns to the due-date button unless it moved to another control.
+// A cancelled open never shows the picker when the chunk arrives.
+test("due dates: Escape, a press outside, a blur or a Tab out cancels a picker that is still loading", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "due-pending");
+  const created = await createTask(state, board, "Dated later");
+  let release = (): void => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/\/DuePicker-[\w-]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const due = panel.getByTestId("item-due");
+  const loading = panel.locator('dd:has([data-testid="item-due"]) [data-testid="lazy-loading"]');
+  // Lets the open settle for one frame before a focus change.
+  const settle = (): Promise<unknown> => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => setTimeout(done))));
+
+  // Escape: the open is cancelled and the item panel stays.
+  await panel.click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(loading).toHaveCount(0);
+  await expect(panel).toBeVisible();
+
+  // A press on blank space cancels the open and returns focus to the due-date button.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await panel.click({ position: { x: 5, y: 5 } });
+  await expect(loading).toHaveCount(0);
+  await expect(due).toBeFocused();
+
+  // A press on another control cancels the open and leaves the focus on that control.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  const comment = panel.locator('[data-testid="comment-text"]');
+  await comment.click();
+  await expect(loading).toHaveCount(0);
+  await expect(comment).toBeFocused();
+  await due.focus();
+
+  // A blur with no new focus target cancels the open and returns focus to the due-date button.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await settle();
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect(loading).toHaveCount(0);
+  await expect(due).toBeFocused();
+
+  // A focus loss that leaves the focus in the due row does not cancel the open.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await settle();
+  await page.evaluate(() => (document.activeElement as HTMLElement).dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null })));
+  await page.evaluate(() => new Promise((settled) => setTimeout(settled, 50)));
+  await expect(loading).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(loading).toHaveCount(0);
+  await expect(due).toBeFocused();
+
+  // A Tab out of the due row: the open is cancelled and the focus stays where Tab put it.
+  await page.keyboard.press("Shift+D");
+  await expect(loading).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(loading).toHaveCount(0);
+  const tabbed = await page.evaluate(() => {
+    const at = document.activeElement;
+    at?.setAttribute("data-tabbed", "");
+    return at !== null && at !== document.body && at.closest('dd:has([data-testid="item-due"])') === null;
+  });
+  expect(tabbed, "Tab put the focus outside the due row").toBe(true);
+
+  // The chunk arrives: no picker opens and nothing takes the focus.
+  const arrived = page.waitForResponse((response) => /\/DuePicker-[\w-]+\.js$/.test(new URL(response.url()).pathname));
+  release();
+  await arrived;
+  await page.evaluate(() => new Promise((settled) => requestAnimationFrame(() => setTimeout(settled, 200))));
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(panel).toBeVisible();
+  await expect(page.locator("[data-tabbed]")).toBeFocused();
+});
+
+// A failed picker load shows Retry in the due row. Escape on Retry cancels the open and the focus goes
+// back to the due-date button; a picker that Retry opened gives the focus back to that button too.
+test("due dates: after a failed picker load, the focus goes back to the due-date button", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "due-retry");
+  const created = await createTask(state, board, "Dated retry");
+  let fail = true;
+  await page.route(/\/DuePicker-[\w-]+\.js$/, (route) => (fail ? route.abort() : route.continue()));
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  const due = panel.getByTestId("item-due");
+  const retry = panel.locator('dd:has([data-testid="item-due"]) [data-testid="lazy-retry"]');
+
+  // Escape on Retry: the open is cancelled, the item panel stays and the due-date button has the focus.
+  await panel.click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("Shift+D");
+  await expect(retry).toBeVisible();
+  await retry.focus();
+  await page.keyboard.press("Escape");
+  await expect(retry).toHaveCount(0);
+  await expect(panel).toBeVisible();
+  await expect(due).toBeFocused();
+
+  // Retry loads the picker: when it closes, the due-date button has the focus.
+  await page.keyboard.press("Shift+D");
+  await expect(retry).toBeVisible();
+  fail = false;
+  await retry.click();
+  await expect(page.getByTestId("due-popover")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("due-popover")).toHaveCount(0);
+  await expect(due).toBeFocused();
 });
 
 test("estimates: the settings scale, the panel row, the card text and history; a value off the scale shows its points; off hides them", async ({ page }) => {
@@ -1296,23 +1443,6 @@ test("an inbox message about an item opens that item's detail panel on its board
 // which resets the board view; RPCs are held or failed to open the windows
 // the panel must handle. No route logs a header or a body.
 
-/** Holds the board's first event stream connection until `end()`, which answers 410 (a reset); later connections pass. */
-async function gapStream(page: Page): Promise<{ end: () => void }> {
-  let end: () => void = () => undefined;
-  const ended = new Promise<void>((resolve) => (end = resolve));
-  let first = true;
-  await page.route(
-    (url) => url.pathname === "/api/v1/events",
-    async (route) => {
-      if (!first) return route.continue();
-      first = false;
-      await ended;
-      await route.fulfill({ status: 410, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "snapshot_required", message: "cursor expired", retryable: true } }) });
-    },
-  );
-  return { end };
-}
-
 /** Opens a board's item without waiting for its stream (it may be held). */
 async function openItemQuiet(page: Page, state: E2EState, board: string, number: number): Promise<void> {
   await authorize(page, state);
@@ -1342,7 +1472,7 @@ test("after a stream gap and reset, the panel re-reads the item and pages commen
   await joinBoard(state, board, agent);
   const created = await createTask(state, board, "Through the gap", { status: "Backlog" });
   const ref = `${board}#${created.item.number}`;
-  const gap = await gapStream(page);
+  const gap = await holdBoardStream(page);
   await openItemQuiet(page, state, board, created.item.number);
   const panel = itemPanel(page);
   await expect(panel.locator('[data-testid="history-entry"]')).toHaveCount(1);
@@ -1418,8 +1548,8 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
     .filter((e) => e.kind === "comment_added")
     .map((e) => e.data.comment?.body ?? "");
   expect(firstPage.length).toBeLessThan(105);
-  const gap = await gapStream(page);
   const reload = await holdReload(page, created.item.id, { title: "Many comments (restored)" });
+  const gap = await holdBoardStream(page);
   await openItemQuiet(page, state, board, created.item.number);
   const panel = itemPanel(page);
   const more = panel.locator('[data-testid="feed-more"]');

@@ -1,5 +1,5 @@
 //! Recipient-private subscribe-before-replay streaming.
-use board_core::{AgentId, Cursor, InboxEvent};
+use board_core::{AgentId, Cursor, InboxEvent, InboxEventBody};
 use board_store::{FeedError, InboxFeed, Store, StoreError};
 use futures::{Stream, stream};
 use std::{collections::VecDeque, sync::Arc};
@@ -84,6 +84,10 @@ impl Subscription {
                     seq: event.seq,
                     tag: event.tag,
                 });
+                // A kind from a newer boardd: skip it, past the cursor.
+                if event.body == InboxEventBody::Unknown {
+                    continue;
+                }
                 return Some(InboxHubItem::Event(event));
             }
             let cursor = self.cursor?;
@@ -128,7 +132,11 @@ impl Subscription {
         }
     }
     fn fail(&mut self, error: &StoreError) {
-        tracing::error!(operation="inbox_stream",error=%error,"private stream store read failed");
+        tracing::error!(
+            operation = "inbox_stream",
+            error_class = crate::store_error_class(error),
+            "private stream store read failed"
+        );
         self.done = true;
     }
 }
@@ -266,6 +274,119 @@ mod tests {
             }
         }
         assert_eq!(sequences, (1..=513).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// A stored private event of a kind
+    /// that this build does not know (a newer boardd wrote it) decodes as
+    /// `Unknown`, and replay skips it: the stream does not stop at the row,
+    /// and the next known event still arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_skips_a_stored_event_of_an_unknown_kind() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("inbox.db");
+        let open = |path: std::path::PathBuf| {
+            tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path))
+        };
+        let store = open(path.clone()).await??;
+        let digest = TokenDigest::new([43; 32]);
+        let agent = store
+            .register_agent(
+                &WriteCtx {
+                    actor: ActorRef::LocalAdmin,
+                    now: Timestamp(1),
+                    idempotency: None,
+                    surface: None,
+                },
+                NewAgent {
+                    name: AgentName::parse("future-reader")?,
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                digest,
+            )
+            .await?
+            .value;
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: AgentRef::from(&agent),
+                token_digest: digest,
+            },
+            now: Timestamp(2),
+            idempotency: None,
+            surface: None,
+        };
+        let message = |text: &'static str| -> Result<SendMessage, board_core::CoreError> {
+            Ok(SendMessage {
+                recipients: vec![agent.id],
+                subject: None,
+                body: MessageBody::parse(text)?,
+                reference: None,
+                urgent: false,
+            })
+        };
+        store
+            .send_message(&ctx, message("before the future row")?)
+            .await?;
+        store.close().await?;
+        // A newer boardd's row: seq 2, a kind and data this build lacks.
+        let connection = rusqlite::Connection::open(&path)?;
+        let stored: String = connection.query_row(
+            "SELECT data FROM inbox_events WHERE recipient=? AND seq=1",
+            [agent.id.to_string()],
+            |row| row.get(0),
+        )?;
+        let mut row: serde_json::Value = serde_json::from_str(&stored)?;
+        row["seq"] = 2.into();
+        row["tag"] = 77.into();
+        row["kind"] = "a_later_kind".into();
+        row["data"] = serde_json::json!({"opaque": [1, 2, 3]});
+        connection.execute(
+            "INSERT INTO inbox_events(recipient,seq,tag,at,kind,data) VALUES(?,2,77,2,?,?)",
+            rusqlite::params![agent.id.to_string(), "a_later_kind", row.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE agents SET inbox_seq=2,inbox_tag=77 WHERE id=?",
+            [agent.id.to_string()],
+        )?;
+        drop(connection);
+        let store: Arc<dyn Store> = Arc::new(open(path).await??);
+        store
+            .send_message(&ctx, message("after the future row")?)
+            .await?;
+        let start = Cursor::start(store.store_id());
+        let stored = store.inbox_after(agent.id, &start, 10).await?;
+        assert_eq!(
+            stored
+                .iter()
+                .map(|event| (event.seq.0, event.body.kind()))
+                .collect::<Vec<_>>(),
+            [
+                (1, "message_received"),
+                (2, "unknown"),
+                (3, "message_received")
+            ],
+            "the stored row decodes as Unknown"
+        );
+        let subscription =
+            subscribe(Arc::clone(&store), agent.id, Some(start)).map(|(_, item)| item);
+        tokio::pin!(subscription);
+        let mut sequences = Vec::new();
+        for _ in 0..2 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), subscription.next())
+                .await?
+                .ok_or("the stream stopped at the unknown row")?
+            {
+                InboxHubItem::Event(event) => sequences.push(event.seq.0),
+                InboxHubItem::Reset(_) => return Err("unexpected reset".into()),
+            }
+        }
+        assert_eq!(sequences, [1, 3], "the unknown row is skipped");
         Ok(())
     }
 }

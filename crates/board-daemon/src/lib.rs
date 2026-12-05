@@ -5,11 +5,14 @@ pub mod board;
 pub mod hub;
 pub mod run;
 pub mod signal;
+pub mod startup_handoff;
 
 pub use attachments::{
     AttachmentLimits, AttachmentService, AttachmentUploaded, CollectionStats, UploadRequest,
 };
-pub use board::{Authenticated, Board, CredentialLock, DaemonMeta, map_store_error};
+pub use board::{
+    Authenticated, Board, CredentialLock, DaemonMeta, map_store_error, store_error_class,
+};
 pub use hub::{EventHub, HubItem};
 
 mod inbox_hub;
@@ -43,7 +46,7 @@ pub mod test_support {
 
     use board_store::StoreError;
 
-    use crate::Board;
+    use crate::{Authenticated, Board};
 
     /// One-shot faults of one [`Board`].
     #[derive(Debug, Default)]
@@ -107,6 +110,10 @@ pub mod test_support {
                 .ok()
                 .and_then(|mut slot| slot.take())
         }
+    }
+
+    pub fn refusal_reads(auth: &Authenticated) -> usize {
+        auth.credential.refusal_reads.load(Ordering::SeqCst)
     }
 
     /// The next post-commit revocation read (`revoke_stale`) fails.

@@ -254,6 +254,7 @@ impl AttachmentService {
         let uploader = actor
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
+        let declared_type = parse_declared_type(request.content_type.as_deref())?;
         let name = AttachmentName::sanitize(&request.name);
         // The write-time token guard, before any store call
         // or byte written: the name as sent and as it would be stored, the
@@ -281,7 +282,6 @@ impl AttachmentService {
         if let Some(field) = refused {
             return Err(crate::board::token_refused("attachment.add", field));
         }
-        let declared_type = parse_declared_type(request.content_type.as_deref())?;
         let item = self
             .store
             .resolve_item(&request.item)
@@ -490,7 +490,10 @@ impl AttachmentService {
                 && let Err(error) = store.record_blob_erasure(key).await
             {
                 // The collector still removes an unused file later.
-                tracing::warn!(error = %error, "attachment.erase.record_failed");
+                tracing::warn!(
+                    error_class = crate::store_error_class(&error),
+                    "attachment.erase.record_failed"
+                );
             }
             drop(blob_guard);
             drop(quota_permit);
@@ -513,7 +516,9 @@ impl AttachmentService {
                 match self.erase_pending_blobs().await {
                     Ok(report) if report.failed == 0 => {}
                     Ok(_) => tracing::warn!("attachment.erase.incomplete"),
-                    Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+                    Err(error) => {
+                        tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                    }
                 }
                 return Err(map_store_error(error));
             }
@@ -662,7 +667,7 @@ impl AttachmentService {
                 tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+            Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
         }
         if self
             .collector_running
@@ -1288,9 +1293,8 @@ fn parse_declared_type(raw: Option<&str>) -> Result<Option<ContentType>, ApiErro
     raw.map(|raw| {
         let essence = raw.split(';').next().unwrap_or_default().trim();
         let normalized = essence.to_ascii_lowercase();
-        ContentType::parse(&normalized).map_err(|error| {
-            ApiError::invalid_request(format!("invalid Content-Type header: {error}"))
-        })
+        ContentType::parse(&normalized)
+            .map_err(|_| ApiError::malformed_request(Some("Content-Type")))
     })
     .transpose()
 }

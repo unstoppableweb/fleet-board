@@ -3,10 +3,14 @@
 use crate::signal;
 use board_core::SignalPid;
 use nix::sys::signal::Signal;
-use std::{process::Stdio, time::Duration};
+use std::{
+    os::unix::process::CommandExt as _,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::Command,
+    process::{ChildStderr, ChildStdin, ChildStdout, Command},
     signal::unix::SignalKind,
 };
 
@@ -18,11 +22,216 @@ const STDERR_CAP: usize = 8 * 1024;
 /// retried because its output was slow.
 pub(super) const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// The longest time the own-child waiter sleeps between two reads of the
+/// child's state when no SIGCHLD arrives.
+const REAP_TICK: Duration = Duration::from_millis(100);
+
+/// How long the worker waits, after an attempt, for the reaps of the
+/// children that the attempt dropped, before it records any outcome.
+/// Each such child got SIGKILL before its
+/// reap started, so it exits at once, and the reap sees that within one
+/// SIGCHLD or one [`REAP_TICK`]; only a process stuck in uninterruptible I/O
+/// takes longer. 10 s is 100 ticks, far over a normal reap, and it still
+/// keeps the worker's slot and the channel's lock for a short time. Past the
+/// bound the worker records nothing and leaves the batch in flight.
+pub(super) const REAP_BOUND: Duration = Duration::from_secs(10);
+
+/// What one channel attempt started:
+/// whether a delivery child was spawned, and the reaps that its dropped
+/// children started. The worker runs each attempt inside [`REAP_SCOPE`] and
+/// waits for these reaps ([`ReapScope::settle`]) before it records the
+/// outcome, so a retry never overlaps a child that is not reaped.
+#[derive(Debug, Default)]
+pub(super) struct ReapScope(std::sync::Mutex<ScopeState>);
+
+#[derive(Debug, Default)]
+struct ScopeState {
+    spawned: bool,
+    reaps: Vec<tokio::task::JoinHandle<()>>,
+}
+
+tokio::task_local! {
+    /// A transport attempt or fleet repoint lookup owns its own reap scope.
+    pub(super) static REAP_SCOPE: std::sync::Arc<ReapScope>;
+}
+
+impl ReapScope {
+    fn state(&self) -> std::sync::MutexGuard<'_, ScopeState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the attempt spawned a delivery child.
+    pub(super) fn spawned(&self) -> bool {
+        self.state().spawned
+    }
+
+    /// How many reaps the scope holds (tests).
+    #[cfg(test)]
+    pub(super) fn reaps(&self) -> usize {
+        self.state().reaps.len()
+    }
+
+    /// A scope that holds the given reaps (tests).
+    #[cfg(test)]
+    pub(super) fn of(reaps: Vec<tokio::task::JoinHandle<()>>) -> Self {
+        Self(std::sync::Mutex::new(ScopeState {
+            spawned: true,
+            reaps,
+        }))
+    }
+
+    /// Waits for every reap in the scope, for at most [`REAP_BOUND`]. If one
+    /// did not end by then, [`Overdue`] holds the reaps still running (async
+    /// waits, never a blocking thread), and the caller records nothing.
+    pub(super) async fn settle(&self) -> Result<(), Overdue> {
+        let mut reaps = std::mem::take(&mut self.state().reaps).into_iter();
+        let deadline = tokio::time::Instant::now() + reap_bound();
+        while let Some(mut reap) = reaps.next() {
+            match tokio::time::timeout_at(deadline, &mut reap).await {
+                Ok(Ok(())) => {}
+                // A failed reap task: its child is not known to be reaped.
+                Ok(Err(_)) => {
+                    return Err(Overdue {
+                        reaps: reaps.collect(),
+                        failed: true,
+                    });
+                }
+                Err(_) => {
+                    return Err(Overdue {
+                        reaps: std::iter::once(reap).chain(reaps).collect(),
+                        failed: false,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The reaps of an attempt that did not end within [`REAP_BOUND`]. The
+/// worker keeps the channel `Held` until [`Overdue::wait`] confirms them, so
+/// no job of the channel can overlap a child that is not reaped.
+#[derive(Debug)]
+pub(super) struct Overdue {
+    reaps: Vec<tokio::task::JoinHandle<()>>,
+    /// A reap task of the attempt already failed (a panic or a
+    /// cancellation) in the barrier, so the set can never be confirmed.
+    failed: bool,
+}
+
+impl Overdue {
+    /// Counts unconfirmed reaps, including the barrier's first failure.
+    /// Zero confirms that every reap succeeded.
+    pub(super) async fn wait(self) -> u64 {
+        let mut unresolved = u64::from(self.failed);
+        for reap in self.reaps {
+            unresolved += u64::from(reap.await.is_err());
+        }
+        unresolved
+    }
+
+    /// An overdue set of the given reaps (tests).
+    #[cfg(test)]
+    pub(super) fn of(reaps: Vec<tokio::task::JoinHandle<()>>) -> Self {
+        Self {
+            reaps,
+            failed: false,
+        }
+    }
+}
+
+/// Notes in the running attempt's scope that a delivery child was spawned.
+fn note_spawn() {
+    let _ = REAP_SCOPE.try_with(|scope| scope.state().spawned = true);
+}
+
+/// The reap barrier's bound: [`REAP_BOUND`], or a test's.
+fn reap_bound() -> Duration {
+    #[cfg(test)]
+    if let Ok(Some(bound)) = SEAMS.try_with(|seams| seams.bound) {
+        return bound;
+    }
+    REAP_BOUND
+}
+
+/// Test seams of the stop and the reap (tests only; set with
+/// [`SEAMS`]`.scope` around the code under test).
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(super) struct Seams {
+    /// A delay in [`Attempt::stop`] after the kill and before the reap.
+    pub(super) stop_delay: Duration,
+    /// Holds each reap that a dropped child started until it reads `true`.
+    pub(super) reap_hold: Option<tokio::sync::watch::Receiver<bool>>,
+    /// How many reaps wait on `reap_hold`.
+    pub(super) held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The reap barrier's bound, in place of [`REAP_BOUND`].
+    pub(super) bound: Option<Duration>,
+    /// How many reads of a dropped child's reap fail with a recoverable
+    /// error before the real reads.
+    pub(super) reap_errors: usize,
+    /// The worker's reservation cap, in place of `MAX_RESERVATIONS`.
+    pub(super) cap: Option<usize>,
+    /// When set, the worker pauses once between its due query and its wait.
+    pub(super) gap: Option<Gap>,
+    /// Gets one message when the reap of a dropped child has ended.
+    pub(super) reaped: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// Gets the scheduler's steps in order: `claims` at the claim step of
+    /// each pass, and `probe` for each manual probe that it takes.
+    pub(super) steps: Option<std::sync::mpsc::Sender<&'static str>>,
+    pub(super) lookup_timeout: Option<Duration>,
+    pub(super) lookup_reap:
+        Option<std::sync::Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
+    pub(super) credential_read: Option<Gap>,
+    pub(super) probe_elapsed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(super) scheduler: Option<std::sync::Arc<super::tests::SchedulerSeed>>,
+}
+
+#[cfg(test)]
+pub(super) async fn attach_lookup_reap() {
+    if let Some(reap) = seams().lookup_reap
+        && let Some(reap) = reap.lock().await.take()
+    {
+        let _ = REAP_SCOPE.try_with(|scope| scope.state().reaps.push(reap));
+    }
+}
+
+/// The worker's pause between its due query and its wait (tests): the
+/// worker takes the pair at a quiet pass, sends on the sender when it
+/// pauses, and goes on when the receiver ends.
+#[cfg(test)]
+pub(super) type Gap = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
+
+/// The test seams of the running task, or none (tests).
+#[cfg(test)]
+pub(super) fn seams() -> Seams {
+    SEAMS.try_with(Clone::clone).unwrap_or_default()
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static SEAMS: Seams;
+}
+
 /// Why a process gave no exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunError {
-    /// It could not start (or its pipes could not be set up).
+    /// It did not start: `std::process::Command::spawn` failed, so no
+    /// program runs.
     Spawn,
+    /// It may have started (a pipe setup, stdin write or wait error after
+    /// the spawn). It was killed and reaped before this returned, so a retry
+    /// never overlaps it.
+    MaybeStarted,
     /// It ran past its deadline and was killed.
     Timeout,
     /// A comment delete or purge began after the channel's check: stdin
@@ -217,11 +426,11 @@ const PIN_PROGRAM: &str = "/bin/cat";
 ///
 /// With no pin (it could not start, or the check at spawn failed), the
 /// delivery child runs in a new group of its own and no group signal is
-/// sent: the child's own handle (`start_kill` on a timeout, then
-/// `kill_on_drop`) still kills the direct child, and only its descendants
-/// can outlive it. If the delivery child
-/// cannot join the pin's group, the guard is unpinned with no group signal
-/// ([`ProcessGroup::unpin`]) and the attempt fails without a second spawn.
+/// sent: the child's own handle ([`OwnChild`], one pid) still kills the
+/// direct child, and only its descendants can outlive it. If the delivery
+/// child cannot start (std's spawn fails, so no program runs), the guard is
+/// unpinned with no group signal ([`ProcessGroup::unpin`]) and the attempt
+/// fails without a second spawn.
 #[derive(Debug)]
 pub(super) struct ProcessGroup {
     pin: Option<Pin>,
@@ -305,14 +514,17 @@ impl ProcessGroup {
         }
     }
 
-    /// Closes the pin's feed as a stopped boardd would, and returns its
-    /// handle, unpinning the group (tests: the pin must then exit by itself).
+    /// Closes the pin's feed as a stopped boardd would, unpinning the group,
+    /// and waits for the pin to exit by itself. Only its status leaves the
+    /// guard, never its handle (tests).
     #[cfg(test)]
-    pub(super) fn close_feed(&mut self) -> Option<tokio::process::Child> {
-        self.pin.take().map(|mut pin| {
-            drop(pin.feed.take());
-            pin.process
-        })
+    pub(super) async fn close_feed_and_wait(&mut self) -> std::io::Result<ExitStatus> {
+        let mut pin = self
+            .pin
+            .take()
+            .ok_or_else(|| std::io::Error::other("no pin"))?;
+        drop(pin.feed.take());
+        pin.process.wait().await
     }
 }
 
@@ -354,6 +566,181 @@ async fn capture(mut pipe: impl AsyncRead + Unpin, cap: usize) -> std::io::Resul
     Ok(retained)
 }
 
+/// The delivery child, ours from its spawn to its reap.
+///
+/// It holds the std `Child` that `std::process::Command::spawn` returned,
+/// so no step after the spawn can lose the child. Only [`reap`] reaps it
+/// ([`OwnChild::wait`], or the drop's reap task), through this pid alone
+/// (`waitpid` on the child's pid; never `waitpid(-1)`, `0` or a negative
+/// pid). Only [`kill_own`] signals it, through std's `Child::kill` (one
+/// positive pid, and std sends nothing once it has reaped the child). A drop before
+/// the reap (a cancelled attempt) kills the child and gives it to an async
+/// reap that joins the attempt's [`REAP_SCOPE`].
+#[derive(Debug)]
+struct OwnChild {
+    /// `None` once reaped, or once a read said it is not our child any more.
+    child: Option<std::process::Child>,
+}
+
+impl OwnChild {
+    /// Kills the child while we have not reaped it; else does nothing.
+    fn kill(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            kill_own(child);
+        }
+    }
+
+    /// Waits for the child's exit and reaps it ([`reap`]).
+    async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        reap(&mut self.child, 0).await
+    }
+}
+
+/// Sends SIGKILL to our own unreaped child (std's `Child::kill`, one
+/// positive pid). A failure is logged as a clean-up failure, with a fixed
+/// class and no path or text.
+fn kill_own(child: &mut std::process::Child) {
+    if child.kill().is_err() {
+        tracing::warn!(error_class = "kill", "delivery.cleanup_failed");
+    }
+}
+
+/// Waits for our own child's exit and reaps it, through its pid alone
+/// (`try_wait`: `waitpid` on that pid; never `waitpid(-1)`, `0` or a
+/// negative pid). `slot` is `None` once the child is reaped, or once a read
+/// said it is not our child any more (`ECHILD`), so it never gets a signal
+/// from us after that. It returns only then: any other read error is
+/// recoverable and read again, so a return confirms that the child is gone.
+/// The SIGCHLD listener is registered before the first read, so each exit
+/// wakes a wait; the tick bounds a missed signal. If the listener cannot register (or its stream
+/// ends), the tick alone paces the reads: never a blocking wait. `faults`
+/// reads fail with a recoverable error first (tests; 0 in production).
+pub(super) async fn reap(
+    slot: &mut Option<std::process::Child>,
+    mut faults: usize,
+) -> std::io::Result<ExitStatus> {
+    let mut sigchld = tokio::signal::unix::signal(SignalKind::child()).ok();
+    loop {
+        let child = slot
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("the child is already reaped"))?;
+        let read = if faults > 0 {
+            faults -= 1;
+            Err(std::io::Error::from_raw_os_error(
+                nix::errno::Errno::EINTR as i32,
+            ))
+        } else {
+            child.try_wait()
+        };
+        match read {
+            Ok(Some(status)) => {
+                *slot = None;
+                return Ok(status);
+            }
+            Ok(None) => {}
+            Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ECHILD as i32) => {
+                *slot = None;
+                return Err(error);
+            }
+            Err(_) => tracing::warn!(error_class = "wait", "delivery.reap_retried"),
+        }
+        let tick = tokio::time::sleep(REAP_TICK);
+        let ended = if let Some(listener) = sigchld.as_mut() {
+            tokio::select! {
+                got = listener.recv() => got.is_none(),
+                () = tick => false,
+            }
+        } else {
+            tick.await;
+            false
+        };
+        if ended {
+            sigchld = None;
+        }
+    }
+}
+
+impl Drop for OwnChild {
+    /// A drop before the reap (a cancelled attempt, for example cut by the
+    /// worker's backstop): kill the child, then reap it in an async task
+    /// that joins the attempt's [`REAP_SCOPE`], so the worker waits for it
+    /// before it records the outcome.
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        kill_own(&mut child);
+        // With no runtime boardd is exiting: do not wait.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        #[cfg(test)]
+        let seams = seams();
+        let task = runtime.spawn(async move {
+            #[cfg(test)]
+            if let Some(mut hold) = seams.reap_hold {
+                seams.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = hold.wait_for(|go| *go).await;
+            }
+            #[cfg(test)]
+            let faults = seams.reap_errors;
+            #[cfg(not(test))]
+            let faults = 0;
+            let _ = reap(&mut Some(child), faults).await;
+            #[cfg(test)]
+            if let Some(reaped) = seams.reaped {
+                let _ = reaped.send(());
+            }
+        });
+        // Outside a scope the task runs on its own.
+        let _ = REAP_SCOPE.try_with(move |scope| scope.state().reaps.push(task));
+    }
+}
+
+/// One attempt's group and child. The fields drop in this order, so on a
+/// cancellation the group is killed first, then the child.
+#[derive(Debug)]
+struct Attempt {
+    group: Option<ProcessGroup>,
+    child: OwnChild,
+}
+
+impl Attempt {
+    /// Stops the child before the attempt returns an error: the pin guard's
+    /// group kill, then the child's own kill, then its reap. The reap waits
+    /// at most [`REAP_BOUND`]; past that the child stays in [`OwnChild`],
+    /// whose drop gives it to a reap in the attempt's scope.
+    async fn stop(&mut self) {
+        drop(self.group.take());
+        self.child.kill();
+        #[cfg(test)]
+        if let Ok(delay) = SEAMS.try_with(|seams| seams.stop_delay) {
+            tokio::time::sleep(delay).await;
+        }
+        let _ = tokio::time::timeout(REAP_BOUND, self.child.wait()).await;
+    }
+}
+
+/// The delivery child's pipes, converted for tokio.
+pub(super) struct Pipes {
+    pub(super) stdin: ChildStdin,
+    pub(super) stdout: ChildStdout,
+    pub(super) stderr: ChildStderr,
+}
+
+impl Pipes {
+    /// Takes the child's three pipes; an error if one is missing or cannot
+    /// be registered with tokio.
+    pub(super) fn take(child: &mut std::process::Child) -> std::io::Result<Self> {
+        let missing = || std::io::Error::other("a pipe of the child is missing");
+        Ok(Self {
+            stdin: ChildStdin::from_std(child.stdin.take().ok_or_else(missing)?)?,
+            stdout: ChildStdout::from_std(child.stdout.take().ok_or_else(missing)?)?,
+            stderr: ChildStderr::from_std(child.stderr.take().ok_or_else(missing)?)?,
+        })
+    }
+}
+
 /// Runs `command` for a channel of `kind` (`exec` or `fleet`; logged, with
 /// no path or text) within `timeout`.
 pub(super) async fn run(
@@ -386,65 +773,82 @@ pub(super) async fn run_until(
 /// [`run_until`] with the pin's start result (tests: an install that fails).
 pub(super) async fn run_in_group(
     kind: &'static str,
-    mut command: Command,
+    command: Command,
     input: Input<'_>,
     deadline: impl std::future::Future<Output = ()>,
     group: std::io::Result<ProcessGroup>,
 ) -> Result<ProcessOutput, RunError> {
+    run_with_pipes(kind, command, input, deadline, group, Pipes::take).await
+}
+
+/// [`run_in_group`] with the step that takes the child's pipes after the
+/// spawn (tests: a conversion that fails after the program started).
+pub(super) async fn run_with_pipes(
+    kind: &'static str,
+    command: Command,
+    input: Input<'_>,
+    deadline: impl std::future::Future<Output = ()>,
+    group: std::io::Result<ProcessGroup>,
+    pipes: impl FnOnce(&mut std::process::Child) -> std::io::Result<Pipes>,
+) -> Result<ProcessOutput, RunError> {
     tokio::pin!(deadline);
     // Without the SIGCHLD handler the kernel could reap the pin by itself,
     // so the attempt fails here, before any spawn.
-    let group = group.map_err(|error| {
+    let mut group = group.map_err(|error| {
         tracing::warn!(kind, error_class = ?error.kind(), "delivery.spawn_failed");
         RunError::Spawn
     })?;
+    // std spawns the child, so we hold it from the start; the pipes are
+    // converted for tokio only after the spawn, and an error there stops and
+    // reaps the child.
+    let mut command = command.into_std();
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // The pin starts first and leads the group; the child joins it.
-    // Declared before `child`, so on an early return or a
-    // cancellation the guard drops after it and still signals the group.
-    let mut group = Some(group);
-    let spawned = match group.as_ref().and_then(ProcessGroup::leader) {
-        Some(leader) => command
-            .process_group(leader.get())
-            .spawn()
-            .inspect_err(|_| {
-                // The child could not join the pin's group. Fail closed: no
-                // group signal, and no second spawn in this attempt, because a
-                // spawn error can come after the OS started the program (tokio
-                // sets up the pipes after the start), so a retry could run the
-                // command twice. The worker retries the delivery later.
-                if let Some(group) = group.as_mut() {
-                    group.unpin();
-                }
-            }),
-        None => command.process_group(0).spawn(),
-    };
-    // A failed start was retried with no trace: log its
-    // class (for example `NotFound`, `PermissionDenied`), never the path.
-    let mut child = spawned.map_err(|error| {
+        .stderr(Stdio::piped());
+    // The pin starts first and leads the group; the child joins it. With no
+    // pin, the child leads a group of its own.
+    command.process_group(group.leader().map_or(0, SignalPid::get));
+    let child = command.spawn().map_err(|error| {
+        // std reports an exec or `setpgid` error only after it reaped the
+        // child, and `posix_spawn` only where that call itself reports the
+        // exec error: no program runs (docs/ARCHITECTURE.md §8.5). So the
+        // group holds no delivery child: end the pin with no group signal.
+        group.unpin();
+        // A failed start was retried with no trace: log its
+        // class (for example `NotFound`, `PermissionDenied`), never the path.
         tracing::warn!(kind, error_class = ?error.kind(), "delivery.spawn_failed");
         RunError::Spawn
     })?;
-    let setup_failed = || {
-        tracing::warn!(kind, error_class = "setup", "delivery.spawn_failed");
-        RunError::Spawn
+    note_spawn();
+    let mut attempt = Attempt {
+        group: Some(group),
+        child: OwnChild { child: Some(child) },
     };
-    let stdin = child.stdin.take().ok_or_else(setup_failed)?;
-    let stdout = child.stdout.take().ok_or_else(setup_failed)?;
-    let stderr = child.stderr.take().ok_or_else(setup_failed)?;
+    let taken = attempt
+        .child
+        .child
+        .as_mut()
+        .map_or_else(|| Err(std::io::Error::other("no child")), pipes);
+    let Ok(Pipes {
+        stdin,
+        stdout,
+        stderr,
+    }) = taken
+    else {
+        tracing::warn!(kind, error_class = "setup", "delivery.maybe_started");
+        attempt.stop().await;
+        return Err(RunError::MaybeStarted);
+    };
     // Drain both pipes from the start, so a verbose child never blocks on a
     // full pipe; the readers are tasks so they outlive the deadline race.
     let mut stdout_task = tokio::spawn(capture(stdout, OUTPUT_CAP));
     let mut stderr_task = tokio::spawn(capture(stderr, STDERR_CAP));
     // The redaction check runs after the start, right before each write to
-    // stdin. A stale payload is not written further: stdin closes, and
-    // `settle` decides the outcome once the child is gone.
-    let (exited, feed) = drive(stdin, input, child.wait(), deadline.as_mut()).await;
-    let timed_out = exited.is_none();
+    // stdin. A stale payload is not written further: stdin closes,
+    // and `settle` decides the outcome once the child is reaped. The exit is
+    // our own child's waiter.
+    let (exited, feed) = drive(stdin, input, attempt.child.wait(), deadline.as_mut()).await;
     let result = match exited {
         Some(Ok(status)) => {
             // A background descendant in the group can hold the pipes open
@@ -454,7 +858,7 @@ pub(super) async fn run_in_group(
             // written stays readable, and the pipes then close. Only a
             // process that left the group (`setsid`) can hold them longer,
             // and the attempt's own deadline bounds that.
-            drop(group.take());
+            drop(attempt.group.take());
             let drained = tokio::select! {
                 biased;
                 both = async { ((&mut stdout_task).await, (&mut stderr_task).await) } => Some(both),
@@ -472,37 +876,32 @@ pub(super) async fn run_in_group(
                 (Vec::new(), Vec::new())
             };
             tracing::debug!(exit_code = status.code(), "delivery.exec.finished");
-            Some(ProcessOutput {
+            Ok(ProcessOutput {
                 code: status.code(),
                 stdout,
                 stderr,
                 cut: false,
             })
         }
-        _ => None,
+        Some(Err(_)) => {
+            // A stdin write or wait error after the start: the program may
+            // have run.
+            tracing::warn!(kind, error_class = "io", "delivery.maybe_started");
+            Err(RunError::MaybeStarted)
+        }
+        None => Err(RunError::Timeout),
     };
     stdout_task.abort();
     stderr_task.abort();
-    // On timeout or cancellation the guard kills the entire group, including
-    // grandchildren. The direct child is reaped before returning normally.
-    drop(group);
-    if let Some(output) = result {
-        settle(feed, Ok(output))
-    } else {
-        // The child's own handle (tokio sends nothing once it is reaped):
-        // with no pin, the guard sent no group signal, and a child still
-        // running would make this wait unbounded.
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        // A wait error after the start is reported as a start failure.
-        settle(
-            feed,
-            Err(if timed_out {
-                RunError::Timeout
-            } else {
-                tracing::warn!(kind, error_class = "wait", "delivery.spawn_failed");
-                RunError::Spawn
-            }),
-        )
+    // On a timeout or an error the group is killed (grandchildren too), then
+    // the direct child, which is reaped before this returns, so a retry
+    // never overlaps it. On a cancellation `Attempt`'s drop does the same,
+    // and the worker waits for that reap (`ReapScope::settle`) before it
+    // records the outcome. After a normal exit the child is reaped.
+    if result.is_err() {
+        attempt.stop().await;
     }
+    // Only now, with the child gone: a payload that went stale before its
+    // first byte is `Stale`, also after a timeout.
+    settle(feed, result)
 }

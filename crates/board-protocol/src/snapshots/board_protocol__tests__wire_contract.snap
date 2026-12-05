@@ -1,6 +1,6 @@
 ---
 source: crates/board-protocol/src/tests.rs
-expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"delivery_channels\": channels,\n    \"delivery_private_events\": private_events, \"requests\": request_values,\n    \"responses\": responses, \"events\": event_values, \"historical_item_moved\":\n    round_trip(&historical), \"handoff_reasons\": handoff_reasons, \"errors\":\n    error_values, \"conflicts\": conflict_values, \"duplicate_status\":\n    round_trip(&duplicate_status()), \"welcome\": welcome, \"presence_sse\":\n    presence_sse, \"daemon_info\": daemon_info, \"structured_wait_message\":\n    round_trip(&structured_message), \"delivery_payload\":\n    round_trip(&delivery_payload()), \"structured_wait_message_summary\":\n    round_trip(&structured_message_summary),\n})"
+expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"delivery_channels\": channels,\n    \"delivery_private_events\": private_events, \"requests\": request_values,\n    \"responses\": responses, \"events\": event_values, \"historical_item_moved\":\n    round_trip(&historical), \"handoff_reasons\": handoff_reasons, \"errors\":\n    error_values, \"conflicts\": conflict_values, \"duplicate_status\":\n    round_trip(&duplicate_status()), \"welcome\": welcome, \"presence_sse\":\n    presence_sse, \"daemon_info\": daemon_info, \"structured_wait_message\":\n    round_trip(&structured_message), \"delivery_payload\":\n    round_trip(&delivery_payload()), \"agent_delivery_prefs\":\n    round_trip(&agent_with_delivery_prefs()),\n    \"structured_wait_message_summary\":\n    round_trip(&structured_message_summary),\n})"
 ---
 {
   "agent_delivery_channels": [
@@ -58,6 +58,32 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       ]
     }
   ],
+  "agent_delivery_prefs": {
+    "created_at": 1799999900000,
+    "delivery_prefs": {
+      "digest_secs": 1800,
+      "digest_topics": [
+        "comment",
+        "reaction"
+      ],
+      "immediate_topics": [
+        "status"
+      ]
+    },
+    "display_name": "Protocol Agent",
+    "expires_at": 1800000000000,
+    "harness": "codex",
+    "harness_ref": "session-123",
+    "id": "agt_00000000000000000000000000",
+    "kind": "agent",
+    "last_seen_at": 1800000000000,
+    "name": "protocol-agent",
+    "parent": {
+      "id": "agt_00000000000000000000000004",
+      "name": "parent-agent"
+    },
+    "state": "active"
+  },
   "conflicts": {
     "already_owned": {
       "code": "conflict",
@@ -395,6 +421,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "id": "agt_00000000000000000000000000",
       "name": "protocol-agent"
     },
+    "lane": "digest",
     "message_ids": [
       "msg_00000000000000000000000004",
       "msg_0000000000000000000000000c"
@@ -444,12 +471,27 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       },
       "kind": "delivery_failed"
     },
+    "delivery_maybe_started": {
+      "data": {
+        "attempt": 2,
+        "batch": "batch-test",
+        "channel": "chn-test",
+        "message_ids": [
+          "msg_00000000000000000000000004"
+        ]
+      },
+      "kind": "delivery_maybe_started"
+    },
     "hook_acknowledged": {
       "data": {
         "session": "session-123",
         "through": 1
       },
       "kind": "hook_acknowledged"
+    },
+    "maybe_started_failure": {
+      "at": 1800000000123,
+      "reason": "maybe_started"
     }
   },
   "duplicate_status": {
@@ -3668,6 +3710,26 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "method": "shutdown",
       "params": {}
     },
+    "stats": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "stats",
+      "params": {
+        "boards": [
+          "web"
+        ],
+        "from": "2026-11-01",
+        "owners": [
+          "@protocol-agent"
+        ],
+        "projects": [
+          "web#42"
+        ],
+        "to": "2026-11-02",
+        "tz_offset_min": 60
+      }
+    },
     "test_delivery": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -3712,6 +3774,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       },
       "method": "update_agent",
       "params": {
+        "delivery_prefs": {
+          "digest_secs": 1800,
+          "digest_topics": [
+            "comment"
+          ],
+          "immediate_topics": [
+            "status"
+          ]
+        },
         "display_name": null,
         "harness": "cursor",
         "harness_ref": "session-456"
@@ -4484,6 +4555,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "result": {
         "build": "test-build",
         "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "delivery_held": 1,
+        "delivery_unresolved": 1,
         "fleet_bin": "/usr/local/bin/fleet",
         "http_url": "http://127.0.0.1:4740",
         "pid": 1234,
@@ -5299,7 +5372,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "redacted": true,
             "seq": 9
           }
-        ]
+        ],
+        "more": true
       }
     },
     "inbox_counts": {
@@ -7058,6 +7132,37 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "ok": true,
       "result": {}
     },
+    "stats": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "days": [
+          {
+            "comments": 9,
+            "completed": 1,
+            "created": 3,
+            "day": "2026-11-01",
+            "done": 12,
+            "scope": 40,
+            "status_changes": 5
+          },
+          {
+            "comments": 4,
+            "completed": 2,
+            "created": 0,
+            "day": "2026-11-02",
+            "done": 14,
+            "scope": 40,
+            "status_changes": 2
+          }
+        ],
+        "truncated": {
+          "reason": "event_cap",
+          "walked_until": 1793620800000
+        },
+        "waits_open_now": 2
+      }
+    },
     "test_delivery": {
       "ok": true,
       "result": {
@@ -7448,6 +7553,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "messages_read",
         "messages_removed",
         "delivery_failed",
+        "delivery_maybe_started",
         "hook_acknowledged",
         "presence",
         "presence_resync"
@@ -7501,12 +7607,18 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment.reactions",
         "comment.if_version",
         "delivery.urgency",
+        "delivery.maybe_started",
+        "delivery.status",
+        "inbox.more",
         "item.due",
         "query.due",
         "error.read_first",
         "text.token_guard",
         "query.waiting_order",
-        "wait.identity"
+        "wait.identity",
+        "task.wait_missed",
+        "stats",
+        "delivery.lanes"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,
@@ -7576,6 +7688,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "parse_filter",
         "query_items",
         "facet_counts",
+        "stats",
         "get_board_view",
         "update_item",
         "move_item",
@@ -7658,7 +7771,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "board",
         "item_created",
         "member_removed",
-        "reaction"
+        "reaction",
+        "role_changed"
       ]
     },
     "protocol": 4,

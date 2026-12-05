@@ -1029,6 +1029,15 @@ test("a link with the stored token writes nothing, so it never puts that token b
   const state = readState();
   const other = await newAgent(state, "lock-human", "human");
   await authorize(page, state);
+  // Each tab records the changes of the stored token that the other tab makes, as labels only.
+  await context.addInitScript(([mine, theirs]) => {
+    const label = (v: string | null): string => (v === mine ? "stored token" : v === theirs ? "other token" : v === null ? "nothing" : "another token");
+    const seen: string[] = [];
+    (window as unknown as { tokenChanges: string[] }).tokenChanges = seen;
+    window.addEventListener("storage", (e) => {
+      if (e.key === "board.token" || e.key === null) seen.push(`${label(e.oldValue)} to ${label(e.newValue)}`);
+    });
+  }, [state.token, other.token]);
   // Another tab of this origin holds the token lock (its own write in progress).
   const second = await context.newPage();
   await second.goto(state.httpUrl);
@@ -1051,8 +1060,13 @@ test("a link with the stored token writes nothing, so it never puts that token b
     localStorage.setItem("board.token", t);
     (window as unknown as { releaseTokenLock: () => void }).releaseTokenLock();
   }, other.token);
-  await page.waitForTimeout(300);
-  expect(await storedIs(page, other.token), "the other tab's token stays stored").toBe(true);
+  // The queued write of this tab has run when no token lock is held or pending: what storage holds then is final.
+  await expect
+    .poll(() => page.evaluate(async () => { const q = await navigator.locks.query(); return [...(q.held ?? []), ...(q.pending ?? [])].filter((l) => l.name === "board.token").length; }))
+    .toBe(0);
+  const held = await page.evaluate(([mine, theirs]) => { const v = localStorage.getItem("board.token"); return v === mine ? "stored token" : v === theirs ? "other token" : v === null ? "nothing" : "another token"; }, [state.token, other.token]);
+  const changes = (p: Page): Promise<string> => p.evaluate(() => (window as unknown as { tokenChanges?: string[] }).tokenChanges?.join(", ") || "none");
+  expect(held, `storage holds the other tab's token (changes this tab saw: ${await changes(page)}; changes the second tab saw: ${await changes(second)})`).toBe("other token");
   await second.close();
 });
 

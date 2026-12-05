@@ -5,6 +5,75 @@ use board_protocol::{ApiError, RequestBody, inbox};
 use board_store::{InboxFilter, WriteCtx};
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
+
+/// The most stored rows that one `inbox_after` call reads. Rows of a kind
+/// this build does not know are skipped and do not count toward the limit,
+/// so without a cap a long run of them would
+/// make one call read without bound. Two of the largest pages: a page of
+/// `MAX_PAGE_LIMIT` known events always fits, and a skipped run costs one
+/// call per 1,000 rows (a few milliseconds of SQLite reads). Past the cap
+/// the batch carries the cursor of the last row scanned and `more`.
+const INBOX_SCAN_CAP: u32 = 2 * board_core::limits::MAX_PAGE_LIMIT;
+
+/// One `inbox_after` batch: store pages after `after` until `limit` known
+/// events, the end of the stream or [`INBOX_SCAN_CAP`] rows. The cursor is
+/// that of the last row scanned (returned or skipped; rows of a page after
+/// the last returned event are not scanned), so no row is returned or
+/// skipped twice; `more` is set when the call stopped at the limit or the
+/// cap. `read` is the store read (`inbox_after` of one agent).
+async fn inbox_batch<F>(
+    store_id: board_core::StoreId,
+    mut read: impl FnMut(board_core::Cursor, u32) -> F,
+    after: board_core::Cursor,
+    limit: u32,
+) -> Result<inbox::InboxEventBatch, board_store::StoreError>
+where
+    F: Future<Output = Result<Vec<Arc<board_core::InboxEvent>>, board_store::StoreError>>,
+{
+    let mut cursor = after;
+    let mut events = Vec::new();
+    let mut scanned = 0;
+    // The first read asks for exactly the events a page needs; each later
+    // read doubles, so a skipped run of n rows costs about log2(n) reads. No
+    // read asks for more than the store's page limit, which it refuses.
+    let page_limit = board_core::limits::MAX_PAGE_LIMIT;
+    let mut want = limit.clamp(1, page_limit);
+    let more = 'scan: loop {
+        let page = read(cursor, want).await?;
+        for event in &page {
+            scanned += 1;
+            cursor = board_core::Cursor {
+                store_id,
+                seq: event.seq,
+                tag: event.tag,
+            };
+            if event.body != board_core::InboxEventBody::Unknown {
+                events.push(inbox::InboxEventEnvelope::from_event(store_id, event));
+                // The rows after this one are not scanned: the next call
+                // reads them from `cursor`.
+                if u32::try_from(events.len()).unwrap_or(u32::MAX) >= limit {
+                    break 'scan true;
+                }
+            }
+        }
+        if u32::try_from(page.len()).unwrap_or(u32::MAX) < want {
+            break false;
+        }
+        if scanned >= INBOX_SCAN_CAP {
+            break true;
+        }
+        want = want
+            .saturating_mul(2)
+            .min(INBOX_SCAN_CAP - scanned)
+            .min(page_limit);
+    };
+    Ok(inbox::InboxEventBatch {
+        events,
+        cursor,
+        more,
+    })
+}
 
 fn encode(value: &impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(value).map_err(|_| ApiError::internal("inbox response encoding failed"))
@@ -98,7 +167,7 @@ impl Board {
                     .map_err(|_| {
                         ApiError::unavailable("delivery probe did not finish in time", true)
                     })?
-                    .map_err(|_| ApiError::unavailable("delivery worker stopped", true))?;
+                    .map_err(|_| ApiError::unavailable("delivery worker stopped", true))??;
                 encode(&result)?
             }
             RequestBody::DeliveryReport(params) => {
@@ -296,25 +365,17 @@ impl Board {
                 let limit = PageRequest::new(params.limit, None)
                     .map_err(|e| ApiError::invalid_request(e.to_string()))?
                     .limit;
-                let events = self
-                    .store()
-                    .inbox_after(caller(ctx)?, &params.after, limit)
-                    .await
-                    .map_err(map_store_error)?;
-                let cursor = events
-                    .last()
-                    .map_or(params.after, |event| board_core::Cursor {
-                        store_id: self.store().store_id(),
-                        seq: event.seq,
-                        tag: event.tag,
-                    });
-                let events = events
-                    .iter()
-                    .map(|event| {
-                        inbox::InboxEventEnvelope::from_event(self.store().store_id(), event)
-                    })
-                    .collect();
-                encode(&inbox::InboxEventBatch { events, cursor })?
+                // A kind from a newer boardd is skipped and the cursor moves
+                // past it.
+                let (store, agent) = (self.store(), caller(ctx)?);
+                let read = |cursor: board_core::Cursor, want| async move {
+                    store.inbox_after(agent, &cursor, want).await
+                };
+                encode(
+                    &inbox_batch(store.store_id(), read, params.after, limit)
+                        .await
+                        .map_err(map_store_error)?,
+                )?
             }
             RequestBody::GetSettings(_) => {
                 let settings = self.store().get_settings().await.map_err(map_store_error)?;
@@ -344,5 +405,304 @@ impl Board {
             _ => return Ok(None),
         };
         Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Board, DaemonMeta};
+    use board_core::{
+        ActorRef, AgentKind, AgentName, AgentRef, Cursor, MessageBody, NewAgent, Timestamp,
+        TokenDigest,
+    };
+    use board_protocol::{RequestBody, inbox::InboxAfterParams};
+    use board_store::{SendMessage, Store, WriteCtx};
+    use serde_json::{Value, json};
+    use std::{path::Path, sync::Arc};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// An agent's inbox: a known row (seq 1), then `unknown` rows of a kind
+    /// that this build does not know (seq 2 on, as a newer boardd writes
+    /// them), then a known row. Returns the board, the agent's context and
+    /// the cursor of row 1.
+    async fn inbox_with_unknown_rows(
+        dir: &Path,
+        unknown: u32,
+    ) -> TestResult<(Board, WriteCtx, Value)> {
+        let path = dir.join("inbox.db");
+        let open = |path: std::path::PathBuf| {
+            tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path))
+        };
+        let store = open(path.clone()).await??;
+        let digest = TokenDigest::new([44; 32]);
+        let agent = store
+            .register_agent(
+                &WriteCtx {
+                    actor: ActorRef::LocalAdmin,
+                    now: Timestamp(1),
+                    idempotency: None,
+                    surface: None,
+                },
+                NewAgent {
+                    name: AgentName::parse("page-reader")?,
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                digest,
+            )
+            .await?
+            .value;
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: AgentRef::from(&agent),
+                token_digest: digest,
+            },
+            now: Timestamp(2),
+            idempotency: None,
+            surface: None,
+        };
+        let message = |text: &'static str| -> Result<SendMessage, board_core::CoreError> {
+            Ok(SendMessage {
+                recipients: vec![agent.id],
+                subject: None,
+                body: MessageBody::parse(text)?,
+                reference: None,
+                urgent: false,
+            })
+        };
+        store.send_message(&ctx, message("before")?).await?;
+        let row = store
+            .inbox_after(agent.id, &Cursor::start(store.store_id()), 1)
+            .await?;
+        let row = row.first().ok_or("no first row")?;
+        let first = Cursor {
+            store_id: store.store_id(),
+            seq: row.seq,
+            tag: row.tag,
+        };
+        store.close().await?;
+        let connection = rusqlite::Connection::open(&path)?;
+        let last = unknown + 1;
+        connection.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<?1) \
+             INSERT INTO inbox_events(recipient,seq,tag,at,kind,data) \
+             SELECT recipient,i,77,at,'a_later_kind',json_set(data,'$.seq',i,'$.tag',77,\
+             '$.kind','a_later_kind','$.data',json_object('opaque',i)) \
+             FROM inbox_events, n WHERE recipient=?2 AND seq=1",
+            rusqlite::params![last, agent.id.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE agents SET inbox_seq=?1,inbox_tag=77 WHERE id=?2",
+            rusqlite::params![last, agent.id.to_string()],
+        )?;
+        drop(connection);
+        let store: Arc<dyn Store> = Arc::new(open(path).await??);
+        store.send_message(&ctx, message("after")?).await?;
+        let board = Board::new(
+            store,
+            DaemonMeta {
+                version: "test".to_owned(),
+                build: "test-build".to_owned(),
+                pid: 1,
+                started_at: Timestamp(1),
+                http_url: None,
+                fleet_bin: None,
+            },
+        );
+        Ok((board, ctx, serde_json::to_value(first)?))
+    }
+
+    /// One `inbox_after` request, as the agent.
+    async fn poll(board: &Board, ctx: &WriteCtx, after: &Value, limit: u32) -> TestResult<Value> {
+        let after: Cursor = serde_json::from_value(after.clone())?;
+        board
+            .dispatch_inbox(
+                &RequestBody::InboxAfter(InboxAfterParams {
+                    after,
+                    limit: Some(limit),
+                }),
+                ctx,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or_else(|| "no inbox result".into())
+    }
+
+    fn sequences(page: &Value) -> Vec<Value> {
+        page["events"]
+            .as_array()
+            .map(|events| events.iter().map(|event| event["seq"].clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The page limit counts returned
+    /// events, not stored rows. Rows known, unknown, known: a poll after the
+    /// first with limit 1 returns the second known event, with its cursor.
+    #[tokio::test]
+    async fn the_page_limit_counts_known_events() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (board, ctx, first) = inbox_with_unknown_rows(dir.path(), 1).await?;
+        let page = poll(&board, &ctx, &first, 1).await?;
+        assert_eq!(sequences(&page), [json!(3)], "{page}");
+        assert_eq!(page["cursor"], page["events"][0]["cursor"]);
+        assert_eq!(page["more"], true, "a full page: more may follow");
+        Ok(())
+    }
+
+    /// A normal page reads only the rows it returns: limit 1 over a known
+    /// row is one store read that asks for one row.
+    #[tokio::test]
+    async fn a_normal_page_reads_only_the_rows_it_needs() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (board, ctx, _) = inbox_with_unknown_rows(dir.path(), 1).await?;
+        let store = board.store();
+        let agent = ctx.actor.id().ok_or("an agent")?;
+        let mut wants = Vec::new();
+        let read = |cursor: Cursor, want| {
+            wants.push(want);
+            async move { store.inbox_after(agent, &cursor, want).await }
+        };
+        let start = Cursor::start(store.store_id());
+        let batch = super::inbox_batch(store.store_id(), read, start, 1).await?;
+        assert_eq!(wants, [1], "one store read of one row");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].seq, board_core::Seq(1));
+        assert!(batch.more);
+        Ok(())
+    }
+
+    /// A large limit with unknown rows in its first page: no store read asks
+    /// for more than the store's page limit (a later read would double past
+    /// it), so the call does not fail and returns the known events.
+    #[tokio::test]
+    async fn a_large_limit_never_reads_past_the_store_page_limit() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (board, ctx, _) = inbox_with_unknown_rows(dir.path(), 600).await?;
+        let store = board.store();
+        let agent = ctx.actor.id().ok_or("an agent")?;
+        let start = Cursor::start(store.store_id());
+        let mut wants = Vec::new();
+        let read = |cursor: Cursor, want| {
+            wants.push(want);
+            async move { store.inbox_after(agent, &cursor, want).await }
+        };
+        let batch = super::inbox_batch(store.store_id(), read, start, 400).await;
+        assert_eq!(wants, [400, 500], "the rows each store read asked for");
+        let seqs: Vec<_> = batch?.events.iter().map(|event| event.seq.0).collect();
+        assert_eq!(seqs, [1, 602]);
+        let page = poll(&board, &ctx, &serde_json::to_value(start)?, 400).await?;
+        assert_eq!(sequences(&page), [json!(1), json!(602)], "{page}");
+        Ok(())
+    }
+
+    /// A long run of unknown rows costs a few store reads, not one per row,
+    /// even with limit 1: each read in a call asks for twice the rows of the
+    /// read before it. A store page that holds more known rows than the
+    /// limit returns only the limit, and its cursor is that of the last row
+    /// returned, so the next call returns the rest.
+    #[tokio::test]
+    async fn a_long_unknown_run_costs_a_few_store_reads() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let unknown = super::INBOX_SCAN_CAP + 50;
+        let (board, ctx, first) = inbox_with_unknown_rows(dir.path(), unknown).await?;
+        board
+            .store()
+            .send_message(
+                &ctx,
+                SendMessage {
+                    recipients: vec![ctx.actor.id().ok_or("an agent")?],
+                    subject: None,
+                    body: MessageBody::parse("last")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        let store = board.store();
+        let agent = ctx.actor.id().ok_or("an agent")?;
+        let mut wants = Vec::new();
+        let mut after: Cursor = serde_json::from_value(first)?;
+        let mut pages = Vec::new();
+        loop {
+            let mut call = Vec::new();
+            let read = |cursor: Cursor, want| {
+                call.push(want);
+                async move { store.inbox_after(agent, &cursor, want).await }
+            };
+            let batch = super::inbox_batch(store.store_id(), read, after, 1).await?;
+            wants.push(call);
+            after = batch.cursor;
+            pages.push(serde_json::to_value(&batch)?);
+            if !batch.more {
+                break;
+            }
+        }
+        // Each read doubles: 1,000 skipped rows cost 10 reads (the last one
+        // stops at the cap), the 50 rows before the next known event 6.
+        assert_eq!(
+            wants,
+            [
+                vec![1, 2, 4, 8, 16, 32, 64, 128, 256, 489],
+                vec![1, 2, 4, 8, 16, 32],
+                vec![1],
+                vec![1],
+            ],
+            "the rows each store read asked for, per call"
+        );
+        assert_eq!(pages.len(), 4, "{pages:?}");
+        assert_eq!(pages[0]["events"], json!([]));
+        assert!(
+            pages[0]["cursor"]
+                .as_str()
+                .is_some_and(|c| c.contains(&format!(".{}.", super::INBOX_SCAN_CAP + 1))),
+            "the cap stops the first call: {}",
+            pages[0]
+        );
+        for (page, seq) in pages[1..3].iter().zip([unknown + 2, unknown + 3]) {
+            assert_eq!(sequences(page), [json!(seq)], "{page}");
+            assert_eq!(page["cursor"], page["events"][0]["cursor"]);
+            assert_eq!(page["more"], true);
+        }
+        assert_eq!(pages[3]["events"], json!([]));
+        Ok(())
+    }
+
+    /// A run of unknown rows longer than
+    /// the scan cap gives an empty page whose cursor moves past the rows
+    /// read, with `more`, so a client polls again at once and never reads a
+    /// row twice; the next page has the known event. At the end of the
+    /// stream a page is empty, keeps the requested cursor and has no `more`.
+    #[tokio::test]
+    async fn a_long_unknown_run_pages_with_more_until_the_known_event() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let unknown = super::INBOX_SCAN_CAP + 50;
+        let (board, ctx, first) = inbox_with_unknown_rows(dir.path(), unknown).await?;
+        let mut after = first;
+        let mut empty = 0;
+        let page = loop {
+            let page = poll(&board, &ctx, &after, 10).await?;
+            assert_ne!(page["cursor"], after, "the cursor moves: {page}");
+            after = page["cursor"].clone();
+            if !sequences(&page).is_empty() {
+                break page;
+            }
+            assert_eq!(page["more"], true, "an empty page says more: {page}");
+            empty += 1;
+            assert!(empty <= 1, "the scan reads up to its cap per call");
+        };
+        assert_eq!(empty, 1);
+        assert_eq!(sequences(&page), [json!(unknown + 2)], "{page}");
+        assert_eq!(page.get("more"), None, "the stream ended: {page}");
+        let end = poll(&board, &ctx, &after, 10).await?;
+        assert_eq!(end["events"], json!([]));
+        assert_eq!(end["cursor"], after, "an empty end keeps the cursor");
+        assert_eq!(end.get("more"), None);
+        Ok(())
     }
 }

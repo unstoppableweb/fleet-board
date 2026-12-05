@@ -16,9 +16,10 @@ import { withStyles } from "../lazyStyles";
 /**
  * A component whose code is `load()`ed the first time it renders; later
  * renders use the loaded one at once. `label` names it in the placeholder
- * and the error ("Loading the board activity…").
+ * and the error ("Loading the board activity…"). `preload()` starts the load
+ * early, so the first render has the component at once.
  */
-export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string): (props: P) => JSX.Element {
+export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string): ((props: P) => JSX.Element) & { preload: () => void } {
   let loaded: Component<P> | undefined;
   let pending: Promise<Component<P>> | undefined;
   const get = (): Promise<Component<P>> => {
@@ -35,7 +36,7 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
     );
     return pending;
   };
-  return (props: P): JSX.Element => {
+  const panel = (props: P): JSX.Element => {
     const [component, setComponent] = createSignal<Component<P> | undefined>(loaded);
     const [failed, setFailed] = createSignal(false);
     // Failed attempts in this panel; from the second on, Reload is offered.
@@ -89,4 +90,7 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
       </Switch>
     );
   };
+  // From a pointer over or focus on the control that opens it: no "Loading …" frame then.
+  panel.preload = (): void => void get().catch(() => undefined);
+  return panel;
 }

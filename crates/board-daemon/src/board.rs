@@ -74,6 +74,7 @@ pub struct Board {
     pub(crate) delivery:
         Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::delivery::Probe>>>,
     pub(crate) delivery_nudges: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<AgentId>>>,
+    pub(crate) delivery_counts: Arc<crate::delivery::DeliveryCounts>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
@@ -265,6 +266,8 @@ pub struct Authenticated {
 pub struct CredentialLock {
     lock: Arc<tokio::sync::RwLock<()>>,
     unknown: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "test-support")]
+    pub(crate) refusal_reads: std::sync::atomic::AtomicUsize,
     /// Wakes [`Self::unknown_past`] when the unknown count rises.
     unknown_rose: tokio::sync::Notify,
 }
@@ -275,6 +278,12 @@ impl CredentialLock {
     /// it. Hold it only to decide, never across an await on the client.
     pub async fn decide(&self, limit: Duration) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
         tokio::time::timeout(limit, self.lock.write()).await.ok()
+    }
+
+    /// The exclusive side for one decision, only when it is free now (no
+    /// wait): `None` while a change (or another decision) holds the lock.
+    pub fn try_decide(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.lock.try_write().ok()
     }
 
     /// How many changes of this agent ended in an unknown state. A response
@@ -359,6 +368,10 @@ impl Authenticated {
     /// revocation, else [`credential_change_pending`] (a change is in flight
     /// or ended unknown, and the token can stay valid).
     pub fn refusal(&self) -> Option<ApiError> {
+        #[cfg(feature = "test-support")]
+        self.credential
+            .refusal_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         (*self.revoked.borrow()).then(|| flag_refusal(&self.confirmed))
     }
 }
@@ -399,6 +412,7 @@ impl Board {
             identities: Arc::new(Mutex::new(HashMap::new())),
             delivery: Arc::new(std::sync::OnceLock::new()),
             delivery_nudges: Arc::new(std::sync::OnceLock::new()),
+            delivery_counts: Arc::default(),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
             mcp_http: false,
@@ -1279,7 +1293,7 @@ impl Board {
                     tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
                 }
                 Ok(_) => {}
-                Err(error) => tracing::warn!(error = %error, "attachment.erase.failed"),
+                Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
             }
             match source {
                 Some(source) => store.delete_blob_erasures(source).await,
@@ -1311,7 +1325,10 @@ impl Board {
                 retry,
             )),
             Ok(Err(error)) => {
-                tracing::warn!(error = %error, "attachment.erase.check_failed");
+                tracing::warn!(
+                    error_class = store_error_class(&error),
+                    "attachment.erase.check_failed"
+                );
                 Err(ApiError::unavailable(
                     format!(
                         "the {what} is deleted, but its file erase could not be checked; {next}"
@@ -1779,6 +1796,7 @@ impl Board {
                             harness: p.harness,
                             harness_ref: p.harness_ref,
                             delivery_channels: p.delivery_channels,
+                            delivery_prefs: p.delivery_prefs,
                         },
                     )
                     .await
@@ -3057,6 +3075,7 @@ impl Board {
             // Boxed: the query's future stays out of the dispatch future's size.
             RequestBody::QueryItems(params) => Box::pin(self.query_items(ctx, params)).await,
             RequestBody::FacetCounts(params) => Box::pin(self.facet_counts(ctx, params)).await,
+            RequestBody::Stats(params) => Box::pin(self.stats(params)).await,
             RequestBody::GetBoardView(params) => {
                 let board = self
                     .store
@@ -4292,6 +4311,57 @@ impl Board {
         )
     }
 
+    /// `stats`: checks the request, then one store read. The store resolves
+    /// the boards, projects and owners inside that read, under its permit
+    /// and its deadline.
+    async fn stats(&self, params: rpc::StatsParams) -> Result<Value, ApiError> {
+        if params.all_boards != params.boards.is_empty() {
+            return Err(ApiError::invalid_request(
+                "stats: send either boards or all_boards",
+            ));
+        }
+        if params.boards.len() > limits::MAX_UNIFIED_BOARDS {
+            return Err(ApiError::invalid_request(format!(
+                "boards: at most {}",
+                limits::MAX_UNIFIED_BOARDS
+            )));
+        }
+        for (name, count) in [
+            ("projects", params.projects.len()),
+            ("owners", params.owners.len()),
+        ] {
+            if count > limits::STATS_MAX_FILTER_VALUES {
+                return Err(ApiError::invalid_request(format!(
+                    "{name}: at most {}",
+                    limits::STATS_MAX_FILTER_VALUES
+                )));
+            }
+        }
+        let days = params.to.days() - params.from.days() + 1;
+        if !(1..=limits::STATS_MAX_DAYS).contains(&days) {
+            return Err(ApiError::invalid_request(format!(
+                "stats: to must be on or after from, and the range at most {} days",
+                limits::STATS_MAX_DAYS
+            )));
+        }
+        value(
+            &self
+                .store
+                .stats(board_store::StatsQuery {
+                    boards: (!params.all_boards).then_some(params.boards),
+                    projects: params.projects,
+                    owners: params.owners,
+                    kind: params.kind.unwrap_or(ItemKind::Task),
+                    from: params.from,
+                    days,
+                    tz_offset_min: params.tz_offset_min.unwrap_or(0),
+                    max_events: limits::STATS_MAX_EVENTS,
+                })
+                .await
+                .map_err(map_store_error)?,
+        )
+    }
+
     /// Checks the scope's size, then looks up the agents and the items that
     /// a filter names, before the scoped read. `#12` is relative to the one
     /// board in scope. Only a filter that names an item reads the scope
@@ -4440,6 +4510,7 @@ impl Board {
     }
 
     async fn daemon_status(&self) -> Result<Value, ApiError> {
+        let (held, unresolved) = self.delivery_counts.snapshot();
         value(&DaemonStatus {
             version: self.meta.version.clone(),
             build: self.meta.build.clone(),
@@ -4449,6 +4520,8 @@ impl Board {
             cursor: self.store.head().await.map_err(map_store_error)?,
             http_url: self.meta.http_url.clone(),
             subscribers: self.hub.subscribers(),
+            delivery_held: Some(held),
+            delivery_unresolved: Some(unresolved),
             fleet_bin: self.meta.fleet_bin.clone(),
         })
     }
@@ -4865,15 +4938,36 @@ fn only_board(scope: &board_store::ScopeCatalog) -> Option<board_core::BoardRef>
 
 /// A store error of `events_after` (each event stream page, and the stdio
 /// stream's wake): `Unavailable` keeps a fixed text and stays retryable,
-/// and the server logs its detail; the other errors map as every store read
+/// and the server logs its class; the other errors map as every store read
 /// (#174 gate, Table S, S3).
 fn events_read_error(error: StoreError) -> ApiError {
     match error {
-        StoreError::Unavailable(detail) => {
-            tracing::warn!(error = %detail, "daemon.events_after.unavailable");
+        StoreError::Unavailable(_) => {
+            tracing::warn!(
+                error_class = "unavailable",
+                "daemon.events_after.unavailable"
+            );
             ApiError::unavailable("the board store is unavailable; retry", true)
         }
         other => map_store_error(other),
+    }
+}
+
+/// The fixed class of a store error, for a log line. A log line names this
+/// class, never the error's own text.
+pub fn store_error_class(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Unauthorized => "unauthorized",
+        StoreError::NotFound { .. } => "not_found",
+        StoreError::Conflict(_) => "conflict",
+        StoreError::Forbidden(_) => "forbidden",
+        StoreError::LocalAdminRequired => "local_admin_required",
+        StoreError::Invalid(_) => "invalid",
+        StoreError::SnapshotRequired => "snapshot_required",
+        StoreError::Unavailable(_) => "unavailable",
+        StoreError::QueryBudget(_) => "query_budget",
+        StoreError::QueryBusy(_) => "query_busy",
+        StoreError::Internal(_) => "internal",
     }
 }
 
@@ -4897,8 +4991,8 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
         StoreError::QueryBusy(message) => ApiError::query_busy(message),
-        StoreError::Internal(message) => {
-            tracing::error!(error = %message, "daemon.store.failed");
+        StoreError::Internal(_) => {
+            tracing::error!(error_class = "internal", "daemon.store.failed");
             ApiError::internal("internal store error")
         }
     }
@@ -5281,8 +5375,8 @@ fn known_reaction(name: board_core::ReactionName) -> Result<board_core::Reaction
 }
 
 fn restored<T: serde::de::DeserializeOwned>(stored: StoredResult) -> Result<Written<T>, ApiError> {
-    let decoded = serde_json::from_value(stored.value).map_err(|error| {
-        tracing::error!(%error, "daemon.replay.decode_failed");
+    let decoded = serde_json::from_value(stored.value).map_err(|_| {
+        tracing::error!(error_class = "decode", "daemon.replay.decode_failed");
         ApiError::internal("stored result could not be decoded")
     })?;
     Ok(Written {

@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { ApiError } from "./client";
 import { EventStream, SseParser } from "./sse";
 
 describe("SseParser", () => {
@@ -33,6 +34,330 @@ describe("SseParser", () => {
 });
 
 describe("EventStream", () => {
+  it("releases its stream slot and polls from the last event after SSE stops", async () => {
+    let held = false;
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => {
+      held = true;
+      try {
+        return await use({ name, mode: "exclusive" });
+      } finally {
+        held = false;
+      }
+    });
+    vi.stubGlobal("navigator", { locks: { request } });
+    const cursor = "dbs_a.4.t";
+    const fetch = vi.fn(async () => new Response(
+      `id: ${cursor}\nevent: item_moved\ndata: {"cursor":"${cursor}"}\n\n`,
+    ));
+    const poll = vi.fn(async (after: string) => {
+      expect(held).toBe(false);
+      return { events: [], cursor: after };
+    });
+    const state = vi.fn();
+    const stream = new EventStream({
+      token: "test",
+      after: "dbs_a.3.t",
+      fetch,
+      poll,
+      minDelay: 20,
+      handlers: { event: vi.fn(), reset: vi.fn(), state, unauthorized: vi.fn() },
+    });
+    try {
+      await vi.waitFor(() => expect(poll).toHaveBeenCalledWith(cursor, 100, expect.any(AbortSignal)), { timeout: 750 });
+      expect(state).toHaveBeenLastCalledWith("live");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(held).toBe(false);
+    } finally {
+      stream.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("fails a stream that sends no bytes for two heartbeats and reads from the cursor", async () => {
+    vi.useFakeTimers();
+    let held = false;
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => {
+      held = true;
+      try {
+        return await use({ name, mode: "exclusive" });
+      } finally {
+        held = false;
+      }
+    });
+    vi.stubGlobal("navigator", { locks: { request } });
+    const cursor = "dbs_a.3.t";
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(": ping\n\n"));
+          init?.signal?.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")));
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+    const poll = vi.fn(async (after: string) => ({ events: [], cursor: after }));
+    const stream = new EventStream({
+      token: "test",
+      after: cursor,
+      fetch,
+      poll,
+      minDelay: 20,
+      handlers: { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(poll).not.toHaveBeenCalled();
+      expect(held).toBe(true);
+      expect(fetch).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(poll).toHaveBeenCalledWith(cursor, 100, expect.any(AbortSignal));
+      expect(held).toBe(false);
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads again from the same cursor after a budget stop", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(async (_name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => use(null));
+    vi.stubGlobal("navigator", { locks: { request } });
+    const cursor = "dbs_a.3.t";
+    const poll = vi.fn(async (after: string) => ({ events: [], cursor: after })).mockRejectedValueOnce(new ApiError({
+      code: "unavailable", message: "Please retry.", details: { reason: "query_budget" }, retryable: true,
+    }, 200));
+    const handlers = { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() };
+    const stream = new EventStream({ token: "test", after: cursor, poll, minDelay: 20, handlers });
+    try {
+      await vi.advanceTimersByTimeAsync(1_600);
+      expect(handlers.reset).not.toHaveBeenCalled();
+      expect(poll.mock.calls.slice(0, 2).map(([after]) => after)).toEqual([cursor, cursor]);
+      expect(handlers.state).toHaveBeenNthCalledWith(3, "live");
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("retries a guarded poll at the same cursor and stops on unauthorized", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    const request = vi.fn(async (_name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => use(null));
+    vi.stubGlobal("navigator", { locks: { request } });
+    const cursor = "dbs_a.3.t";
+    const poll = vi.fn()
+      .mockImplementationOnce(async () => {
+        now.mockReturnValue(6_000);
+        throw new ApiError({ code: "unavailable", message: "Please retry.", retryable: true }, 503);
+      })
+      .mockRejectedValue(new ApiError({ code: "unauthorized", message: "Unauthorized.", retryable: false }, 401));
+    const unauthorized = vi.fn();
+    const reset = vi.fn();
+    const stream = new EventStream({
+      token: "test",
+      after: cursor,
+      poll,
+      minDelay: 20,
+      handlers: { event: vi.fn(), reset, state: vi.fn(), unauthorized },
+    });
+    try {
+      await vi.waitFor(() => expect(unauthorized).toHaveBeenCalledOnce(), { timeout: 750 });
+      expect(poll.mock.calls.map(([after]) => after)).toEqual([cursor, cursor]);
+      expect(poll.mock.calls[1]?.[2].aborted).toBe(true);
+      expect(stream.resumePoint).toBe(cursor);
+      expect(reset).not.toHaveBeenCalled();
+      expect(request).toHaveBeenCalledTimes(4);
+    } finally {
+      stream.close();
+      now.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([undefined, "query_busy"])("uses a free stream slot after repeated 503s (reason: %s)", async (reason) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let available = false;
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) =>
+      use(available ? { name, mode: "exclusive" } : null),
+    );
+    vi.stubGlobal("navigator", { locks: { request } });
+    const cursor = "dbs_a.3.t";
+    const busy = new ApiError({ code: "unavailable", message: "Busy.", details: reason ? { reason } : undefined, retryable: true }, 503);
+    const poll = vi.fn().mockRejectedValueOnce(busy).mockImplementationOnce(async () => {
+      vi.setSystemTime(6_000);
+      available = true;
+      throw busy;
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(": live\n\n"));
+    const stream = new EventStream({
+      token: "test",
+      after: cursor,
+      poll,
+      fetch,
+      minDelay: 20,
+      handlers: { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(25);
+      expect(poll.mock.calls.map(([after]) => after)).toEqual([cursor, cursor]);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        headers: expect.objectContaining({ "Last-Event-ID": cursor }),
+      }));
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("aborts a stalled poll and uses a free slot at the same cursor", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    let available = false;
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) =>
+      use(available ? { name, mode: "exclusive" } : null),
+    );
+    vi.stubGlobal("navigator", { locks: { request } });
+    const cursor = "dbs_a.3.t";
+    const poll = vi.fn((_after: string, _limit: number, signal: AbortSignal) => new Promise<never>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }));
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(": live\n\n"));
+    const stream = new EventStream({
+      token: "test",
+      after: cursor,
+      poll,
+      fetch,
+      minDelay: 20,
+      handlers: { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      available = true;
+      await vi.advanceTimersByTimeAsync(5_025);
+      expect(poll).toHaveBeenCalledOnce();
+      expect(poll.mock.calls[0]?.[2].aborted).toBe(true);
+      expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        headers: expect.objectContaining({ "Last-Event-ID": cursor }),
+      }));
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("releases a slot when the stream headers stall and polls at the same cursor", async () => {
+    vi.useFakeTimers();
+    const released = vi.fn();
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => {
+      try {
+        return await use({ name, mode: "exclusive" });
+      } finally {
+        released();
+      }
+    });
+    vi.stubGlobal("navigator", { locks: { request } });
+    const cursor = "dbs_a.3.t";
+    const fetch = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => new Promise<never>((_resolve, reject) => {
+      const signal = init?.signal;
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    }));
+    const poll = vi.fn(async (after: string) => ({ events: [], cursor: after }));
+    const stream = new EventStream({
+      token: "test",
+      after: cursor,
+      fetch,
+      poll,
+      minDelay: 20,
+      handlers: { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(5_025);
+      expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      expect(released).toHaveBeenCalledOnce();
+      expect(poll).toHaveBeenCalledWith(cursor, 100, expect.any(AbortSignal));
+      expect(stream.resumePoint).toBe(cursor);
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("backs off stream tries while short reads work", async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) =>
+      use({ name, mode: "exclusive" }),
+    );
+    vi.stubGlobal("navigator", { locks: { request } });
+    const poll = vi.fn(async (after: string) => ({ events: [], cursor: after }));
+    const tries: number[] = [];
+    const fetch = vi.fn(async () => {
+      tries.push(Date.now());
+      return new Response(null, { status: 503 });
+    });
+    const stream = new EventStream({
+      token: "test",
+      after: "dbs_a.3.t",
+      fetch,
+      poll,
+      handlers: { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(200_000);
+      expect(tries.length).toBeGreaterThanOrEqual(5);
+      const [first = 0, second = 0, third = 0] = tries.slice(1, 4).map((at, index) => at - (tries[index] ?? 0));
+      expect(second).toBeGreaterThan(first);
+      expect(third).toBeGreaterThan(second);
+      expect(third).toBeGreaterThanOrEqual(20_000);
+    } finally {
+      stream.close();
+      random.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reads once before it reopens a stream after repeated stream failures", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) =>
+      use({ name, mode: "exclusive" }),
+    );
+    vi.stubGlobal("navigator", { locks: { request } });
+    const poll = vi.fn(async (after: string) => ({ events: [], cursor: after }));
+    const readsBeforeStream: number[] = [];
+    const fetch = vi.fn(async () => {
+      readsBeforeStream.push(poll.mock.calls.length);
+      return new Response(null, { status: 503 });
+    });
+    const stream = new EventStream({
+      token: "test",
+      after: "dbs_a.3.t",
+      fetch,
+      poll,
+      minDelay: 8_000,
+      maxDelay: 8_000,
+      handlers: { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(400_000);
+      expect(readsBeforeStream.length).toBeGreaterThanOrEqual(6);
+      for (const [index, reads] of readsBeforeStream.slice(1).entries()) {
+        expect(reads).toBeGreaterThan(readsBeforeStream[index] ?? 0);
+      }
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("follows another path (the private inbox stream), resuming from the given cursor", async () => {
     const requests: { url: string; headers: Record<string, string> }[] = [];
     const events: unknown[] = [];

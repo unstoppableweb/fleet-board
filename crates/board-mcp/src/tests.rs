@@ -239,7 +239,10 @@ fn answer_wait_requires_wait() {
     }] {
         let error = spec.check(missing.as_object().unwrap()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidRequest);
-        assert!(error.message.contains("`wait`"), "{}", error.message);
+        assert!(
+            error.details == Some(json!({ "reason": "malformed_request", "field": "wait" })),
+            "details match: false"
+        );
     }
     let mut given = answer;
     given["wait"] = json!("wqt_00000000000000000000000000");
@@ -527,7 +530,9 @@ mod served {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, Lines};
     use tokio::io::{ReadHalf, WriteHalf};
 
-    use crate::backend::{InboxWaitFilter, InboxWaitMatch, TaskWaitEnd, TaskWaitTarget};
+    use crate::backend::{
+        InboxWaitFilter, InboxWaitMatch, MissedFlag, TaskWaitEnd, TaskWaitTarget,
+    };
     use crate::{Backend, MAX_IN_FLIGHT_CALLS, McpServer, SharedLimits, StdioEnd, Toolsets};
 
     /// Sets its flag when dropped: shows that a wait future was dropped.
@@ -543,6 +548,8 @@ mod served {
         manifest: Manifest,
         /// `task_wait` returns `Deleted` at once; otherwise it never ends.
         wait_ends: bool,
+        /// `task_wait` notes that it skipped events (a reset) before it waits.
+        marks_missed: bool,
         /// `call` never ends.
         calls_hang: bool,
         /// `ended` reports a shutdown at once.
@@ -593,8 +600,15 @@ mod served {
             }
         }
 
-        async fn task_wait(&self, _: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+        async fn task_wait(
+            &self,
+            _: TaskWaitTarget,
+            missed: MissedFlag,
+        ) -> Result<TaskWaitEnd, ApiError> {
             let _flag = DropFlag(Arc::clone(&self.dropped));
+            if self.marks_missed {
+                missed.set();
+            }
             if self.wait_ends {
                 Ok(TaskWaitEnd::Deleted)
             } else {
@@ -647,6 +661,7 @@ mod served {
         let backend = Fake {
             manifest,
             wait_ends,
+            marks_missed: false,
             calls_hang,
             ends: false,
             dropped: Arc::clone(&dropped),
@@ -707,6 +722,7 @@ mod served {
         let backend = Fake {
             manifest: events_manifest(),
             wait_ends: false,
+            marks_missed: false,
             calls_hang: true,
             ends,
             dropped: Arc::new(AtomicBool::new(false)),
@@ -824,8 +840,8 @@ mod served {
     }
 
     /// M2: an events validation error never echoes an agent token on
-    /// stdio (ADR 0002): serde diagnostics quote the rejected value, and
-    /// stdio has no HTTP response filter after the server.
+    /// stdio (ADR 0002): the error is the fixed decode error, and stdio has
+    /// no HTTP response filter after the server.
     #[tokio::test]
     async fn events_errors_never_echo_a_token() {
         let mut manifest = Manifest::current();
@@ -835,13 +851,29 @@ mod served {
         let mut client = start_full(manifest, false, false, None).await;
         let fake = "bat_ab12cd34ef56gh78";
         let cases = [
-            json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
-            json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
-            json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
+                Some("maxEvents"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
+                Some("kinds"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+                Some("topics"),
+            ),
+            ("events/poll", json!({}), Some("name")),
+            ("events/stream", json!({}), Some("name")),
         ];
-        for (id, params) in (1_u64..).zip(cases) {
+        let fixed_message =
+            "the request does not match the method's schema; compare it with the schema";
+        for (id, (method, params, field)) in (1_u64..).zip(cases) {
             client
-                .send(json!({ "jsonrpc": "2.0", "id": id, "method": "events/poll", "params": params }))
+                .send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
                 .await;
             let reply = client.next(Duration::from_secs(5)).await;
             assert_eq!(reply["id"], id);
@@ -852,12 +884,29 @@ mod served {
                 "case {id}: an events error echoed a token"
             );
             assert!(
-                reply["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("<redacted>")),
-                "case {id}: the message was not the redacted diagnostic"
+                reply["error"]["message"] == fixed_message,
+                "case {id}: message matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["reason"] == "malformed_request",
+                "case {id}: reason matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["field"].as_str() == field,
+                "case {id}: field matches: false"
             );
         }
+        assert!(
+            matches!(
+                crate::events::Request::parse(Some(json!(false))),
+                Err(error) if error.code.0 == -32602
+                    && error.message == fixed_message
+                    && error.data.as_ref().is_some_and(|data| {
+                        data["reason"] == "malformed_request" && data.get("field").is_none()
+                    })
+            ),
+            "non-object Events params: fixed reply without field: false"
+        );
     }
 
     /// A stalled unread refresh never holds a wait past its deadline: a
@@ -878,6 +927,48 @@ mod served {
             let result = &reply["result"];
             assert_eq!(result["structuredContent"]["reason"], expected, "{reply}");
             assert_eq!(result["_meta"]["dev.fleet-board/unread"], 4, "{reply}");
+        }
+    }
+
+    /// A task wait that skipped events (a reset or `snapshot_required`) and
+    /// then timed out says so: its result carries `may_have_missed: true`. A
+    /// plain timeout has no such field (#217 review run 2, R2-D01).
+    #[tokio::test]
+    async fn a_task_wait_timeout_after_skipped_events_says_so() {
+        for marks_missed in [false, true] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let backend = Fake {
+                manifest: Manifest::current(),
+                wait_ends: false,
+                marks_missed,
+                calls_hang: false,
+                ends: false,
+                dropped: Arc::clone(&dropped),
+            };
+            let mut client = connect(
+                McpServer::new(backend, Toolsets::default()),
+                1 << 16,
+                dropped,
+            )
+            .await;
+            client.send(task_wait(1, 1)).await;
+            let reply = client.next(Duration::from_secs(8)).await;
+            let content = &reply["result"]["structuredContent"];
+            assert_eq!(
+                content["reason"], "timeout",
+                "marks_missed={marks_missed}: not a timeout"
+            );
+            if marks_missed {
+                assert_eq!(
+                    content["may_have_missed"], true,
+                    "a timeout after skipped events does not say so"
+                );
+            } else {
+                assert!(
+                    content.get("may_have_missed").is_none(),
+                    "a plain timeout carries may_have_missed"
+                );
+            }
         }
     }
 
@@ -953,6 +1044,7 @@ mod served {
         let backend = Fake {
             manifest: Manifest::current(),
             wait_ends: true,
+            marks_missed: false,
             calls_hang: false,
             ends: false,
             dropped: Arc::new(AtomicBool::new(false)),
@@ -1007,7 +1099,9 @@ mod served {
         use tokio::sync::{Notify, watch};
 
         use super::{Client, connect};
-        use crate::backend::{InboxWaitFilter, InboxWaitMatch, TaskWaitEnd, TaskWaitTarget};
+        use crate::backend::{
+            InboxWaitFilter, InboxWaitMatch, MissedFlag, TaskWaitEnd, TaskWaitTarget,
+        };
         use crate::events::cursor_test_support::{CursorStream, encode};
         use crate::{
             Backend, DaemonLimits, LogWatch, MAX_AGENT_STREAMS, McpServer, SharedLimits,
@@ -1273,7 +1367,11 @@ mod served {
                 std::future::pending().await
             }
 
-            async fn task_wait(&self, _: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+            async fn task_wait(
+                &self,
+                _: TaskWaitTarget,
+                _: MissedFlag,
+            ) -> Result<TaskWaitEnd, ApiError> {
                 std::future::pending().await
             }
 
@@ -2182,10 +2280,9 @@ fn event_cursors_are_bound_to_stream_agent_and_filter() {
 /// arrives, so a stream's live events never expire while it is open.
 #[test]
 fn the_max_age_floor_is_fixed_when_the_request_arrives() {
-    let request = crate::events::Request::parse(
-        "events/stream",
-        Some(json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 })),
-    )
+    let request = crate::events::Request::parse(Some(
+        json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 }),
+    ))
     .unwrap();
     let first = request.floor();
     // Wait until the clock moves (a condition, not a sleep).

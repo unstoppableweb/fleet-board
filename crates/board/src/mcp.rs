@@ -15,8 +15,8 @@ use board_core::BoardRef;
 use board_core::limits::{IDEMPOTENCY_KEY_RETENTION_MS, MAX_REQUEST_TIMEOUT_MS};
 use board_core::{AgentName, IdempotencyKey, ItemRef};
 use board_mcp::{
-    Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, StdioEnd, TaskCondition,
-    TaskWaitEnd, TaskWaitTarget, Toolsets,
+    Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, McpServer, MissedFlag, StdioEnd,
+    TaskCondition, TaskWaitEnd, TaskWaitTarget, Toolsets,
 };
 use board_protocol::inbox::ListInboxParams;
 use board_protocol::rpc::{
@@ -538,9 +538,19 @@ impl Backend for StdioBackend {
         .await
     }
 
-    async fn task_wait(&self, target: TaskWaitTarget) -> Result<TaskWaitEnd, ApiError> {
+    async fn task_wait(
+        &self,
+        target: TaskWaitTarget,
+        missed: MissedFlag,
+    ) -> Result<TaskWaitEnd, ApiError> {
+        // A watch round after an earlier one (a credential retry, or a
+        // resume after the task left a deleted board) takes a new snapshot
+        // and skips the events in between, so a timeout says so.
+        let watching = std::sync::atomic::AtomicBool::new(false);
+        let watching = &watching;
         self.while_daemon_runs(Box::pin(self.with_retry(|client| {
             let target = target.clone();
+            let missed = missed.clone();
             async move {
                 let condition = match target.condition {
                     TaskCondition::Status(status) => wait::Condition::Status(status),
@@ -554,10 +564,13 @@ impl Backend for StdioBackend {
                     .item
                     .card
                     .id;
-                let (client, condition) = (&client, &condition);
+                let (client, condition, missed) = (&client, &condition, &missed);
                 let end = follow_task(
                     move || async move {
-                        wait::watch(client, ItemRef::Id(id), condition).await?;
+                        if watching.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            missed.set();
+                        }
+                        wait::watch(client, ItemRef::Id(id), condition, missed).await?;
                         Ok(client
                             .call::<GetItemMethod>(GetItemParams {
                                 item: ItemRef::Id(id),
@@ -1075,79 +1088,66 @@ fn lost_change(method: &str) -> ApiError {
     )
 }
 
-/// Sends `body` on `client`. An urgent send needs `delivery.urgency`, and a
-/// guarded comment (`add_comment` with `if_version`) needs
-/// `comment.if_version`, on the daemon that runs it: the startup manifest
-/// gates the tool arguments, but each request opens a new socket, and an
-/// older daemon that replaced the running one would ignore the field and
-/// report success. So such a request reads the welcome on the connection
-/// that then carries it. Every other request keeps its one round trip. The
-/// flag is false when a checked request failed before it was built (its
-/// welcome or feature check): that error is no reply to the request.
+/// Sends `body` on `client`. An urgent send needs `delivery.urgency`, an
+/// agent update with `delivery_prefs` needs `delivery.lanes`, a guarded
+/// comment (`add_comment` with `if_version`) needs `comment.if_version`, and
+/// a `clear_waiting` with `wait` needs `wait.identity`, on the daemon that
+/// runs it: the startup manifest gates the tool arguments, but each request
+/// opens a new socket, and an older daemon that replaced the running one would
+/// ignore the field and report success. So such a request reads the welcome on
+/// the connection that then carries it. Every other request keeps its one
+/// round trip. The flag is false when a checked request failed before it was
+/// built (its welcome or feature check): that error is no reply to the request.
 async fn call_body(
     client: &Client,
     body: RequestBody,
     idempotency_key: Option<IdempotencyKey>,
 ) -> (Result<Value, ClientError>, bool) {
-    let check: Option<FeatureCheck> = match &body {
-        RequestBody::SendMessage(params) if params.urgent => Some(urgency_supported),
-        RequestBody::AddComment(params) if params.if_version.is_some() => {
-            Some(comment_if_version_supported)
-        }
-        RequestBody::ClearWaiting(params) if params.wait.is_some() => Some(wait_identity_supported),
-        _ => None,
+    let Some((feature, argument)) = needed_feature(&body) else {
+        return (client.call_body(body, idempotency_key).await, true);
     };
-    if let Some(check) = check {
-        let mut checked = false;
-        let result = client
-            .call_body_checked(body, idempotency_key, |manifest| {
-                check(manifest).map_err(ClientError::from)?;
-                checked = true;
-                Ok(())
-            })
-            .await;
-        (result, checked)
-    } else {
-        (client.call_body(body, idempotency_key).await, true)
+    let mut checked = false;
+    let result = client
+        .call_body_checked(body, idempotency_key, |manifest| {
+            feature_supported(manifest, feature, argument).map_err(ClientError::from)?;
+            checked = true;
+            Ok(())
+        })
+        .await;
+    (result, checked)
+}
+
+/// The daemon feature that `body` needs on its own connection, and the tool
+/// argument that needs it.
+fn needed_feature(body: &RequestBody) -> Option<(&'static str, &'static str)> {
+    match body {
+        RequestBody::SendMessage(params) if params.urgent => Some((
+            board_protocol::feature::DELIVERY_URGENCY,
+            "argument `urgent` for board_inbox_send",
+        )),
+        RequestBody::UpdateAgent(params) if params.delivery_prefs.is_some() => Some((
+            board_protocol::feature::DELIVERY_LANES,
+            "argument `delivery_prefs` for board_agent_update",
+        )),
+        RequestBody::AddComment(params) if params.if_version.is_some() => Some((
+            board_protocol::feature::COMMENT_IF_VERSION,
+            "argument `if_version` for board_comment_add",
+        )),
+        RequestBody::ClearWaiting(params) if params.wait.is_some() => Some((
+            board_protocol::feature::WAIT_IDENTITY,
+            "argument `wait` for board_item_clear_waiting",
+        )),
+        _ => None,
     }
 }
 
-/// A check of one daemon feature on the welcome of the connection that
-/// carries the request ([`call_body`]).
-type FeatureCheck = fn(&Manifest) -> Result<(), ApiError>;
-
-/// `unsupported` from a daemon that does not announce `comment.if_version`.
-fn comment_if_version_supported(manifest: &Manifest) -> Result<(), ApiError> {
-    let feature = board_protocol::feature::COMMENT_IF_VERSION;
+/// `unsupported` from a daemon that does not announce `feature`.
+fn feature_supported(manifest: &Manifest, feature: &str, argument: &str) -> Result<(), ApiError> {
     if manifest.has_feature(feature) {
         Ok(())
     } else {
         Err(ApiError::unsupported(format!(
-            "argument `if_version` for board_comment_add needs the daemon feature `{feature}`"
-        )))
-    }
-}
-
-/// `unsupported` from a daemon that does not announce `wait.identity`.
-fn wait_identity_supported(manifest: &Manifest) -> Result<(), ApiError> {
-    let feature = board_protocol::feature::WAIT_IDENTITY;
-    if manifest.has_feature(feature) {
-        Ok(())
-    } else {
-        Err(ApiError::unsupported(format!(
-            "argument `wait` for board_item_clear_waiting needs the daemon feature `{feature}`"
-        )))
-    }
-}
-
-/// `unsupported` from a daemon that does not announce `delivery.urgency`.
-fn urgency_supported(manifest: &Manifest) -> Result<(), ApiError> {
-    let feature = board_protocol::feature::DELIVERY_URGENCY;
-    if manifest.has_feature(feature) {
-        Ok(())
-    } else {
-        Err(ApiError::unsupported(format!(
-            "argument `urgent` for board_inbox_send needs the daemon feature `{feature}`"
+            "{argument} needs the daemon feature `{feature}`"
         )))
     }
 }
