@@ -3701,6 +3701,88 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
             .await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))
     ));
+
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(550),
+        idempotency: None,
+        surface: None,
+    };
+    let mut settings = store.get_settings().await?.value;
+    settings.inbox.notify_self = true;
+    store.set_settings(&admin, (&settings).into()).await?;
+
+    let self_item = make_item(&store, board.id, None, "Self reactivate wait", 551)
+        .await?
+        .item;
+    let self_wait = store
+        .set_waiting(
+            &asker,
+            self_item.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Need your reply?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .add_comment(
+            &target,
+            self_item.id,
+            CommentBody::parse("Clearing wait before self reactivation")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&target, None).await?;
+    store
+        .reactivate_wait(&target, self_item.id, self_wait, Precondition::default())
+        .await?;
+    assert_eq!(
+        unread_topic_count(store.as_ref(), target_id, Topic::WaitingOn).await?,
+        0,
+        "target self-reactivation with notify_self true must not send Waiting on you"
+    );
+
+    store
+        .clear_waiting(&asker, self_item.id, self_wait, Precondition::default())
+        .await?;
+    store.mark_read(&target, None).await?;
+    store
+        .reactivate_wait(&asker, self_item.id, self_wait, Precondition::default())
+        .await?;
+    let notices = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    assert_eq!(
+        notices.len(),
+        1,
+        "non-target reactivation with notify_self true must notify target"
+    );
+    assert!(
+        notices[0]
+            .subject
+            .as_ref()
+            .is_some_and(|subject| subject.as_str().contains("Waiting on you")),
+        "non-target reactivation with notify_self true must send Waiting on you"
+    );
+
+    settings.inbox.notify_self = false;
+    store.set_settings(&admin, (&settings).into()).await?;
     Ok(())
 }
 
@@ -3811,13 +3893,13 @@ pub async fn wait_reactivate_stored_text_contract(store: Arc<dyn Store>) -> Case
             Err(StoreError::Invalid(message)) => {
                 assert!(
                     !message.contains(&refused_text),
-                    "refusal must not echo the stored text"
+                    "{what}: refusal must not echo the stored text"
                 );
                 assert!(
                     !message.contains("prompt") && !message.contains("option"),
-                    "refusal must not echo caller text"
+                    "{what}: refusal must not echo caller text"
                 );
-                assert_eq!(message, EXPECTED_REFUSAL);
+                assert_eq!(message, EXPECTED_REFUSAL, "{what}");
                 Ok(())
             }
             Ok(()) => Err(StoreError::Internal(format!(
@@ -3826,7 +3908,7 @@ pub async fn wait_reactivate_stored_text_contract(store: Arc<dyn Store>) -> Case
             Err(error) => {
                 assert!(
                     !error.to_string().contains(&refused_text),
-                    "error must not echo the stored text"
+                    "{what}: error must not echo the stored text"
                 );
                 Err(error)
             }
@@ -4292,6 +4374,305 @@ pub async fn wait_reactivate_stored_text_contract(store: Arc<dyn Store>) -> Case
     assert_eq!(
         store.get_item(target_task.id).await?.value.card,
         before_card
+    );
+
+    let (clean_questions, clean_rendered) =
+        board_core::render_wait_questions(vec![WaitQuestion {
+            id: "choice".to_owned(),
+            header: "Choice".to_owned(),
+            question: "Pick one option".to_owned(),
+            options: vec![WaitOption {
+                label: "Safe option".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            recommended: None,
+            context: None,
+        }])?;
+    let clean_answer = |wait| board_core::AnswerWait {
+        wait,
+        answers: vec![WaitAnswer {
+            question_id: "choice".to_owned(),
+            selected: vec![0],
+            freeform: None,
+        }],
+    };
+
+    let title_task = make_item(
+        &store,
+        board.id,
+        None,
+        &format!("title {refused_text}"),
+        710,
+    )
+    .await?
+    .item;
+    let key_input = super::item_input(
+        board.id,
+        None,
+        "Clean title with refused key",
+        Position::default(),
+        None,
+        Some(&refused_text),
+    )?;
+    let key_task = store
+        .create_item(
+            &asker,
+            key_input,
+            Some(board_core::Fingerprint::from_bytes([47; 32])),
+        )
+        .await?
+        .value
+        .item;
+    let mut owner_input = super::item_input(
+        board.id,
+        None,
+        "Clean title with refused owner",
+        Position::default(),
+        None,
+        None,
+    )?;
+    owner_input.owner = Some(refused_agent_id);
+    let owner_task = store
+        .create_item(&asker, owner_input, None)
+        .await?
+        .value
+        .item;
+
+    for (what, item_id, ra_key, fp) in [
+        (
+            "refused item title",
+            title_task.id,
+            "reactivate-active-refused-title",
+            43,
+        ),
+        (
+            "refused item key",
+            key_task.id,
+            "reactivate-active-refused-key",
+            44,
+        ),
+        (
+            "refused item owner name",
+            owner_task.id,
+            "reactivate-active-refused-owner",
+            45,
+        ),
+    ] {
+        let wait = store
+            .set_waiting(
+                &asker,
+                item_id,
+                board_core::SetWaiting {
+                    agent: target_id,
+                    question: clean_rendered.clone(),
+                    questions: Some(clean_questions.clone()),
+                },
+                Precondition::default(),
+            )
+            .await?
+            .value
+            .wait_id;
+        let before_head = store.head().await?;
+        let before_card = store.get_item(item_id).await?.value.card;
+        check_refusal(
+            &format!("{what}: active answer"),
+            store
+                .answer_wait(
+                    &target,
+                    item_id,
+                    clean_answer(wait),
+                    Precondition::default(),
+                )
+                .await
+                .map(|_| ()),
+        )?;
+        assert_eq!(
+            store.head().await?,
+            before_head,
+            "{what}: active answer wrote"
+        );
+        assert_eq!(
+            store.get_item(item_id).await?.value.card,
+            before_card,
+            "{what}: active answer changed item"
+        );
+
+        let ra_ctx = keyed(asker.clone(), ra_key, "reactivate_wait", fp)?;
+        check_refusal(
+            &format!("{what}: active no-op"),
+            store
+                .reactivate_wait(&ra_ctx, item_id, wait, Precondition::default())
+                .await
+                .map(|_| ()),
+        )?;
+        assert_eq!(
+            store.head().await?,
+            before_head,
+            "{what}: active no-op wrote"
+        );
+        assert_eq!(
+            store.get_item(item_id).await?.value.card,
+            before_card,
+            "{what}: active no-op changed item"
+        );
+        let ra_stored = store
+            .lookup_idempotency(
+                asker_id,
+                &board_core::IdempotencyKey::parse(ra_key)?,
+                "reactivate_wait",
+                &board_core::Fingerprint::from_bytes([fp; 32]),
+                Timestamp(715),
+            )
+            .await?;
+        assert!(
+            ra_stored.is_none(),
+            "{what}: refused active no-op recorded an idempotency row"
+        );
+
+        store
+            .add_comment(
+                &target,
+                item_id,
+                CommentBody::parse("Cleared clean wait")?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        let cleared_head = store.head().await?;
+        let cleared_card = store.get_item(item_id).await?.value.card;
+        check_refusal(
+            &format!("{what}: reactivation"),
+            store
+                .reactivate_wait(&asker, item_id, wait, Precondition::default())
+                .await
+                .map(|_| ()),
+        )?;
+        assert_eq!(
+            store.head().await?,
+            cleared_head,
+            "{what}: reactivation wrote"
+        );
+        assert_eq!(
+            store.get_item(item_id).await?.value.card,
+            cleared_card,
+            "{what}: reactivation changed item"
+        );
+
+        check_refusal(
+            &format!("{what}: late answer"),
+            store
+                .answer_wait(
+                    &target,
+                    item_id,
+                    clean_answer(wait),
+                    Precondition::default(),
+                )
+                .await
+                .map(|_| ()),
+        )?;
+        assert_eq!(
+            store.head().await?,
+            cleared_head,
+            "{what}: late answer wrote"
+        );
+        assert_eq!(
+            store.get_item(item_id).await?.value.card,
+            cleared_card,
+            "{what}: late answer changed item"
+        );
+    }
+
+    let actor_task = make_item(&store, board.id, None, "Clean wait for refused actor", 713)
+        .await?
+        .item;
+    let actor_wait = store
+        .set_waiting(
+            &asker,
+            actor_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: clean_rendered,
+                questions: Some(clean_questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    let before_head = store.head().await?;
+    let before_card = store.get_item(actor_task.id).await?.value.card;
+    let actor_ra_key = "reactivate-active-refused-actor";
+    let actor_ra_ctx = keyed(refused_agent.clone(), actor_ra_key, "reactivate_wait", 46)?;
+    check_refusal(
+        "refused acting member: active no-op",
+        store
+            .reactivate_wait(
+                &actor_ra_ctx,
+                actor_task.id,
+                actor_wait,
+                Precondition::default(),
+            )
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(
+        store.head().await?,
+        before_head,
+        "refused acting member: active no-op wrote"
+    );
+    assert_eq!(
+        store.get_item(actor_task.id).await?.value.card,
+        before_card,
+        "refused acting member: active no-op changed item"
+    );
+    let actor_ra_stored = store
+        .lookup_idempotency(
+            refused_agent_id,
+            &board_core::IdempotencyKey::parse(actor_ra_key)?,
+            "reactivate_wait",
+            &board_core::Fingerprint::from_bytes([46; 32]),
+            Timestamp(715),
+        )
+        .await?;
+    assert!(
+        actor_ra_stored.is_none(),
+        "refused acting member: active no-op recorded an idempotency row"
+    );
+    store
+        .add_comment(
+            &target,
+            actor_task.id,
+            CommentBody::parse("Cleared actor wait")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let cleared_head = store.head().await?;
+    let cleared_card = store.get_item(actor_task.id).await?.value.card;
+    check_refusal(
+        "refused acting member: reactivation",
+        store
+            .reactivate_wait(
+                &refused_agent,
+                actor_task.id,
+                actor_wait,
+                Precondition::default(),
+            )
+            .await
+            .map(|_| ()),
+    )?;
+    assert_eq!(
+        store.head().await?,
+        cleared_head,
+        "refused acting member: reactivation wrote"
+    );
+    assert_eq!(
+        store.get_item(actor_task.id).await?.value.card,
+        cleared_card,
+        "refused acting member: reactivation changed item"
     );
     Ok(())
 }

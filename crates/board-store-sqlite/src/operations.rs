@@ -7719,16 +7719,17 @@ pub(crate) fn waiting_snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
     })
 }
 
-const WAIT_TEXT_REFUSED: &str = "the stored wait text cannot be used again";
+pub(crate) const WAIT_TEXT_REFUSED: &str = "the stored wait text cannot be used again";
 
-/// Whether any restored wait text is text that a new wait would refuse, checked with the same
-/// matcher as the stored text check before text reaches a card, event or notice.
-fn wait_text_is_refused(snapshot: &WaitingSnapshot) -> bool {
-    let check = |text: &str| board_core::holds_token(text.trim());
+fn text_is_refused(text: &str) -> bool {
+    board_core::holds_token(text.trim())
+}
+
+fn snapshot_text_is_refused(snapshot: &WaitingSnapshot) -> bool {
     let asker_name = snapshot.asker.as_deref().map(|a| a.name.as_str());
-    if check(&snapshot.question)
-        || check(snapshot.agent.name.as_str())
-        || asker_name.is_some_and(check)
+    if text_is_refused(&snapshot.question)
+        || text_is_refused(snapshot.agent.name.as_str())
+        || asker_name.is_some_and(text_is_refused)
     {
         return true;
     }
@@ -7738,14 +7739,71 @@ fn wait_text_is_refused(snapshot: &WaitingSnapshot) -> bool {
         .unwrap_or_default()
         .iter()
         .any(|question| {
-            check(&question.id)
-                || check(&question.header)
-                || check(&question.question)
-                || question.context.as_deref().is_some_and(check)
+            text_is_refused(&question.id)
+                || text_is_refused(&question.header)
+                || text_is_refused(&question.question)
+                || question.context.as_deref().is_some_and(text_is_refused)
                 || question.options.iter().any(|option| {
-                    check(&option.label) || option.description.as_deref().is_some_and(check)
+                    text_is_refused(&option.label)
+                        || option.description.as_deref().is_some_and(text_is_refused)
                 })
         })
+}
+
+fn card_text_is_refused(card: &ItemCard) -> bool {
+    text_is_refused(card.title.as_str())
+        || card
+            .key
+            .as_ref()
+            .map(board_core::ItemKey::as_str)
+            .is_some_and(text_is_refused)
+        || card
+            .owner
+            .as_ref()
+            .map(|owner| owner.name.as_str())
+            .is_some_and(text_is_refused)
+}
+
+/// Whether any text that the operation restores or emits is text that a new wait would refuse.
+fn wait_text_is_refused(
+    m: &Mutation<'_>,
+    snapshot: Option<&WaitingSnapshot>,
+    card: &ItemCard,
+) -> Result<bool> {
+    let board_slug: String = m
+        .conn
+        .query_row(
+            "SELECT slug FROM boards WHERE id=?",
+            [card.board_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    Ok(snapshot.is_some_and(snapshot_text_is_refused)
+        || card_text_is_refused(card)
+        || text_is_refused(&board_slug)
+        || text_is_refused(m.ctx.actor.name()))
+}
+
+/// Whether any text that a replayed `answer_wait` result emits is text that a new wait would
+/// refuse.
+pub(crate) fn replayed_answer_is_refused(answered: &WaitAnswered) -> bool {
+    let structured_refused = answered.comment.structured.as_ref().is_some_and(|group| {
+        group.answers.iter().any(|answer| {
+            text_is_refused(&answer.question_id)
+                || answer
+                    .selected
+                    .iter()
+                    .any(|option| text_is_refused(&option.label))
+                || answer.freeform.as_deref().is_some_and(text_is_refused)
+        })
+    });
+    text_is_refused(answered.comment.body.as_str())
+        || text_is_refused(answered.comment.author.name.as_str())
+        || structured_refused
+        || card_text_is_refused(&answered.item)
+        || waiting_snapshot(&answered.item)
+            .as_ref()
+            .is_some_and(snapshot_text_is_refused)
 }
 
 /// Refuses any structured question whose attachment context does not belong to
@@ -7906,7 +7964,7 @@ fn answer_wait(
         || waiting_snapshot(&item.card),
         |ended| Some(ended.snapshot.clone()),
     );
-    if stored.as_ref().is_some_and(wait_text_is_refused) {
+    if wait_text_is_refused(m, stored.as_ref(), &item.card)? {
         return Err(StoreError::Invalid(WAIT_TEXT_REFUSED.into()));
     }
     // The wait guard intentionally precedes this version check: a racing
@@ -8067,7 +8125,7 @@ fn reactivate_wait(
             return Err(StoreError::Conflict(ConflictReason::WaitCleared));
         }
         let active = waiting_snapshot(&item.card);
-        if active.as_ref().is_some_and(wait_text_is_refused) {
+        if wait_text_is_refused(m, active.as_ref(), &item.card)? {
             return Err(StoreError::Invalid(WAIT_TEXT_REFUSED.into()));
         }
         precondition(&item.card, pre)?;
@@ -8079,7 +8137,7 @@ fn reactivate_wait(
     if ended.answered || expected.is_some_and(|wait| wait != ended.wait_id) {
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     }
-    if wait_text_is_refused(&ended.snapshot) {
+    if wait_text_is_refused(m, Some(&ended.snapshot), &item.card)? {
         return Err(StoreError::Invalid(WAIT_TEXT_REFUSED.into()));
     }
     if let Some(questions) = ended.snapshot.questions.as_deref() {

@@ -474,7 +474,8 @@ that duplicate's board.
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     `cleared` wait with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
-    and the wait is then `answered`. Writes to one item run on the single
+    and the wait is then `answered`. An answered wait stays answered when its
+    answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. No new event kind and no new
     conflict reason: protocol 4 stays, and `reactivated` is an optional field.
@@ -1865,8 +1866,8 @@ board or inbox state:
 comment delete or a revision purge rewrote its stored payload (§5 "Comment
 deletes"; `events.redacted`, migration 0038). The field is absent on every
 other event. It marks each kind of rewrite in the same way: a comment
-snapshot, an event's mention `changes`, a waiting-on change that lost its
-`answers`, and attachment metadata. `seq`, kind, actor and time never
+snapshot, an event's mention `changes`, a waiting-on change whose
+`answers` list is emptied, and attachment metadata. `seq`, kind, actor and time never
 change. A private inbox event that such a write rewrote (a notice whose
 `answers` or body it removed) carries the same `redacted: true`, in its
 envelope (`InboxEventEnvelope`) and in the stored row: `inbox_events.data`
@@ -2105,7 +2106,7 @@ of every deleted item (below, "What an item or board delete clears").
   with this root): the comment's `body` becomes `(deleted comment)`, its
   `mentions` and `structured` go, and it gets `redacted: true`; the event's
   mention `changes` (agents taken from the text) go too; a `waiting_on`
-  change answered by the comment loses its `answers`;
+  change answered by the comment keeps its `answers` key with an empty list;
 - rewrites the stored idempotency results that hold the comment, so a
   replay of an `add_comment` or `edit_comment` key answers the tombstone;
   the mention outcome flattened next to the comment (`mentioned`,

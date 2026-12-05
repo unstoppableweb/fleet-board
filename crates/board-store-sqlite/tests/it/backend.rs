@@ -16265,3 +16265,386 @@ async fn the_token_count_refuses_a_wal_copy_and_a_file_that_is_not_a_board_datab
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> TestResult {
+    const EXPECTED_REFUSAL: &str = "the stored wait text cannot be used again";
+    let refused_text = format!("bat_{}", "a".repeat(52));
+    assert!(
+        board_core::holds_token(&refused_text),
+        "replayed_answer_wait: fixture has the refused shape"
+    );
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("answer-replay.db");
+    let store = SqliteStore::open(&path)?;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let asker_agent = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("answer-replay-asker")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([31; 32]),
+        )
+        .await?
+        .value;
+    let target_agent = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("answer-replay-target")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([32; 32]),
+        )
+        .await?
+        .value;
+    let target_id = target_agent.id;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker_agent),
+            token_digest: TokenDigest::new([31; 32]),
+        },
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target_agent),
+            token_digest: TokenDigest::new([32; 32]),
+        },
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("answer-replay")?,
+                name: "Answer replay".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+
+    let new_task = |title: &str| -> Result<NewItem, Box<dyn std::error::Error>> {
+        Ok(NewItem {
+            estimate: None,
+            due: None,
+            creator_level: None,
+            board: board.id,
+            kind: ItemKind::Task,
+            title: ItemTitle::parse(title)?,
+            description: Description::empty(),
+            status: None,
+            position: Position::Bottom,
+            owner: None,
+            subscribers: Vec::new(),
+            priority: Priority::None,
+            labels: Vec::new(),
+            create_missing: false,
+            links: Vec::new(),
+            fields: board_core::ItemFields::new(),
+            pull_requests: Vec::new(),
+            key: None,
+            project: None,
+            parent: None,
+            dependencies: Vec::new(),
+        })
+    };
+    let clean_task = store
+        .create_item(&asker_ctx, new_task("Clean answer replay")?, None)
+        .await?
+        .value
+        .item;
+    let active_task = store
+        .create_item(&asker_ctx, new_task("Active answer replay")?, None)
+        .await?
+        .value
+        .item;
+    let (questions, rendered) =
+        board_core::render_wait_questions(vec![board_core::WaitQuestion {
+            id: "choice".to_owned(),
+            header: "Choice".to_owned(),
+            question: "Pick one option".to_owned(),
+            options: vec![board_core::WaitOption {
+                label: "Safe option".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            recommended: None,
+            context: None,
+        }])?;
+    let clean_wait = store
+        .set_waiting(
+            &asker_ctx,
+            clean_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: rendered.clone(),
+                questions: Some(questions.clone()),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    let clean_key = board_core::IdempotencyKey::parse("answer-replay-clean")?;
+    let clean_fp = board_core::Fingerprint::from_bytes([61; 32]);
+    let clean_ctx = WriteCtx {
+        actor: target_ctx.actor.clone(),
+        now: Timestamp(20),
+        idempotency: Some(Idempotency {
+            key: clean_key.clone(),
+            method: "answer_wait".into(),
+            fingerprint: clean_fp.clone(),
+        }),
+        surface: None,
+    };
+    let clean_answer = board_core::AnswerWait {
+        wait: clean_wait,
+        answers: vec![board_core::WaitAnswer {
+            question_id: "choice".to_owned(),
+            selected: vec![0],
+            freeform: None,
+        }],
+    };
+    let clean_written = store
+        .answer_wait(
+            &clean_ctx,
+            clean_task.id,
+            clean_answer.clone(),
+            Precondition::default(),
+        )
+        .await?;
+    let active_wait = store
+        .set_waiting(
+            &asker_ctx,
+            active_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: rendered,
+                questions: Some(questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store.close().await?;
+
+    let connection = Connection::open(&path)?;
+    let (clean_result, clean_cursor, clean_inbox_cursor): (String, String, Option<String>) =
+        connection.query_row(
+            "SELECT result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=?",
+            params![target_id.to_string(), clean_key.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let base_answered: board_store::WaitAnswered = serde_json::from_str(&clean_result)?;
+    let rows = [
+        ("label", 62_u8),
+        ("body", 63),
+        ("freeform", 64),
+        ("author-name", 65),
+        ("card-title", 66),
+        ("card-key", 67),
+        ("card-owner-name", 68),
+    ];
+    for (what, fp_byte) in rows {
+        let mut mutated = base_answered.clone();
+        match what {
+            "label" => {
+                let group = mutated
+                    .comment
+                    .structured
+                    .as_mut()
+                    .ok_or("label: missing structured")?;
+                group.answers[0].selected[0].label = format!("option {refused_text}");
+            }
+            "body" => {
+                mutated.comment.body = CommentBody::parse(&format!("body {refused_text}"))?;
+            }
+            "freeform" => {
+                let group = mutated
+                    .comment
+                    .structured
+                    .as_mut()
+                    .ok_or("freeform: missing structured")?;
+                group.answers[0].freeform = Some(format!("note {refused_text}"));
+            }
+            "author-name" => {
+                mutated.comment.author.name = AgentName::parse(&refused_text)?;
+            }
+            "card-title" => {
+                mutated.item.title = ItemTitle::parse(&format!("title {refused_text}"))?;
+            }
+            "card-key" => {
+                mutated.item.key = Some(ItemKey::parse(&refused_text)?);
+            }
+            "card-owner-name" => {
+                mutated.item.owner = Some(AgentRef {
+                    name: AgentName::parse(&refused_text)?,
+                    ..mutated.comment.author.clone()
+                });
+            }
+            _ => return Err(format!("unexpected row {what}").into()),
+        }
+        let key = format!("answer-replay-{what}");
+        let fp = board_core::Fingerprint::from_bytes([fp_byte; 32]);
+        connection.execute(
+            "INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,\
+             inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                target_id.to_string(),
+                key,
+                "answer_wait",
+                fp.to_string(),
+                serde_json::to_string(&mutated)?,
+                &clean_cursor,
+                20_i64,
+                &clean_inbox_cursor,
+            ],
+        )?;
+    }
+    drop(connection);
+
+    let reopened = SqliteStore::open(&path)?;
+    let clean_lookup = reopened
+        .lookup_idempotency(
+            target_id,
+            &clean_key,
+            "answer_wait",
+            &clean_fp,
+            Timestamp(30),
+        )
+        .await?
+        .ok_or("clean lookup: missing stored result")?;
+    let clean_decoded: board_store::WaitAnswered = serde_json::from_value(clean_lookup.value)?;
+    assert_eq!(
+        clean_decoded.comment, clean_written.value.comment,
+        "clean lookup: comment mismatch"
+    );
+    let clean_replay = reopened
+        .answer_wait(
+            &clean_ctx,
+            clean_task.id,
+            clean_answer,
+            Precondition::default(),
+        )
+        .await?;
+    assert!(
+        clean_replay.replayed,
+        "clean writer replay: expected replayed"
+    );
+    assert_eq!(
+        clean_replay.value.comment, clean_written.value.comment,
+        "clean writer replay: comment mismatch"
+    );
+
+    for (what, fp_byte) in rows {
+        let key = board_core::IdempotencyKey::parse(&format!("answer-replay-{what}"))?;
+        let fp = board_core::Fingerprint::from_bytes([fp_byte; 32]);
+        let before_head = reopened.head().await?;
+        let before_card = reopened.get_item(active_task.id).await?.value.card;
+
+        match reopened
+            .lookup_idempotency(target_id, &key, "answer_wait", &fp, Timestamp(30))
+            .await
+        {
+            Err(StoreError::Invalid(message)) => {
+                assert!(
+                    !message.contains(&refused_text),
+                    "{what} lookup: echoed stored text"
+                );
+                assert_eq!(
+                    message, EXPECTED_REFUSAL,
+                    "{what} lookup: unexpected refusal text"
+                );
+            }
+            Ok(_) => return Err(format!("{what} lookup: accepted refused stored result").into()),
+            Err(error) => return Err(format!("{what} lookup: unexpected error: {error}").into()),
+        }
+
+        let replay_ctx = WriteCtx {
+            actor: target_ctx.actor.clone(),
+            now: Timestamp(30),
+            idempotency: Some(Idempotency {
+                key,
+                method: "answer_wait".into(),
+                fingerprint: fp,
+            }),
+            surface: None,
+        };
+        match reopened
+            .answer_wait(
+                &replay_ctx,
+                active_task.id,
+                board_core::AnswerWait {
+                    wait: active_wait,
+                    answers: vec![board_core::WaitAnswer {
+                        question_id: "choice".to_owned(),
+                        selected: vec![0],
+                        freeform: None,
+                    }],
+                },
+                Precondition::default(),
+            )
+            .await
+        {
+            Err(StoreError::Invalid(message)) => {
+                assert!(
+                    !message.contains(&refused_text),
+                    "{what} writer replay: echoed stored text"
+                );
+                assert_eq!(
+                    message, EXPECTED_REFUSAL,
+                    "{what} writer replay: unexpected refusal text"
+                );
+            }
+            Ok(_) => {
+                return Err(format!("{what} writer replay: accepted refused stored result").into());
+            }
+            Err(error) => {
+                return Err(format!("{what} writer replay: unexpected error: {error}").into());
+            }
+        }
+        assert_eq!(
+            reopened.head().await?,
+            before_head,
+            "{what} writer replay: changed store head"
+        );
+        assert_eq!(
+            reopened.get_item(active_task.id).await?.value.card,
+            before_card,
+            "{what} writer replay: changed active task"
+        );
+    }
+    Ok(())
+}

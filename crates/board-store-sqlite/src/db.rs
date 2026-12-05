@@ -1672,6 +1672,20 @@ pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
     }
 }
 
+/// Decodes a stored replay result and refuses an `answer_wait` result whose stored text a new wait
+/// would refuse.
+pub(crate) fn decode_replayed_result(method: &str, raw: &str) -> Result<serde_json::Value> {
+    if method == "answer_wait" {
+        let answered: board_store::WaitAnswered = decode(raw)?;
+        if crate::operations::replayed_answer_is_refused(&answered) {
+            return Err(StoreError::Invalid(
+                crate::operations::WAIT_TEXT_REFUSED.into(),
+            ));
+        }
+    }
+    decode(raw)
+}
+
 pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     let Some(idem) = &ctx.idempotency else {
         return Ok(None);
@@ -1712,7 +1726,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
-        value: decode(&result)?,
+        value: decode_replayed_result(&method, &result)?,
         events: vec![],
         inbox_events: vec![],
         cursor: cursor.parse().map_err(invalid)?,

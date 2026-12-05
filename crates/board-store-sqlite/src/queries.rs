@@ -1651,7 +1651,7 @@ pub(crate) fn lookup_idempotency(
         ));
     }
     Ok(Some(board_store::StoredResult {
-        value: db::decode(&value)?,
+        value: db::decode_replayed_result(&stored_method, &value)?,
         cursor: cursor.parse().map_err(db::invalid)?,
         inbox_cursor: inbox_cursor
             .map(|c| c.parse().map_err(db::invalid))
