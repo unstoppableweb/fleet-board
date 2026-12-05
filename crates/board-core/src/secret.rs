@@ -125,11 +125,12 @@ pub fn holds_token(text: &str) -> bool {
         }
         let symbols = to_symbols(&decoded);
         seen.push(decoded);
-        // The Markdown reading runs in the two forms the web reads.
+        // The Markdown reading runs in the forms the web reads.
         [
-            (Reading::Plain, false),
-            (Reading::Markdown, false),
-            (Reading::Markdown, true),
+            (Reading::Plain, ShownBreak::Off),
+            (Reading::Markdown, ShownBreak::Off),
+            (Reading::Markdown, ShownBreak::On),
+            (Reading::Markdown, ShownBreak::OffAfterLead),
         ]
         .into_iter()
         .any(|(reading, shown_break)| reading_holds_token(&symbols, reading, shown_break))
@@ -262,6 +263,28 @@ enum Reading {
     Plain,
     /// The normalized text, with inline Markdown marks left out.
     Markdown,
+}
+
+/// How the Markdown reading reads a shown backslash before a line break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShownBreak {
+    /// A character between the two parts.
+    Off,
+    /// A hard break.
+    On,
+    /// A hard break, or the optional backslash of the prefix.
+    OffAfterLead,
+}
+
+impl ShownBreak {
+    /// Whether a shown backslash is a hard break after the `kept` characters.
+    fn is_hard_break(self, kept: &[u8]) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On => true,
+            Self::OffAfterLead => !kept.ends_with(b"bat"),
+        }
+    }
 }
 
 /// One position of the normalized text: a character, or where one or more
@@ -683,11 +706,11 @@ impl Separator {
 /// The kept characters of a reading (ASCII folded to lowercase, any other
 /// character as 0xFF), the separator before each of them, and whether each
 /// starts what a construct made or the form of a character that NFKC changes.
-/// With `shown_break`, a shown backslash before a line break is a hard break.
+/// `shown_break` says how a shown backslash before a line break is read.
 fn kept(
     symbols: &[Symbol],
     reading: Reading,
-    shown_break: bool,
+    shown_break: ShownBreak,
 ) -> (Vec<u8>, Vec<Separator>, Vec<bool>) {
     let markdown = reading == Reading::Markdown;
     let mut chars = Vec::with_capacity(symbols.len());
@@ -758,12 +781,14 @@ fn kept(
                 // The shown backslash before a line break is a hard break,
                 // as the web reads the shown text (its `BREAK`: `\\?` and
                 // one break).
-                if shown_break
-                    && escaped == '\\'
-                    && let Some(index) = break_after_blanks(symbols, at)
+                if escaped == '\\'
+                    && shown_break.is_hard_break(&chars)
+                    && let Some((index, marks, underscores)) = break_after_marks(symbols, at)
                 {
                     keep_held(&mut held, &mut chars, &mut separators, &mut made);
                     separator.gap |= index > at;
+                    separator.marks |= marks;
+                    separator.underscores = separator.underscores.saturating_add(underscores);
                     at = index;
                     continue;
                 }
@@ -831,6 +856,25 @@ fn break_after_blanks(symbols: &[Symbol], from: usize) -> Option<usize> {
         .then_some(from + offset)
 }
 
+/// Like `break_after_blanks`, with the marks of the Markdown reading passed too.
+fn break_after_marks(symbols: &[Symbol], from: usize) -> Option<(usize, bool, u8)> {
+    let mut marks = false;
+    let mut underscores = 0_u8;
+    for (offset, symbol) in symbols[from..].iter().enumerate() {
+        match symbol {
+            Symbol::Gap => {}
+            Symbol::Char(character, _) if is_blank(*character) => {}
+            Symbol::Char('_', _) => underscores = underscores.saturating_add(1),
+            Symbol::Char(character, _) if is_mark(*character) => marks = true,
+            Symbol::Char(character, _) if is_break(*character) => {
+                return Some((from + offset, marks, underscores));
+            }
+            Symbol::Char(..) => return None,
+        }
+    }
+    None
+}
+
 /// Held blanks that a shown character follows: kept, as spaces.
 fn keep_held(
     held: &mut Vec<Separator>,
@@ -857,7 +901,7 @@ fn drop_held(held: &mut Vec<Separator>, separator: &mut Separator) {
 }
 
 /// Whether one reading of the normalized text holds a token.
-fn reading_holds_token(symbols: &[Symbol], reading: Reading, shown_break: bool) -> bool {
+fn reading_holds_token(symbols: &[Symbol], reading: Reading, shown_break: ShownBreak) -> bool {
     let (chars, separators, made) = kept(symbols, reading, shown_break);
     let len = chars.len();
     // `run[j]`: how many body characters go on from `j` (at most 53).
