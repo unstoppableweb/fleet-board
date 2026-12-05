@@ -29,9 +29,10 @@ pub(crate) struct ProbeClaim {
 // drops every lane head of an excluded channel.
 const DUE_HEADS: &str = "FROM delivery_channels c JOIN agents a ON a.id=c.agent JOIN (SELECT 'immediate' AS lane UNION ALL SELECT 'digest') l JOIN deliveries d ON d.seq=(SELECT seq FROM deliveries head WHERE head.channel_id=c.id AND head.lane=l.lane AND head.state IN ('pending','retrying','in_flight') ORDER BY head.seq LIMIT 1) WHERE c.active=1 AND c.state!='degraded' AND a.state='active' AND d.state IN ('pending','retrying') AND c.id NOT IN (SELECT value FROM json_each(?1))";
 
+/// A batch in flight at a stop is reclaimed by the next maintenance.
 pub(crate) fn recover(conn: &Connection) -> Result<()> {
     conn.execute(
-        "UPDATE deliveries SET state='retrying',next_at=0,started_at=NULL WHERE state='in_flight'",
+        "UPDATE deliveries SET started_at=0 WHERE state='in_flight'",
         [],
     )
     .map_err(db::error)?;
@@ -1345,7 +1346,68 @@ pub(crate) fn next_due(conn: &Connection, excluded: &str) -> Result<Option<Times
 pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
     cancel_stale(m.conn, m.ctx.now, "[]")?;
     // Attempt timeout is stored in the frozen registration. Fleet has 60s.
-    m.conn.execute("UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key IN (SELECT d.batch_key FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id WHERE d.state='in_flight' AND d.started_at + (COALESCE(json_extract(c.data,'$.timeout_secs'),60)+60)*1000 < ?)",params![m.ctx.now.0,m.ctx.now.0]).map_err(db::error)?;
+    let expired = {
+        let mut statement = m
+            .conn
+            .prepare(
+                "SELECT d.batch_data,d.attempt FROM deliveries d
+                 JOIN delivery_channels c ON c.id=d.channel_id
+                 WHERE d.state='in_flight' AND d.batch_data IS NOT NULL
+                   AND (d.started_at=0 OR d.started_at + (COALESCE(json_extract(c.data,'$.timeout_secs'),60)+60)*1000 < ?)
+                 ORDER BY d.seq",
+            )
+            .map_err(db::error)?;
+        statement
+            .query_map([m.ctx.now.0], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })
+            .map_err(db::error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db::error)?
+    };
+    for (data, attempt) in expired {
+        let batch: DeliveryBatch = db::decode(&data)?;
+        m.conn
+            .execute(
+                "UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key=? AND state='in_flight'",
+                params![m.ctx.now.0, batch.key],
+            )
+            .map_err(db::error)?;
+        let Some((channel, dead)) = m
+            .conn
+            .query_row(
+                "SELECT c.data,c.consecutive_dead FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.id=? AND c.active=1 AND a.state='active'",
+                [&batch.channel.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db::error)?
+        else {
+            continue;
+        };
+        let channel: DeliveryChannel = db::decode(&channel)?;
+        crate::inbox::emit(
+            m,
+            batch.agent.id,
+            InboxEventBody::DeliveryMaybeStarted {
+                channel: batch.channel.id,
+                batch: batch.key,
+                attempt,
+                message_ids: batch.payload.message_ids,
+            },
+        )?;
+        set_health(
+            m,
+            &channel.id,
+            channel.state,
+            dead,
+            LastError::Set(DeliveryFailure::new(
+                DeliveryFailureReason::MaybeStarted,
+                m.ctx.now,
+            )),
+            None,
+        )?;
+    }
     m.conn.execute("DELETE FROM deliveries WHERE (state IN ('delivered','cancelled') AND finished_at<?) OR (state='dead' AND finished_at<?)",params![m.ctx.now.0.saturating_sub(86_400_000),m.ctx.now.0.saturating_sub(7*86_400_000)]).map_err(db::error)?;
     m.conn.execute("DELETE FROM delivery_channels WHERE active=0 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=delivery_channels.id)",[]).map_err(db::error)?;
     Ok(())

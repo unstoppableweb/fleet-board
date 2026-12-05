@@ -261,6 +261,105 @@ async fn reopen_preserves_store_and_data() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
+    use board_core::{DeliveryChannelRegistration, DeliveryContent, InboxEventBody, MessageBody};
+    use board_store::{ChannelExclusion, SendMessage};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-restart.db");
+    let mut store = SqliteStore::open(&path)?;
+    let actor = named_actor(&store, "delivery-restart", 43).await?;
+    let agent = actor.id().ok_or("a registered agent has an id")?;
+    store
+        .update_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(1),
+                idempotency: None,
+                surface: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".into()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    let sent = store
+        .send_message(
+            &WriteCtx {
+                actor,
+                now: Timestamp(2),
+                idempotency: None,
+                surface: None,
+            },
+            SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: MessageBody::parse("delivery restart")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?
+        .value;
+    let excluded = ChannelExclusion::new();
+    let first = store
+        .claim_delivery(Timestamp(3), &excluded)
+        .await?
+        .ok_or("a queued batch is claimable")?;
+    assert_eq!(first.attempt, 1);
+    assert_eq!(first.payload.message_ids, sent.ids);
+    let start = Cursor::start(store.store_id());
+    let now = Timestamp(4);
+    for _ in 0..2 {
+        store.close().await?;
+        store = SqliteStore::open(&path)?;
+        assert!(store.claim_delivery(now, &excluded).await?.is_none());
+        assert!(
+            !store
+                .inbox_after(agent, &start, 500)
+                .await?
+                .iter()
+                .any(|event| matches!(&event.body, InboxEventBody::DeliveryMaybeStarted { .. }))
+        );
+    }
+    store.maintain_deliveries(now).await?;
+    store.maintain_deliveries(now).await?;
+    let retry = store
+        .claim_delivery(now, &excluded)
+        .await?
+        .ok_or("a reclaimed batch is immediately claimable")?;
+    assert_eq!(retry.key, first.key);
+    assert_eq!(retry.attempt, 2);
+    let notices: Vec<_> = store
+        .inbox_after(agent, &start, 500)
+        .await?
+        .into_iter()
+        .map(|event| event.body.clone())
+        .filter(|body| matches!(body, InboxEventBody::DeliveryMaybeStarted { .. }))
+        .collect();
+    assert_eq!(
+        notices,
+        [InboxEventBody::DeliveryMaybeStarted {
+            channel: first.channel.id,
+            batch: first.key,
+            attempt: 1,
+            message_ids: sent.ids,
+        }]
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn presence_is_stripped_from_store_events_and_idempotency_results() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("presence-projection.db");

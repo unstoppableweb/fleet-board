@@ -5166,8 +5166,9 @@ pending | retrying → cancelled
   (`maybe_started`) and the private event `delivery_maybe_started`
   (`channel`, `batch`, `attempt`, `message_ids`) in one transaction, so the
   agent sees that the same messages may arrive again (feature
-  `delivery.maybe_started`). Only an attempt that the worker stopped and
-  reaped is marked this way; a reclaimed batch follows the reclaim rule.
+  `delivery.maybe_started`). A batch that was in flight at a restart, or
+  whose lease expired, is marked the same way and retried: the store
+  writes the same two records in the transaction that reclaims it.
 - **The reap barrier**. The worker's
   backstop (the channel's timeout, the drain grace and a margin) wraps the
   whole attempt, also the stop that kills and reaps a child. Each attempt
