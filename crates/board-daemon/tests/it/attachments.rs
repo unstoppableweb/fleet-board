@@ -852,6 +852,103 @@ async fn an_upload_cannot_adopt_a_restored_root_for_an_empty_database() -> TestR
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_blob_blocks_adoption_even_when_attachments_exist() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let mut body = Cursor::new(b"first blob");
+    let uploaded = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let uploaded_key = format!("sha256/{}", uploaded.attachment.sha256).parse()?;
+    assert_eq!(store.attachment_bytes_total().await?, 10);
+    let marker = root.join("store_id");
+    fs::remove_file(&marker)?;
+    let staged = local.stage(&mut Cursor::new(b"unknown blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert_storage_refusal(service.collect_garbage().await, false, UNADOPTED)?;
+    assert!(!marker.exists());
+    assert_eq!(local.stat(&uploaded_key).await?.size, 10);
+    assert_eq!(local.stat(&blob.key).await?.size, 12);
+    let row = store.get_attachment(uploaded.attachment.id).await?;
+    assert_eq!(row.value.id, uploaded.attachment.id);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_root_of_known_blobs_is_adopted() -> TestResult {
+    for collect in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("attachments");
+        let local = Arc::new(LocalBlobStore::open(&root).await?);
+        let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+        let service = board.attachments().ok_or("attachments were not enabled")?;
+        let store = board.store();
+        let mut body = Cursor::new(b"first blob");
+        service
+            .upload(upload_request(item, 10), &actor, None, &mut body)
+            .await?;
+        let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+        let blob = local.publish(staged).await?;
+        store.record_blob_erasure(blob.key.to_string()).await?;
+        let marker = root.join("store_id");
+        fs::remove_file(&marker)?;
+
+        if collect {
+            assert_storage_refusal(service.collect_garbage().await, true, OWNER_UNKNOWN)?;
+            assert!(marker.is_file());
+            service.collect_garbage().await?;
+        } else {
+            let mut body = Cursor::new(b"new upload");
+            service
+                .upload(upload_request(item, 10), &actor, None, &mut body)
+                .await?;
+            assert!(marker.is_file());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_blob_on_a_later_page_blocks_adoption() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let mut keys = Vec::with_capacity(501);
+    for index in 0..501 {
+        let mut body = Cursor::new(index.to_string().into_bytes());
+        let staged = local.stage(&mut body, 1024).await?;
+        keys.push(local.publish(staged).await?.key);
+    }
+    keys.sort_unstable();
+    for key in keys.iter().take(500) {
+        store.record_blob_erasure(key.to_string()).await?;
+    }
+    assert_eq!(store.attachment_bytes_total().await?, 0);
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert!(!root.join("store_id").exists());
+    assert_eq!(local.list(None, 1000).await?.len(), 501);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_shard_is_not_an_empty_root() -> TestResult {
     if nix::unistd::geteuid().is_root() {
         return Ok(());
@@ -930,10 +1027,11 @@ async fn an_unreadable_shard_beside_a_blob_blocks_adoption() -> TestResult {
     assert_eq!(local.stat(&blob.key).await?.size, 13);
 
     let mut body = Cursor::new(b"new upload");
-    service
+    let upload = service
         .upload(upload_request(item, 10), &actor, None, &mut body)
-        .await?;
-    assert!(marker.is_file());
+        .await;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert!(!marker.exists());
     Ok(())
 }
 
