@@ -93,11 +93,12 @@ pub(crate) fn redact_error(mut error: ErrorData) -> ErrorData {
     error
 }
 
-/// An unknown event name: `-32023` with `data.kind: "event"`.
-fn unknown_event(name: &str) -> ErrorData {
+/// An unknown event name: `-32023` with `data.kind: "event"`. The message
+/// does not repeat the name the client sent.
+fn unknown_event() -> ErrorData {
     ErrorData::new(
         ErrorCode(code::NOT_FOUND),
-        format!("unknown event type: {}", crate::result::redact_text(name)),
+        "unknown event type",
         Some(json!({ "kind": "event" })),
     )
 }
@@ -206,8 +207,8 @@ impl Request {
             let field = schema_path(error.path(), schema.as_value());
             malformed(field.as_deref())
         })?;
-        let parsed = Subscription::parse(&params.name, params.arguments)?
-            .ok_or_else(|| unknown_event(&params.name))?;
+        let parsed =
+            Subscription::parse(&params.name, params.arguments)?.ok_or_else(unknown_event)?;
         let limit = match params.max_events {
             None => DEFAULT_MAX_EVENTS,
             Some(0) => return Err(invalid("maxEvents must be at least 1")),

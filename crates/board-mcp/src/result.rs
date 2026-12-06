@@ -92,9 +92,10 @@ pub(crate) fn tool_error(error: &ApiError, unread: Option<u64>) -> CallToolResul
     )
 }
 
-/// The JSON-RPC "unknown tool" error.
-pub(crate) fn unknown_tool(name: &str) -> ErrorData {
-    ErrorData::invalid_params(format!("Unknown tool: {}", shown_tool_name(name)), None)
+/// The JSON-RPC "unknown tool" error. It does not repeat the name the client
+/// sent.
+pub(crate) fn unknown_tool() -> ErrorData {
+    ErrorData::invalid_params("Unknown tool", None)
 }
 
 /// The longest tool name an error or a log shows.

@@ -621,7 +621,7 @@ impl<B: Backend> ServerHandler for McpServer<B> {
                 outcome = "unknown_tool",
                 "mcp.tool_call"
             );
-            return Err(result::unknown_tool(&request.name));
+            return Err(result::unknown_tool());
         };
         let _call = match &self.calls {
             Some(calls) => {

@@ -484,6 +484,10 @@ fn mcp_stdio_smoke() -> Result<()> {
         json!({ "name": "board_shutdown", "arguments": {} }),
     )?;
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    assert!(
+        !unknown.to_string().contains("board_shutdown"),
+        "the unknown tool error repeats the name: {unknown}"
+    );
 
     // No token ever reaches stdout: not in a frame, not in a client
     // configuration (AGENTS.md: token handling).
@@ -558,6 +562,20 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
     };
 
     let doomed = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Doomed"])?)?;
+    // A status the board does not have is refused without repeating it.
+    let unknown_status = mcp.request(
+        "tools/call",
+        json!({ "name": "board_task_wait",
+            "arguments": { "item": doomed, "status": "status-marker-text" } }),
+    )?;
+    assert_eq!(
+        unknown_status["result"]["structuredContent"]["error"]["code"], "invalid_request",
+        "{unknown_status}"
+    );
+    assert!(
+        !unknown_status.to_string().contains("status-marker-text"),
+        "the unknown status error repeats the status: {unknown_status}"
+    );
     let pending = wait(&mut mcp, &doomed)?;
     thread::sleep(Duration::from_millis(300));
     home.ok(Some("bob"), &["task", "delete", "--yes", &doomed])?;
