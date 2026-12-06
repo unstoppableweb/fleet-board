@@ -28,10 +28,9 @@ import { createEffect, createMemo, createResource, createSignal, For, onCleanup,
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
-import { EventStream, type ConnectionState } from "../api/sse";
-import { cursorSeq, CROSS_BOARD_DEPENDENCIES_FEATURE, ITEM_DUE_FEATURE, ITEM_FIELDS_FEATURE, MENTIONS_FEATURE, OWNER_ACTIVITY_FEATURE, OWNER_GUARD_FEATURE, RELATIONS_FEATURE, BOARD_ROLES_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
+import type { ConnectionState } from "../api/sse";
+import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
-import { hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
 import { parsePrFilter } from "../pullRequests";
@@ -47,25 +46,24 @@ import { applyServerPage, CATEGORY_LABEL, categoryOf, newServerColumn, serverHas
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { allBoards } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
-import { Connection, DropMessage, type PendingDrop } from "./BoardView";
+import { DropMessage, type PendingDrop } from "./BoardView";
 import { readSettings } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Card } from "./Card";
 import { minuteNow } from "./clock";
 import { OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
-import { InboxButton, type InboxUi } from "./Inbox";
+import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
+import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream } from "./multiBoard";
 import { propertyPicker, propertyShortcuts } from "./properties";
 import type { PresenceUi } from "./Presence";
 import { hasPullRequests } from "./PullRequests";
-import { SignedIn } from "./SignedIn";
-import { Brand } from "./Topbar";
-import { WaitingEntry, type WaitingUi } from "./Waiting";
-import { waitingEntry, type Identity } from "../session";
+import { createToast, Topbar } from "./Topbar";
+import type { WaitingUi } from "./Waiting";
+import type { Identity } from "../session";
 import { redactText } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
-const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item");
 const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
 
 /** Cards per server page: the board view's default per status. */
@@ -159,16 +157,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const serverOrder = manifest?.features.includes(UNIFIED_COLUMN_FEATURE) ?? false;
   const [dragging, setDragging] = createSignal<string | null>(null);
   const [conn, setConn] = createSignal<ConnectionState>("connecting");
-  const [toast, setToast] = createSignal<string | null>(null);
+  const { notify, view: toast, dispose: disposeToast } = createToast();
   const [announcement, setAnnouncement] = createSignal("");
   const [failed, setFailed] = createSignal<readonly string[]>([]);
-  let toastTimer: ReturnType<typeof setTimeout> | undefined;
-  const notify = (text: string): void => {
-    // Scanned when it is added (gate 2): the toast's text, its live region and any copy of it.
-    setToast(redactText(text));
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => setToast(null), 5000);
-  };
   const picker = propertyPicker(notify, () => props.onUnauthorized(), (category) => columnOf.get(category as StatusCategory)?.() ?? []);
 
   // Filters: the Board filter (remembered), then the board view's label, PR and stale filters.
@@ -304,114 +295,44 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   };
 
   // Loading, then one stream for every board, resumed from the oldest board's cursor.
-  let stream: EventStream | null = null;
-  const taps = new Set<(event: EventEnvelope) => void>();
-  /** Open item panels' reload callbacks, by their board: a board's reload reloads only its own panels. */
-  const reloads = new Map<Entry, Set<() => void>>();
-  // Where the stream resumes: its own position (every board it carries is
-  // current up to it), or older when a board loaded or reloaded since it
-  // opened, from that board's snapshot cursor. Snapshot cursors never move
-  // forward, so resuming from them alone would replay every board's events
-  // since the view opened on each restart.
-  let position: string | null = null;
-  /** Boards loaded or reloaded since the stream last opened. */
-  const fresh = new Set<Entry>();
-  /** Boards reset by a stream reset, waiting for their new snapshot: their cursors are invalid. */
-  const awaiting = new Set<Entry>();
-  const startStream = (): void => {
-    if (stream !== null) position = stream.resumePoint;
-    stream?.close();
-    stream = null;
-    const live = entries.filter(
-      (entry) => !entry.controller.isDisposed && !entry.store.boardDeleted && entry.store.cursor !== null && !awaiting.has(entry),
-    );
-    let after = position;
-    for (const entry of live) {
-      const cursor = entry.store.cursor;
-      if (cursor !== null && (after === null || (fresh.has(entry) && cursorSeq(cursor) < cursorSeq(after)))) after = cursor;
-    }
-    fresh.clear();
-    if (live.length === 0 || after === null) return;
-    position = after;
-    const boards = live.map((entry) => entry.id);
-    const query = boards.map((id) => `board=${encodeURIComponent(id)}`).join("&");
-    const presenceStream = props.presence !== null && props.inbox === null;
-    stream = new EventStream({
-      token: props.client.token,
-      path: `/api/v1/events?${query}`,
-      after,
-      poll: (after, limit, signal) => props.client.rpc("events_after", { after, boards, limit, budgeted: true }, signal),
-      presence: presenceStream,
-      handlers: {
-        ...(presenceStream && props.presence !== null ? props.presence.handlers : {}),
-        connected: () => {
-          if (presenceStream) props.presence?.handlers.connected();
-          props.client.onStreamConnected?.();
-        },
-        event: (envelope) => {
-          const entry = envelope.board === undefined ? undefined : byId.get(envelope.board);
-          if (entry !== undefined) entry.controller.applyEvent(envelope);
-          if (entry !== undefined) serverEvent(entry, envelope);
-          props.waiting?.applyBoardEvent(envelope);
-          for (const tap of taps) {
-            try { tap(envelope); } catch { /* A panel cannot interrupt the stream. */ }
-          }
-        },
-        reset: () => {
-          // The position is invalid now, and so is every board's cursor
-          // until its new snapshot lands; each reload restarts the stream
-          // with the boards reloaded so far.
-          stream?.close();
-          stream = null;
-          position = null;
-          fresh.clear();
-          for (const entry of entries) {
-            awaiting.add(entry);
-            void entry.controller.reset().catch(() => undefined);
-          }
-        },
-        state: setConn,
-        unauthorized: props.onUnauthorized,
-      },
-    });
-  };
+  const stream = new MultiBoardStream<Entry>({
+    client: props.client,
+    entries: { get: (id) => byId.get(id), values: () => entries },
+    presence: props.presence,
+    hasInbox: props.inbox !== null,
+    poll: true,
+    onState: setConn,
+    onUnauthorized: props.onUnauthorized,
+    onEvent: (envelope, entry) => {
+      if (entry !== undefined) serverEvent(entry, envelope);
+      props.waiting?.applyBoardEvent(envelope);
+    },
+  });
   // Each board's load (and later reload: a reset, an overflow) restarts the
   // stream from the oldest loaded cursor, so live updates start with the
   // first board loaded and a slow or failing board holds up no other; a board
   // that loads later, from an older cursor, gets its events replayed.
-  let restartQueued = false;
   const [loading, setLoading] = createSignal(entries.length);
   for (const entry of entries) {
-    let first = true;
-    const off = entry.controller.onReloaded(() => {
-      awaiting.delete(entry);
-      fresh.add(entry);
-      if (first) {
-        first = false;
-        setLoading((n) => n - 1);
-      } else {
-        for (const reload of reloads.get(entry) ?? []) reload();
-        void props.waiting?.feed.load();
-        // The board's store was replaced: the cards its pages held are gone.
-        queueServerReset();
-      }
-      if (restartQueued) return;
-      restartQueued = true;
-      queueMicrotask(() => {
-        restartQueued = false;
-        startStream();
-      });
-    });
-    onCleanup(off);
+    onCleanup(
+      stream.attach(entry, {
+        onFirst: () => setLoading((n) => n - 1),
+        onSubsequent: () => {
+          void props.waiting?.feed.load();
+          // The board's store was replaced: the cards its pages held are gone.
+          queueServerReset();
+        },
+      }),
+    );
     void entry.controller.load().catch((error: unknown) => {
       if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
       else setFailed((names) => [...names, entry.name]);
     });
   }
   onCleanup(() => {
-    stream?.close();
+    stream.dispose();
     for (const entry of entries) entry.controller.dispose();
-    clearTimeout(toastTimer);
+    disposeToast();
   });
 
   // The daemon's cross-board order (feature `board.unified_column`): each
@@ -793,31 +714,24 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   });
   const [agents] = createResource(agentsWanted, (wanted) => (wanted ? listAgents(props.client.rpc).catch(() => []) : []));
   const [panelMount, setPanelMount] = createSignal(0);
+  const panelState = createMultiBoardPanelState(props.client);
   /** Remounts the panel on another item, or when it asks for a fresh mount. */
   const panelKey = (): string | undefined => {
     const current = open();
     return current === null ? undefined : `${current.entry.id} ${current.number} ${panelMount()}`;
   };
-  const [joining, setJoining] = createSignal(false);
-  const attachmentTransport = hasAttachments(manifest)
-    ? { upload: props.client.uploadAttachment.bind(props.client), download: props.client.downloadAttachment.bind(props.client) }
-    : undefined;
 
   return (
     <div class="app">
-      <header class="topbar">
-        <Brand />
-        <span class="crumb-sep" aria-hidden="true">
-          /
-        </span>
-        <h1 class="board-name">Unified</h1>
-        <span class="board-slug">{`${entries.length} ${entries.length === 1 ? "board" : "boards"}`}</span>
-        <span class="spacer" />
-        <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} />
-        <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-        <SignedIn agent={props.client.agent} identity={props.identity} />
-        <Connection state={conn()} />
-      </header>
+      <Topbar
+        client={props.client}
+        identity={props.identity}
+        title="Unified"
+        afterTitle={<span class="board-slug">{`${entries.length} ${entries.length === 1 ? "board" : "boards"}`}</span>}
+        waiting={props.waiting}
+        inbox={props.inbox}
+        connection={conn()}
+      />
       <div class="toolbar" inert={pageOpen()}>
         <div class="board-search">
           <SearchField label="Search tasks" placeholder="Search tasks" shortcut="/" value={query()} onInput={setQuery} onEnter={() => setPaletteOpen(true)} testid="board-search" ref={(el) => (searchField = el)} />
@@ -910,81 +824,26 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
           const current = open();
           if (current === null) return null;
           const { entry, number } = current;
-          const member = createMemo(() => {
-            entry.view.board();
-            return entry.store.member;
-          });
-          const admin = createMemo(() => {
-            entry.view.board();
-            return entry.store.admin;
-          });
           return (
-            <ItemPanel
+            <MultiBoardItemPanel
+              client={props.client}
+              identity={props.identity}
+              entry={entry}
+              stream={stream}
+              state={panelState}
               number={number}
               mount={panelMount()}
-              boardId={entry.id}
-              slug={entry.ctx.slug}
-              estimateScale={() => {
-                entry.view.board();
-                return entry.store.board()?.estimate_scale;
-              }}
-              due={props.client.manifest?.features.includes(ITEM_DUE_FEATURE) ?? false}
               kind="task"
-              rpc={props.client.rpc}
-              self={props.client.agent?.id ?? null}
-              member={member}
-              membershipMark={() => entry.store.membershipMark}
-              refusedNotMember={(mark) => entry.controller.refusedNotMember(mark)}
-              admin={admin}
-              refusedNotAdmin={(mark) => entry.controller.refusedNotAdmin(mark)}
-              pullRequests={prFeature}
-              dependencies={hasDependencies(manifest)}
-              fields={manifest?.features.includes(ITEM_FIELDS_FEATURE) ?? false}
-              subscriptionLevels={hasSubscriptionLevels(manifest)}
-              waiting={waitingEntry(props.identity, manifest?.features ?? null) !== "hidden"}
-              account={props.identity}
-              ownerGuard={manifest?.features.includes(OWNER_GUARD_FEATURE) ?? false}
-              mentions={manifest?.features.includes(MENTIONS_FEATURE) ?? false}
-              relations={manifest?.features.includes(RELATIONS_FEATURE) ?? false}
-              crossBoardDependencies={manifest?.features.includes(CROSS_BOARD_DEPENDENCIES_FEATURE) ?? false}
+              slug={entry.ctx.slug}
               boardSlug={(id) => slugById.get(id)}
-              features={manifest?.features}
-              attachmentQuota={manifest?.limits?.attachment_board_quota_bytes}
+              agents={agents}
+              presence={props.presence}
+              notify={notify}
               relocate={(to, number, toSlug) => {
                 // Its board's panel here when the view has that board, else the board view (a board it does not list).
                 const known = slugById.get(to);
                 const hash = known !== undefined ? unifiedItemHash(known, number) : itemHash(toSlug ?? to, "task", number);
                 relocate(hash);
-              }}
-              onMoved={(fn) => entry.controller.onMoved(fn)}
-              attachments={attachmentTransport}
-              join={() => {
-                if (joining()) return;
-                setJoining(true);
-                entry.controller.join().then(
-                  () => setJoining(false),
-                  (e: unknown) => {
-                    setJoining(false);
-                    if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-                    else if (!(isApiError(e) && e.code === "forbidden")) notify(`Could not join board ${entry.ctx.slug()}: ${e instanceof Error ? e.message : "error"}`);
-                  },
-                );
-              }}
-              joining={joining}
-              label={(id) => entry.store.label(id)}
-              labelsTick={() => entry.view.labels()}
-              labelCatalog={() => entry.store.labels()}
-              agents={agents}
-              presence={props.presence}
-              tap={(fn) => {
-                taps.add(fn);
-                return () => taps.delete(fn);
-              }}
-              onReload={(fn) => {
-                let own = reloads.get(entry);
-                if (own === undefined) reloads.set(entry, (own = new Set()));
-                own.add(fn);
-                return () => own.delete(fn);
               }}
               close={closeItem}
               layout={opener.layout()}
@@ -1018,13 +877,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         <Palette providers={paletteProviders} placeholder="Find a task" onClose={() => setPaletteOpen(false)} />
       </Show>
       {picker.menu()}
-      <Show when={toast()}>
-        {(text) => (
-          <div class="toast" role="alert" data-testid="toast">
-            {redactText(text())}
-          </div>
-        )}
-      </Show>
+      {toast()}
       <div class="sr-only" aria-live="assertive">
         {redactText(announcement())}
       </div>

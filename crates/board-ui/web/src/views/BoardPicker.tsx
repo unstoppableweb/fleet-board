@@ -2,12 +2,11 @@ import { createResource, For, Show, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
 import { redactText } from "../safeLinks";
-import { InboxButton, type InboxUi } from "./Inbox";
-import { WaitingEntry, type WaitingUi } from "./Waiting";
+import type { InboxUi } from "./Inbox";
+import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { FindPr, hasPullRequests } from "./PullRequests";
-import { SignedIn } from "./SignedIn";
-import { Brand } from "./Topbar";
+import { Topbar } from "./Topbar";
 
 const MAX_PAGES = 20;
 
@@ -39,20 +38,18 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
   });
   return (
     <div class="app">
-      <header class="topbar">
-        <Brand />
-        <span class="crumb-sep" aria-hidden="true">
-          /
-        </span>
-        <h1 class="board-name">Boards</h1>
-        <span class="spacer" />
-        <Show when={hasPullRequests(props.client.manifest)}>
-          <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
-        </Show>
-        <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} />
-        <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-        <SignedIn agent={props.client.agent} identity={props.identity} />
-      </header>
+      <Topbar
+        client={props.client}
+        identity={props.identity}
+        title="Boards"
+        actions={
+          <Show when={hasPullRequests(props.client.manifest)}>
+            <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
+          </Show>
+        }
+        waiting={props.waiting}
+        inbox={props.inbox}
+      />
       <main class="picker">
         <Show when={!boards.error} fallback={<p class="notice error">Could not load boards.</p>}>
           <Show when={boards()} fallback={<p class="muted">Loading…</p>}>
