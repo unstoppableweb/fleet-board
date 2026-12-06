@@ -8,12 +8,13 @@ use board_client::{Client, ClientError};
 use board_core::filter::{self, Condition, FilterExpr, FilterField, FilterOp, QueryOrder, Term};
 use board_core::limits::MAX_FILTER_TEXT_BYTES;
 use board_core::{
-    AgentLookup, AgentState, BoardRef, ItemKind, ItemRef, ItemSort, LabelRef, PageToken, StatusRef,
+    AgentLookup, AgentState, BoardRef, ItemKind, ItemRef, ItemSort, Label, LabelRef, PageToken,
+    StatusRef,
 };
 use board_protocol::rpc::{
-    GetBoardMethod, GetBoardParams, GetItemMethod, GetItemParams, ListLabelsMethod,
-    ListLabelsParams, ParseFilterParams, QueryItemsMethod, QueryItemsParams, QueryItemsResult,
-    RequestBody,
+    BoardInfo, GetBoardMethod, GetBoardParams, GetBoardViewMethod, GetBoardViewParams,
+    GetItemMethod, GetItemParams, ParseFilterParams, QueryItemsMethod, QueryItemsParams,
+    QueryItemsResult, RequestBody,
 };
 use board_protocol::{ApiError, ErrorCode};
 use serde::Deserialize as _;
@@ -375,50 +376,139 @@ fn checked_list<'a>(app: &App, kind: ItemKind, item: &'a Item) -> Result<ListQue
 pub(crate) async fn list(app: &App, client: &Client, kind: ItemKind, item: &Item) -> Result<Value> {
     let ListQuery {
         board,
-        mut terms,
+        terms: flag_terms,
         text,
         page,
     } = checked_list(app, kind, item)?;
     require_query(client)?;
-    exact_terms(app, client, &board, kind, item, &mut terms).await?;
-    // A filter the CLI's grammar rejects goes alone to the daemon's
-    // `parse_filter` first: the daemon's error then points into the filter,
-    // not into the flag terms after it (an unclosed quote would take them
-    // in), and a newer daemon grammar still applies.
-    if !terms.is_empty() && filter::parse(text).is_err() {
-        let parsed = parse_filter_json(client, text).await?;
-        refuse_overlap(&terms, &known_fields(&parsed["filter"]))?;
+    // The lookup of the exact terms and the query are two reads: a status or
+    // a label that changes between them can make a value name two entries.
+    // The catalog is read again after the query; a change redoes both.
+    for _ in 0..CATALOG_ROUNDS {
+        let mut terms = flag_terms.clone();
+        let seen = exact_terms(app, client, &board, kind, item, &mut terms).await?;
+        // A filter the CLI's grammar rejects goes alone to the daemon's
+        // `parse_filter` first: the daemon's error then points into the filter,
+        // not into the flag terms after it (an unclosed quote would take them
+        // in), and a newer daemon grammar still applies.
+        if !terms.is_empty() && filter::parse(text).is_err() {
+            let parsed = parse_filter_json(client, text).await?;
+            refuse_overlap(&terms, &known_fields(&parsed["filter"]))?;
+        }
+        let flags_text = filter::print(&FilterExpr {
+            all: terms
+                .into_iter()
+                .map(|(_, condition)| Term::Condition(condition))
+                .collect(),
+        });
+        // The filter comes first, so the daemon's error positions point into it.
+        let query_text = match (text.trim().is_empty(), flags_text.is_empty()) {
+            (_, true) => text.to_owned(),
+            (true, false) => flags_text,
+            (false, false) => format!("{text} {flags_text}"),
+        };
+        let result = client
+            .call::<QueryItemsMethod>(QueryItemsParams {
+                boards: vec![board.clone()],
+                all_boards: false,
+                kind,
+                filter: Some(query_text.clone()),
+                filter_expr: None,
+                order: None,
+                limit: page.limit,
+                today: first_page_today(page.after.as_deref()),
+                after: page.after.clone().map(PageToken),
+                group_by: None,
+                sub_group_by: None,
+                group: None,
+                sub_group: None,
+            })
+            .await?;
+        if seen.unchanged(client, &board).await? {
+            return flat_page(client, result, &query_text).await;
+        }
     }
-    let flags_text = filter::print(&FilterExpr {
-        all: terms
-            .into_iter()
-            .map(|(_, condition)| Term::Condition(condition))
-            .collect(),
-    });
-    // The filter comes first, so the daemon's error positions point into it.
-    let text = match (text.trim().is_empty(), flags_text.is_empty()) {
-        (_, true) => text.to_owned(),
-        (true, false) => flags_text,
-        (false, false) => format!("{text} {flags_text}"),
-    };
-    let result = client
-        .call::<QueryItemsMethod>(QueryItemsParams {
-            boards: vec![board],
-            all_boards: false,
-            kind,
-            filter: Some(text.clone()),
-            filter_expr: None,
-            order: None,
-            limit: page.limit,
-            today: first_page_today(page.after.as_deref()),
-            after: page.after.clone().map(PageToken),
-            group_by: None,
-            sub_group_by: None,
-            group: None,
-            sub_group: None,
+    Err(ApiError::unavailable(
+        "the board's statuses or labels kept changing during the query; retry",
+        true,
+    )
+    .into())
+}
+
+/// How many times `task list --filter` looks up its exact terms and queries
+/// while the board's statuses or labels change under it.
+const CATALOG_ROUNDS: usize = 3;
+
+/// What the lookup of the exact terms read: the id and name of the board's
+/// statuses of both kinds, and the id, name and group of its labels, each only
+/// when a flag asked for it.
+#[derive(Default)]
+struct Catalog {
+    statuses: Option<Vec<(String, String)>>,
+    labels: Option<Vec<(String, String, Option<String>)>>,
+}
+
+impl Catalog {
+    /// Whether the board still has what the lookup read.
+    async fn unchanged(&self, client: &Client, board: &BoardRef) -> Result<bool> {
+        if let Some(before) = &self.statuses
+            && status_snapshot(&read_statuses(client, board).await?) != *before
+        {
+            return Ok(false);
+        }
+        if let Some(before) = &self.labels
+            && label_snapshot(&read_labels(client, board).await?) != *before
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+/// The id and name of each status of both kinds.
+fn status_snapshot(info: &BoardInfo) -> Vec<(String, String)> {
+    info.task_statuses
+        .iter()
+        .chain(&info.project_statuses)
+        .map(|status| (status.id.to_string(), status.name.to_string()))
+        .collect()
+}
+
+/// The id, name and group of each label.
+fn label_snapshot(labels: &[Label]) -> Vec<(String, String, Option<String>)> {
+    labels
+        .iter()
+        .map(|label| {
+            (
+                label.id.to_string(),
+                label.name.to_string(),
+                label.group.as_ref().map(ToString::to_string),
+            )
+        })
+        .collect()
+}
+
+/// The board's statuses of both kinds.
+async fn read_statuses(client: &Client, board: &BoardRef) -> Result<BoardInfo> {
+    Ok(client
+        .call::<GetBoardMethod>(GetBoardParams {
+            board: board.clone(),
+        })
+        .await?)
+}
+
+/// Every label of the board, in one read: the board view returns the whole
+/// list from one snapshot, so a label that is renamed between two pages
+/// cannot be skipped.
+async fn read_labels(client: &Client, board: &BoardRef) -> Result<Vec<Label>> {
+    let view = client
+        .call::<GetBoardViewMethod>(GetBoardViewParams {
+            board: board.clone(),
+            kind: ItemKind::Task,
+            per_status: Some(1),
         })
         .await?;
-    flat_page(client, result, &text).await
+    Ok(view.labels)
 }
 
 /// The `--status`, `--project`, `--parent` and `--label` terms made to select
@@ -436,7 +526,7 @@ async fn exact_terms(
     kind: ItemKind,
     item: &Item,
     terms: &mut [(&'static str, Condition)],
-) -> Result<()> {
+) -> Result<Catalog> {
     let Item::List {
         status,
         project,
@@ -445,10 +535,15 @@ async fn exact_terms(
         ..
     } = item
     else {
-        return Ok(());
+        return Ok(Catalog::default());
     };
+    let mut seen = Catalog::default();
     let mut status = match status {
-        Some(status) => Some(checked_status(client, board, kind, status).await?),
+        Some(status) => {
+            let (value, statuses) = checked_status(client, board, kind, status).await?;
+            seen.statuses = Some(statuses);
+            Some(value)
+        }
         None => None,
     };
     for (name, condition) in terms {
@@ -478,13 +573,16 @@ async fn exact_terms(
                 .await?
             }
             ("--label", _, _, Some(label)) => {
-                exact_label(client, board, label, &one_term(condition)).await?
+                let (value, labels) =
+                    exact_label(client, board, label, &one_term(condition)).await?;
+                seen.labels = Some(labels);
+                value
             }
             _ => continue,
         };
         condition.values = vec![value];
     }
-    Ok(())
+    Ok(seen)
 }
 
 /// The filter value of a `--status` that names one of the board's statuses
@@ -497,12 +595,8 @@ async fn checked_status(
     board: &BoardRef,
     kind: ItemKind,
     status: &StatusRef,
-) -> Result<String> {
-    let info = client
-        .call::<GetBoardMethod>(GetBoardParams {
-            board: board.clone(),
-        })
-        .await?;
+) -> Result<(String, Vec<(String, String)>)> {
+    let info = read_statuses(client, board).await?;
     let statuses = match kind {
         ItemKind::Project => &info.project_statuses,
         _ => &info.task_statuses,
@@ -523,8 +617,9 @@ async fn checked_status(
             .filter(|s| s.name.as_str().eq_ignore_ascii_case(value) || s.id.to_string() == value)
             .count()
     };
-    exact_value([found.id.to_string(), found.name.to_string()], hits)
-        .ok_or_else(|| ambiguous("--status", &status.to_string(), "status"))
+    let value = exact_value([found.id.to_string(), found.name.to_string()], hits)
+        .ok_or_else(|| ambiguous("--status", &status.to_string(), "status"))?;
+    Ok((value, status_snapshot(&info)))
 }
 
 /// The first of `candidates` (an entry's id, then its name) that the filter
@@ -577,31 +672,16 @@ async fn exact_label(
     board: &BoardRef,
     label: &LabelRef,
     term: &str,
-) -> Result<String> {
-    let mut labels = Vec::new();
-    let mut after = None;
-    loop {
-        let page = client
-            .call::<ListLabelsMethod>(ListLabelsParams {
-                board: board.clone(),
-                limit: None,
-                after,
-            })
-            .await?;
-        labels.extend(page.items);
-        match page.next {
-            Some(next) => after = Some(next),
-            None => break,
-        }
-    }
+) -> Result<(String, Vec<(String, String, Option<String>)>)> {
+    let labels = read_labels(client, board).await?;
     let Some(found) = labels.iter().find(|candidate| match label {
         LabelRef::Id(id) => candidate.id == *id,
         LabelRef::Name(name) => candidate.name.fold() == name.fold(),
     }) else {
         return Err(ApiError::not_found("label; run board label create not found").into());
     };
-    // shortcut: a label that joins the group between this read and the query
-    // widens that one page; an exact-label filter term would close it.
+    // A label that joins the group between this read and the query is caught
+    // by the second read of the catalog (`Catalog::unchanged`).
     if labels
         .iter()
         .any(|member| member.group.as_ref() == Some(&found.id))
@@ -623,7 +703,9 @@ async fn exact_label(
     let candidates = [found.id.to_string(), found.name.to_string()]
         .into_iter()
         .filter(|value| !is_none_keyword(value));
-    exact_value(candidates, hits).ok_or_else(|| ambiguous("--label", &label.to_string(), "label"))
+    let value = exact_value(candidates, hits)
+        .ok_or_else(|| ambiguous("--label", &label.to_string(), "label"))?;
+    Ok((value, label_snapshot(&labels)))
 }
 
 /// Each `task list` flag as one condition, with the flag's name.
