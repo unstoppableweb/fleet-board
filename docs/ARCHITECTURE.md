@@ -2143,18 +2143,24 @@ of every deleted item (below, "What an item or board delete clears").
   file. The attachment service holds the exclusive blob lock. It keeps
   files still in use and erases unused files before the delete answers.
   It then removes the records. The store write and the erase run in one
-  detached task. A dropped request does not stop that task. A file that
-  the blob store cannot delete keeps its record. Each record names the
+  detached task. A dropped request does not stop that task. At shutdown, the
+  daemon waits for delete tasks for up to 15 seconds before it closes the store.
+  It does not end a delete task early. A file that the blob store cannot
+  delete keeps its record. Each record names the
   deletes that own it (`blob_erasure_sources`). It stores only ids: a
   comment, a deleted item or board, or a removed attachment.
   A delete request takes one of four delete permits before it starts.
   If none is free, the answer is a retryable `unavailable` that says the delete
-  capacity is busy, and nothing is deleted.
+  capacity is busy. A busy answer means that this attempt made no new change.
+  A keyed retry can follow a delete that already committed; retry with the
+  same key to get its result.
   The `unavailable` answer of a delete is
   `retryable: true` when a retry acts on the same deleted object:
-  a keyed retry replays the result and runs the erase again, and an
-  unkeyed second comment delete (by the comment id) changes nothing and
-  runs it too; the retry answers success once the file is gone. An unkeyed
+  a keyed retry replays the result. If the delete has no pending erasure
+  records, the retry takes no permit. Concurrent retries from the same agent
+  with the same key share one erase task and one permit. An unkeyed second
+  comment delete (by the comment id) changes nothing and runs the erase again.
+  The retry answers success once the file is gone. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
   which can now name another item or board. The daemon tries the pending

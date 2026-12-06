@@ -1731,6 +1731,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Ok(Vec::new())
     }
 
+    /// Checks if a delete owns any pending erasure records.
+    /// This check does not change the records.
+    async fn has_blob_erasures(&self, source: ErasureSource) -> Result<bool, StoreError>;
+
     /// Lists the pending erasure keys that a delete owns.
     /// An item or board delete also owns pending records for the attachments
     /// and comments that it removes. It does not own records from other

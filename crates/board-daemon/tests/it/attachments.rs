@@ -1172,9 +1172,11 @@ async fn a_root_with_only_unexpected_entries_is_not_empty() -> TestResult {
     let marker = root.join("store_id");
     fs::remove_file(&marker)?;
     fs::remove_dir(root.join("sha256").join(&key.as_str()[7..9]))?;
-    let stray = root.join("sha256").join("stray");
-    fs::write(&stray, b"not a blob")?;
-    let shard = root.join("sha256/ab");
+    let later = root.join("sha256/ab");
+    fs::create_dir(&later)?;
+    let stray = later.join("stray");
+    fs::write(&stray, b"This is not a blob.")?;
+    let shard = root.join("sha256/00");
     fs::create_dir(&shard)?;
 
     let id = uploaded.attachment.id;
@@ -1212,7 +1214,7 @@ async fn a_root_with_only_unexpected_entries_is_not_empty() -> TestResult {
         assert!(!marker.exists());
         assert_eq!(board.store().get_attachment(id).await?.value.id, id);
         if !retryable {
-            assert_eq!(fs::read(&stray)?, b"not a blob");
+            assert_eq!(fs::read(&stray)?, b"This is not a blob.");
         }
     }
     Ok(())
@@ -1283,7 +1285,7 @@ async fn an_unreadable_shard_beside_a_blob_blocks_adoption() -> TestResult {
         .upload(upload_request(item, 10), &actor, None, &mut body)
         .await;
     fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
-    assert_storage_refusal(upload, true, UNINSPECTABLE)?;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
     assert!(!marker.exists());
     assert_eq!(local.stat(&uploaded_key).await?.size, 10);
     assert_eq!(local.stat(&blob.key).await?.size, 13);
@@ -1291,7 +1293,7 @@ async fn an_unreadable_shard_beside_a_blob_blocks_adoption() -> TestResult {
     fs::set_permissions(&shard, fs::Permissions::from_mode(0o000))?;
     let collection = service.collect_garbage().await;
     fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
-    assert_storage_refusal(collection, true, UNINSPECTABLE)?;
+    assert_storage_refusal(collection, false, UNADOPTED)?;
     assert!(!marker.exists());
     assert_eq!(local.stat(&uploaded_key).await?.size, 10);
     assert_eq!(local.stat(&blob.key).await?.size, 13);
@@ -3451,6 +3453,174 @@ async fn delete_target(board: &Board, actor: &ActorRef, item: ItemId) -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_of_a_delete_with_no_files_takes_no_permit() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(false));
+    let (_home, board, actor, earlier) =
+        Box::pin(setup_with(local, None, Some(armed_hook(&gate, &armed)))).await?;
+    let board = Arc::new(board.as_ref().clone().with_delete_workers_for_testing(1));
+    let request = json!({
+        "method":"delete_item",
+        "params":{"item":earlier},
+        "meta":{"idempotency_key":"Delete-item"}
+    });
+    let original = dispatch(&board, &actor, request.clone()).await?;
+    let next = create_delete_target(&board, &actor).await?;
+    armed.store(true, Ordering::Release);
+    let pending = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move { delete_target(&board, &actor, next).await }
+    });
+    let wait = Duration::from_secs(10);
+    timeout(wait, gate.entered.notified()).await?;
+    let replay = timeout(wait, dispatch(&board, &actor, request)).await;
+    gate.release.notify_one();
+    timeout(wait, pending).await???;
+
+    let replay = replay??;
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["cursor"], original["cursor"]);
+    assert_eq!(board.replay_erase_starts_for_testing(), 0);
+    Ok(())
+}
+
+async fn leave_pending_keyed_delete(
+    board: &Board,
+    actor: &ActorRef,
+    item: ItemId,
+    failing: &AtomicU64,
+) -> TestResult<Value> {
+    let comment = erase_case_comment(board, actor, item).await?;
+    let uploaded = erase_case_upload(
+        board,
+        actor,
+        item,
+        &comment,
+        b"Keep this file for the retry.",
+    )
+    .await?;
+    let id = uploaded.attachment.id;
+    let request = json!({
+        "method":"delete_attachment",
+        "params":{"attachment":id},
+        "meta":{"idempotency_key":"Delete-file"}
+    });
+    failing.store(1, Ordering::Release);
+    assert!(matches!(
+        dispatch(board, actor, request.clone()).await,
+        Err(ApiError {
+            code: ErrorCode::Unavailable,
+            retryable: true,
+            ..
+        })
+    ));
+    assert!(
+        board
+            .store()
+            .has_blob_erasures(board_store::ErasureSource::Attachment(id))
+            .await?
+    );
+    Ok(request)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_replays_of_one_key_share_one_worker() -> TestResult {
+    const REPLAYS: usize = 16;
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs = Arc::new(ControlledBlobStore::plain(local));
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(false));
+    let (_home, board, actor, item) = Box::pin(setup(blobs.clone())).await?;
+    let lock = BlobLock::default();
+    let limits = board
+        .attachments()
+        .ok_or("Attachments are not enabled.")?
+        .limits();
+    let board = Arc::new(
+        board
+            .as_ref()
+            .clone()
+            .with_attachments(blobs.clone(), lock.clone(), limits)
+            .with_delete_committed_hook(armed_hook(&gate, &armed))
+            .with_delete_workers_for_testing(2),
+    );
+    let request = leave_pending_keyed_delete(&board, &actor, item, &blobs.failing_deletes).await?;
+    let other = create_delete_target(&board, &actor).await?;
+    let held = lock.exclusive().await;
+    let mut pending = JoinSet::new();
+    for _ in 0..REPLAYS {
+        let (board, actor, request) = (Arc::clone(&board), actor.clone(), request.clone());
+        pending.spawn(async move { dispatch(&board, &actor, request).await });
+    }
+    let wait = Duration::from_secs(10);
+    timeout(wait, async {
+        while board.replay_erase_waits_for_testing() < REPLAYS {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
+    armed.store(true, Ordering::Release);
+    let unrelated = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move { delete_target(&board, &actor, other).await }
+    });
+    timeout(wait, gate.entered.notified()).await?;
+    drop(held);
+
+    let replays = timeout(wait, async {
+        let mut answers = Vec::with_capacity(REPLAYS);
+        while let Some(answer) = pending.join_next().await {
+            answers.push(answer??);
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(answers)
+    })
+    .await;
+    gate.release.notify_one();
+    timeout(wait, unrelated).await???;
+    let answers = replays??;
+    let answer = answers.first().ok_or("No replay answered.")?;
+    assert_eq!(answers.len(), REPLAYS);
+    assert!(answers.iter().all(|candidate| candidate == answer));
+    assert_eq!(answer["replayed"], true);
+    assert_eq!(board.replay_erase_starts_for_testing(), 1);
+    assert_eq!(dispatch(&board, &actor, request).await?, *answer);
+    assert_eq!(board.replay_erase_waits_for_testing(), REPLAYS);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_after_the_worker_ended_starts_a_new_attempt() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs = Arc::new(ControlledBlobStore::plain(local));
+    let (_home, board, actor, item) = Box::pin(setup(blobs.clone())).await?;
+    let request = leave_pending_keyed_delete(&board, &actor, item, &blobs.failing_deletes).await?;
+    blobs.failing_deletes.store(1, Ordering::Release);
+    assert!(matches!(
+        dispatch(&board, &actor, request.clone()).await,
+        Err(ApiError {
+            code: ErrorCode::Unavailable,
+            retryable: true,
+            ..
+        })
+    ));
+    assert_eq!(board.replay_erase_starts_for_testing(), 1);
+
+    let replay = dispatch(&board, &actor, request).await?;
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(board.replay_erase_starts_for_testing(), 2);
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_busy_delete_gate_accepts_four_and_answers_the_rest_busy() -> TestResult {
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
@@ -3539,6 +3709,33 @@ async fn a_dropped_delete_request_keeps_its_permit_until_the_task_ends() -> Test
         }
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_task_is_drained_before_the_store_closes() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(true));
+    let (_home, board, actor, first) =
+        Box::pin(setup_with(local, None, Some(armed_hook(&gate, &armed)))).await?;
+    let board = Arc::new(board.as_ref().clone().with_delete_workers_for_testing(1));
+    let next = create_delete_target(&board, &actor).await?;
+    let pending = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move { delete_target(&board, &actor, first).await }
+    });
+    let wait = Duration::from_secs(10);
+    timeout(wait, gate.entered.notified()).await?;
+    pending.abort();
+    assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
+
+    let drained_early = board.drain_delete_tasks(Duration::ZERO).await;
+    gate.release.notify_one();
+    assert!(!drained_early);
+    assert!(board.drain_delete_tasks(wait).await);
+    timeout(wait, delete_target(&board, &actor, next)).await??;
     Ok(())
 }
 

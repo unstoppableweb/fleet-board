@@ -72,6 +72,12 @@ impl Store for GateStore {
     async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>, StoreError> {
         self.inner.comment_blob_erasures(comment).await
     }
+    async fn has_blob_erasures(
+        &self,
+        source: board_store::ErasureSource,
+    ) -> Result<bool, StoreError> {
+        self.inner.has_blob_erasures(source).await
+    }
     async fn delete_blob_erasures(
         &self,
         source: board_store::ErasureSource,

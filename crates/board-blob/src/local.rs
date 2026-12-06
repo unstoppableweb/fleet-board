@@ -1120,7 +1120,7 @@ fn list_group_at(root: &File, after: Option<&BlobKey>) -> Result<BlobPage, BlobE
             Err(BlobError::Corrupt(message)) if message == SHARD_NOT_ACCESSIBLE => {
                 tracing::warn!("blob.list.shard_not_accessible");
                 page.skipped = true;
-                break;
+                continue;
             }
             Err(BlobError::Corrupt(message)) if message == INVALID_BLOB_DIRECTORY => {
                 warn_unexpected_entry();
@@ -1130,7 +1130,7 @@ fn list_group_at(root: &File, after: Option<&BlobKey>) -> Result<BlobPage, BlobE
             Err(BlobError::Corrupt(_)) => {
                 warn_unexpected_entry();
                 page.skipped = true;
-                break;
+                continue;
             }
             Err(BlobError::NotFound) => continue,
             Err(error) => return Err(error),
@@ -1144,7 +1144,7 @@ fn list_group_at(root: &File, after: Option<&BlobKey>) -> Result<BlobPage, BlobE
         let mut keys = BTreeSet::new();
         if list_shard_at(&shard, &name, None, &mut keys, &mut page.unexpected)? {
             page.skipped = true;
-            break;
+            continue;
         }
         if !keys.is_empty() {
             page.keys = keys.into_iter().collect();

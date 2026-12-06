@@ -548,6 +548,12 @@ mod tests {
 
     #[async_trait]
     impl Store for TestStore {
+        async fn has_blob_erasures(
+            &self,
+            _source: board_store::ErasureSource,
+        ) -> Result<bool, board_store::StoreError> {
+            Ok(false)
+        }
         async fn claim_delivery(
             &self,
             _now: board_core::Timestamp,

@@ -3480,6 +3480,15 @@ impl SqliteStore {
     }
 }
 
+fn erasure_source_id(source: board_store::ErasureSource) -> String {
+    match source {
+        board_store::ErasureSource::Comment(comment) => comment.to_string(),
+        board_store::ErasureSource::Item(item) => item.to_string(),
+        board_store::ErasureSource::Board(board) => board.to_string(),
+        board_store::ErasureSource::Attachment(attachment) => attachment.to_string(),
+    }
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn claim_delivery(
@@ -7085,6 +7094,18 @@ reactivated: false,
         })
         .await
     }
+    async fn has_blob_erasures(&self, source: board_store::ErasureSource) -> Result<bool> {
+        let id = erasure_source_id(source);
+        self.read(move |conn, _| {
+            conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM blob_erasure_sources WHERE comment_id=?)",
+            )
+            .map_err(db::error)?
+            .query_row([id], |row| row.get(0))
+            .map_err(db::error)
+        })
+        .await
+    }
     async fn delete_blob_erasures(
         &self,
         source: board_store::ErasureSource,
@@ -7099,12 +7120,7 @@ reactivated: false,
             ));
         }
         // `blob_erasure_sources.comment_id` holds the id of the deleted object.
-        let id = match source {
-            board_store::ErasureSource::Comment(comment) => comment.to_string(),
-            board_store::ErasureSource::Item(item) => item.to_string(),
-            board_store::ErasureSource::Board(board) => board.to_string(),
-            board_store::ErasureSource::Attachment(attachment) => attachment.to_string(),
-        };
+        let id = erasure_source_id(source);
         self.read(move |conn, _| {
             let mut statement = conn
                 .prepare_cached(

@@ -184,10 +184,12 @@ async fn readiness_lock_shutdown_and_discovery_cleanup() -> TestResult {
     assert!(response.status().is_success());
     let ack: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     assert_eq!(ack, json!({"ok":true,"result":{}}));
-    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
         .await
         .map_err(|_| "initial shutdown deadline")??;
-    assert_eq!(status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(0));
+    let logged = String::from_utf8(output.stderr)?;
+    assert!(!logged.contains("delete.shutdown.tasks_unfinished"));
     assert!(!temp.path().join("run/daemon.json").exists());
     assert!(!info.socket.exists());
     // A subsequent start obtains the released lock, preserves board identity,

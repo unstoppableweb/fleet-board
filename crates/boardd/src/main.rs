@@ -30,6 +30,7 @@ mod startup;
 
 /// How long an exit waits for queued log lines to reach stderr.
 const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
+const DELETE_DRAIN_BOUND: Duration = Duration::from_secs(15);
 
 /// Who ends the start: the startup signal watcher or `run_owned`, and the
 /// signal the watcher kept.
@@ -463,6 +464,8 @@ async fn run_owned(
         tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
     }
     board.request_shutdown();
+    // Wait for running deletes before the store closes. Never end one early.
+    board.drain_delete_tasks(DELETE_DRAIN_BOUND).await;
     presence_sweeper.await?;
     collector
         .await

@@ -4,6 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -16,8 +17,8 @@ tokio::task_local! {
 use board_core::{
     ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
     AgentState, BoardRef, BoardWatchLevel, CommentKind, Cursor, DeliveryChannelRegistration,
-    DeliveryReach, Description, Fingerprint, ItemRef, Link, LinkKind, NewAgent, PageRequest,
-    Presence, PresenceState, Priority, StatusCategory, Timestamp, TokenDigest,
+    DeliveryReach, Description, Fingerprint, IdempotencyKey, ItemRef, Link, LinkKind, NewAgent,
+    PageRequest, Presence, PresenceState, Priority, StatusCategory, Timestamp, TokenDigest,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MarkDuplicate, MoveTo, NewBoard,
         NewItem, NewStatus, Position, Precondition, ReleaseItem, SetOwner, SetSubscriptionLevel,
@@ -41,8 +42,10 @@ use board_store::{
     AgentListQuery, DeliveryReader, EventFilter, Idempotency, MemberListQuery, Store, StoreError,
     StoredResult, WriteCtx, Written,
 };
+use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Serialize;
 use serde_json::Value;
+use tokio_util::task::TaskTracker;
 
 use crate::attachments::{AttachmentLimits, AttachmentService, ErasePassError};
 use crate::hub::EventHub;
@@ -88,6 +91,8 @@ pub struct Board {
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
     delete_workers: Arc<tokio::sync::Semaphore>,
+    delete_tasks: TaskTracker,
+    replay_erases: Arc<ReplayErases>,
     /// Pauses a delete after its write and before its erase.
     #[cfg(feature = "test-support")]
     delete_committed_hook: Option<crate::attachments::HookSlot>,
@@ -99,6 +104,45 @@ pub struct Board {
     /// `test-support`.
     #[cfg(feature = "test-support")]
     hooks: Arc<crate::test_support::Hooks>,
+}
+
+type ReplayKey = (AgentId, IdempotencyKey);
+type ReplayErase = Shared<BoxFuture<'static, Result<(), ApiError>>>;
+
+#[derive(Default)]
+struct ReplayErases {
+    workers: Mutex<HashMap<ReplayKey, ReplayErase>>,
+    #[cfg(feature = "test-support")]
+    waits: std::sync::atomic::AtomicUsize,
+    #[cfg(feature = "test-support")]
+    starts: std::sync::atomic::AtomicUsize,
+}
+
+impl fmt::Debug for ReplayErases {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReplayErases")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReplayErases {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ReplayKey, ReplayErase>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct ReplayEraseGuard {
+    erases: Arc<ReplayErases>,
+    key: ReplayKey,
+}
+
+impl Drop for ReplayEraseGuard {
+    fn drop(&mut self) {
+        self.erases.lock().remove(&self.key);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -431,6 +475,8 @@ impl Board {
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
             delete_workers: Arc::new(tokio::sync::Semaphore::new(DELETE_WORKERS)),
+            delete_tasks: TaskTracker::new(),
+            replay_erases: Arc::default(),
             #[cfg(feature = "test-support")]
             delete_committed_hook: None,
             mcp_http: false,
@@ -607,6 +653,24 @@ impl Board {
     pub fn with_delete_workers_for_testing(mut self, workers: usize) -> Self {
         self.delete_workers = Arc::new(tokio::sync::Semaphore::new(workers));
         self
+    }
+
+    /// Counts requests that wait for a shared replay result.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn replay_erase_waits_for_testing(&self) -> usize {
+        self.replay_erases
+            .waits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts replay erase tasks that start.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn replay_erase_starts_for_testing(&self) -> usize {
+        self.replay_erases
+            .starts
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Serves MCP over Streamable HTTP at `/mcp` (ADR 0002) and announces the
@@ -1281,7 +1345,7 @@ impl Board {
             if let Some(deleted) = deleted
                 && again.is_none()
             {
-                self.erase_after_replayed_delete(deleted, &stored.cursor, &method)
+                self.erase_after_replayed_delete(deleted, &stored.cursor, &method, &ctx)
                     .await?;
             }
             return replay_result(&method, stored);
@@ -1333,8 +1397,13 @@ impl Board {
                 match self.lookup(&ctx, false).await? {
                     Some(stored) => {
                         if let Some(deleted) = deleted {
-                            self.erase_after_replayed_delete(deleted, &stored.cursor, &method)
-                                .await?;
+                            self.erase_after_replayed_delete(
+                                deleted,
+                                &stored.cursor,
+                                &method,
+                                &ctx,
+                            )
+                            .await?;
                         }
                         replay_result(&method, stored)
                     }
@@ -1363,6 +1432,7 @@ impl Board {
         deleted: ReplayedDelete,
         cursor: &Cursor,
         method: &str,
+        ctx: &WriteCtx,
     ) -> Result<(), ApiError> {
         if self.attachments.is_none() {
             return Ok(());
@@ -1375,30 +1445,109 @@ impl Board {
                 .await
                 .map_err(map_store_error)?,
         };
+        let identity = ctx.idempotency.as_ref().ok_or_else(stored_result_gone)?;
+        let agent = ctx.actor.id().ok_or_else(stored_result_gone)?;
         let what = method.strip_prefix("delete_").unwrap_or("comment");
-        self.erase_after_delete(source, what).await
+        self.erase_after_delete((agent, identity.key.clone()), source, what)
+            .await
     }
 
-    /// Runs [`erase_for_delete`] for a keyed replay in a detached task.
+    /// Shares one erase task for each agent and retry key.
     /// A dropped request does not stop the erase.
     async fn erase_after_delete(
         &self,
+        key: ReplayKey,
         source: Option<board_store::ErasureSource>,
         what: &str,
     ) -> Result<(), ApiError> {
         let Some(attachments) = self.attachments.as_ref() else {
             return Ok(());
         };
+        let running = self.replay_erases.lock().get(&key).cloned();
+        let erase = if let Some(erase) = running {
+            erase
+        } else {
+            let pending = match source {
+                Some(source) => self.store.has_blob_erasures(source).await,
+                None => Ok(true),
+            };
+            let Some(erase) = self.start_replay_erase(key, source, what, attachments, pending)?
+            else {
+                return Ok(());
+            };
+            erase
+        };
+        #[cfg(feature = "test-support")]
+        self.replay_erases
+            .waits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        erase.await
+    }
+
+    fn start_replay_erase(
+        &self,
+        key: ReplayKey,
+        source: Option<board_store::ErasureSource>,
+        what: &str,
+        attachments: &Arc<AttachmentService>,
+        pending: Result<bool, StoreError>,
+    ) -> Result<Option<ReplayErase>, ApiError> {
+        let mut replays = self.replay_erases.lock();
+        if let Some(erase) = replays.get(&key) {
+            return Ok(Some(erase.clone()));
+        }
+        if !pending.map_err(|_| unfinished_erase(what, true))? {
+            return Ok(None);
+        }
         let permit = self.delete_permit()?;
+        let (send, started) =
+            tokio::sync::oneshot::channel::<tokio::task::JoinHandle<Result<(), ApiError>>>();
+        let owned = what.to_owned();
+        let erase = async move {
+            let worker = started.await.map_err(|_| unfinished_erase(&owned, true))?;
+            worker
+                .await
+                .unwrap_or_else(|_| Err(unfinished_erase(&owned, true)))
+        }
+        .boxed()
+        .shared();
+        replays.insert(key.clone(), erase.clone());
+        drop(replays);
+
+        let guard = ReplayEraseGuard {
+            erases: Arc::clone(&self.replay_erases),
+            key,
+        };
         let service = Arc::clone(attachments);
         let store = Arc::clone(&self.store);
         let owned = what.to_owned();
-        tokio::spawn(async move {
+        let worker = self.delete_tasks.spawn(async move {
+            #[cfg(feature = "test-support")]
+            guard
+                .erases
+                .starts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _guard = guard;
             let _permit = permit;
             erase_for_delete(&service, store.as_ref(), source, &owned, true).await
-        })
-        .await
-        .unwrap_or_else(|_| Err(unfinished_erase(what, true)))
+        });
+        let _ = send.send(worker);
+        Ok(Some(erase))
+    }
+
+    /// Waits for the delete tasks that are still running. It stops waiting after
+    /// `bound`. It never ends a task early.
+    pub async fn drain_delete_tasks(&self, bound: Duration) -> bool {
+        let _ = self.delete_tasks.close();
+        if tokio::time::timeout(bound, self.delete_tasks.wait())
+            .await
+            .is_ok()
+        {
+            true
+        } else {
+            tracing::warn!(class = "timeout", "delete.shutdown.tasks_unfinished");
+            false
+        }
     }
 
     fn delete_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
@@ -1434,7 +1583,7 @@ impl Board {
         #[cfg(feature = "test-support")]
         let hook = self.delete_committed_hook.clone();
         // The task has its own commit note scope. Return the note with the result.
-        let (result, note) = tokio::spawn(async move {
+        let task = self.delete_tasks.spawn(async move {
             let _permit = permit;
             let mut note = board_store::commit_note::CommitNote::default();
             let result = async {
@@ -1468,9 +1617,8 @@ impl Board {
             }
             .await;
             (result, note)
-        })
-        .await
-        .unwrap_or_else(|_| {
+        });
+        let (result, note) = task.await.unwrap_or_else(|_| {
             (
                 Err(unfinished_erase(what, keyed)),
                 board_store::commit_note::CommitNote::default(),
