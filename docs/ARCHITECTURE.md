@@ -5177,8 +5177,12 @@ pending | retrying → cancelled
   (`maybe_started`) and the private event `delivery_maybe_started`
   (`channel`, `batch`, `attempt`, `message_ids`) in one transaction, so the
   agent sees that the same messages may arrive again (feature
-  `delivery.maybe_started`). Only an attempt that the worker stopped and
-  reaped is marked this way; a reclaimed batch follows the reclaim rule.
+  `delivery.maybe_started`). A batch that was in flight at a restart, or
+  whose lease expired, is marked the same way and retried (see
+  "Recovery"): the store writes the same two records in the transaction
+  that reclaims it. The store does not know whether a process of that
+  batch started or has ended; the notice says only that the same messages
+  may arrive again.
 - **The reap barrier**. The worker's
   backstop (the channel's timeout, the drain grace and a margin) wraps the
   whole attempt, also the stop that kills and reaps a child. Each attempt
@@ -5279,8 +5283,10 @@ pending | retrying → cancelled
   report the path in use.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
-  program did not start), `maybe_started` (it may have started; it was
-  stopped and reaped before the retry), `fleet_not_found`,
+  program did not start), `maybe_started` (it may have started and the same
+  messages may arrive again; the worker stopped and reaped the process of
+  an attempt it ended, and a batch that a restart or an expired lease
+  reclaimed was not observed), `fleet_not_found`,
   `http_status`, `network` or `refused` (unknown values read as
   `unknown`). The worker gives it with the exit code or HTTP status.
   **No stderr text is stored** (the orchestrator's decision on #100, after
@@ -5331,9 +5337,13 @@ pending | retrying → cancelled
   its next check, and an expired agent's deliveries stop at the next check
   after its expiry time (§5 "Buffered copies").
 - **Recovery.** Only one daemon runs per data root (§1), so at start-up every
-  row still `in_flight` belongs to a previous process. All of them go back to
-  `retrying`, whatever their age. While running, a delivery whose attempt
-  outlives its timeout plus one minute is reclaimed the same way. The lease
+  row still `in_flight` belongs to a previous process. Until the first
+  maintenance pass no attempt of such a row can renew or finish. That pass
+  reclaims each of them, whatever its age: the batch goes back to `retrying`
+  at once, the agent gets the `delivery_maybe_started` event, and the
+  channel's `last_error` is `maybe_started`. While running, a delivery whose
+  attempt outlives its timeout plus one minute is reclaimed the same way. A
+  batch that became stale first is cancelled and gets no notice. The lease
   clock restarts when the worker actually starts the attempt (after any wait
   for its channel), and only for the attempt number it holds, so a batch
   reclaimed while its worker waited is never sent by both.

@@ -352,9 +352,8 @@ pub enum InboxEventBody {
         /// Original frozen member ids.
         message_ids: Vec<MessageId>,
     },
-    /// An attempt failed after its process may have started; boardd stopped
-    /// and reaped it, and a later attempt may deliver the same messages
-    /// again.
+    /// An attempt may have started, and a later attempt may deliver the same
+    /// messages again.
     DeliveryMaybeStarted {
         /// Channel id.
         channel: String,
