@@ -153,6 +153,7 @@ enum MarkerRead {
     Real,
     Hidden,
     HiddenOnce,
+    ForeignThenReal(StoreId),
     AbsentThenIo,
     Fail,
 }
@@ -317,13 +318,16 @@ impl PinnedBlobRoot for ControlledBlobRoot {
                 .lock()
                 .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
             match *mode {
-                MarkerRead::HiddenOnce => std::mem::replace(&mut *mode, MarkerRead::Real),
+                MarkerRead::HiddenOnce | MarkerRead::ForeignThenReal(_) => {
+                    std::mem::replace(&mut *mode, MarkerRead::Real)
+                }
                 MarkerRead::AbsentThenIo => std::mem::replace(&mut *mode, MarkerRead::Fail),
                 mode => mode,
             }
         };
         match mode {
             MarkerRead::Real => self.inner.confirm_marker(expected).await,
+            MarkerRead::ForeignThenReal(id) => Ok(Marker::Present(id)),
             MarkerRead::Hidden | MarkerRead::HiddenOnce | MarkerRead::AbsentThenIo => {
                 Ok(Marker::Absent)
             }
@@ -345,12 +349,20 @@ impl PinnedBlobRoot for ControlledBlobRoot {
     }
 
     async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
-        let mode = *self
-            .marker_read
-            .lock()
-            .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
+        let mode = {
+            let mut mode = self
+                .marker_read
+                .lock()
+                .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
+            if matches!(*mode, MarkerRead::ForeignThenReal(_)) {
+                std::mem::replace(&mut *mode, MarkerRead::Real)
+            } else {
+                *mode
+            }
+        };
         match mode {
             MarkerRead::Real | MarkerRead::HiddenOnce => self.inner.read_store_id().await,
+            MarkerRead::ForeignThenReal(id) => Ok(Some(id)),
             MarkerRead::Hidden | MarkerRead::AbsentThenIo => Ok(None),
             MarkerRead::Fail => Err(scripted_failure(
                 &self.internal,
@@ -1139,6 +1151,45 @@ async fn an_unknown_blob_in_a_later_shard_blocks_adoption() -> TestResult {
     assert!(!marker.exists());
     let keys = blobs.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
     assert_eq!(local.list(None, 100).await?, keys);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_root_with_only_unexpected_entries_is_not_empty() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"first blob");
+    let uploaded = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let key = format!("sha256/{}", uploaded.attachment.sha256).parse::<BlobKey>()?;
+    local.delete(&key).await?;
+    let marker = root.join("store_id");
+    fs::remove_file(&marker)?;
+    fs::remove_dir(root.join("sha256").join(&key.as_str()[7..9]))?;
+    let stray = root.join("sha256").join("stray");
+    fs::write(&stray, b"not a blob")?;
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert_storage_refusal(service.collect_garbage().await, false, UNADOPTED)?;
+    let id = uploaded.attachment.id;
+    let delete = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_attachment","params":{"attachment":id}}),
+    )
+    .await;
+    assert_storage_refusal(delete, false, UNADOPTED)?;
+    assert!(!marker.exists());
+    assert_eq!(board.store().get_attachment(id).await?.value.id, id);
+    assert_eq!(fs::read(&stray)?, b"not a blob");
     Ok(())
 }
 
@@ -3045,6 +3096,35 @@ async fn a_sweep_unlinks_only_keys_whose_check_a_sync_covers() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_records_read_stops_the_collector_even_if_the_owner_returns() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let marker_read = Arc::clone(&controlled.marker_read);
+    let (_board_home, board, _, _, sqlite) =
+        Box::pin(setup_parts(Arc::new(controlled), None, None)).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let marker = root.join("store_id");
+    fs::write(&marker, sqlite.store_id().to_string())?;
+    let staged = local
+        .stage(&mut Cursor::new(b"a recorded file"), 1024)
+        .await?;
+    let recorded = local.publish(staged).await?;
+    sqlite.record_blob_erasure(recorded.key.to_string()).await?;
+    let staged = local.stage(&mut Cursor::new(b"an orphan"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, true);
+    *marker_read.lock().map_err(|_| "marker read lock failed")? =
+        MarkerRead::ForeignThenReal(StoreId::new());
+
+    assert_storage_refusal(service.collect_garbage().await, false, ANOTHER)?;
+    assert_eq!(local.stat(&blob.key).await?.size, blob.size);
+    Ok(())
+}
+
 /// The collector leaves recorded files to the sweep. It also keeps orphan
 /// files if the sweep cannot sync the WAL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3093,15 +3173,19 @@ async fn a_collector_pass_keeps_a_recorded_file_when_its_sweep_fails() -> TestRe
     );
 
     board_store_sqlite::test_support::fail_wal_sync(&sqlite, false);
+    let key = format!("sha256/{}", file.attachment.sha256);
+    failing.store(1, Ordering::Release);
+    assert_eq!(service.collect_garbage().await?.deleted, 1);
+    assert!(!holds_file(&local, ORPHAN).await?);
+    assert!(holds_file(&local, FILE).await?);
+    assert_eq!(sqlite.pending_blob_erasures().await?, vec![key]);
+
     service.collect_garbage().await?;
     assert!(
         !holds_file(&local, FILE).await?,
         "the next pass erases the file"
     );
-    assert!(
-        !holds_file(&local, ORPHAN).await?,
-        "the next pass collects the orphan"
-    );
+    assert_eq!(sqlite.pending_blob_erasures().await?, Vec::<String>::new());
     Ok(())
 }
 
@@ -3249,6 +3333,58 @@ async fn a_standalone_attachment_delete_erases_its_exclusive_file() -> TestResul
         board.store().pending_blob_erasures().await?,
         Vec::<String>::new()
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_answers_non_retryable_when_the_owner_refuses_the_erase() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(true));
+    let (_board_home, board, actor, item) = Box::pin(setup_with(
+        local.clone(),
+        None,
+        Some(armed_hook(&gate, &armed)),
+    ))
+    .await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"an attachment");
+    let uploaded = service
+        .upload(upload_request(item, 13), &actor, None, &mut body)
+        .await?;
+    let id = uploaded.attachment.id;
+    let pending = tokio::spawn({
+        let board = Arc::clone(&board);
+        async move {
+            dispatch(
+                &board,
+                &actor,
+                json!({"method":"delete_attachment","params":{"attachment":id}}),
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    let write = fs::write(root.join("store_id"), StoreId::new().to_string());
+    gate.release.notify_one();
+    write?;
+
+    let answer = timeout(Duration::from_secs(10), pending).await??;
+    assert_storage_refusal(
+        answer,
+        false,
+        &format!("the attachment is deleted, but its file erase was refused: {ANOTHER}"),
+    )?;
+    let store = board.store();
+    assert!(matches!(
+        store.get_attachment(id).await,
+        Err(board_store::StoreError::NotFound { what: "attachment" })
+    ));
+    let key = format!("sha256/{}", uploaded.attachment.sha256).parse::<BlobKey>()?;
+    assert_eq!(local.stat(&key).await?.size, uploaded.attachment.size);
+    assert_eq!(store.pending_blob_erasures().await?, vec![key.to_string()]);
     Ok(())
 }
 

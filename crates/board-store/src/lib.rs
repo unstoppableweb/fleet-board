@@ -1710,7 +1710,6 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Lists the keys with pending erasure records without a durable sync.
-    /// The collector skips these keys. It does not erase them.
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
     }
@@ -1825,6 +1824,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         &self,
         keys: &[String],
     ) -> Result<BTreeSet<String>, StoreError>;
+
+    /// Returns the supplied keys with erasure records. Does not sync the WAL.
+    async fn recorded_blob_erasures(&self, keys: &[String])
+    -> Result<BTreeSet<String>, StoreError>;
 
     /// Reads everything upload admission checks before any byte is read, in
     /// one snapshot: the item's card, whether `agent` is a member of its

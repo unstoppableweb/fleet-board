@@ -244,14 +244,25 @@ pub(crate) fn blob(
 }
 
 pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTreeSet<String>> {
-    let mut referenced = BTreeSet::new();
+    select_keys(
+        conn,
+        keys,
+        "SELECT DISTINCT blob_key FROM attachments WHERE blob_key IN",
+    )
+}
+
+pub(crate) fn recorded_blob_erasures(
+    conn: &Connection,
+    keys: &[String],
+) -> Result<BTreeSet<String>> {
+    select_keys(conn, keys, "SELECT key FROM blob_erasures WHERE key IN")
+}
+
+fn select_keys(conn: &Connection, keys: &[String], query: &str) -> Result<BTreeSet<String>> {
+    let mut selected = BTreeSet::new();
     for batch in keys.chunks(500) {
-        if batch.is_empty() {
-            continue;
-        }
         let placeholders = vec!["?"; batch.len()].join(",");
-        let sql =
-            format!("SELECT DISTINCT blob_key FROM attachments WHERE blob_key IN ({placeholders})");
+        let sql = format!("{query} ({placeholders})");
         let mut statement = conn.prepare(&sql).map_err(db::error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(batch), |row| {
@@ -259,10 +270,10 @@ pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTre
             })
             .map_err(db::error)?;
         for row in rows {
-            referenced.insert(row.map_err(db::error)?);
+            selected.insert(row.map_err(db::error)?);
         }
     }
-    Ok(referenced)
+    Ok(selected)
 }
 
 /// Records unused keys for the daemon to erase.

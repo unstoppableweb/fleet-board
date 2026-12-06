@@ -194,6 +194,7 @@ pub struct EraseReport {
 
 pub(crate) enum ErasePassError {
     Owner(ApiError),
+    OwnerAfterRecords(ApiError),
     Records(ApiError),
     Other(ApiError),
 }
@@ -613,6 +614,7 @@ impl AttachmentService {
     pub async fn erase_pending_blobs(&self) -> Result<EraseReport, ApiError> {
         self.erase_pass().await.map_err(|error| match error {
             ErasePassError::Owner(error)
+            | ErasePassError::OwnerAfterRecords(error)
             | ErasePassError::Records(error)
             | ErasePassError::Other(error) => error,
         })
@@ -626,7 +628,10 @@ impl AttachmentService {
                 if let Ok(pinned) = self.blobs.pin_root().await {
                     let proof = prove_owner(&pinned, self.store.store_id()).await;
                     if matches!(proof, OwnerProof::Other | OwnerProof::AgedEmpty) {
-                        return Err(ErasePassError::Owner(refuse(proof, Gate::Erase)));
+                        return Err(ErasePassError::OwnerAfterRecords(refuse(
+                            proof,
+                            Gate::Erase,
+                        )));
                     }
                 }
                 return Err(ErasePassError::Records(map_store_error(error)));
@@ -698,6 +703,10 @@ impl AttachmentService {
                 tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
                 kept_refusal = Some(error);
             }
+            Err(ErasePassError::OwnerAfterRecords(error)) => {
+                tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                return Err(error);
+            }
             Err(ErasePassError::Records(error)) => {
                 tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
                 return Ok(CollectionStats::default());
@@ -750,11 +759,9 @@ impl AttachmentService {
             // Skip keys with erasure records. Only the sweep can erase them.
             let recorded = self
                 .store
-                .pending_blob_erasures()
+                .recorded_blob_erasures(&strings)
                 .await
-                .map_err(map_store_error)?
-                .into_iter()
-                .collect::<HashSet<_>>();
+                .map_err(map_store_error)?;
             let mut eligible = Vec::new();
             let grace = self.collection_grace();
             for key in &keys {
@@ -1181,12 +1188,13 @@ impl AttachmentService {
                 true,
             ));
         }
-        if !page.keys.is_empty() {
-            return refuse_adoption(pin, self.store.store_id(), path, page.keys.len())
-                .await
-                .map(|()| OwnerProof::Same);
+        if page.keys.is_empty() && page.unexpected == 0 {
+            return Ok(OwnerProof::Absent);
         }
-        Ok(OwnerProof::Absent)
+        let count = page.unexpected.saturating_add(page.keys.len() as u64);
+        refuse_adoption(pin, self.store.store_id(), path, count)
+            .await
+            .map(|()| OwnerProof::Same)
     }
 
     async fn ensure_free_space(&self, requested_bytes: u64) -> Result<(), ApiError> {
@@ -1415,11 +1423,13 @@ async fn refuse_adoption(
     pin: &Arc<dyn PinnedBlobRoot>,
     store_id: StoreId,
     path: Gate,
-    count: usize,
+    count: u64,
 ) -> Result<(), ApiError> {
-    const HINT: &str = "the blob root has no marker and holds files; \
+    const HINT: &str = "the blob root has no marker and holds entries; \
         restore the marker only if every file is known to belong to this database; \
-        otherwise move the files out without marking them; see the restore guide";
+        otherwise move the blob files and every other entry of the object directory \
+        (a file, a folder or a link that is not a blob) out without marking them; \
+        see the restore guide";
     const REFUSAL: &str = "attachment storage has files but no owner record; see the daemon log and the restore guide";
 
     match prove_owner(pin, store_id).await {

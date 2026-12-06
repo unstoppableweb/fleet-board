@@ -6997,7 +6997,6 @@ reactivated: false,
     }
     async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
         self.read(|conn, _| {
-            // The collector skips these keys. It does not erase them.
             let mut statement = conn
                 .prepare("SELECT key FROM blob_erasures ORDER BY at,key")
                 .map_err(db::error)?;
@@ -7180,6 +7179,14 @@ reactivated: false,
     ) -> Result<std::collections::BTreeSet<String>> {
         let keys = keys.to_vec();
         self.read(move |conn, _| attachments::keys_referenced(conn, &keys))
+            .await
+    }
+    async fn recorded_blob_erasures(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let keys = keys.to_vec();
+        self.read(move |conn, _| attachments::recorded_blob_erasures(conn, &keys))
             .await
     }
     async fn attachment_admission(

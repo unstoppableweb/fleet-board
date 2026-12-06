@@ -1082,6 +1082,12 @@ impl Store for GateStore {
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         self.inner.attachment_keys_referenced(keys).await
     }
+    async fn recorded_blob_erasures(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        self.inner.recorded_blob_erasures(keys).await
+    }
     async fn attachment_admission(
         &self,
         item: board_core::ItemId,

@@ -533,8 +533,19 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         vec!["usage-orphan".to_owned()]
     );
     assert_eq!(store.head().await?, head, "bookkeeping writes no event");
+    store.record_blob_erasure("usage-other".to_owned()).await?;
+    assert_eq!(
+        store
+            .recorded_blob_erasures(&["usage-orphan".to_owned(), "usage-missing".to_owned()])
+            .await?,
+        BTreeSet::from(["usage-orphan".to_owned()])
+    );
+    assert!(store.recorded_blob_erasures(&[]).await?.is_empty());
     store
-        .finish_blob_erasures(vec![BlobErasure::Erased("usage-orphan".to_owned())])
+        .finish_blob_erasures(vec![
+            BlobErasure::Erased("usage-orphan".to_owned()),
+            BlobErasure::Erased("usage-other".to_owned()),
+        ])
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     Ok(())

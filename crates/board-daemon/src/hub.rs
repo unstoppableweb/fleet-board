@@ -1519,6 +1519,13 @@ mod tests {
             ))
         }
 
+        async fn recorded_blob_erasures(
+            &self,
+            keys: &[String],
+        ) -> StoreResult<std::collections::BTreeSet<String>> {
+            self.attachment_keys_referenced(keys).await
+        }
+
         async fn attachment_admission(
             &self,
             _item: ItemId,

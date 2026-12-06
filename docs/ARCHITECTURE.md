@@ -2155,7 +2155,10 @@ of every deleted item (below, "What an item or board delete clears").
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
   which can now name another item or board. The daemon tries to erase the
-  file at its next start or collector pass. A keyed retry of an item or board delete that
+  file at its next start or collector pass.
+  If a delete has committed and the owner of the blob root refuses the file
+  erase, the answer is a non-retryable `unavailable`.
+  A keyed retry of an item or board delete that
   named its target by number, key or slug cannot resolve that reference
   any more: it reads the deleted id from the delete's own `item_deleted`
   or `board_deleted` event at or before the stored result's cursor
@@ -3971,10 +3974,11 @@ One database file `$BOARD_HOME/board.db`.
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_guard (
-    safe INTEGER NOT NULL CHECK(safe=1),
     compacted INTEGER NOT NULL
-      CONSTRAINT "Compaction is not complete. Finish it and retry." CHECK(compacted=1));
+      CONSTRAINT "Compaction is not complete. Finish it and retry." CHECK(compacted=1),
+    safe INTEGER NOT NULL CHECK(safe=1));
   INSERT INTO downgrade_guard SELECT
+    NOT EXISTS (SELECT 1 FROM meta WHERE key='vacuum_pending'),
     (SELECT user_version FROM pragma_user_version)=38
     AND NOT EXISTS (
       SELECT 1 FROM events WHERE redacted=1
@@ -3986,8 +3990,7 @@ One database file `$BOARD_HOME/board.db`.
     AND NOT EXISTS (
       SELECT 1 FROM comments WHERE revision>0 OR deleted_at IS NOT NULL)
     AND NOT EXISTS (SELECT 1 FROM comment_reactions)
-    AND NOT EXISTS (SELECT 1 FROM blob_erasures),
-    NOT EXISTS (SELECT 1 FROM meta WHERE key='vacuum_pending');
+    AND NOT EXISTS (SELECT 1 FROM blob_erasures);
   DROP TABLE blob_erasure_sources;
   DROP TABLE blob_erasures;
   ALTER TABLE events DROP COLUMN redacted;
@@ -4308,8 +4311,8 @@ under the lock.
   upload refreshes it). `list` skips and logs unexpected entries
   (`.DS_Store`, stray links) instead of failing the pass. The collector
   starts with an erase pass. If it cannot make the records durable, the
-  collector does not delete any blob in that pass. The collector lists
-  pending records only to skip their files.
+  collector does not delete any blob in that pass. For each page, the
+  collector checks its keys for pending records. It skips files with records.
   A pass counts stat and delete failures without logging a blob key.
   The local backend empties staging when it opens, not during collection.
 - **Restore guard.** The blob store records the `store_id` it belongs to
@@ -4318,8 +4321,8 @@ under the lock.
   into every backup's `attachments/`. The collector
   refuses to delete anything, logging an error on every pass, when the
   recorded id differs from the database's (a new `board.db` gets a new
-  id), and it won't adopt a blob store that records no id yet unless it holds
-  no blob; an upload into such a root is refused too. So a daemon
+  id). The daemon refuses to adopt an unmarked root that holds files.
+  It refuses uploads to that root too. So a daemon
   started on the wrong or an empty `board.db` (for example by a CLI
   command's auto-start in the middle of a restore) leaves the restored blobs
   alone, while a live store whose last attachment was deleted still
@@ -4334,11 +4337,13 @@ under the lock.
   checks the owner before it reads its body, and publishes through the pin that
   it checked. An upload to a root that another database owns is refused with a
   non-retryable `unavailable`. A delete request gives a retryable refusal when
-  the attachments directory does not open. A root with no marker is adopted by
-  this database only when it holds no blob. A root that holds files and no
-  marker is refused with a non-retryable `unavailable`, and nothing in it is
-  deleted. A delete never writes a marker. A delete can proceed without a
-  marker only if the root is empty. The files do not show which database
+  the attachments directory does not open. The daemon adopts an unmarked
+  root only if it holds no files. An entry in the object directory
+  (`attachments/sha256/`) that is not part of the blob layout also counts.
+  If the unmarked root holds files, the daemon answers with a non-retryable
+  `unavailable`. It deletes nothing in the root. A delete never writes a
+  marker. A delete can proceed without a marker only if the root is empty.
+  The files do not show which database
   wrote them. Write the marker only when you know that every file in
   `attachments/` belongs to this database. After a restore, copy
   `attachments/store_id` from the backup. Write the id by hand only for the
@@ -4349,10 +4354,12 @@ under the lock.
   the daemon, write the id into `attachments/store_id` with no trailing newline
   and mode 0600, and start the daemon. A marker makes the daemon treat
   every file in the root as its own, and a later collection pass can delete a
-  file that no attachment of this database references. If the origin of the
-  files is unknown, or they belong to another database, do not write the
-  marker: stop the daemon, move the files out of `attachments/` to a place
-  outside the data root, and start the daemon.
+  file that no attachment of this database references.
+  If you do not know the origin of the files, do not write the marker.
+  Do not write it if the files belong to another database.
+  Stop the daemon. Move the blob files and every other entry of the object
+  directory (a file, a folder or a link that is not a blob) outside the data
+  root. Start the daemon.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,

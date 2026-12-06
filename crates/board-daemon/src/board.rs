@@ -5617,9 +5617,14 @@ async fn erase_for_delete(
             None
         }
         Ok(_) => None,
-        Err(ErasePassError::Owner(error)) if !error.retryable => Some(error),
+        Err(ErasePassError::Owner(error) | ErasePassError::OwnerAfterRecords(error))
+            if !error.retryable =>
+        {
+            Some(error)
+        }
         Err(
             ErasePassError::Owner(error)
+            | ErasePassError::OwnerAfterRecords(error)
             | ErasePassError::Records(error)
             | ErasePassError::Other(error),
         ) => {

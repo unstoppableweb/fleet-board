@@ -13242,6 +13242,8 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
 /// A store that passes the guard can downgrade to 37 and upgrade again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
+    const COMPACTION_REFUSAL: &str =
+        "CHECK constraint failed: Compaction is not complete. Finish it and retry.";
     // The comment-history data in each store: none, an edited comment, a reaction on
     // the description, or a reaction that was removed again (only its
     // events stay).
@@ -13322,9 +13324,27 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
     let (_edited_dir, edited) = comment_store("edited.db", Data::Edit).await?;
     {
         let connection = Connection::open(&edited)?;
+        connection.execute_batch(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('vacuum_pending','0038');",
+        )?;
+        let refused = connection
+            .execute_batch(&sql)
+            .expect_err("the step must refuse");
+        assert!(refused.to_string().contains(COMPACTION_REFUSAL));
+    }
+    {
+        let connection = Connection::open(&edited)?;
+        assert_eq!(
+            connection.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?,
+            1
+        );
+        let refused = connection
+            .execute_batch(&sql)
+            .expect_err("the step must refuse");
         assert!(
-            connection.execute_batch(&sql).is_err(),
-            "the guard refuses a store with an edited comment"
+            refused
+                .to_string()
+                .contains("CHECK constraint failed: safe=1")
         );
     }
     assert_eq!(version(&edited)?, 38);
@@ -13416,11 +13436,7 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         Ok(()) => return Err("the step ran while compaction was pending".into()),
         Err(error) => error.to_string(),
     };
-    assert!(
-        refused
-            .contains("CHECK constraint failed: Compaction is not complete. Finish it and retry."),
-        "{refused}"
-    );
+    assert!(refused.contains(COMPACTION_REFUSAL), "{refused}");
     drop(connection);
     assert_eq!(version(&plain)?, 38);
     let connection = Connection::open(&plain)?;
