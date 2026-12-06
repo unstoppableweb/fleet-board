@@ -8633,6 +8633,29 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
     let raw = String::from_utf8(out.stderr)?;
     assert!(raw.contains('\u{9b}'), "{raw:?}");
     assert_eq!(serde_json::from_str::<Value>(raw.trim())?["error"], escaped);
+    // A usage error of the argument parser is escaped in both modes (the same
+    // JSON value as the raw text).
+    for (control, escape) in [('\u{202e}', "\\u202e"), ('\u{9b}', "\\u009b")] {
+        let flag = format!("--{control}nope");
+        for args in [
+            vec!["task", "list", flag.as_str()],
+            vec!["--json", "task", "list", flag.as_str()],
+        ] {
+            let out = board.output(&args, 64)?;
+            let line = String::from_utf8(out.stderr)?;
+            assert!(
+                !line.contains(control) && line.contains(escape),
+                "{args:?}: {line:?}"
+            );
+            let usage = serde_json::from_str::<Value>(line.trim())?["error"].clone();
+            assert!(
+                usage["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(control)),
+                "{args:?}: {line:?}"
+            );
+        }
+    }
 
     // A catalog change between the lookup of `--status` or `--label` and the
     // query must not widen the page: the CLI reads the catalog again after the
