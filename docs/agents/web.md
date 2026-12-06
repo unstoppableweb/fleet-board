@@ -624,14 +624,14 @@ Every UI response carries
   tab's own link included) never replaces another token, so a token another
   tab stored meanwhile is never overwritten;
   until then a `hello` that failed some other way leaves the tab checking,
-  with no views. Every write of the stored token (`keepToken`,
-  `keepTokenIf`, `forgetToken`) takes one same-origin Web Lock
+  with no views. Every write of the stored token (`keepTokenIf`,
+  `forgetToken`) takes one same-origin Web Lock
   (`navigator.locks`, `board.token`), so another tab's write never falls
   between a read and a write (localStorage has no compare-and-set). App
   writes no token without a compare: a write decided from a read outside
   the lock could land over another tab's newer token. Until
   its queued writes land, the tab reads storage through them (a queued
-  store shows its token; a queued forget hides only its rejected token), so
+  forget hides only its rejected token), so
   a token another tab stores meanwhile still makes a link ask. For a signed-in tab
   storage is never the reference after that (another tab may have stored
   another token); a signed-out tab checks it so another tab's stored token
