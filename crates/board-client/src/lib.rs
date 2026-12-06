@@ -2162,6 +2162,14 @@ struct EventsState {
     terminal: bool,
 }
 
+/// The error that ends a stream whose parser went over a limit.
+fn message_too_large() -> ClientError {
+    ClientError::Protocol(format!(
+        "the event stream sent a message larger than {} bytes",
+        board_protocol::sse::MAX_SSE_MESSAGE_BYTES
+    ))
+}
+
 async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent, ClientError>> {
     if state.terminal {
         return None;
@@ -2202,6 +2210,11 @@ async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent,
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
                         state.pending_messages.extend(state.parser.feed(&data));
+                        if state.parser.overflowed() {
+                            state.disconnect();
+                            state.terminal = true;
+                            return Some(Err(message_too_large()));
+                        }
                     }
                     continue;
                 }
@@ -3119,6 +3132,61 @@ mod tests {
         let events_error = events.next().await.unwrap().unwrap_err();
         assert!(matches!(&events_error, ClientError::Forbidden));
         assert!(!events_error.to_string().contains(token));
+        server.await.unwrap();
+    }
+
+    /// A message over 1 MiB ends an event stream with an error, and the client
+    /// does not reconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_message_over_the_limit_ends_the_stream_with_an_error() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let client = test_client(
+            home.path(),
+            home.path().join("boardd.sock"),
+            Duration::from_secs(5),
+        );
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let cursor = client.welcome.cursor;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut events, _) = listener.accept().await.unwrap();
+                request_with_body(&mut events).await;
+                let data = format!("data: {}\n\n", "x".repeat(1024 * 1024 + 1));
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                events.write_all(head.as_bytes()).await.unwrap();
+                events.write_all(data.as_bytes()).await.unwrap();
+            }
+        });
+        let expected = "the event stream sent a message larger than 1048576 bytes";
+        let mut inbox = std::pin::pin!(client.inbox_events(Some(cursor)));
+        let first = timeout(Duration::from_secs(5), inbox.next()).await.unwrap();
+        assert!(
+            matches!(&first, Some(Err(ClientError::Protocol(text))) if text == expected),
+            "{first:?}"
+        );
+        assert!(
+            timeout(Duration::from_secs(5), inbox.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut board = std::pin::pin!(client.events(Vec::new(), None, None));
+        let first = timeout(Duration::from_secs(5), board.next()).await.unwrap();
+        assert!(
+            matches!(&first, Some(Err(ClientError::Protocol(text))) if text == expected),
+            "{first:?}"
+        );
+        assert!(
+            timeout(Duration::from_secs(5), board.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
         server.await.unwrap();
     }
 

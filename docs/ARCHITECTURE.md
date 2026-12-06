@@ -2797,6 +2797,8 @@ appends `comment_revisions_purged` when it removed anything.
   the durable log after the resume point (paged, bounded), then streams live
   events, skipping any `seq` at or below the last one sent. Each event is one
   SSE message with `id: <cursor>`, `event: <kind>`, `data: <envelope json>`.
+  The client reads at most 1 MiB for one SSE message; a longer message ends
+  the stream with an error.
   A heartbeat comment is sent every 15 s. The browser's automatic reconnect
   sends `Last-Event-ID`, so a dropped connection loses nothing. When the
   resume point is invalid the stream sends one `event: reset` message (`data:
