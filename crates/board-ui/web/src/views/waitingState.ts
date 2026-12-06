@@ -23,5 +23,5 @@ export interface PanelForms {
 // another item or a session remount brings an item's closed forms (and, through the form's
 // own store, their drafts) back. Another identity in the tab never sees them.
 export const panelForms = new Map<string, PanelForms>();
-export const replyDrafts = new Map<string, ReplyDraft[]>();
+export const replyDrafts = new Map<string, readonly ReplyDraft[]>();
 

@@ -803,7 +803,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     account={props.account ?? "signed-in"}
                     now={now}
                     directory={directory}
-                    attach={controller.attachmentsEnabled ? attachEnv : undefined}
+                    features={props.features}
                     openAttachment={(id) => {
                       const file = controller.store.attachments.all.find((a) => a.id === id);
                       if (file === undefined || !controller.attachmentsEnabled) return false;
@@ -2177,12 +2177,13 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
         const result = await p.controller.addComment(text, "comment", key);
         commentKeys.settle();
         written = result;
+        const uploading = chosen.length === 0 ? undefined : p.controller.uploadAttachments(toUploads(chosen), result.comment.id);
         setBody("");
         setFiles([]);
-        if (chosen.length === 0 || env === undefined) return;
+        if (uploading === undefined || env === undefined) return;
         // The comment first, then each file on it; the notice names what did not attach.
         try {
-          reportUpload(env, await p.controller.uploadAttachments(toUploads(chosen), result.comment.id), "Posted the comment. ");
+          reportUpload(env, await uploading, "Posted the comment. ");
         } catch (error) {
           if (!env.handled(error)) env.setNotice(`Posted the comment. Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
         }

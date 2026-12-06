@@ -322,24 +322,20 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
     const key = ui.keys.for(text);
     // Shown at once (pending in the thread); the box closes, no new draft starts while it is in flight,
     // and a refusal brings the text back.
-    ui.setDraft("");
-    ui.setFiles([]);
     close();
     void env
       .write("reply", ui.setSending, async () => {
         const written = await env.controller.addReply(p.root, text, env.self(), key);
         ui.keys.settle(key);
-        if (chosen.length === 0 || env.attach === undefined) return;
-        const left = await attachFiles(env, written.id, chosen.map((file) => ({ file, key: newIdempotencyKey() })));
+        const uploading = chosen.length === 0 ? undefined : attachFiles(env, written.id, chosen.map((file) => ({ file, key: newIdempotencyKey() })));
+        ui.setDraft("");
+        ui.setFiles([]);
+        if (uploading === undefined) return;
+        const left = await uploading;
         if (left.length > 0) ui.owed.push({ reply: written.id, files: left });
       })
       .then((ok) => {
-        if (ok) return;
-        // Refused: no ghost reply stays (the store dropped it); the text and files come back (no newer
-        // draft can exist: the box stayed closed), and a retry of the same text reuses its key.
-        ui.setDraft(text);
-        ui.setFiles(chosen);
-        open();
+        if (!ok) open();
       });
   };
   return (

@@ -7,7 +7,7 @@ import { errorCode, errorReason } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
 import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
-import { notifyDraftsChanged, registerDraft } from "../navGuard";
+import { noteEdit, notifyDraftsChanged, registerDraft } from "../navGuard";
 
 export const COMMENT_PAGE = 50;
 /**
@@ -824,7 +824,11 @@ export class ItemController {
     if (transport === undefined) throw new Error("this daemon does not take attachments");
     const id = this.requireId();
     const outcome: UploadOutcome = { attached: [], failed: [] };
-    this.uploading += files.length;
+    if (files.length > 0) {
+      this.uploading += files.length;
+      if (this.uploading === files.length) noteEdit();
+      notifyDraftsChanged();
+    }
     for (const file of files) {
       const timeline = this.timelineCount;
       try {

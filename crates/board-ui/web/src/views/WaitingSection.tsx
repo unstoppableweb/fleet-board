@@ -7,19 +7,18 @@
 // form (`QuestionGroupForm`, a lazy chunk) in place of the quick reply, and
 // everyone else its questions, read-only.
 import { createEffect, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
-import { countEdits, notifyDraftsChanged, registerDraft } from "../navGuard";
+import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode } from "../api/client";
 import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
-import { editReplyDraft, sendQuickReply, waitIdentity, type ReplyDraft } from "../store/quickReply";
+import { editReplyDraft, quickReplyReadOnly, sendQuickReply, waitIdentity, type ReplyDraft } from "../store/quickReply";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
 import type { MentionDirectory } from "./MentionField";
 import { lazyPanel } from "./lazy";
 import type { QuestionGroupFormProps } from "./QuestionGroupForm";
-import { addCommentFiles, CommentFiles, reportUpload, type AttachmentsEnv } from "./Attachments";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { LazyRichInput } from "./richInputLazy";
 import { redactText } from "../safeLinks";
@@ -39,7 +38,7 @@ const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionG
 // The quick replies' texts are kept for the page's life (`replyDrafts`), wherever the viewer goes, so a
 // move or a session switch asks nothing; a reload or closing the tab warns while any is kept, also after
 // its section unmounted, as for thread replies and structured answers (`registerDraft(…, "unload")`).
-registerDraft("a reply", () => [...replyDrafts.values()].some((drafts) => drafts.some((draft) => draft.text.trim() !== "")), "unload");
+registerDraft("a reply", () => replyDrafts.size > 0, "unload");
 
 const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
 
@@ -74,8 +73,7 @@ export function WaitingSection(p: {
   directory?: MentionDirectory;
   /** Opens one of the item's attachments in the panel's preview (a question's context); false when not found. */
   openAttachment?: (id: string) => boolean;
-  /** The panel's attachments (with the feature): the quick reply attaches files as the comment box does. */
-  attach?: AttachmentsEnv;
+  features?: readonly string[];
   /** Opens the Ask form at once: the viewer chose "Ask…" in the panel's light section (`WaitingShell.tsx`). */
   startAsking?: boolean;
 }): JSX.Element {
@@ -346,7 +344,7 @@ export function WaitingSection(p: {
             superseded={() => questions() !== undefined}
             closed={() => !mineToAnswer()}
             draftsChanged={() => setDraftTick((tick) => tick + 1)}
-            attach={p.attach}
+            features={p.features}
           />
         )}
       </Show>
@@ -409,7 +407,7 @@ function QuickReply(p: {
   superseded: () => boolean;
   closed: () => boolean;
   draftsChanged: () => void;
-  attach?: AttachmentsEnv;
+  features?: readonly string[];
 }): JSX.Element {
   const [drafts, setDrafts] = createSignal(replyDrafts.get(p.draftKey) ?? []);
   const [sending, setSending] = createSignal<string | null>(null);
@@ -420,35 +418,29 @@ function QuickReply(p: {
   const earlier = () => drafts().filter((d) => d.wait !== visibleWait());
   const earlierShown = (): boolean => currentWait() === null || visibleWait() !== currentWait();
   const posted = (): boolean => postedFor() !== null && postedFor() === currentWait();
-  const readOnly = (): boolean => sending() !== null || posted() || earlierShown();
+  const readOnly = (): boolean => quickReplyReadOnly(p.frozen(), sending() !== null, posted(), earlierShown());
   const text = (): string => draft()?.text ?? "";
   let form: HTMLFormElement | undefined;
-  onCleanup(registerDraft("a reply's files", () => drafts().some((d) => d.files.length > 0)));
 
   const save = (wait: string, next?: ReplyDraft): void => {
     const all = replyDrafts.get(p.draftKey) ?? [];
     const updated = all.filter((d) => d.wait !== wait);
-    if (next !== undefined && (next.text.trim() !== "" || next.files.length > 0)) updated.push(next);
+    if (next !== undefined && next.text.trim() !== "") updated.push(next);
     if (updated.length === 0) replyDrafts.delete(p.draftKey);
     else replyDrafts.set(p.draftKey, updated);
     setDrafts(updated);
     p.draftsChanged();
-    notifyDraftsChanged();
   };
-  const edit = (patch: Partial<Pick<ReplyDraft, "text" | "files">>): void => {
-    const wait = currentWait();
-    if (wait === null || readOnly() || p.frozen()) return;
-    save(wait, editReplyDraft(drafts(), wait, patch));
+  const edit = (wait: string, text: string): void => {
+    if (!readOnly() && wait === currentWait()) save(wait, editReplyDraft(drafts(), wait, text));
   };
   const post = (): void => {
     const value = draft();
-    if (value === undefined || readOnly() || p.frozen() || value.text.trim() === "" || commentBytes(value.text) > MAX_COMMENT_BYTES) return;
-    const env = p.attach;
+    if (value === undefined || readOnly() || value.text.trim() === "" || commentBytes(value.text) > MAX_COMMENT_BYTES) return;
     void p.write("post the reply", (busy) => setSending(busy ? value.wait : null), async () => {
-      const { upload } = await sendQuickReply(p.controller, value, p.self);
+      await sendQuickReply(p.controller, value, p.self, p.features);
       setPostedFor(value.wait);
       if (replyDrafts.get(p.draftKey)?.includes(value)) save(value.wait);
-      if (env !== undefined && upload !== undefined) reportUpload(env, await upload, "Posted the reply. ");
     }).then((ok) => {
       if (!ok) form?.querySelector<HTMLElement>('[data-testid="waiting-reply-text"]')?.focus();
     });
@@ -460,16 +452,10 @@ function QuickReply(p: {
     if (earlierShown()) return "The question changed. Read the new question first.";
     return "Answers with a comment · Ctrl+Enter or ⌘+Enter";
   };
-  const oldFiles = (files: Accessor<File[]>): JSX.Element => (
-    <Show when={files().length > 0}>
-      <p class="muted">Picked for an earlier question.</p>
-      <p>{redactText(files().map((file) => file.name).join(", "))}</p>
-    </Show>
-  );
   // A superseded question keeps its "Dismiss"; a draft of an earlier question shows "Remove".
-  const remove = (wait: Accessor<string>, dismiss = false): JSX.Element => (
-    <Button size="sm" testid={dismiss ? "waiting-reply-dismiss" : undefined} disabled={sending() !== null} onClick={() => save(wait())}>
-      {dismiss ? "Dismiss" : "Remove"}
+  const remove = (wait: string, dismiss?: Accessor<boolean>): JSX.Element => (
+    <Button size="sm" testid={dismiss?.() ? "waiting-reply-dismiss" : undefined} disabled={sending() !== null} onClick={() => save(wait)}>
+      {dismiss?.() ? "Dismiss" : "Remove"}
     </Button>
   );
   return (
@@ -477,50 +463,43 @@ function QuickReply(p: {
       <For each={earlier()}>
         {(old) => (
           <div class="waiting-reply">
-            <Show when={old.text.trim() !== ""}><p>{redactText(old.text)}</p></Show>
-            {oldFiles(() => old.files)}
-            <div class="editor-actions">{remove(() => old.wait)}</div>
+            <p>{redactText(old.text)}</p>
+            <div class="editor-actions">{remove(old.wait)}</div>
           </div>
         )}
       </For>
-      <Show when={visibleWait() !== null}>
-        <form ref={(el) => { form = el; countEdits(el); }} class="waiting-reply" data-testid="waiting-reply" onSubmit={(e) => { e.preventDefault(); post(); }}>
-          <LazyRichInput
-            testid="waiting-reply-text"
-            label="Reply (markdown)"
-            size="reply"
-            readOnly={readOnly()}
-            placeholder={p.asker ? `Reply to @${p.asker}` : "Reply"}
-            value={text()}
-            directory={p.directory}
-            waitingOn={p.waitingOn}
-            onFiles={p.attach ? (chosen) => {
-              if (readOnly() || p.frozen()) return;
-              addCommentFiles(draft()?.files ?? [], chosen, (files) => edit({ files }), (notice) => p.attach?.setNotice(notice));
-            } : undefined}
-            onInput={(value) => edit({ text: value })}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
-                e.preventDefault();
-                post();
-              }
-            }}
-          />
-          <Show when={earlierShown()}>{oldFiles(() => draft()?.files ?? [])}</Show>
-          <div class="editor-actions">
-            <span class="muted" role="status" data-testid="waiting-reply-status" data-changed={earlierShown() ? "true" : "false"}>{status()}</span>
-            <span class="spacer" />
-            <Show when={!earlierShown()} fallback={<Show when={draft()}>{(old) => remove(() => old().wait, p.superseded())}</Show>}>
-              <CommentSize text={text()} />
-              <Show when={p.attach}>
-                <CommentFiles files={() => draft()?.files ?? []} setFiles={(files) => edit({ files })} disabled={() => readOnly() || p.frozen()} setNotice={(notice) => p.attach?.setNotice(notice)} />
+      <Show when={visibleWait()} keyed>
+        {(wait) => (
+          <form ref={(el) => { form = el; countEdits(el); }} class="waiting-reply" data-testid="waiting-reply" onSubmit={(e) => { e.preventDefault(); post(); }}>
+            <LazyRichInput
+              testid="waiting-reply-text"
+              label="Reply (markdown)"
+              size="reply"
+              readOnly={readOnly()}
+              placeholder={p.asker ? `Reply to @${p.asker}` : "Reply"}
+              value={text()}
+              directory={p.directory}
+              waitingOn={p.waitingOn}
+              onInput={(value) => edit(wait, value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+                  e.preventDefault();
+                  post();
+                }
+              }}
+            />
+            <div class="editor-actions">
+              <span class="muted" role="status" data-testid="waiting-reply-status" data-changed={earlierShown() ? "true" : "false"}>{status()}</span>
+              <span class="spacer" />
+              <Show when={!earlierShown()} fallback={<Show when={draft()}>{remove(wait, p.superseded)}</Show>}>
+                <CommentSize text={text()} />
+                <Button variant="primary" size="sm" type="submit" testid="waiting-reply-post" disabled={readOnly() || text().trim() === "" || commentBytes(text()) > MAX_COMMENT_BYTES}>
+                  {sending() !== null ? "Posting…" : "Reply"}
+                </Button>
               </Show>
-              <Button variant="primary" size="sm" type="submit" testid="waiting-reply-post" disabled={readOnly() || p.frozen() || text().trim() === "" || commentBytes(text()) > MAX_COMMENT_BYTES}>
-                {sending() !== null ? "Posting…" : "Reply"}
-              </Button>
-            </Show>
-          </div>
-        </form>
+            </div>
+          </form>
+        )}
       </Show>
     </>
   );

@@ -1105,8 +1105,9 @@ it). Registered
   "Statuses", "Labels"; nothing counts once access is lost), through the
   page's `trackDirty`;
 - the comment box, "a comment": text typed or files chosen;
-- the item panel, "files uploading": files still being sent, even after
-  the posting editor has cleared its draft;
+- the item panel, "files uploading": an upload batch notifies the leave
+  prompt before the posting editor clears its draft. Starting from zero
+  uploads invalidates earlier consent to leave;
 - comment threads, "a reply": the page keeps each thread's draft (text
   typed, files chosen, its idempotency key, a reply in flight) for its
   life, by account, store, item and root (`keptThreadUi` in
@@ -1123,9 +1124,8 @@ it). Registered
   (`replyDrafts` in `waitingState.ts`), so a move or a switch asks
   nothing, and one registration at the top of `WaitingSection.tsx`, for
   the unload only, warns on a reload or a tab close while any text is
-  kept, also after its section unmounted; its chosen files stay in the
-  section if the wait ends and ask before a move, "a reply's files"; and
-  the open Ask form with a question typed, "a question to ask";
+  kept, also after its section unmounted; the open Ask form with a
+  question typed asks on leave as "a question to ask";
 - the item panel's link form, "a link" (a target or a title typed), the
   pull-request input, "a pull request", and the move dialog's message, "a
   move message" (PR #93 gate);
@@ -2114,16 +2114,19 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Quick reply** (`waiting-reply`, `WaitingSection.tsx`): directly below
   the highlight when the wait is on the signed-in agent, a markdown box
   (`waiting-reply-text`) whose Reply (`waiting-reply-post`) or Ctrl/Cmd+Enter
-  posts a comment through the lazy `store/quickReply.ts`. The reply uses
-  the exact version of the item read that verified its original wait. If
-  the panel already holds a newer version, it reads the item again first.
-  A changed question or a confirmed version conflict keeps the draft and
-  settles its key; the panel applies the full item read and returns focus
-  to the editor. The editor stays mounted and read-only during the write
-  and clears on success. A reply whose answer is lost is not replayed in
-  the panel. When its wait closes, the draft stays read-only and removable.
-  A new wait starts with an empty draft. Files picked for an earlier wait
-  remain visible and removable.
+  posts a text-only comment through the lazy `store/quickReply.ts`. Use
+  the normal comment box to reply with files. Quick reply requires the
+  daemon's `comment.if_version` feature and sends the exact version of
+  the item read that verified the draft's wait. If the panel already
+  holds a newer version, it reads the item again first. A changed question
+  or confirmed version conflict keeps the draft and settles its key;
+  the panel applies the full item read and returns focus to the editor.
+  The editor stays mounted and read-only during the write and clears on
+  success. It is also read-only while a reload is pending. If the answer
+  is lost, sending the same draft while its wait still passes preflight
+  keeps the same key. Once the wait closes, the panel does not resend;
+  the draft stays read-only and removable. A replacement wait gets an
+  empty editor with its own undo history.
 - **History** (`history.ts`): a wait asked or asked again is the row
   `waiting on @x` with the question as `Described.question`; the item
   feed shows it like a comment (`wait-entry`: the asker as `@name` like a
