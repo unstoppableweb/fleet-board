@@ -475,6 +475,205 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
     Ok(())
 }
 
+struct DeliveryRow {
+    agent: board_core::AgentId,
+    batch: String,
+}
+
+/// A registered agent with an exec channel, one message and a claimed batch.
+async fn delivery_row(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    claimed_at: i64,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    use board_core::{DeliveryChannelRegistration, DeliveryContent, MessageBody};
+    use board_store::{ChannelExclusion, SendMessage};
+
+    let actor = named_actor(store, name, digest).await?;
+    let agent = actor.id().ok_or("a registered agent has an id")?;
+    store
+        .update_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(1),
+                idempotency: None,
+                surface: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".into()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    store
+        .send_message(
+            &WriteCtx {
+                actor,
+                now: Timestamp(2),
+                idempotency: None,
+                surface: None,
+            },
+            SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: MessageBody::parse("row isolation")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?;
+    let batch = store
+        .claim_delivery(Timestamp(claimed_at), &ChannelExclusion::new())
+        .await?
+        .ok_or("a queued batch is claimable")?;
+    Ok(DeliveryRow {
+        agent,
+        batch: batch.key,
+    })
+}
+
+/// Two in-flight batches in a closed database; `damage` edits it; the store
+/// is opened again, which marks both rows for the first maintenance pass.
+async fn two_rows_after(
+    path: &std::path::Path,
+    damage: impl FnOnce(&Connection, &DeliveryRow) -> Result<(), rusqlite::Error>,
+) -> Result<(SqliteStore, DeliveryRow, DeliveryRow), Box<dyn std::error::Error>> {
+    let store = SqliteStore::open(path)?;
+    let damaged = delivery_row(&store, "row-damaged", 61, 3).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    store.close().await?;
+    damage(&Connection::open(path)?, &damaged)?;
+    Ok((SqliteStore::open(path)?, damaged, sound))
+}
+
+fn delivery_state(path: &std::path::Path, batch: &str) -> Result<String, rusqlite::Error> {
+    Connection::open(path)?.query_row(
+        "SELECT state FROM deliveries WHERE batch_key=? LIMIT 1",
+        [batch],
+        |row| row.get(0),
+    )
+}
+
+async fn maybe_started_notices(
+    store: &SqliteStore,
+    agent: board_core::AgentId,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    use board_core::InboxEventBody;
+
+    let start = Cursor::start(store.store_id());
+    Ok(store
+        .inbox_after(agent, &start, 500)
+        .await?
+        .iter()
+        .filter(|event| matches!(&event.body, InboxEventBody::DeliveryMaybeStarted { .. }))
+        .count())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_cannot_be_decoded_does_not_block_the_other_reclaims() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-undecodable.db");
+    let mut original = String::new();
+    let (store, damaged, sound) = two_rows_after(&path, |conn, damaged| {
+        original = conn.query_row(
+            "SELECT batch_data FROM deliveries WHERE batch_key=? LIMIT 1",
+            [&damaged.batch],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE deliveries SET batch_data='{not json' WHERE batch_key=?",
+            params![damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await?;
+    store.maintain_deliveries(Timestamp(10)).await?;
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET batch_data=? WHERE batch_key=?",
+        params![original, damaged.batch],
+    )?;
+    store.maintain_deliveries(Timestamp(20)).await?;
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 1);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_notice_leaves_no_trace_and_does_not_block_the_other_reclaims() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-failed-notice.db");
+    let (store, damaged, sound) = two_rows_after(&path, |conn, damaged| {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_notice BEFORE INSERT ON inbox_events WHEN NEW.recipient='{}' BEGIN SELECT RAISE(ABORT,'failed'); END",
+            damaged.agent
+        ))?;
+        Ok(())
+    })
+    .await?;
+    store.maintain_deliveries(Timestamp(10)).await?;
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    store.close().await?;
+    Ok(())
+}
+
+/// The write that fails comes after the notice was emitted: the notice is not
+/// published, the sequence has no gap, and the next pass reclaims the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_row_publishes_nothing_and_the_next_pass_reclaims_it() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-skipped-row.db");
+    let (store, damaged, sound) = two_rows_after(&path, |conn, damaged| {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_channel BEFORE UPDATE ON delivery_channels WHEN NEW.agent='{}' BEGIN SELECT RAISE(ABORT,'failed'); END",
+            damaged.agent
+        ))?;
+        Ok(())
+    })
+    .await?;
+    let mut feed = store.inbox_feed();
+    store.maintain_deliveries(Timestamp(10)).await?;
+    let mut published = Vec::new();
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(0), feed.recv()).await
+    {
+        published.push(event.recipient);
+    }
+    assert!(published.contains(&sound.agent));
+    assert!(!published.contains(&damaged.agent));
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    Connection::open(&path)?.execute_batch("DROP TRIGGER fail_channel")?;
+    store.maintain_deliveries(Timestamp(20)).await?;
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 1);
+    let start = Cursor::start(store.store_id());
+    let sequence: Vec<u64> = store
+        .inbox_after(damaged.agent, &start, 500)
+        .await?
+        .iter()
+        .map(|event| event.seq.0)
+        .collect();
+    assert!(sequence.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    store.close().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn presence_is_stripped_from_store_events_and_idempotency_results() -> TestResult {
     let dir = tempfile::tempdir()?;
