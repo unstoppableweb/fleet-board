@@ -6057,6 +6057,11 @@ default is a later step.
   - **Defense in depth.** The display redaction above (#106,
     #127, #148) stays: it covers text stored before the guard and readings
     the guard does not make.
+  - **Named limits of the display reading.** The web display and the write
+    guard agree on working tokens. Two differences are accepted: the guard
+    refuses some texts that the display does not hide, and the display
+    hides some texts that the guard does not refuse. Attachment contents
+    are not scanned at write time (above).
   - **Count of stored tokens.** `boardd redact-tokens --count DB` counts
     the agent tokens in text stored before the guard, in a COPY of a
     database, and exits. This paragraph is its contract; the code and its
