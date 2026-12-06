@@ -190,6 +190,12 @@ async fn attempt_checked(
         return Ok(Attempt::refused());
     }
     let timeout = attempt_timeout(registration);
+    #[cfg(test)]
+    let timeout = if process::seams().hold_attempt_timeout {
+        Duration::MAX
+    } else {
+        timeout
+    };
     let run = async {
         match registration {
             DeliveryChannelRegistration::Unknown => Ok(Attempt::refused()),
@@ -981,7 +987,10 @@ fn too_late(probe: &Probe) -> bool {
     #[cfg(test)]
     let limit =
         limit + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
-    probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
+    let now = tokio::time::Instant::now();
+    #[cfg(test)]
+    let now = process::seams().probe_now.unwrap_or(now);
+    probe.reply.is_closed() || now + limit > probe.deadline
 }
 
 /// The test pause before a late answer that reads the cursor, that is, of a
