@@ -4309,12 +4309,14 @@ under the lock.
   marker is refused with a non-retryable `unavailable`, and nothing in it is
   deleted. Nothing in the files shows which database wrote them, so the
   operator decides. Write the marker only when you know that every file in
-  `attachments/` belongs to this database: when you restored them from a backup
-  of this database (the backup holds `attachments/store_id`; copy it), or when
-  this is the root this daemon always used and only the marker was lost. To
-  write it, read the id with `board --json daemon status` (field `store_id`),
-  stop the daemon, write the id into `attachments/store_id` with no trailing
-  newline and mode 0600, and start the daemon. A marker makes the daemon treat
+  `attachments/` belongs to this database. After a restore, copy
+  `attachments/store_id` from the backup. Write the id by hand only for the
+  root this daemon always used, and only when the id that `board --json daemon
+  status` prints (field `store_id`) equals the id in the backup's
+  `attachments/store_id`: a running daemon can be on a wrong or empty
+  `board.db`, and its id is then not the owner of the files. In that case stop
+  the daemon, write the id into `attachments/store_id` with no trailing newline
+  and mode 0600, and start the daemon. A marker makes the daemon treat
   every file in the root as its own, and a later collection pass can delete a
   file that no attachment of this database references. If the origin of the
   files is unknown, or they belong to another database, do not write the
