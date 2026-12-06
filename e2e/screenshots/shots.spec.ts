@@ -4,6 +4,8 @@ import { test, expect, type Page } from "@playwright/test";
 import { column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
 import { E2E_HUMAN, registerAgent } from "../rpc";
 
+/** How long the dependency picker's list is given to answer before its screenshot. */
+const PICKER_ANSWER_MS = 400;
 const statuses = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
 const priorities = ["low", "medium", "high", "urgent"];
 
@@ -1147,7 +1149,8 @@ test("captures the overlays and pickers at 360, 390, 768 and 1280 px, light and 
         await field.scrollIntoViewIfNeeded();
         await field.click();
         await field.pressSequentially("orion");
-        await page.waitForTimeout(400);
+        // Screenshots only (this script is not part of CI): the list answers a moment after the typing, and the shot needs it drawn.
+        await page.waitForTimeout(PICKER_ANSWER_MS);
         await page.screenshot({ path: join(output, `overlay-dep-picker-${width}${suffix}.png`), animations: "disabled" });
         await page.keyboard.press("Escape");
         // Mark as duplicate of….
