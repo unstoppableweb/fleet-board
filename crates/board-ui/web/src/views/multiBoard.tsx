@@ -1,0 +1,315 @@
+// Shared multi-board view helpers (imported only by the lazy UnifiedView and
+// WaitingView chunks, never by the entry chunk): one multiplexed board event
+// stream (`MultiBoardStream`) and the hosted `ItemPanel` wrapper
+// (`MultiBoardItemPanel`).
+import { createMemo, createSignal, type Accessor, type JSX } from "solid-js";
+import { isApiError, type ApiClient } from "../api/client";
+import { EventStream, type ConnectionState } from "../api/sse";
+import {
+  cursorSeq,
+  CROSS_BOARD_DEPENDENCIES_FEATURE,
+  ITEM_DUE_FEATURE,
+  ITEM_FIELDS_FEATURE,
+  MENTIONS_FEATURE,
+  OWNER_GUARD_FEATURE,
+  RELATIONS_FEATURE,
+  type Agent,
+  type EventEnvelope,
+  type ItemKind,
+  type Rpc,
+} from "../api/types";
+import { hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
+import { waitingEntry, type Identity } from "../session";
+import type { BoardController } from "../store/controller";
+import { ItemPanel } from "./BoardView";
+import type { View } from "./bridge";
+import type { PageWalk } from "./itemOpener";
+import type { PresenceUi } from "./Presence";
+import { hasPullRequests } from "./PullRequests";
+
+/** A board loaded in a multi-board view (its controller and reactive store bridge). */
+export interface BoardEntry {
+  id: string;
+  controller: BoardController;
+  view: View;
+}
+
+export interface MultiBoardStreamOptions<E extends BoardEntry> {
+  client: ApiClient;
+  entries: {
+    get: (id: string) => E | undefined;
+    values: () => Iterable<E>;
+  };
+  presence: PresenceUi | null;
+  hasInbox: boolean;
+  /** Fall back to `events_after` polling when SSE slots are full. */
+  poll?: boolean;
+  onState: (state: ConnectionState) => void;
+  onUnauthorized: () => void;
+  /** View handler after the board controller and before the panel listeners. */
+  onEvent: (envelope: EventEnvelope, entry: E | undefined) => void;
+  /** Extra handler after a stream reset has queued every board's controller reset. */
+  onReset?: () => void;
+}
+
+/**
+ * One event stream carrying several boards: restarts as boards load, reload or
+ * drop, resuming from the stream's position or an older snapshot cursor of a
+ * newly loaded board.
+ */
+export class MultiBoardStream<E extends BoardEntry> {
+  private stream: EventStream | null = null;
+  private position: string | null = null;
+  private readonly fresh = new Set<E>();
+  private readonly awaiting = new Set<E>();
+  private readonly taps = new Set<(event: EventEnvelope) => void>();
+  private readonly reloads = new Map<E, Set<() => void>>();
+  private restartQueued = false;
+  private disposed = false;
+
+  constructor(private readonly opts: MultiBoardStreamOptions<E>) {}
+
+  /** Subscribes a panel to stream events; returns the unsubscribe. */
+  tap = (fn: (event: EventEnvelope) => void): (() => void) => {
+    this.taps.add(fn);
+    return () => this.taps.delete(fn);
+  };
+
+  /** Subscribes a panel to reloads of `entry` (after its first snapshot); returns the unsubscribe. */
+  onReload = (entry: E, fn: () => void): (() => void) => {
+    let own = this.reloads.get(entry);
+    if (own === undefined) this.reloads.set(entry, (own = new Set()));
+    own.add(fn);
+    return () => own.delete(fn);
+  };
+
+  /** Wires `entry.controller.onReloaded` to this stream; returns the unsubscribe. */
+  attach(
+    entry: E,
+    hooks?: {
+      onFirst?: () => void;
+      onSubsequent?: () => void;
+      onAny?: () => void;
+    },
+  ): () => void {
+    let first = true;
+    return entry.controller.onReloaded(() => {
+      this.awaiting.delete(entry);
+      this.fresh.add(entry);
+      if (first) {
+        first = false;
+        hooks?.onFirst?.();
+      } else {
+        for (const reload of this.reloads.get(entry) ?? []) reload();
+        hooks?.onSubsequent?.();
+      }
+      hooks?.onAny?.();
+      this.queueRestart();
+    });
+  }
+
+  /** Removes a dropped board from stream bookkeeping. */
+  drop(entry: E): void {
+    this.reloads.delete(entry);
+    this.awaiting.delete(entry);
+    this.fresh.delete(entry);
+  }
+
+  /** Coalesces stream restarts within one microtask. */
+  queueRestart(): void {
+    if (this.restartQueued || this.disposed) return;
+    this.restartQueued = true;
+    queueMicrotask(() => {
+      this.restartQueued = false;
+      if (!this.disposed) this.start();
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stream?.close();
+    this.stream = null;
+  }
+
+  private start(): void {
+    if (this.stream !== null) this.position = this.stream.resumePoint;
+    this.stream?.close();
+    this.stream = null;
+    const ready: E[] = [];
+    for (const entry of this.opts.entries.values()) {
+      if (!entry.controller.isDisposed && !entry.controller.store.boardDeleted && entry.controller.store.cursor !== null && !this.awaiting.has(entry)) {
+        ready.push(entry);
+      }
+    }
+    let after = this.position;
+    for (const entry of ready) {
+      const cursor = entry.controller.store.cursor;
+      if (cursor !== null && (after === null || (this.fresh.has(entry) && cursorSeq(cursor) < cursorSeq(after)))) after = cursor;
+    }
+    this.fresh.clear();
+    if (ready.length === 0 || after === null) return;
+    this.position = after;
+    const boards = ready.map((entry) => entry.id);
+    const query = boards.map((id) => `board=${encodeURIComponent(id)}`).join("&");
+    const presenceStream = this.opts.presence !== null && !this.opts.hasInbox;
+    this.stream = new EventStream({
+      token: this.opts.client.token,
+      path: `/api/v1/events?${query}`,
+      after,
+      ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards, limit, budgeted: true }, signal) } : {}),
+      presence: presenceStream,
+      handlers: {
+        ...(presenceStream && this.opts.presence !== null ? this.opts.presence.handlers : {}),
+        connected: () => {
+          if (presenceStream) this.opts.presence?.handlers.connected();
+          this.opts.client.onStreamConnected?.();
+        },
+        event: (envelope) => {
+          const entry = envelope.board === undefined ? undefined : this.opts.entries.get(envelope.board);
+          if (entry !== undefined) entry.controller.applyEvent(envelope);
+          this.opts.onEvent(envelope, entry);
+          for (const tap of this.taps) {
+            try {
+              tap(envelope);
+            } catch {
+              /* A panel cannot interrupt the stream. */
+            }
+          }
+        },
+        reset: () => {
+          this.stream?.close();
+          this.stream = null;
+          this.position = null;
+          this.fresh.clear();
+          for (const entry of this.opts.entries.values()) {
+            this.awaiting.add(entry);
+            void entry.controller.reset().catch(() => undefined);
+          }
+          this.opts.onReset?.();
+        },
+        state: this.opts.onState,
+        unauthorized: this.opts.onUnauthorized,
+      },
+    });
+  }
+}
+
+export function createMultiBoardPanelState(client: ApiClient) {
+  const [joining, setJoining] = createSignal(false);
+  const attachments = hasAttachments(client.manifest)
+    ? { upload: client.uploadAttachment.bind(client), download: client.downloadAttachment.bind(client) }
+    : undefined;
+  return { joining, setJoining, attachments };
+}
+
+export interface MultiBoardItemPanelProps<E extends BoardEntry> {
+  client: ApiClient;
+  identity: Identity;
+  entry: E;
+  stream: MultiBoardStream<E>;
+  state: ReturnType<typeof createMultiBoardPanelState>;
+  number: number;
+  mount: number;
+  kind: ItemKind;
+  addressBoard?: string;
+  slug: () => string;
+  boardSlug: (id: string) => string | undefined;
+  rpc?: Rpc;
+  agents: Accessor<Agent[] | undefined>;
+  presence: PresenceUi | null;
+  notify: (text: string) => void;
+  onLabelsTick?: () => void;
+  relocate: (board: string, number: number, slug?: string) => void;
+  close: () => void;
+  layout?: "page" | "peek" | "pane";
+  walk?: PageWalk;
+  shown?: (up: boolean) => void;
+  expand?: () => void;
+  deleted: (ref: string) => void;
+  remount: () => void;
+  onUnauthorized: () => void;
+}
+
+/** Hosts `ItemPanel` for one board in a multi-board view (feature flags, membership, join and stream hooks). */
+export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemPanelProps<E>): JSX.Element {
+  const manifest = props.client.manifest;
+  const store = props.entry.controller.store;
+  const { joining, setJoining, attachments } = props.state;
+  const member = createMemo(() => {
+    props.entry.view.board();
+    return store.member;
+  });
+  const admin = createMemo(() => {
+    props.entry.view.board();
+    return store.admin;
+  });
+  return (
+    <ItemPanel
+      number={props.number}
+      mount={props.mount}
+      boardId={props.entry.id}
+      addressBoard={props.addressBoard}
+      slug={props.slug}
+      estimateScale={() => {
+        props.entry.view.board();
+        return store.board()?.estimate_scale;
+      }}
+      kind={props.kind}
+      rpc={props.rpc ?? props.client.rpc}
+      self={props.client.agent?.id ?? null}
+      member={member}
+      membershipMark={() => store.membershipMark}
+      refusedNotMember={(mark) => props.entry.controller.refusedNotMember(mark)}
+      admin={admin}
+      refusedNotAdmin={(mark) => props.entry.controller.refusedNotAdmin(mark)}
+      pullRequests={hasPullRequests(manifest)}
+      dependencies={hasDependencies(manifest)}
+      due={manifest?.features.includes(ITEM_DUE_FEATURE) ?? false}
+      fields={manifest?.features.includes(ITEM_FIELDS_FEATURE) ?? false}
+      subscriptionLevels={hasSubscriptionLevels(manifest)}
+      waiting={waitingEntry(props.identity, manifest?.features ?? null) !== "hidden"}
+      account={props.identity}
+      ownerGuard={manifest?.features.includes(OWNER_GUARD_FEATURE) ?? false}
+      mentions={manifest?.features.includes(MENTIONS_FEATURE) ?? false}
+      relations={manifest?.features.includes(RELATIONS_FEATURE) ?? false}
+      crossBoardDependencies={manifest?.features.includes(CROSS_BOARD_DEPENDENCIES_FEATURE) ?? false}
+      boardSlug={props.boardSlug}
+      features={manifest?.features}
+      attachmentQuota={manifest?.limits?.attachment_board_quota_bytes}
+      relocate={props.relocate}
+      onMoved={(fn) => props.entry.controller.onMoved(fn)}
+      attachments={attachments}
+      join={() => {
+        if (joining()) return;
+        setJoining(true);
+        props.entry.controller.join().then(
+          () => setJoining(false),
+          (e: unknown) => {
+            setJoining(false);
+            if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
+            else if (!(isApiError(e) && e.code === "forbidden")) props.notify(`Could not join board ${props.slug()}: ${e instanceof Error ? e.message : "error"}`);
+          },
+        );
+      }}
+      joining={joining}
+      label={(id) => store.label(id)}
+      labelsTick={() => {
+        props.onLabelsTick?.();
+        props.entry.view.labels();
+      }}
+      labelCatalog={() => store.labels()}
+      agents={props.agents}
+      presence={props.presence}
+      tap={props.stream.tap}
+      onReload={(fn) => props.stream.onReload(props.entry, fn)}
+      close={props.close}
+      layout={props.layout}
+      walk={props.walk}
+      shown={props.shown}
+      expand={props.expand}
+      deleted={props.deleted}
+      remount={props.remount}
+      onUnauthorized={props.onUnauthorized}
+    />
+  );
+}

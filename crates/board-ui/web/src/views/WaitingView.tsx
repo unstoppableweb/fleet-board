@@ -21,34 +21,28 @@
 //   returns to the list without closing the panel.
 import { createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, Show, untrack, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import { EventStream, type ConnectionState } from "../api/sse";
-import { cursorSeq, CROSS_BOARD_DEPENDENCIES_FEATURE, ITEM_DUE_FEATURE, ITEM_FIELDS_FEATURE, MENTIONS_FEATURE, OWNER_GUARD_FEATURE, RELATIONS_FEATURE, BOARD_ROLES_FEATURE, type EventEnvelope, type ItemCard, type Rpc } from "../api/types";
+import type { ConnectionState } from "../api/sse";
+import { BOARD_ROLES_FEATURE, type ItemCard, type Rpc } from "../api/types";
 import { setHash } from "../egress";
-import { hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
 import { onDraftsChanged, relocate, unsavedPlaces } from "../navGuard";
 import { itemHash, parseUnifiedRoute } from "../route";
 import { redactText } from "../safeLinks";
-import { waitingEntry, type Identity } from "../session";
+import type { Identity } from "../session";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { askedBy, countText, WAITING_PAGE } from "../store/waiting";
 import { boardsToDrop, nextAfter, PAGE_CAP, rowsOf, WaitingPages, type TriageRow } from "../store/triage";
 import { Button } from "../ui/Button";
 import { SearchField } from "../ui/SearchField";
-import { Connection } from "./BoardView";
-import { bridge, type View } from "./bridge";
+import { bridge } from "./bridge";
 import { Entries } from "./entries";
 import { minuteNow } from "./clock";
-import { ago, InboxButton, type InboxUi } from "./Inbox";
-import { lazyPanel } from "./lazy";
+import { ago, type InboxUi } from "./Inbox";
+import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
 import type { PresenceUi } from "./Presence";
-import { hasPullRequests } from "./PullRequests";
-import { SignedIn } from "./SignedIn";
-import { Brand } from "./Topbar";
-import { WaitingEntry, type WaitingUi } from "./Waiting";
+import { createToast, Topbar } from "./Topbar";
+import type { WaitingUi } from "./Waiting";
 import "../styles/waiting-view.css";
-
-const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item");
 
 /** One column below this width (docs/design/layout.md). */
 const NARROW = "(max-width: 767px)";
@@ -74,25 +68,12 @@ export interface WaitingViewProps {
   onUnauthorized: () => void;
 }
 
-/** A board with an item opened here. */
-interface Entry {
-  id: string;
-  controller: BoardController;
-  view: View;
-}
-
 export default function WaitingView(props: WaitingViewProps): JSX.Element {
   const manifest = props.client.manifest;
   const feed = props.waiting.feed;
   const owner = getOwner();
   const [conn, setConn] = createSignal<ConnectionState>("connecting");
-  const [toast, setToast] = createSignal<string | null>(null);
-  let toastTimer: ReturnType<typeof setTimeout> | undefined;
-  const notify = (text: string): void => {
-    setToast(text);
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => setToast(null), 5000);
-  };
+  const { notify, view: toast, dispose: disposeToast } = createToast("status", false);
 
   // ---- Rows ----
   const [filter, setFilter] = createSignal("");
@@ -432,114 +413,54 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   // ---- Boards and their stream ----
   const roles = manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false;
   /** Each board's entry in its own root: dropping it releases its controller, bridge and listeners. */
-  const entries = new Entries<Entry>(owner);
+  const entries = new Entries<BoardEntry>(owner);
   const [boardsTick, setBoardsTick] = createSignal(0, { equals: false });
-  let stream: EventStream | null = null;
-  let position: string | null = null;
-  const fresh = new Set<Entry>();
-  /** Boards reset by a stream reset, until their new snapshot: their cursors are invalid. */
-  const awaiting = new Set<Entry>();
-  const taps = new Set<(event: EventEnvelope) => void>();
-  const reloads = new Map<Entry, Set<() => void>>();
-  const startStream = (): void => {
-    if (stream !== null) position = stream.resumePoint;
-    stream?.close();
-    stream = null;
-    const ready = [...entries.values()].filter((entry) => !entry.controller.isDisposed && !entry.controller.store.boardDeleted && entry.controller.store.cursor !== null && !awaiting.has(entry));
-    let after = position;
-    for (const entry of ready) {
-      const cursor = entry.controller.store.cursor;
-      if (cursor !== null && (after === null || (fresh.has(entry) && cursorSeq(cursor) < cursorSeq(after)))) after = cursor;
-    }
-    fresh.clear();
-    if (ready.length === 0 || after === null) return;
-    position = after;
-    const presenceStream = props.presence !== null && props.inbox === null;
-    stream = new EventStream({
-      token: props.client.token,
-      path: `/api/v1/events?${ready.map((entry) => `board=${encodeURIComponent(entry.id)}`).join("&")}`,
-      after,
-      presence: presenceStream,
-      handlers: {
-        ...(presenceStream && props.presence !== null ? props.presence.handlers : {}),
-        connected: () => {
-          if (presenceStream) props.presence?.handlers.connected();
-          props.client.onStreamConnected?.();
-        },
-        event: (envelope) => {
-          if (envelope.board !== undefined) entries.get(envelope.board)?.controller.applyEvent(envelope);
-          props.waiting.applyBoardEvent(envelope);
-          // Read the list again only for events that change it, for a row the view lists (any page, or read
-          // on its own): a wait or a title changed, or the item was deleted or moved to another board.
-          const data = (envelope.data ?? {}) as { item_id?: unknown; fields?: unknown };
-          const touched = envelope.item ?? data.item_id;
-          const fields = Array.isArray(data.fields) ? data.fields : [];
-          const changesList = envelope.kind === "item_deleted" || envelope.kind === "item_board_changed" || (envelope.kind === "item_updated" && (fields.includes("waiting_on") || fields.includes("title")));
-          // A new list read; the address item's read follows it when that read does not list the item.
-          if (changesList && typeof touched === "string" && untrack(listIds).includes(touched)) pages.refresh();
-          for (const tap of taps) {
-            try { tap(envelope); } catch { /* A panel cannot interrupt the stream. */ }
-          }
-        },
-        reset: () => {
-          stream?.close();
-          stream = null;
-          position = null;
-          fresh.clear();
-          for (const entry of entries.values()) {
-            awaiting.add(entry);
-            void entry.controller.reset().catch(() => undefined);
-          }
-          // A reset discards everything (docs/ARCHITECTURE.md): the list, a read in flight, the feed's page and
-          // the address read belong to the old timeline. The view shows fresh reads only; a new visit reads the address.
-          pages.clear();
-          feedFallback = false;
-          dropRead();
-          setExtra(null);
-          setPickedId(null);
-          readFor = null;
-          setVisit((n) => n + 1);
-          setPagesState("loading");
-          setPagesTick(0);
-          void feed.load();
-          rereadAll();
-        },
-        state: setConn,
-        unauthorized: props.onUnauthorized,
-      },
-    });
-  };
   /** Reads the list again (one read at a time; a call meanwhile is one read after it); the address item's read follows it. */
   const rereadAll = (): void => pages.refresh();
+  const stream = new MultiBoardStream<BoardEntry>({
+    client: props.client,
+    entries,
+    presence: props.presence,
+    hasInbox: props.inbox !== null,
+    onState: setConn,
+    onUnauthorized: props.onUnauthorized,
+    onEvent: (envelope) => {
+      props.waiting.applyBoardEvent(envelope);
+      // Read the list again only for events that change it, for a row the view lists (any page, or read
+      // on its own): a wait or a title changed, or the item was deleted or moved to another board.
+      const data = (envelope.data ?? {}) as { item_id?: unknown; fields?: unknown };
+      const touched = envelope.item ?? data.item_id;
+      const fields = Array.isArray(data.fields) ? data.fields : [];
+      const changesList = envelope.kind === "item_deleted" || envelope.kind === "item_board_changed" || (envelope.kind === "item_updated" && (fields.includes("waiting_on") || fields.includes("title")));
+      // A new list read; the address item's read follows it when that read does not list the item.
+      if (changesList && typeof touched === "string" && untrack(listIds).includes(touched)) pages.refresh();
+    },
+    onReset: () => {
+      // A reset discards everything (docs/ARCHITECTURE.md): the list, a read in flight, the feed's page and
+      // the address read belong to the old timeline. The view shows fresh reads only; a new visit reads the address.
+      pages.clear();
+      feedFallback = false;
+      dropRead();
+      setExtra(null);
+      setPickedId(null);
+      readFor = null;
+      setVisit((n) => n + 1);
+      setPagesState("loading");
+      setPagesTick(0);
+      void feed.load();
+      rereadAll();
+    },
+  });
   const connection = (): ConnectionState => {
     boardsTick();
     return entries.size === 0 ? "live" : conn();
   };
-  let restartQueued = false;
   /** The board's entry, made (and loaded) the first time one of its items opens here. */
-  const entryFor = (id: string): Entry =>
+  const entryFor = (id: string): BoardEntry =>
     entries.open(id, () => {
       const controller = new BoardController(props.client.rpc, id, { kind: "task", self: props.client.agent?.id ?? null, roles });
-      const entry: Entry = { id, controller, view: bridge(controller.store) };
-      let first = true;
-      onCleanup(
-        controller.onReloaded(() => {
-          awaiting.delete(entry);
-          fresh.add(entry);
-          if (!first) {
-            for (const reload of reloads.get(entry) ?? []) reload();
-            rereadAll();
-          }
-          first = false;
-          setBoardsTick(0);
-          if (restartQueued) return;
-          restartQueued = true;
-          queueMicrotask(() => {
-            restartQueued = false;
-            startStream();
-          });
-        }),
-      );
+      const entry: BoardEntry = { id, controller, view: bridge(controller.store) };
+      onCleanup(stream.attach(entry, { onSubsequent: rereadAll, onAny: () => setBoardsTick(0) }));
       onCleanup(() => controller.dispose());
       void controller.load().catch((error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
@@ -554,34 +475,23 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       for (const id of drop) {
         const entry = entries.get(id);
         if (entry === undefined) continue;
-        reloads.delete(entry);
-        awaiting.delete(entry);
-        fresh.delete(entry);
+        stream.drop(entry);
         entries.drop(id);
       }
       setBoardsTick(0);
-      if (restartQueued) return;
-      restartQueued = true;
-      queueMicrotask(() => {
-        restartQueued = false;
-        startStream();
-      });
+      stream.queueRestart();
     });
   });
   onCleanup(() => {
-    stream?.close();
+    stream.dispose();
     entries.dropAll();
-    clearTimeout(toastTimer);
+    disposeToast();
   });
 
   // ---- The panel ----
   const [agents] = createResource(() => listAgents(props.client.rpc).catch(() => []));
   const [panelMount, setPanelMount] = createSignal(0);
-  const [joining, setJoining] = createSignal(false);
-  const prFeature = hasPullRequests(manifest);
-  const attachmentTransport = hasAttachments(manifest)
-    ? { upload: props.client.uploadAttachment.bind(props.client), download: props.client.downloadAttachment.bind(props.client) }
-    : undefined;
+  const panelState = createMultiBoardPanelState(props.client);
   const panelKey = (): string | undefined => {
     const row = paneRow();
     return row === null || (row.card.id === deletedId() && !paneDirty()) ? undefined : `${row.card.board_id} ${row.card.number} ${panelMount()}`;
@@ -591,19 +501,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
 
   return (
     <div class="app waiting-app">
-      <header class="topbar">
-        <Brand />
-        <span class="crumb-sep" aria-hidden="true">
-          /
-        </span>
-        <h1 class="board-name">Waiting on you</h1>
-        <span class="spacer" />
-        <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={manifest} />
-        <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-        <SignedIn agent={props.client.agent} identity={props.identity} />
-        {/* No board opened yet: no stream of its own (the feed follows the inbox's). */}
-        <Connection state={connection()} />
-      </header>
+      <Topbar client={props.client} identity={props.identity} title="Waiting on you" waiting={props.waiting} inbox={props.inbox} connection={connection()} />
       <div class="waiting-view" data-testid="waiting-view" data-open={props.item() !== null ? "true" : undefined}>
         <section class="waiting-gutter" aria-label="Waiting on you">
           <div class="waiting-gutter-head">
@@ -743,89 +641,31 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
               if (row === null) return null;
               const card = row.card;
               const entry = entryFor(card.board_id);
-              const store = entry.controller.store;
-              const member = createMemo(() => {
-                entry.view.board();
-                return store.member;
-              });
-              const admin = createMemo(() => {
-                entry.view.board();
-                return store.admin;
-              });
-              const slug = (): string => slugOf(card);
               const order = (): string[] => visible().map((r) => r.card.id);
               return (
-                <ItemPanel
+                <MultiBoardItemPanel
+                  client={props.client}
+                  identity={props.identity}
+                  entry={entry}
+                  stream={stream}
+                  state={panelState}
                   number={card.number}
                   mount={panelMount()}
-                  boardId={card.board_id}
-                  addressBoard={card.board_id}
-                  slug={slug}
-                  estimateScale={() => {
-                    entry.view.board();
-                    return store.board()?.estimate_scale;
-                  }}
                   kind={card.kind}
-                  rpc={paneRpc}
-                  self={props.client.agent?.id ?? null}
-                  member={member}
-                  membershipMark={() => store.membershipMark}
-                  refusedNotMember={(mark) => entry.controller.refusedNotMember(mark)}
-                  admin={admin}
-                  refusedNotAdmin={(mark) => entry.controller.refusedNotAdmin(mark)}
-                  pullRequests={prFeature}
-                  dependencies={hasDependencies(manifest)}
-                  due={manifest?.features.includes(ITEM_DUE_FEATURE) ?? false}
-                  fields={manifest?.features.includes(ITEM_FIELDS_FEATURE) ?? false}
-                  subscriptionLevels={hasSubscriptionLevels(manifest)}
-                  waiting={waitingEntry(props.identity, manifest?.features ?? null) !== "hidden"}
-                  account={props.identity}
-                  ownerGuard={manifest?.features.includes(OWNER_GUARD_FEATURE) ?? false}
-                  mentions={manifest?.features.includes(MENTIONS_FEATURE) ?? false}
-                  relations={manifest?.features.includes(RELATIONS_FEATURE) ?? false}
-                  crossBoardDependencies={manifest?.features.includes(CROSS_BOARD_DEPENDENCIES_FEATURE) ?? false}
+                  addressBoard={card.board_id}
+                  slug={() => slugOf(card)}
                   boardSlug={(id) => feed.slug(id)}
-                  features={manifest?.features}
-                  attachmentQuota={manifest?.limits?.attachment_board_quota_bytes}
+                  rpc={paneRpc}
+                  agents={agents}
+                  presence={props.presence}
+                  notify={notify}
+                  onLabelsTick={() => boardsTick()}
                   relocate={(to, number) => {
                     // Moved to another board: read the list again and follow it to its new address.
                     void feed.load();
                     pages.refresh();
                     pick = { key: `${to}#${number}`, id: card.id };
                     relocate(waitingItemHash(to, number));
-                  }}
-                  onMoved={(fn) => entry.controller.onMoved(fn)}
-                  attachments={attachmentTransport}
-                  join={() => {
-                    if (joining()) return;
-                    setJoining(true);
-                    entry.controller.join().then(
-                      () => setJoining(false),
-                      (e: unknown) => {
-                        setJoining(false);
-                        if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-                        else if (!(isApiError(e) && e.code === "forbidden")) notify(`Could not join board ${slug()}: ${e instanceof Error ? e.message : "error"}`);
-                      },
-                    );
-                  }}
-                  joining={joining}
-                  label={(id) => store.label(id)}
-                  labelsTick={() => {
-                    boardsTick();
-                    entry.view.labels();
-                  }}
-                  labelCatalog={() => store.labels()}
-                  agents={() => agents()}
-                  presence={props.presence}
-                  tap={(fn) => {
-                    taps.add(fn);
-                    return () => taps.delete(fn);
-                  }}
-                  onReload={(fn) => {
-                    let own = reloads.get(entry);
-                    if (own === undefined) reloads.set(entry, (own = new Set()));
-                    own.add(fn);
-                    return () => own.delete(fn);
                   }}
                   close={backToList}
                   layout="pane"
@@ -852,11 +692,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
           </Show>
         </div>
       </div>
-      <Show when={toast()}>
-        <div class="toast" role="status" data-testid="toast">
-          {redactText(toast() ?? "")}
-        </div>
-      </Show>
+      {toast()}
     </div>
   );
 }
