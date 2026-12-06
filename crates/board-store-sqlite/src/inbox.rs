@@ -663,6 +663,7 @@ pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEv
     let mut m = Mutation {
         conn,
         ctx: &ctx,
+        now_at_write: now,
         events: Vec::new(),
         inbox_events: Vec::new(),
         mention_notices: Vec::new(),

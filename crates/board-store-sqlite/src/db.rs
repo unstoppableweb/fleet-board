@@ -1762,6 +1762,8 @@ pub(crate) fn remember(conn: &Connection, ctx: &WriteCtx, result: &Outcome) -> R
 pub(crate) struct Mutation<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) ctx: &'a WriteCtx,
+    /// Writer-side timestamp computed when the job starts (`max(ctx.now, clock)`).
+    pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
     pub(crate) inbox_events: Vec<Arc<board_core::InboxEvent>>,
     pub(crate) mention_notices: Vec<board_core::MentionNotice>,

@@ -190,6 +190,16 @@ pub struct ThreadChanged {
     pub changed: Option<bool>,
 }
 
+/// Result of one bounded agent-expiry sweep pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExpirySweep {
+    /// Agents disabled in this pass.
+    pub disabled: Vec<AgentId>,
+    /// Whether the pass reached its wait-marking budget and another pass is
+    /// needed to finish marking and disabling due agents.
+    pub more: bool,
+}
+
 /// A read result and the cursor for the snapshot it observed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot<T> {
@@ -806,7 +816,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         &self,
         ctx: &WriteCtx,
         limit: u32,
-    ) -> Result<Written<Vec<AgentId>>, StoreError>;
+    ) -> Result<Written<ExpirySweep>, StoreError>;
     /// Reads the next indexed active-agent expiry, whether it is due or future.
     async fn next_agent_expiry(&self) -> Result<Option<Timestamp>, StoreError>;
     /// Records a pending fleet-session change, cancels its frozen batch and re-arms unread work.

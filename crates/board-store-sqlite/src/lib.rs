@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -118,6 +118,60 @@ impl CommitProbeSlot {
     }
 }
 
+/// Clock read on the writer thread when a write job starts (`Timestamp::now`
+/// by default; tests can override it with `test_support::set_writer_clock`).
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+struct WriterClockSlot(Arc<std::sync::RwLock<Arc<dyn Fn() -> Timestamp + Send + Sync>>>);
+
+#[cfg(feature = "test-support")]
+impl Default for WriterClockSlot {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::RwLock::new(Arc::new(Timestamp::now))))
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl WriterClockSlot {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn now(&self) -> Timestamp {
+        let guard = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clock: Arc<dyn Fn() -> Timestamp + Send + Sync> = Arc::clone(&guard);
+        drop(guard);
+        clock()
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl std::fmt::Debug for WriterClockSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriterClockSlot")
+    }
+}
+
+/// Without `test-support` the writer reads the real clock directly.
+#[cfg(not(feature = "test-support"))]
+#[derive(Debug, Clone)]
+struct WriterClockSlot;
+
+#[cfg(not(feature = "test-support"))]
+impl WriterClockSlot {
+    fn new() -> Self {
+        Self
+    }
+
+    fn now(&self) -> Timestamp {
+        let _ = self;
+        Timestamp::now()
+    }
+}
+
 /// The redaction generation: `started` rises before a batch with a
 /// comment delete or purge commits, `finished` after the commit ends.
 #[derive(Debug, Default)]
@@ -176,6 +230,10 @@ pub struct SqliteStore {
     /// The cap of the small-set path of a `query_items` page
     /// ([`board_core::limits::QUERY_SMALL_SET_CAP`]). Tests can change it.
     query_small_set_cap: AtomicUsize,
+    /// Clock read when each write job starts on the writer thread.
+    writer_clock: WriterClockSlot,
+    /// Maximum active waits marked per expiry sweep pass.
+    wait_mark_batch: AtomicU32,
     /// A test hook that budgeted pages call at each check
     /// (`test_support::set_query_probe`). Built only with `test-support`.
     #[cfg(feature = "test-support")]
@@ -317,6 +375,8 @@ impl SqliteStore {
             stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
             query_budget_ms: AtomicU64::new(board_core::limits::QUERY_PAGE_BUDGET_MS),
             query_small_set_cap: AtomicUsize::new(board_core::limits::QUERY_SMALL_SET_CAP),
+            writer_clock: WriterClockSlot::new(),
+            wait_mark_batch: AtomicU32::new(operations::WAIT_MARK_BATCH),
             #[cfg(feature = "test-support")]
             query_probe: budget::ProbeSlot::default(),
             #[cfg(feature = "test-support")]
@@ -485,15 +545,18 @@ impl SqliteStore {
         let now = ctx.now.0;
         let ctx = ctx.clone();
         let store_id = self.store_id;
+        let writer_clock = self.writer_clock.clone();
         let (reply, receive) = oneshot::channel();
         let work = Box::new(move |conn: &Connection| {
             db::authorize_write(conn, &ctx)?;
             if let Some(outcome) = db::replay(conn, &ctx)? {
                 return Ok(outcome);
             }
+            let now_at_write = ctx.now.max(writer_clock.now());
             let mut mutation = db::Mutation {
                 conn,
                 ctx: &ctx,
+                now_at_write,
                 events: Vec::new(),
                 inbox_events: Vec::new(),
                 mention_notices: Vec::new(),
@@ -1473,6 +1536,23 @@ pub mod test_support {
         store
             .query_small_set_cap
             .store(cap, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets the clock that write jobs read on the writer thread when they start.
+    pub fn set_writer_clock(
+        store: &crate::SqliteStore,
+        clock: Arc<dyn Fn() -> board_core::Timestamp + Send + Sync>,
+    ) {
+        if let Ok(mut slot) = store.writer_clock.0.write() {
+            *slot = clock;
+        }
+    }
+
+    /// Sets the maximum number of active waits marked per expiry sweep pass.
+    pub fn set_wait_mark_batch(store: &crate::SqliteStore, batch: u32) {
+        store
+            .wait_mark_batch
+            .store(batch, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// For each small-set candidate of `query`, in the filter's order,

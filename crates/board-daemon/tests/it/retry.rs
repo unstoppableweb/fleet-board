@@ -337,7 +337,7 @@ impl Store for GateStore {
         &self,
         ctx: &WriteCtx,
         limit: u32,
-    ) -> Result<Written<Vec<board_core::AgentId>>, StoreError> {
+    ) -> Result<Written<board_store::ExpirySweep>, StoreError> {
         self.inner.expire_agents(ctx, limit).await
     }
     async fn next_agent_expiry(&self) -> Result<Option<Timestamp>, StoreError> {
@@ -1932,7 +1932,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         concrete.expire_agents(&sweep_ctx, 1),
     );
     assert!(write_result.is_err_and(|error| error.code == ErrorCode::Unauthorized));
-    assert!(sweep_result?.value.contains(&registered.id));
+    assert!(sweep_result?.value.disabled.contains(&registered.id));
     assert!(matches!(
         concrete
             .resolve_board(&BoardRef::Slug("expired-write".parse()?))

@@ -4750,7 +4750,7 @@ async fn expiring_context(
 /// are skipped.
 pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     const EXPIRED_TARGET_REFUSAL: &str = "owners, subscribers and waited-on agents must be active";
-    let base_now = 1_000_000;
+    let base_now = Timestamp::now().0;
     let expires_at = Timestamp(base_now + 60_000);
 
     let asker = context_as(store.as_ref(), "exp-wait-asker", base_now).await?;
@@ -4982,7 +4982,8 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         surface: None,
     };
     let swept = store.expire_agents(&admin_sweep, 10).await?;
-    assert!(swept.value.contains(&sweep_target_id));
+    assert!(swept.value.disabled.contains(&sweep_target_id));
+    assert!(!swept.value.more);
 
     let after_card = store.get_item(active_task.id).await?.value.card;
     assert_eq!(after_card.version, before_card.version);
@@ -5045,16 +5046,12 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?;
     assert_eq!(asker_notices.items.len(), 1);
-    let expected_subject = format!(
-        "{}#{} {}: Wait target expired",
-        board.slug, active_task.number, active_task.title
-    );
     assert_eq!(
         asker_notices.items[0]
             .subject
             .as_ref()
             .map(MessageSubject::as_str),
-        Some(expected_subject.as_str())
+        Some("Wait target expired")
     );
     let notice_body = asker_notices.items[0].body.as_str();
     assert_eq!(
@@ -5078,7 +5075,8 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     // Second sweep writes no event and no notice.
     let before_second_head = store.head().await?;
     let second = store.expire_agents(&admin_sweep, 10).await?;
-    assert!(matches!(second.value.as_slice(), []));
+    assert!(matches!(second.value.disabled.as_slice(), []));
+    assert!(!second.value.more);
     assert!(matches!(second.events.as_slice(), []));
     assert_eq!(store.head().await?, before_second_head);
     assert_eq!(
@@ -5127,7 +5125,8 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         surface: None,
     };
     let swept_human = store.expire_agents(&admin_human_sweep, 10).await?;
-    assert!(swept_human.value.contains(&human_target_id));
+    assert!(swept_human.value.disabled.contains(&human_target_id));
+    assert!(!swept_human.value.more);
     assert!(
         !swept_human
             .events
@@ -5146,14 +5145,14 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
-/// A wait whose stored text the guard refuses is skipped by the sweep.
+/// A wait whose stored text or card fields the guard refuses is skipped by the sweep.
 pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> CaseResult {
     let refused_text = format!("bat_{}", "a".repeat(52));
     assert!(
         board_core::holds_token(&refused_text),
         "the fixture has the refused shape"
     );
-    let base_now = 2_000_000;
+    let base_now = Timestamp::now().0;
     let expires_at = Timestamp(base_now + 60_000);
     let asker = context_as(store.as_ref(), "exp-stored-asker", base_now).await?;
     let asker_id = actor_id(&asker)?;
@@ -5188,7 +5187,36 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
             Precondition::default(),
         )
         .await?;
-    let clean_task = make_item(&store, board.id, None, "Clean stored wait", base_now + 2)
+    let field_refused_task = make_item(&store, board.id, None, "Refused field wait", base_now + 2)
+        .await?
+        .item;
+    store
+        .update_item(
+            &asker,
+            field_refused_task.id,
+            ItemPatch {
+                set_fields: board_core::ItemFields::from([(
+                    board_core::FieldKey::parse("note")?,
+                    board_core::FieldValue::parse(&format!("field {refused_text}"))?,
+                )]),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .set_waiting(
+            &asker,
+            field_refused_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Waiting on field task?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let clean_task = make_item(&store, board.id, None, "Clean stored wait", base_now + 3)
         .await?
         .item;
     store
@@ -5205,6 +5233,7 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
         .await?;
     store.mark_read(&asker, None).await?;
     let before_refused = store.get_item(refused_task.id).await?.value.card;
+    let before_field_refused = store.get_item(field_refused_task.id).await?.value.card;
 
     let admin_sweep = WriteCtx {
         actor: ActorRef::LocalAdmin,
@@ -5213,7 +5242,8 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
         surface: None,
     };
     let swept = store.expire_agents(&admin_sweep, 10).await?;
-    assert!(swept.value.contains(&target_id));
+    assert!(swept.value.disabled.contains(&target_id));
+    assert!(!swept.value.more);
     assert!(
         !swept
             .events
@@ -5224,6 +5254,17 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
     assert_eq!(
         store.get_item(refused_task.id).await?.value.card,
         before_refused
+    );
+    assert!(
+        !swept
+            .events
+            .iter()
+            .any(|event| event.item == Some(field_refused_task.id)),
+        "the skipped wait has no new event"
+    );
+    assert_eq!(
+        store.get_item(field_refused_task.id).await?.value.card,
+        before_field_refused
     );
     assert!(swept.events.iter().any(|event| matches!(
         &event.body,
@@ -5253,13 +5294,334 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
         )
         .await?;
     assert_eq!(notices.items.len(), 1);
-    let subject = notices.items[0]
-        .subject
-        .as_ref()
-        .map_or("", MessageSubject::as_str);
-    assert!(subject.contains(clean_task.title.as_str()));
-    assert!(!subject.contains(refused_task.title.as_str()));
+    assert_eq!(
+        notices.items[0]
+            .subject
+            .as_ref()
+            .map(MessageSubject::as_str),
+        Some("Wait target expired")
+    );
+    assert_eq!(
+        notices.items[0]
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.item),
+        Some(clean_task.id)
+    );
     assert!(!notices.items[0].body.as_str().contains(&refused_text));
+    Ok(())
+}
+
+/// Clearing a wait and sweeping its expiring target in any order leaves no
+/// marker after the clear and ends with the wait cleared.
+pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> CaseResult {
+    fn split_wait_events(
+        events: &[board_core::Event],
+    ) -> (Vec<board_core::Seq>, Vec<board_core::Seq>) {
+        let mut markers = Vec::new();
+        let mut clears = Vec::new();
+        for event in events {
+            let EventBody::ItemUpdated {
+                changes: Some(changes),
+                ..
+            } = &event.body
+            else {
+                continue;
+            };
+            for change in changes {
+                match change {
+                    ItemChange::WaitingOn {
+                        from: Some(from),
+                        to: Some(to),
+                        target_expired: true,
+                        ..
+                    } if from == to => markers.push(event.seq),
+                    ItemChange::WaitingOn {
+                        from: Some(_),
+                        to: None,
+                        target_expired: false,
+                        ..
+                    } => clears.push(event.seq),
+                    _ => {}
+                }
+            }
+        }
+        (markers, clears)
+    }
+
+    let base_now = Timestamp::now().0;
+    let expires_at = Timestamp(base_now + 60_000);
+    let asker = context_as(store.as_ref(), "exp-race-asker", base_now).await?;
+    let asker_id = actor_id(&asker)?;
+    let board = make_board(&store, "wait-expired-race", base_now)
+        .await?
+        .board;
+    store.join_board(&asker, board.id).await?;
+    let admin_sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: expires_at,
+        idempotency: None,
+        surface: None,
+    };
+
+    // Pinned order 1: clear by the target's comment, then sweep.
+    let comment_target = expiring_context(
+        store.as_ref(),
+        "exp-race-comment-first",
+        AgentKind::Agent,
+        base_now,
+        60,
+        11,
+    )
+    .await?;
+    let comment_target_id = actor_id(&comment_target)?;
+    store.join_board(&comment_target, board.id).await?;
+    let comment_item = make_item(&store, board.id, None, "Clear then sweep", base_now + 1)
+        .await?
+        .item;
+    store
+        .set_waiting(
+            &asker,
+            comment_item.id,
+            board_core::SetWaiting {
+                agent: comment_target_id,
+                question: WaitingQuestion::parse("Can you answer before expiry?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&asker, None).await?;
+    store
+        .add_comment(
+            &comment_target,
+            comment_item.id,
+            CommentBody::parse("Answering before the sweep")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    store.expire_agents(&admin_sweep, 10).await?;
+    let history = store
+        .item_history(comment_item.id, PageRequest::first())
+        .await?
+        .items;
+    let (markers, clears) = split_wait_events(&history);
+    assert!(matches!(markers.as_slice(), []));
+    assert_eq!(clears.len(), 1);
+    let notices = store
+        .list_inbox(
+            asker_id,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .into_iter()
+        .filter(|message| {
+            message.reference.as_ref().and_then(|r| r.item) == Some(comment_item.id)
+                && message.subject.as_ref().map(MessageSubject::as_str)
+                    == Some("Wait target expired")
+        })
+        .count();
+    assert_eq!(notices, 0);
+    assert_eq!(
+        store.get_item(comment_item.id).await?.value.card.waiting_on,
+        None
+    );
+
+    // Pinned order 2: sweep, then clear.
+    let sweep_target = expiring_context(
+        store.as_ref(),
+        "exp-race-sweep-first",
+        AgentKind::Agent,
+        base_now,
+        60,
+        12,
+    )
+    .await?;
+    let sweep_target_id = actor_id(&sweep_target)?;
+    store.join_board(&sweep_target, board.id).await?;
+    let sweep_item = make_item(&store, board.id, None, "Sweep then clear", base_now + 2)
+        .await?
+        .item;
+    let sweep_wait_id = store
+        .set_waiting(
+            &asker,
+            sweep_item.id,
+            board_core::SetWaiting {
+                agent: sweep_target_id,
+                question: WaitingQuestion::parse("Will expire before clear")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store.mark_read(&asker, None).await?;
+    store.expire_agents(&admin_sweep, 10).await?;
+    store
+        .clear_waiting(
+            &asker,
+            sweep_item.id,
+            sweep_wait_id,
+            Precondition::default(),
+        )
+        .await?;
+    let history = store
+        .item_history(sweep_item.id, PageRequest::first())
+        .await?
+        .items;
+    let (markers, clears) = split_wait_events(&history);
+    assert_eq!(markers.len(), 1);
+    assert_eq!(clears.len(), 1);
+    assert!(markers[0] < clears[0]);
+    let notices = store
+        .list_inbox(
+            asker_id,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .into_iter()
+        .filter(|message| {
+            message.reference.as_ref().and_then(|r| r.item) == Some(sweep_item.id)
+                && message.subject.as_ref().map(MessageSubject::as_str)
+                    == Some("Wait target expired")
+        })
+        .count();
+    assert_eq!(notices, 1);
+    assert_eq!(
+        store.get_item(sweep_item.id).await?.value.card.waiting_on,
+        None
+    );
+
+    // Thirty concurrent rounds racing clear against the expiry sweep.
+    for round in 0_u8..30 {
+        let target = expiring_context(
+            store.as_ref(),
+            &format!("exp-race-t-{round}"),
+            AgentKind::Agent,
+            base_now,
+            60,
+            20 + round,
+        )
+        .await?;
+        let target_id = actor_id(&target)?;
+        store.join_board(&target, board.id).await?;
+        let item = make_item(
+            &store,
+            board.id,
+            None,
+            &format!("Race wait {round}"),
+            base_now + 10 + i64::from(round),
+        )
+        .await?
+        .item;
+        let wait_id = store
+            .set_waiting(
+                &asker,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target_id,
+                    question: WaitingQuestion::parse(&format!("Race question {round}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?
+            .value
+            .wait_id;
+        store.mark_read(&asker, None).await?;
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let clear_task = {
+            let barrier = Arc::clone(&barrier);
+            let store = Arc::clone(&store);
+            let asker = asker.clone();
+            let item_id = item.id;
+            tokio::spawn(async move {
+                barrier.wait().await;
+                store
+                    .clear_waiting(&asker, item_id, wait_id, Precondition::default())
+                    .await
+            })
+        };
+        let sweep_task = {
+            let barrier = Arc::clone(&barrier);
+            let store = Arc::clone(&store);
+            let admin_sweep = admin_sweep.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                store.expire_agents(&admin_sweep, 10).await
+            })
+        };
+        let _cleared = clear_task
+            .await
+            .map_err(|error| StoreError::Internal(error.to_string()))??;
+        let _swept = sweep_task
+            .await
+            .map_err(|error| StoreError::Internal(error.to_string()))??;
+
+        let history = store
+            .item_history(item.id, PageRequest::first())
+            .await?
+            .items;
+        let (markers, clears) = split_wait_events(&history);
+        assert_eq!(clears.len(), 1, "round {round}: expected one clear event");
+        assert!(
+            markers.len() <= 1,
+            "round {round}: expected at most one marker"
+        );
+        let clear_seq = clears[0];
+        for &marker_seq in &markers {
+            assert!(
+                marker_seq < clear_seq,
+                "round {round}: marker must precede clear"
+            );
+        }
+        let notices = store
+            .list_inbox(
+                asker_id,
+                InboxFilter {
+                    topic: Some(Topic::WaitingOn),
+                    unread_only: true,
+                    ..InboxFilter::default()
+                },
+                PageRequest::first(),
+            )
+            .await?
+            .items
+            .into_iter()
+            .filter(|message| {
+                message.reference.as_ref().and_then(|r| r.item) == Some(item.id)
+                    && message.subject.as_ref().map(MessageSubject::as_str)
+                        == Some("Wait target expired")
+            })
+            .count();
+        assert_eq!(
+            notices,
+            markers.len(),
+            "round {round}: notice count must match marker count"
+        );
+        assert!(notices <= 1, "round {round}: at most one expired notice");
+        assert_eq!(
+            store.get_item(item.id).await?.value.card.waiting_on,
+            None,
+            "round {round}: card must end with no wait"
+        );
+    }
     Ok(())
 }
 

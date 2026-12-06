@@ -1307,7 +1307,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                 Roles::All(RecipientRole::Asker),
                             ),
                             Topic::WaitingOn,
-                            &item_subject(&change.board.slug, item, "Wait target expired"),
+                            "Wait target expired",
                             &format!(
                                 "@{} cannot answer: its credential expired. Ask another agent or clear the wait.",
                                 snapshot.agent.name
@@ -2711,45 +2711,47 @@ mod tests {
             questions: None,
             wait_id: None,
         };
-        let event = EventBody::ItemUpdated {
-            item: after.item.clone(),
-            fields: vec!["waiting_on".to_owned()],
-            changes: Some(vec![ItemChange::WaitingOn {
-                from: Some(snapshot.clone()),
-                to: Some(snapshot),
-                comment: None,
-                answers: None,
-                reactivated: false,
-                target_expired: true,
-            }]),
-        };
+        let mut long_title = before.clone();
+        long_title.item.title = ItemTitle::parse(&"t".repeat(300)).unwrap();
+        let mut question_title = before.clone();
+        question_title.item.title = ItemTitle::parse(secret_question).unwrap();
         let mut active = [asker.id, owner.id, target.id, subscriber.id];
         active.sort_unstable();
-        for notify_self in [false, true] {
-            let notices = notifications(change(
-                &event,
-                &board,
-                Some(&before),
-                Some(&after),
-                (&[], &active),
-                None,
-                notify_self,
-            ));
-            assert_eq!(notices.len(), 1, "notify_self={notify_self}");
-            assert_eq!(notices[0].recipient, asker.id);
-            assert_eq!(notices[0].role, RecipientRole::Asker);
-            assert_eq!(notices[0].topic, Topic::WaitingOn);
-            assert!(
-                notices[0].subject.as_str().ends_with("Wait target expired"),
-                "unexpected subject: {}",
-                notices[0].subject.as_str()
-            );
-            assert_eq!(
-                notices[0].body.as_str(),
-                "@target cannot answer: its credential expired. Ask another agent or clear the wait."
-            );
-            assert!(!notices[0].subject.as_str().contains(secret_question));
-            assert!(!notices[0].body.as_str().contains(secret_question));
+        for card_state in [&before, &long_title, &question_title] {
+            let event = EventBody::ItemUpdated {
+                item: card_state.item.clone(),
+                fields: vec!["waiting_on".to_owned()],
+                changes: Some(vec![ItemChange::WaitingOn {
+                    from: Some(snapshot.clone()),
+                    to: Some(snapshot.clone()),
+                    comment: None,
+                    answers: None,
+                    reactivated: false,
+                    target_expired: true,
+                }]),
+            };
+            for notify_self in [false, true] {
+                let notices = notifications(change(
+                    &event,
+                    &board,
+                    Some(card_state),
+                    Some(card_state),
+                    (&[], &active),
+                    None,
+                    notify_self,
+                ));
+                assert_eq!(notices.len(), 1, "notify_self={notify_self}");
+                assert_eq!(notices[0].recipient, asker.id);
+                assert_eq!(notices[0].role, RecipientRole::Asker);
+                assert_eq!(notices[0].topic, Topic::WaitingOn);
+                assert_eq!(notices[0].subject.as_str(), "Wait target expired");
+                assert_eq!(
+                    notices[0].body.as_str(),
+                    "@target cannot answer: its credential expired. Ask another agent or clear the wait."
+                );
+                assert!(!notices[0].subject.as_str().contains(secret_question));
+                assert!(!notices[0].body.as_str().contains(secret_question));
+            }
         }
 
         let without_asker = crate::event::WaitingSnapshot {

@@ -614,7 +614,7 @@ fn value_holds_token(text: &str, json: bool, place: (&str, &str)) -> bool {
     holds_token(text)
 }
 
-fn json_holds_token(value: &Value) -> bool {
+pub(crate) fn json_holds_token(value: &Value) -> bool {
     match value {
         // A string that is itself JSON (a stored payload) is read both ways.
         Value::String(text) => {

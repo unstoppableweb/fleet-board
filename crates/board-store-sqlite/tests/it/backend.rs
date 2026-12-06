@@ -16866,3 +16866,759 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_pick_check_uses_writer_clock() -> TestResult {
+    const EXPIRED_TARGET_REFUSAL: &str = "owners, subscribers and waited-on agents must be active";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("writer-clock.db");
+    let store = SqliteStore::open(&path)?;
+    let clock_now = Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+    let clock_reader = Arc::clone(&clock_now);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(clock_reader.load(std::sync::atomic::Ordering::SeqCst))),
+    );
+
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(10_000),
+        idempotency: None,
+        surface: None,
+    };
+    let asker = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("clock-wait-asker")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([41; 32]),
+        )
+        .await?
+        .value;
+    let target = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("clock-wait-target")?,
+                parent: None,
+                ttl_secs: Some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([42; 32]),
+        )
+        .await?
+        .value;
+    let target_id = target.id;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker),
+            token_digest: TokenDigest::new([41; 32]),
+        },
+        now: Timestamp(20_000),
+        idempotency: None,
+        surface: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target),
+            token_digest: TokenDigest::new([42; 32]),
+        },
+        now: Timestamp(20_000),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("writer-clock")?,
+                name: "Writer clock".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let task = store
+        .create_item(
+            &asker_ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                board: board.id,
+                kind: ItemKind::Task,
+                title: ItemTitle::parse("Writer clock wait check")?,
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                fields: board_core::ItemFields::new(),
+                pull_requests: Vec::new(),
+                key: None,
+                project: None,
+                parent: None,
+                dependencies: Vec::new(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+
+    // Writer clock before expiry (70_000): set_waiting and reactivate_wait both work.
+    clock_now.store(50_000, std::sync::atomic::Ordering::SeqCst);
+    let wait_id = store
+        .set_waiting(
+            &asker_ctx,
+            task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("Before expiry?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .clear_waiting(&asker_ctx, task.id, wait_id, Precondition::default())
+        .await?;
+    let asker_mid = WriteCtx {
+        now: Timestamp(30_000),
+        ..asker_ctx.clone()
+    };
+    store
+        .reactivate_wait(&asker_mid, task.id, wait_id, Precondition::default())
+        .await?;
+    store
+        .clear_waiting(&asker_mid, task.id, wait_id, Precondition::default())
+        .await?;
+
+    // Request context time before expiry, writer clock after expiry: both are refused.
+    clock_now.store(75_000, std::sync::atomic::Ordering::SeqCst);
+    let asker_before = WriteCtx {
+        now: Timestamp(40_000),
+        ..asker_ctx.clone()
+    };
+    let set_refused = store
+        .set_waiting(
+            &asker_before,
+            task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("After writer clock?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &set_refused,
+            Err(StoreError::Invalid(message)) if message == EXPIRED_TARGET_REFUSAL
+        ),
+        "expected invalid refusal from set_waiting, got {set_refused:?}"
+    );
+    let reactivate_refused = store
+        .reactivate_wait(&asker_before, task.id, wait_id, Precondition::default())
+        .await;
+    assert!(
+        matches!(
+            &reactivate_refused,
+            Err(StoreError::Invalid(message)) if message == EXPIRED_TARGET_REFUSAL
+        ),
+        "expected invalid refusal from reactivate_wait, got {reactivate_refused:?}"
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_target_expired_batches_contract() -> TestResult {
+    const EXPIRED_TARGET_REFUSAL: &str = "owners, subscribers and waited-on agents must be active";
+
+    async fn marker_seqs(
+        store: &SqliteStore,
+        item_id: board_core::ItemId,
+    ) -> Result<Vec<board_core::Seq>, StoreError> {
+        let history = store
+            .item_history(item_id, PageRequest::first())
+            .await?
+            .items;
+        let mut seqs = Vec::new();
+        for event in history {
+            let board_core::EventBody::ItemUpdated {
+                changes: Some(changes),
+                ..
+            } = &event.body
+            else {
+                continue;
+            };
+            if changes.iter().any(|change| {
+                matches!(
+                    change,
+                    board_core::ItemChange::WaitingOn {
+                        from: Some(from),
+                        to: Some(to),
+                        target_expired: true,
+                        ..
+                    } if from == to
+                )
+            }) {
+                seqs.push(event.seq);
+            }
+        }
+        Ok(seqs)
+    }
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wait-batches.db");
+    let store = SqliteStore::open(&path)?;
+    test_support::set_wait_mark_batch(&store, 2);
+
+    let base_now = Timestamp::now().0;
+    let expires_at = Timestamp(base_now + 60_000);
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+    };
+    let asker = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("batch-wait-asker")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([51; 32]),
+        )
+        .await?
+        .value;
+    let target = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("batch-wait-target")?,
+                parent: None,
+                ttl_secs: Some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([52; 32]),
+        )
+        .await?
+        .value;
+    let asker_id = asker.id;
+    let target_id = target.id;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker),
+            token_digest: TokenDigest::new([51; 32]),
+        },
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target),
+            token_digest: TokenDigest::new([52; 32]),
+        },
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("wait-expired-batches")?,
+                name: "Wait expired batches".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+
+    let new_task = |title: &str| -> Result<NewItem, Box<dyn std::error::Error>> {
+        Ok(NewItem {
+            estimate: None,
+            due: None,
+            creator_level: None,
+            board: board.id,
+            kind: ItemKind::Task,
+            title: ItemTitle::parse(title)?,
+            description: Description::empty(),
+            status: None,
+            position: Position::Bottom,
+            owner: None,
+            subscribers: Vec::new(),
+            priority: Priority::None,
+            labels: Vec::new(),
+            create_missing: false,
+            links: Vec::new(),
+            fields: board_core::ItemFields::new(),
+            pull_requests: Vec::new(),
+            key: None,
+            project: None,
+            parent: None,
+            dependencies: Vec::new(),
+        })
+    };
+
+    // Five active waits that stay waiting across three passes of batch size 2,
+    // plus one wait positioned after the first batch that is cleared between
+    // pass 1 and pass 2.
+    let mut kept_ids = Vec::new();
+    for (index, offset) in [10_i64, 20, 40, 50, 60].into_iter().enumerate() {
+        let item = store
+            .create_item(&asker_ctx, new_task(&format!("Batch wait {index}"))?, None)
+            .await?
+            .value
+            .item;
+        let wait_ctx = WriteCtx {
+            now: Timestamp(base_now + offset),
+            ..asker_ctx.clone()
+        };
+        store
+            .set_waiting(
+                &wait_ctx,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target_id,
+                    question: board_core::WaitingQuestion::parse(&format!("Question {index}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        kept_ids.push(item.id);
+    }
+    let cleared_item = store
+        .create_item(&asker_ctx, new_task("Cleared between passes")?, None)
+        .await?
+        .value
+        .item;
+    let cleared_wait_ctx = WriteCtx {
+        now: Timestamp(base_now + 30),
+        ..asker_ctx.clone()
+    };
+    store
+        .set_waiting(
+            &cleared_wait_ctx,
+            cleared_item.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("Cleared before pass 2?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let probe_item = store
+        .create_item(&asker_ctx, new_task("Between pass pick probe")?, None)
+        .await?
+        .value
+        .item;
+    store.mark_read(&asker_ctx, None).await?;
+
+    let admin_sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: expires_at,
+        idempotency: None,
+        surface: None,
+    };
+
+    // Pass 1 marks the first two waits in (waiting_since, id) order; target stays active.
+    let pass1 = store.expire_agents(&admin_sweep, 10).await?;
+    assert!(matches!(pass1.value.disabled.as_slice(), []));
+    assert!(pass1.value.more);
+    assert_eq!(
+        store
+            .get_agent(&board_core::AgentLookup::Id(target_id))
+            .await?
+            .state,
+        board_core::AgentState::Active
+    );
+    for (index, &item_id) in kept_ids.iter().enumerate() {
+        let seqs = marker_seqs(&store, item_id).await?;
+        assert!(seqs.len() <= 1);
+        assert_eq!(seqs.len(), usize::from(index < 2));
+    }
+    assert!(matches!(
+        marker_seqs(&store, cleared_item.id).await?.as_slice(),
+        []
+    ));
+
+    // Between passes: new waits naming the expired agent and writes by it are refused.
+    let asker_at_expiry = WriteCtx {
+        now: expires_at,
+        ..asker_ctx.clone()
+    };
+    let set_refused = store
+        .set_waiting(
+            &asker_at_expiry,
+            probe_item.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("Should fail between passes")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &set_refused,
+            Err(StoreError::Invalid(message)) if message == EXPIRED_TARGET_REFUSAL
+        ),
+        "expected invalid refusal between passes, got {set_refused:?}"
+    );
+    let target_at_expiry = WriteCtx {
+        now: expires_at,
+        ..target_ctx.clone()
+    };
+    assert!(matches!(
+        store
+            .add_comment(
+                &target_at_expiry,
+                probe_item.id,
+                CommentBody::parse("Expired actor cannot write")?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await,
+        Err(StoreError::Unauthorized)
+    ));
+
+    // A comment by the target timestamped before expiry clears its wait between passes.
+    let target_before_expiry = WriteCtx {
+        now: Timestamp(expires_at.0 - 1),
+        ..target_ctx.clone()
+    };
+    store
+        .add_comment(
+            &target_before_expiry,
+            cleared_item.id,
+            CommentBody::parse("Clearing wait before pass 2")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+
+    // Pass 2 skips the cleared wait and marks the next two; target stays active.
+    let pass2 = store.expire_agents(&admin_sweep, 10).await?;
+    assert!(matches!(pass2.value.disabled.as_slice(), []));
+    assert!(pass2.value.more);
+    assert_eq!(
+        store
+            .get_agent(&board_core::AgentLookup::Id(target_id))
+            .await?
+            .state,
+        board_core::AgentState::Active
+    );
+    for (index, &item_id) in kept_ids.iter().enumerate() {
+        let seqs = marker_seqs(&store, item_id).await?;
+        assert!(seqs.len() <= 1);
+        assert_eq!(seqs.len(), usize::from(index < 4));
+    }
+    assert!(matches!(
+        marker_seqs(&store, cleared_item.id).await?.as_slice(),
+        []
+    ));
+
+    // Pass 3 marks the final wait and disables the target.
+    let pass3 = store.expire_agents(&admin_sweep, 10).await?;
+    assert_eq!(pass3.value.disabled, vec![target_id]);
+    assert!(!pass3.value.more);
+    assert_eq!(
+        store
+            .get_agent(&board_core::AgentLookup::Id(target_id))
+            .await?
+            .state,
+        board_core::AgentState::Disabled
+    );
+    assert!(matches!(
+        marker_seqs(&store, cleared_item.id).await?.as_slice(),
+        []
+    ));
+
+    let mut ordered_seqs = Vec::with_capacity(kept_ids.len());
+    for &item_id in &kept_ids {
+        let seqs = marker_seqs(&store, item_id).await?;
+        assert_eq!(seqs.len(), 1);
+        ordered_seqs.push(seqs[0]);
+    }
+    assert!(ordered_seqs.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let notices = store
+        .list_inbox(
+            asker_id,
+            board_store::InboxFilter {
+                topic: Some(board_core::Topic::WaitingOn),
+                unread_only: true,
+                ..board_store::InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .into_iter()
+        .filter(|notice| {
+            notice
+                .subject
+                .as_ref()
+                .map(board_core::MessageSubject::as_str)
+                == Some("Wait target expired")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), kept_ids.len());
+    for notice in &notices {
+        assert_eq!(
+            notice
+                .subject
+                .as_ref()
+                .map(board_core::MessageSubject::as_str),
+            Some("Wait target expired")
+        );
+    }
+    let noticed_items: std::collections::BTreeSet<_> = notices
+        .iter()
+        .filter_map(|notice| notice.reference.as_ref().and_then(|r| r.item))
+        .collect();
+    let expected_items: std::collections::BTreeSet<_> = kept_ids.into_iter().collect();
+    assert_eq!(noticed_items, expected_items);
+    assert!(!noticed_items.contains(&cleared_item.id));
+    store.close().await?;
+    Ok(())
+}
+
+/// A pass that finds refused cards ends without asking for another pass over them.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_mark_reads_past_refused_cards_and_ends() -> TestResult {
+    async fn run(
+        refused: usize,
+        batch: u32,
+    ) -> Result<(Vec<board_core::AgentId>, bool, usize, usize), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteStore::open(&dir.path().join("refused-cards.db"))?;
+        test_support::set_wait_mark_batch(&store, batch);
+        let base_now = Timestamp::now().0;
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(base_now),
+            idempotency: None,
+            surface: None,
+        };
+        let register = |name: &'static str, ttl: Option<u64>, byte: u8| {
+            let admin = admin.clone();
+            let store = &store;
+            async move {
+                store
+                    .register_agent(
+                        &admin,
+                        NewAgent {
+                            name: AgentName::parse(name)?,
+                            parent: None,
+                            ttl_secs: ttl,
+                            kind: AgentKind::Agent,
+                            display_name: None,
+                            harness: None,
+                            harness_ref: None,
+                            delivery_channels: Vec::new(),
+                        },
+                        TokenDigest::new([byte; 32]),
+                    )
+                    .await
+                    .map(|written| written.value)
+            }
+        };
+        let asker = register("refused-asker", None, 61).await?;
+        let target = register("refused-target", Some(60), 62).await?;
+        let asker_ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: AgentRef::from(&asker),
+                token_digest: TokenDigest::new([61; 32]),
+            },
+            now: Timestamp(base_now),
+            idempotency: None,
+            surface: None,
+        };
+        let target_ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: AgentRef::from(&target),
+                token_digest: TokenDigest::new([62; 32]),
+            },
+            ..asker_ctx.clone()
+        };
+        let board = store
+            .create_board(
+                &asker_ctx,
+                NewBoard {
+                    instructions: board_core::Instructions::empty(),
+                    project_statuses: None,
+                    slug: BoardSlug::parse("refused-cards")?,
+                    name: "Refused cards".into(),
+                    description: String::new(),
+                    task_statuses: None,
+                },
+            )
+            .await?
+            .value
+            .board;
+        store.join_board(&target_ctx, board.id).await?;
+        let refused_text = format!("bat_{}", "a".repeat(52));
+        let mut items = Vec::new();
+        for index in 0..=refused {
+            let item = store
+                .create_item(
+                    &asker_ctx,
+                    NewItem {
+                        estimate: None,
+                        due: None,
+                        creator_level: None,
+                        board: board.id,
+                        kind: ItemKind::Task,
+                        title: ItemTitle::parse(&format!("Card {index}"))?,
+                        description: Description::empty(),
+                        status: None,
+                        position: Position::Bottom,
+                        owner: None,
+                        subscribers: Vec::new(),
+                        priority: Priority::None,
+                        labels: Vec::new(),
+                        create_missing: false,
+                        links: Vec::new(),
+                        fields: board_core::ItemFields::new(),
+                        pull_requests: Vec::new(),
+                        key: None,
+                        project: None,
+                        parent: None,
+                        dependencies: Vec::new(),
+                    },
+                    None,
+                )
+                .await?
+                .value
+                .item;
+            // The refused cards wait first; the clean card waits last.
+            let question = if index < refused {
+                format!("prompt {refused_text}")
+            } else {
+                "Still waiting?".to_owned()
+            };
+            let wait_ctx = WriteCtx {
+                now: Timestamp(base_now + 10 + i64::try_from(index)?),
+                ..asker_ctx.clone()
+            };
+            store
+                .set_waiting(
+                    &wait_ctx,
+                    item.id,
+                    board_core::SetWaiting {
+                        agent: target.id,
+                        question: board_core::WaitingQuestion::parse(&question)?,
+                        questions: None,
+                    },
+                    Precondition::default(),
+                )
+                .await?;
+            items.push(item.id);
+        }
+        let sweep = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(base_now + 60_000),
+            idempotency: None,
+            surface: None,
+        };
+        let mut passes = 0;
+        let mut disabled = Vec::new();
+        let mut last_more = true;
+        while last_more {
+            passes += 1;
+            assert!(passes <= 4, "the sweep must end");
+            let result = store.expire_agents(&sweep, 10).await?.value;
+            disabled.extend(result.disabled);
+            last_more = result.more;
+        }
+        let mut marked = Vec::new();
+        for id in &items {
+            let history = store.item_history(*id, PageRequest::first()).await?.items;
+            let count = history
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        &event.body,
+                        board_core::EventBody::ItemUpdated { changes: Some(changes), .. }
+                            if changes.iter().any(|change| matches!(
+                                change,
+                                board_core::ItemChange::WaitingOn { target_expired: true, .. }
+                            ))
+                    )
+                })
+                .count();
+            marked.push(count);
+        }
+        let refused_marked: usize = marked[..refused].iter().sum();
+        let clean_marked = marked[refused];
+        store.close().await?;
+        Ok((disabled, last_more, refused_marked, clean_marked))
+    }
+
+    // Five refused cards before one clean card, batch of 2: the pass reads
+    // past the refused cards, marks the clean one and disables the agent.
+    let (disabled, more, refused_marked, clean_marked) = run(5, 2).await?;
+    assert_eq!(disabled.len(), 1);
+    assert!(!more);
+    assert_eq!(refused_marked, 0);
+    assert_eq!(clean_marked, 1);
+
+    // More refused cards than the read cap (batch 1 x 20 rows): the pass ends
+    // with the agent disabled; the clean card behind the cap stays unmarked.
+    let (disabled, more, refused_marked, clean_marked) = run(25, 1).await?;
+    assert_eq!(disabled.len(), 1);
+    assert!(!more);
+    assert_eq!(refused_marked, 0);
+    assert_eq!(clean_marked, 0);
+    Ok(())
+}

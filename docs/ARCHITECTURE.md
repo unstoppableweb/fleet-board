@@ -491,7 +491,8 @@ that duplicate's board.
     text. A wait with no recorded asker creates no notice. Human wait targets
     and manual disables by an administrator are not covered. `set_waiting` and
     `reactivate_wait` also refuse a target whose `expires_at` has passed even
-    before the sweep runs.
+    before the sweep runs. The sweep marks waits in bounded batches, and an
+    expired agent is disabled in the pass that marks its last wait.
   - Owners and subscribers must be registered, active agents.
 - **Projects** have their own status set and their own board view
   (`get_board_view { kind: project }`), and are moved, claimed (for projects
