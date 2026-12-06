@@ -22,7 +22,7 @@ import type { WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
 import { accessLink, redactText, safeHref, shownTarget, tokenTableSettled, UNLINKED_TITLE } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
-import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, ItemController, registerUploadGuard, type AttachmentTransport, type EditBase, type StealAsk, type TitleBase } from "../store/itemController";
+import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, ItemController, type AttachmentTransport, type EditBase, type StealAsk, type TitleBase } from "../store/itemController";
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
@@ -280,7 +280,6 @@ function itemNotice(item: string, text: string): void {
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const ref = `${props.boardId}#${props.number}`;
   const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
-  onCleanup(registerUploadGuard(controller));
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
   const [now, setNow] = createSignal(Date.now());
@@ -2177,13 +2176,12 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
         const result = await p.controller.addComment(text, "comment", key);
         commentKeys.settle();
         written = result;
-        const uploading = chosen.length === 0 ? undefined : p.controller.uploadAttachments(toUploads(chosen), result.comment.id);
         setBody("");
         setFiles([]);
-        if (uploading === undefined || env === undefined) return;
+        if (chosen.length === 0 || env === undefined) return;
         // The comment first, then each file on it; the notice names what did not attach.
         try {
-          reportUpload(env, await uploading, "Posted the comment. ");
+          reportUpload(env, await p.controller.uploadAttachments(toUploads(chosen), result.comment.id), "Posted the comment. ");
         } catch (error) {
           if (!env.handled(error)) env.setNotice(`Posted the comment. Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
         }

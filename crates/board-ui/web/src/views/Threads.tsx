@@ -16,7 +16,8 @@ import { isMentionAt } from "../mentions";
 import { countEdits } from "../navGuard";
 import { newIdempotencyKey } from "../api/client";
 import { redactText } from "../safeLinks";
-import { collapseReplies, uploadReplyFiles, type OwedFile, type PendingReply, type Resolution } from "../store/threads";
+import type { UploadOutcome } from "../store/itemController";
+import { collapseReplies, type PendingReply, type Resolution } from "../store/threads";
 import { resolvedExcerpt } from "./threadExcerpt";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
@@ -27,7 +28,7 @@ import { addCommentFiles, CommentFiles, reportUpload } from "./Attachments";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { Markdown } from "./Markdown";
 import { LazyRichInput } from "./richInputLazy";
-import { Meta, openComposer, REPLY_KEY, resolveThread, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { Meta, openComposer, REPLY_KEY, resolveThread, type OwedFile, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import "../ui/field.css";
 import "../styles/threads.css";
 
@@ -322,20 +323,24 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
     const key = ui.keys.for(text);
     // Shown at once (pending in the thread); the box closes, no new draft starts while it is in flight,
     // and a refusal brings the text back.
+    ui.setDraft("");
+    ui.setFiles([]);
     close();
     void env
       .write("reply", ui.setSending, async () => {
         const written = await env.controller.addReply(p.root, text, env.self(), key);
         ui.keys.settle(key);
-        const uploading = chosen.length === 0 ? undefined : attachFiles(env, written.id, chosen.map((file) => ({ file, key: newIdempotencyKey() })));
-        ui.setDraft("");
-        ui.setFiles([]);
-        if (uploading === undefined) return;
-        const left = await uploading;
+        if (chosen.length === 0 || env.attach === undefined) return;
+        const left = await attachFiles(env, written.id, chosen.map((file) => ({ file, key: newIdempotencyKey() })));
         if (left.length > 0) ui.owed.push({ reply: written.id, files: left });
       })
       .then((ok) => {
-        if (!ok) open();
+        if (ok) return;
+        // Refused: no ghost reply stays (the store dropped it); the text and files come back (no newer
+        // draft can exist: the box stayed closed), and a retry of the same text reuses its key.
+        ui.setDraft(text);
+        ui.setFiles(chosen);
+        open();
       });
   };
   return (
@@ -414,8 +419,24 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
  */
 async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFile[]): Promise<OwedFile[]> {
   const controller = env.controller;
-  if (controller.isDisposed) return [...files];
-  const { outcome, missed } = await uploadReplyFiles(controller, reply, files);
+  const outcome: UploadOutcome = { attached: [], failed: [] };
+  const missed: OwedFile[] = [];
+  for (const owed of files) {
+    if (controller.isDisposed) {
+      missed.push(owed);
+      continue;
+    }
+    const file = owed.file;
+    let one: UploadOutcome;
+    try {
+      one = await controller.uploadAttachments([{ name: file.name, blob: file, key: owed.key }], reply);
+    } catch (error) {
+      one = { attached: [], failed: [{ name: file.name, error }] };
+    }
+    if (one.failed.length > 0) missed.push(owed);
+    outcome.attached.push(...one.attached);
+    outcome.failed.push(...one.failed);
+  }
   if (controller.isDisposed) return missed;
   if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the reply. ");
   return [];

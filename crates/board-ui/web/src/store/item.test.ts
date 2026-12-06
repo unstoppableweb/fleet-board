@@ -1,12 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
-import { guardMark, notifyDraftsChanged, onDraftsChanged, registerDraft, unsavedPlaces } from "../navGuard";
 import { ItemStore, MAX_EARLY } from "./item";
-import { COMMENT_PAGE, ItemController, MAX_PENDING, registerUploadGuard, ReloadPendingError, type AttachmentTransport } from "./itemController";
+import { COMMENT_PAGE, ItemController, MAX_PENDING, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
 import { editReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
-import { uploadReplyFiles } from "./threads";
 import { BoardController } from "./controller";
 import { mergeFeed } from "./feed";
 
@@ -667,13 +665,10 @@ describe("ItemController: replies and resolutions", () => {
   it("sends an owed reply file again with its first key, so the daemon replays it and the reply holds it once", async () => {
     const held: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, comment_id: "cmt_mine", name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
     const sent: UploadMeta[] = [];
-    let release = (): void => undefined;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
     // The daemon replays a known key: the second upload with "file-key" writes nothing new.
     const attachments: AttachmentTransport = {
       upload: async (meta) => {
         sent.push(meta);
-        await pending;
         return { attachment: held, cursor: cursor(9), replayed: sent.filter((m) => m.idempotency_key === meta.idempotency_key).length > 1 };
       },
       download: () => Promise.reject(new Error("unused")),
@@ -683,20 +678,8 @@ describe("ItemController: replies and resolutions", () => {
     await c.load();
     await settle();
     const file = { name: "one.txt", blob: new Blob(["one"]), key: "file-key" };
-    const removeGuard = registerUploadGuard(c);
-    const uploading = c.uploadAttachments([file], "cmt_mine");
-    try {
-      expect(c.uploadCount).toBe(1);
-      expect(unsavedPlaces()).toContain("files uploading");
-      release();
-      expect((await uploading).attached.map((attachment) => attachment.id)).toEqual(["att_one"]);
-      expect(c.uploadCount).toBe(0);
-      expect(unsavedPlaces()).not.toContain("files uploading");
-    } finally {
-      release();
-      removeGuard();
-    }
     // The first upload lands, but its panel closed before it learned that; the next panel sends the owed file again.
+    expect((await c.uploadAttachments([file], "cmt_mine")).attached.map((a) => a.id)).toEqual(["att_one"]);
     expect((await c.uploadAttachments([file], "cmt_mine")).attached.map((a) => a.id)).toEqual(["att_one"]);
     await settle();
     expect(sent.map((m) => m.idempotency_key)).toEqual(["file-key", "file-key"]);
@@ -713,56 +696,6 @@ describe("ItemController: replies and resolutions", () => {
     expect(sent.at(-1)?.idempotency_key).toBe("file-key");
     expect(later.calls.filter((x) => x.method === "get_attachment").map((x) => x.params)).toEqual([{ attachment: "att_one" }]);
     expect(next.store.attachments.forComment("cmt_mine")).toEqual([]);
-  });
-
-  it("guards a thread upload batch before the draft clears and invalidates earlier consent", async () => {
-    const held: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, comment_id: "cmt_reply", name: "same.txt", content_type: "text/plain", size: 1, sha256: "0".repeat(64), uploader: { id: "agt_me", name: "me" }, created_at: 1 };
-    let release = (): void => undefined;
-    const pending = new Promise<void>((resolve) => { release = resolve; });
-    const rejected = new Error("upload rejected");
-    const upload: AttachmentTransport["upload"] = async (meta) => {
-      if (meta.idempotency_key === "second") { await pending; throw rejected; }
-      return { attachment: held, cursor: cursor(6), replayed: false };
-    };
-    const fake = fakeRpc({});
-    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId, { attachments: { upload, download: async () => new Blob() } });
-    controller.store.applyDetail(detail(7, ""), cursor(5));
-    const removeGuard = registerUploadGuard(controller);
-    let draftDirty = true;
-    const removeDraft = registerDraft("a draft", () => draftDirty);
-    const consent = guardMark();
-    const changes: Array<{ count: number; places: string[] }> = [];
-    const unsubscribe = onDraftsChanged(() => changes.push({ count: controller.uploadCount, places: unsavedPlaces() }));
-    const file = Object.assign(new Blob(["x"]), { name: "same.txt", lastModified: 0, webkitRelativePath: "" });
-    const first = { file, key: "first" };
-    const second = { file, key: "second" };
-    try {
-      const sending = uploadReplyFiles(controller, "cmt_reply", [first, second]);
-      expect(controller.uploadCount).toBe(2);
-      expect(guardMark()).not.toBe(consent);
-      draftDirty = false;
-      notifyDraftsChanged();
-      await settle();
-      expect(controller.uploadCount).toBe(1);
-      expect(unsavedPlaces()).toContain("files uploading");
-      expect(changes).toEqual([
-        { count: 2, places: ["files uploading", "a draft"] },
-        { count: 2, places: ["files uploading"] },
-      ]);
-      release();
-      const { outcome, missed } = await sending;
-      expect(outcome.attached).toEqual([held]);
-      expect(outcome.failed).toMatchObject([{ name: "same.txt", error: rejected }]);
-      expect(missed).toEqual([second]);
-      expect(controller.uploadCount).toBe(0);
-      expect(unsavedPlaces()).not.toContain("files uploading");
-      expect(changes.at(-1)).toEqual({ count: 0, places: [] });
-    } finally {
-      release();
-      unsubscribe();
-      removeDraft();
-      removeGuard();
-    }
   });
 });
 
@@ -881,27 +814,58 @@ describe("ItemController", () => {
     }
   });
 
-  it.each(["still open", "closed"] as const)("handles a lost reply answer when the wait is %s: replay only while open; once closed the draft is read-only with Remove", async (state) => {
+  it("refuses a quick reply without the daemon's comment.if_version: no add_comment, the draft kept", async () => {
+    const fake = fakeRpc({ ...waitReads, get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }) });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => "reply-key") };
+    for (const missing of [undefined, [], ["comment.threads"]]) {
+      await expect(sendQuickReply(controller, draft, "agt_me", missing)).rejects.toThrow("This reply needs a daemon that checks the item version. Use the comment box.");
+    }
+    expect(fake.calls.some((call) => call.method === "add_comment")).toBe(false);
+    expect(draft).toMatchObject({ text: "Yes.", wait: waitIdentity(controller.store.card) });
+  });
+
+  // A lost answer: one key always carries the params it was first sent with, its version too.
+  it.each(["committed", "commits during the retry", "never written"] as const)("handles a lost reply answer (%s)", async (first) => {
     const saved = { comment: comment("cmt_r", 8, "Yes."), comment_count: 1, cursor: cursor(8) };
-    let closed = false;
-    const writes = new Map<string | undefined, unknown>();
-    const sent: Array<string | undefined> = [];
+    let version = 8;
+    let open = true;
+    let commitFirst = (): void => undefined;
+    const committed = new Map<string | undefined, unknown>();
+    const sent: Array<{ key: string | undefined; params: unknown }> = [];
+    const commit = (key: string | undefined, params: unknown): void => {
+      committed.set(key, params);
+      open = false;
+      version += 1;
+    };
     const fake = fakeRpc({
       ...waitReads,
-      get_item: () => ({ item: closed ? detail(9, "", { comment_count: 1 }) : detail(8, "", asked), cursor: cursor(closed ? 8 : 5) }),
+      get_item: () => {
+        const read = { item: detail(version, "", open ? asked : { comment_count: 1 }), cursor: cursor(version) };
+        // The first write lands during the retry.
+        commitFirst();
+        commitFirst = () => undefined;
+        return read;
+      },
       add_comment: (params) => {
-        const key = sent.at(-1);
-        if (writes.has(key)) {
-          expect(params).toEqual(writes.get(key));
+        const { key } = sent.at(-1) as { key: string | undefined };
+        if (committed.has(key)) {
+          expect(params).toEqual(committed.get(key));
           return { ...saved, replayed: true };
         }
-        writes.set(key, params);
-        if (writes.size === 1) throw new Error("response lost");
+        if ((params as { if_version?: number }).if_version !== version) throw conflict("version_mismatch");
+        if (sent.length === 1) {
+          if (first === "committed") commit(key, params);
+          if (first === "commits during the retry") commitFirst = () => commit(key, params);
+          throw new Error("response lost");
+        }
+        commit(key, params);
         return { ...saved, replayed: false };
       },
     });
     const rpc: Rpc = (method, params, signal, meta) => {
-      if (method === "add_comment") sent.push(meta?.idempotency_key);
+      if (method === "add_comment") sent.push({ key: meta?.idempotency_key, params });
       return fake.rpc(method, params, signal, meta);
     };
     const controller = new ItemController(rpc, `${boardId}#4`, boardId);
@@ -909,16 +873,26 @@ describe("ItemController", () => {
     let keys = 0;
     const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => `key-${++keys}`) };
     await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("response lost");
-    closed = state === "closed";
-    if (closed) {
+    if (first === "committed") {
+      // The reply ended the wait: the next send reads it closed and sends nothing.
       await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The question changed");
-      expect(sent).toEqual(["key-1"]);
+      expect(sent.map((s) => s.key)).toEqual(["key-1"]);
       expect(draft.text).toBe("Yes.");
-    } else {
+    } else if (first === "commits during the retry") {
+      // The retry read the open wait, the first write landed, and the retry replays it with the same params.
       await expect(sendQuickReply(controller, draft, "agt_me", features)).resolves.toEqual({ ...saved, replayed: true });
-      expect(sent).toEqual(["key-1", "key-1"]);
+      expect(sent.map((s) => s.key)).toEqual(["key-1", "key-1"]);
+      expect(sent[1]?.params).toEqual(sent[0]?.params);
+    } else {
+      // Never written; an edit moves the item on while the wait stays open. The same key resends its first
+      // version (refused), and only a new attempt, with a new key, sends the current version.
+      version = 9;
+      controller.store.applyWritten(card(9, asked));
+      await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The item changed");
+      await expect(sendQuickReply(controller, draft, "agt_me", features)).resolves.toEqual({ ...saved, replayed: false });
+      expect(sent.map((s) => [s.key, (s.params as { if_version?: number }).if_version])).toEqual([["key-1", 8], ["key-1", 8], ["key-2", 9]]);
     }
-    expect(writes.size).toBe(1);
+    expect(committed.size).toBe(1);
   });
 
   it("loads the item, comments and history, and replays events received while loading", async () => {

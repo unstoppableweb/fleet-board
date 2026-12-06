@@ -1105,9 +1105,6 @@ it). Registered
   "Statuses", "Labels"; nothing counts once access is lost), through the
   page's `trackDirty`;
 - the comment box, "a comment": text typed or files chosen;
-- the item panel, "files uploading": an upload batch notifies the leave
-  prompt before the posting editor clears its draft. Starting from zero
-  uploads invalidates earlier consent to leave;
 - comment threads, "a reply": the page keeps each thread's draft (text
   typed, files chosen, its idempotency key, a reply in flight) for its
   life, by account, store, item and root (`keptThreadUi` in
@@ -1124,8 +1121,9 @@ it). Registered
   (`replyDrafts` in `waitingState.ts`), so a move or a switch asks
   nothing, and one registration at the top of `WaitingSection.tsx`, for
   the unload only, warns on a reload or a tab close while any text is
-  kept, also after its section unmounted; the open Ask form with a
-  question typed asks on leave as "a question to ask";
+  kept, also after its section unmounted; its chosen files are not kept
+  and ask before a move, "a reply's files"; and the open Ask form with a
+  question typed, "a question to ask";
 - the item panel's link form, "a link" (a target or a title typed), the
   pull-request input, "a pull request", and the move dialog's message, "a
   move message" (PR #93 gate);
@@ -2124,7 +2122,8 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   The editor stays mounted and read-only during the write and clears on
   success. It is also read-only while a reload is pending. If the answer
   is lost, sending the same draft while its wait still passes preflight
-  keeps the same key. Once the wait closes, the panel does not resend;
+  resends the first attempt's exact params (its text and version) with
+  the same key. Once the wait closes, the panel does not resend;
   the draft stays read-only and removable. A replacement wait gets an
   empty editor with its own undo history.
 - **History** (`history.ts`): a wait asked or asked again is the row

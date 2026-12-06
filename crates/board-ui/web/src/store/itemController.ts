@@ -7,7 +7,7 @@ import { errorCode, errorReason } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
 import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
-import { noteEdit, notifyDraftsChanged, registerDraft } from "../navGuard";
+import { notifyDraftsChanged } from "../navGuard";
 
 export const COMMENT_PAGE = 50;
 /**
@@ -42,7 +42,7 @@ export interface UploadFile {
 /** What a multi-file upload did: the files attached, and each failure with its error. */
 export interface UploadOutcome {
   attached: Attachment[];
-  failed: Array<{ name: string; error: unknown; key?: string }>;
+  failed: Array<{ name: string; error: unknown }>;
 }
 
 export interface ItemControllerOptions {
@@ -301,10 +301,6 @@ export interface Related {
   title: string;
 }
 
-export function registerUploadGuard(controller: ItemController): () => void {
-  return registerDraft("files uploading", () => controller.uploadCount > 0);
-}
-
 export class ItemController {
   readonly store = new ItemStore();
   private disposed = false;
@@ -396,6 +392,7 @@ export class ItemController {
 
   /** Whether the daemon offers attachments (the panel shows their section and controls). */
   get attachmentsEnabled(): boolean { return this.transport !== undefined; }
+  /** Files of this controller still uploading; draft watchers hear when it is back to 0. */
   get uploadCount(): number { return this.uploading; }
   get attachmentsLoading(): boolean { return this.attachmentsEpoch === this.epoch; }
   /** The last attachment page request's failure, until a retry succeeds. */
@@ -824,11 +821,7 @@ export class ItemController {
     if (transport === undefined) throw new Error("this daemon does not take attachments");
     const id = this.requireId();
     const outcome: UploadOutcome = { attached: [], failed: [] };
-    if (files.length > 0) {
-      this.uploading += files.length;
-      if (this.uploading === files.length) noteEdit();
-      notifyDraftsChanged();
-    }
+    this.uploading += files.length;
     for (const file of files) {
       const timeline = this.timelineCount;
       try {
@@ -838,7 +831,7 @@ export class ItemController {
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
         outcome.attached.push(result.attachment);
       } catch (error) {
-        outcome.failed.push({ name: file.name, error, key: file.key });
+        outcome.failed.push({ name: file.name, error });
       } finally {
         this.uploading -= 1;
         if (this.uploading === 0) notifyDraftsChanged();

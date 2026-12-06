@@ -6,7 +6,7 @@
 // A structured wait shows the waited-on agent its question
 // form (`QuestionGroupForm`, a lazy chunk) in place of the quick reply, and
 // everyone else its questions, read-only.
-import { createEffect, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { batch, createEffect, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode } from "../api/client";
@@ -419,7 +419,9 @@ function QuickReply(p: {
   const earlierShown = (): boolean => currentWait() === null || visibleWait() !== currentWait();
   const posted = (): boolean => postedFor() !== null && postedFor() === currentWait();
   const readOnly = (): boolean => quickReplyReadOnly(p.frozen(), sending() !== null, posted(), earlierShown());
-  const text = (): string => draft()?.text ?? "";
+  /** Blank text as typed stays in the editor (it is not saved), so a blank edit is no reset that clears its undo history. */
+  const [blank, setBlank] = createSignal<{ wait: string; text: string } | null>(null);
+  const text = (): string => draft()?.text ?? (blank()?.wait === visibleWait() ? (blank()?.text ?? "") : "");
   let form: HTMLFormElement | undefined;
 
   const save = (wait: string, next?: ReplyDraft): void => {
@@ -428,7 +430,11 @@ function QuickReply(p: {
     if (next !== undefined && next.text.trim() !== "") updated.push(next);
     if (updated.length === 0) replyDrafts.delete(p.draftKey);
     else replyDrafts.set(p.draftKey, updated);
-    setDrafts(updated);
+    // Together: the editor never sees an empty value in between (an empty value is a reset).
+    batch(() => {
+      setBlank(next !== undefined && next.text.trim() === "" ? { wait, text: next.text } : null);
+      setDrafts(updated);
+    });
     p.draftsChanged();
   };
   const edit = (wait: string, text: string): void => {

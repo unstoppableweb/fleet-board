@@ -37,22 +37,6 @@
 // - `reset` (a reload's new timeline) forgets everything: nothing of the old
 //   timeline is compared with the new one.
 import type { AgentRef, Comment, EventEnvelope, PageToken } from "../api/types";
-import type { ItemController, UploadOutcome } from "./itemController";
-
-export interface OwedFile {
-  file: File;
-  key: string;
-}
-
-export async function uploadReplyFiles(controller: ItemController, reply: string, files: readonly OwedFile[]): Promise<{ outcome: UploadOutcome; missed: OwedFile[] }> {
-  try {
-    const outcome = await controller.uploadAttachments(files.map(({ file, key }) => ({ name: file.name, blob: file, key })), reply);
-    const missed = files.filter(({ key }) => outcome.failed.some((failure) => failure.key === key));
-    return { outcome, missed };
-  } catch (error) {
-    return { outcome: { attached: [], failed: files.map(({ file }) => ({ name: file.name, error })) }, missed: [...files] };
-  }
-}
 
 /** The manifest feature behind replies, `list_thread`, `resolve_thread` and `reopen_thread`. */
 export const THREADS_FEATURE = "comment.threads";

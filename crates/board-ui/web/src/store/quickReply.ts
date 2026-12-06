@@ -41,8 +41,8 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
     draft.key.settle();
     throw new Error(sameWait ? itemChanged : questionChanged);
   }
-  const key = draft.key.for(draft.text);
-  const result = await controller.addComment(draft.text, "comment", key, read.version).catch(async (error: unknown) => {
+  const { key, params: version } = draft.key.sent(draft.text, read.version);
+  const result = await controller.addComment(draft.text, "comment", key, version).catch(async (error: unknown) => {
     if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;
     draft.key.settle(key);
     const fresh = await controller.repull();
