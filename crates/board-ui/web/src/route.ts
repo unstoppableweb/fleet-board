@@ -31,6 +31,10 @@ export function itemHash(slug: string, kind: ItemKind, item: number, tab?: Proje
   return `${boardHash(slug, kind)}/i/${item}${kind === "project" && tab ? `/${tab}` : ""}${attachment ? `/a/${attachment}` : ""}`;
 }
 
+export function panelItemHash(board: { slug: () => string; addressBoard?: string | undefined }, kind: ItemKind, item: number, tab?: ProjectTab, attachment?: string): string {
+  return itemHash(board.addressBoard ?? board.slug(), kind, item, tab, attachment);
+}
+
 /** The address of a board's settings page, or one of its sections: `#/b/<slug>/settings[/<section>]`. */
 export function settingsHash(slug: string, section?: string): string {
   return `${boardHash(slug, "task")}/settings${section ? `/${section}` : ""}`;

@@ -14,7 +14,7 @@ import { Button } from "../ui/Button";
 import type { AgentRef, ItemCard, MarkDuplicateResult, RelatedItem, Rpc } from "../api/types";
 import { MAX_RELATIONS } from "../api/types";
 import { itemHash } from "../route";
-import { parseTask, pickedTaskRef, readRelatedItem, relatedRef, repointRefusal, type TypedTask } from "../relations";
+import { parseTask, pickedTaskRef, readRelatedItem, relatedRef, relationMembershipRefusal, repointRefusal, type TypedTask } from "../relations";
 import { conflictOwner, errorCode, errorReason, isNotMember, type ItemController } from "../store/itemController";
 import type { ItemPickerProps } from "./ItemPicker";
 import { looksLikeRef } from "./itemRef";
@@ -213,7 +213,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     if (errorCode(error) === "not_found") return `There is no task ${typed}.`;
     if (errorReason(error) === "too_many_relations") return `${typed} or this task already has ${String(details(error).limit ?? MAX_RELATIONS)} related tasks, the limit.`;
     if (errorCode(error) === "invalid_request") return error instanceof Error ? error.message : `${typed} cannot be related to this task.`;
-    if (isNotMember(error) && otherBoard(error, task)) return `Join ${task.board ?? "the other board"} to relate its tasks.`;
+    if (isNotMember(error) && otherBoard(error, task)) return relationMembershipRefusal(typed, "relate");
     return null;
   };
 
@@ -306,7 +306,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     }
     if (errorCode(error) === "not_found") return { text: `There is no task ${typed}.` };
     if (errorCode(error) === "invalid_request") return { text: error instanceof Error ? error.message : `This task cannot be marked a duplicate of ${typed}.` };
-    if (isNotMember(error) && otherBoard(error, task)) return { text: `Join ${task.board ?? "the other board"} to mark a duplicate of its task.` };
+    if (isNotMember(error) && otherBoard(error, task)) return { text: relationMembershipRefusal(typed, "duplicate") };
     return null;
   };
 

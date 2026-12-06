@@ -2114,13 +2114,15 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Quick reply** (`waiting-reply`, `WaitingSection.tsx`): directly below
   the highlight when the wait is on the signed-in agent, a markdown box
   (`waiting-reply-text`) whose Reply (`waiting-reply-post`) or Ctrl/Cmd+Enter
-  posts a comment through the lazy `store/quickReply.ts`. It re-reads the
-  item to verify the draft's original wait and sends the version it read
-  with a draft key. A sent attempt stays with the panel until it succeeds,
-  is removed, or receives a version conflict. After a lost response,
-  "Send again" replays the same key and parameters even if the wait has
-  closed, then uploads that attempt's files. A confirmed conflict settles
-  the key before refreshing the item. Files picked for an earlier wait
+  posts a comment through the lazy `store/quickReply.ts`. The reply uses
+  the exact version of the item read that verified its original wait. If
+  the panel already holds a newer version, it reads the item again first.
+  A changed question or a confirmed version conflict keeps the draft and
+  settles its key; the panel applies the full item read and returns focus
+  to the editor. The editor stays mounted and read-only during the write
+  and clears on success. A reply whose answer is lost is not replayed in
+  the panel. When its wait closes, the draft stays read-only and removable.
+  A new wait starts with an empty draft. Files picked for an earlier wait
   remain visible and removable.
 - **History** (`history.ts`): a wait asked or asked again is the row
   `waiting on @x` with the question as `Described.question`; the item
@@ -2567,10 +2569,9 @@ panel's chunk carries it; the model and its rules are `richText.ts`.
   `aria-expanded`, `aria-activedescendant` and the box's label (no
   `aria-multiline`, which ARIA does not allow on a combobox); Enter is a
   newline, Ctrl/Cmd+Enter posts (both boxes). The comment box posts with
-  one idempotency key per draft (`DraftKey`), as the quick reply does, so
-  a retry after a lost answer replays rather than duplicating. While the
-  panel is frozen for a reload, Ctrl/Cmd+Enter does nothing, as the
-  disabled Post button.
+  one idempotency key per draft (`DraftKey`), so a retry after a lost
+  answer replays rather than duplicating. While the panel is frozen for a
+  reload, Ctrl/Cmd+Enter does nothing, as the disabled Post button.
 - Input methods: a key with `isComposing` or keyCode 229 is the input
   method's, and an Enter within 500 ms of `compositionend` (Safari's
   commit Enter for a CJK conversion) is swallowed, so a confirmed

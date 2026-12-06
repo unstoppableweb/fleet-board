@@ -65,15 +65,15 @@ export interface ItemInfo {
 }
 
 /**
- * The link to an item named in a board's activity: on this board by its slug,
+ * The link to an item named in a board's activity: on this board by its address,
  * or, for a task now on another board (moved away), on that board by its id
  * (the route accepts it; the view shows the current slug), named `web#42`.
  */
-export function itemLink(info: ItemInfo, boardId: string, slug: string): { href: string; label: string } {
+export function itemLink(info: ItemInfo, boardId: string, slug: string, addressBoard = slug): { href: string; label: string } {
   if (info.board !== undefined && info.board !== boardId) {
     return { href: itemHash(info.board, info.kind, info.number), label: `${info.slug ?? info.board}#${info.number} ${info.title}` };
   }
-  return { href: itemHash(slug, info.kind, info.number), label: `#${info.number} ${info.title}` };
+  return { href: itemHash(addressBoard, info.kind, info.number), label: `#${info.number} ${info.title}` };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

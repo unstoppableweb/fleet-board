@@ -2,7 +2,7 @@
 // history pages, the board's statuses (for names), and the writes the panel
 // offers. Events come from the board view's stream (`applyEvent`).
 // Framework-agnostic and unit-tested.
-import { type AgentRef, type Attachment, type AttachmentWritten, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
+import { type AgentRef, type Attachment, type AttachmentWritten, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
 import { errorCode, errorReason } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
@@ -42,7 +42,7 @@ export interface UploadFile {
 /** What a multi-file upload did: the files attached, and each failure with its error. */
 export interface UploadOutcome {
   attached: Attachment[];
-  failed: Array<{ name: string; error: unknown }>;
+  failed: Array<{ name: string; error: unknown; key?: string }>;
 }
 
 export interface ItemControllerOptions {
@@ -834,7 +834,7 @@ export class ItemController {
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
         outcome.attached.push(result.attachment);
       } catch (error) {
-        outcome.failed.push({ name: file.name, error });
+        outcome.failed.push({ name: file.name, error, key: file.key });
       } finally {
         this.uploading -= 1;
         if (this.uploading === 0) notifyDraftsChanged();
@@ -1448,11 +1448,10 @@ export class ItemController {
   }
 
   /**
-   * Re-pulls the item for its newer description and links. Resolves true
-   * when the read answered and applies (the card is then at least as new as
-   * the read).
+   * Applies a full item read and returns the exact detail it read, or false if
+   * it could not apply it. The held card may already be newer than the read.
    */
-  async repull(): Promise<boolean> {
+  async repull(): Promise<ItemDetail | false> {
     const id = this.store.id;
     // A pending reload reads the item anyway (and replays what it missed).
     if (this.disposed || this.reloadPending || id === null) return false;
@@ -1465,7 +1464,7 @@ export class ItemController {
       if (epoch !== this.epoch || !this.sameStore(result.cursor)) return false;
       this.store.applyDetail(result.item, result.cursor);
       adopted = true;
-      return true;
+      return result.item;
     } catch (error) {
       if (epoch === this.epoch && errorCode(error) === "not_found") {
         // Deleted meanwhile (ids are never reused): final, as its event would be.

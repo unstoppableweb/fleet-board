@@ -76,6 +76,12 @@ export function pickedTaskRef(ref: string, card: Pick<ItemCard, "board_id" | "nu
   return card.board_id === boardId ? `#${card.number}` : `${card.board_id}#${card.number}`;
 }
 
+export function relationMembershipRefusal(shown: string, action: "relate" | "duplicate"): string {
+  const hash = shown.indexOf("#");
+  const board = hash > 0 ? shown.slice(0, hash) : "the other board";
+  return `Join ${board} to ${action === "relate" ? "relate its tasks" : "mark a duplicate of its task"}.`;
+}
+
 /** A task typed in the pickers: `#12` or `12` (this board), `board#12` (any board). */
 export interface TypedTask {
   /** The item ref sent: `<board-slug>#12`. */

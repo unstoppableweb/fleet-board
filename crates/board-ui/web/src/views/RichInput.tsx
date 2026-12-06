@@ -803,6 +803,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
       <div
         ref={root}
         class={`editor rich-input rich-input-${props.size ?? "comment"}`}
+        tabIndex={props.readOnly ? 0 : undefined}
         data-testid={props.testid}
         role="combobox"
         aria-autocomplete="list"

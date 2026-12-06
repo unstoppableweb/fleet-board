@@ -16,8 +16,7 @@ import { isMentionAt } from "../mentions";
 import { countEdits } from "../navGuard";
 import { newIdempotencyKey } from "../api/client";
 import { redactText } from "../safeLinks";
-import type { UploadOutcome } from "../store/itemController";
-import { collapseReplies, type PendingReply, type Resolution } from "../store/threads";
+import { collapseReplies, uploadReplyFiles, type OwedFile, type PendingReply, type Resolution } from "../store/threads";
 import { resolvedExcerpt } from "./threadExcerpt";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
@@ -28,7 +27,7 @@ import { addCommentFiles, CommentFiles, reportUpload } from "./Attachments";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { Markdown } from "./Markdown";
 import { LazyRichInput } from "./richInputLazy";
-import { Meta, openComposer, REPLY_KEY, resolveThread, type OwedFile, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { Meta, openComposer, REPLY_KEY, resolveThread, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import "../ui/field.css";
 import "../styles/threads.css";
 
@@ -419,24 +418,8 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
  */
 async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFile[]): Promise<OwedFile[]> {
   const controller = env.controller;
-  const outcome: UploadOutcome = { attached: [], failed: [] };
-  const missed: OwedFile[] = [];
-  for (const owed of files) {
-    if (controller.isDisposed) {
-      missed.push(owed);
-      continue;
-    }
-    const file = owed.file;
-    let one: UploadOutcome;
-    try {
-      one = await controller.uploadAttachments([{ name: file.name, blob: file, key: owed.key }], reply);
-    } catch (error) {
-      one = { attached: [], failed: [{ name: file.name, error }] };
-    }
-    if (one.failed.length > 0) missed.push(owed);
-    outcome.attached.push(...one.attached);
-    outcome.failed.push(...one.failed);
-  }
+  if (controller.isDisposed) return [...files];
+  const { outcome, missed } = await uploadReplyFiles(controller, reply, files);
   if (controller.isDisposed) return missed;
   if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the reply. ");
   return [];

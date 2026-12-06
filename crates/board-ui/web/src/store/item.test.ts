@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, RequestMeta, Rpc, UploadMeta } from "../api/types";
+import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
-import { unsavedPlaces } from "../navGuard";
+import { onDraftsChanged, unsavedPlaces } from "../navGuard";
 import { ItemStore, MAX_EARLY } from "./item";
 import { COMMENT_PAGE, ItemController, MAX_PENDING, registerUploadGuard, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
-import { quickReplies, waitIdentity } from "./quickReply";
+import { editReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
+import { uploadReplyFiles } from "./threads";
 import { BoardController } from "./controller";
 import { mergeFeed } from "./feed";
 
@@ -713,6 +714,46 @@ describe("ItemController: replies and resolutions", () => {
     expect(later.calls.filter((x) => x.method === "get_attachment").map((x) => x.params)).toEqual([{ attachment: "att_one" }]);
     expect(next.store.attachments.forComment("cmt_mine")).toEqual([]);
   });
+
+  it("keeps the leave guard active across a thread reply's batch, including a rejected file", async () => {
+    const held: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, comment_id: "cmt_reply", name: "same.txt", content_type: "text/plain", size: 1, sha256: "0".repeat(64), uploader: { id: "agt_me", name: "me" }, created_at: 1 };
+    let release = (): void => undefined;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const rejected = new Error("upload rejected");
+    const upload: AttachmentTransport["upload"] = async (meta) => {
+      if (meta.idempotency_key === "second") { await pending; throw rejected; }
+      return { attachment: held, cursor: cursor(6), replayed: false };
+    };
+    const fake = fakeRpc({});
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId, { attachments: { upload, download: async () => new Blob() } });
+    controller.store.applyDetail(detail(7, ""), cursor(5));
+    const removeGuard = registerUploadGuard(controller);
+    const counts: number[] = [];
+    const unsubscribe = onDraftsChanged(() => counts.push(controller.uploadCount));
+    const file = Object.assign(new Blob(["x"]), { name: "same.txt", lastModified: 0, webkitRelativePath: "" });
+    const first = { file, key: "first" };
+    const second = { file, key: "second" };
+    try {
+      const sending = uploadReplyFiles(controller, "cmt_reply", [first, second]);
+      expect(controller.uploadCount).toBe(2);
+      await settle();
+      expect(controller.uploadCount).toBe(1);
+      expect(unsavedPlaces()).toContain("files uploading");
+      expect(counts).toEqual([]);
+      release();
+      const { outcome, missed } = await sending;
+      expect(outcome.attached).toEqual([held]);
+      expect(outcome.failed).toMatchObject([{ name: "same.txt", error: rejected }]);
+      expect(missed).toEqual([second]);
+      expect(controller.uploadCount).toBe(0);
+      expect(unsavedPlaces()).not.toContain("files uploading");
+      expect(counts).toEqual([0]);
+    } finally {
+      release();
+      unsubscribe();
+      removeGuard();
+    }
+  });
 });
 
 // ---- The controller ----------------------------------------------------------
@@ -738,45 +779,74 @@ describe("ItemController", () => {
     expect(fake.calls.find((call) => call.method === "clear_waiting")?.params).toEqual({ item: itemId, if_version: 7 });
   });
 
-  it("re-reads a wait before replying and refuses a replacement with the same text and time", async () => {
-    const replaced = { ...asked, waiting_by: { id: "agt_other", name: "other" } };
-    const fake = fakeRpc({
-      ...waitReads,
-      get_item: (_params, read) => ({ item: detail(6 + read, "", read === 1 ? asked : replaced), cursor: cursor(4 + read) }),
-      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(7), replayed: false }),
-    });
-    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
-    await controller.load();
-    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card) };
-    const replies = quickReplies(controller, new DraftKey(() => "replacement-key"));
-    replies.setFiles(draft.wait, [replyFile]);
-    controller.store.applyWritten(card(8, replaced));
-    await expect(replies.send(draft, "agt_me")).rejects.toThrow("The question changed");
-    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([]);
-    expect(replies.rows.get(draft.wait)).toEqual({ files: [replyFile] });
-    expect(draft.wait).not.toBe(waitIdentity(controller.store.card));
-    const replacement = waitIdentity(controller.store.card);
-    await replies.send({ text: "Yes.", wait: replacement }, "agt_me");
-    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([
-      { method: "add_comment", params: { item: itemId, body: "Yes.", kind: "comment", if_version: 9 } },
-    ]);
-  });
-
-  it.each([
-    { question: "Ship it?", refusal: "The item changed. Check it, then send again." },
-    { question: "Ship it now?", refusal: "The question changed. Read the new question first." },
-    { question: null, refusal: "The item changed. Check it, then send again." },
-  ])("settles the reply key before refreshing a version conflict ($question)", async ({ question, refusal }) => {
-    const fresh = { ...asked, title: "New title", waiting_question: question };
-    const keys: Array<string | undefined> = [];
-    let stillSent = (): boolean => true;
-    let sentAtRefresh: boolean | undefined;
+  it.each(["current", "caught up", "still behind"] as const)("checks the exact preflight version (%s)", async (readState) => {
+    let controller: ItemController;
     const fake = fakeRpc({
       ...waitReads,
       get_item: (_params, read) => {
-        if (read === 3) sentAtRefresh = stillSent();
-        if (read === 3 && question === null) throw new Error("refresh failed");
-        return { item: detail(6 + read, "", read >= 3 && question !== null ? { ...fresh, waiting_question: question } : asked), cursor: cursor(4 + read) };
+        if (read === 2 && readState !== "current") controller.store.applyWritten(card(9, asked));
+        const version = read === 1 ? 7 : read === 3 && readState === "caught up" ? 11 : 8;
+        return { item: detail(version, "", asked), cursor: cursor(4 + read) };
+      },
+      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(9), replayed: false }),
+    });
+    controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), files: [], key: new DraftKey(() => "reply-key") };
+    const sending = sendQuickReply(controller, draft, "agt_me");
+    if (readState === "still behind") await expect(sending).rejects.toThrow("The item changed");
+    else await sending;
+    expect(fake.calls.filter((call) => call.method === "get_item" || call.method === "add_comment").map((call) => call.method)).toEqual([
+      "get_item", "get_item", ...(readState === "current" ? [] : ["get_item"]), ...(readState === "still behind" ? [] : ["add_comment"]),
+    ]);
+    expect(fake.calls.find((call) => call.method === "add_comment")?.params.if_version).toBe(readState === "current" ? 8 : readState === "caught up" ? 11 : undefined);
+  });
+
+  it("keeps an earlier draft and its files when the checked question was replaced", async () => {
+    const replaced = { ...asked, waiting_by: { id: "agt_other", name: "other" } };
+    const upload = vi.fn<AttachmentTransport["upload"]>();
+    const fake = fakeRpc({
+      ...waitReads,
+      list_attachments: () => page([], 5),
+      get_item: (_params, read) => ({ item: detail(6 + read, read === 1 ? "Before" : "Updated", read === 1 ? asked : replaced), cursor: cursor(4 + read) }),
+      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(8), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId, { attachments: { upload, download: async () => replyFile } });
+    await controller.load();
+    let keyCount = 0;
+    const draft = { text: "First answer.", wait: waitIdentity(controller.store.card), files: [replyFile], key: new DraftKey(() => `key-${++keyCount}`) };
+    expect(draft.key.for(draft.text)).toBe("key-1");
+    await expect(sendQuickReply(controller, draft, "agt_me")).rejects.toThrow("The question changed");
+    expect(fake.calls.some((call) => call.method === "add_comment")).toBe(false);
+    expect(controller.store.description).toBe("Updated");
+    expect(draft.key.for(draft.text)).toBe("key-2");
+    const replacement = waitIdentity(controller.store.card);
+    expect(replacement).not.toBe(draft.wait);
+    const replacementDraft = editReplyDraft([draft], replacement, {});
+    expect(replacementDraft).toMatchObject({ text: "", files: [] });
+    expect(replacementDraft.key).not.toBe(draft.key);
+    vi.spyOn(replacementDraft.key, "for").mockReturnValue("replacement-key");
+    await sendQuickReply(controller, editReplyDraft([draft, replacementDraft], replacement, { text: "Second answer." }), "agt_me");
+    expect(fake.calls.find((call) => call.method === "add_comment")?.params).toMatchObject({ body: "Second answer.", if_version: 9 });
+    expect(upload).not.toHaveBeenCalled();
+    expect(draft).toMatchObject({ text: "First answer.", files: [replyFile] });
+  });
+
+  it.each(["same wait", "replacement", "failed read"] as const)("keeps the draft and settles the reply key before the conflict refresh (%s)", async (refresh) => {
+    const keys: Array<string | undefined> = [];
+    let keyCount = 0;
+    const key = new DraftKey(() => `key-${++keyCount}`);
+    const text = "Yes.";
+    let keyAtRefresh: string | undefined;
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: (_params, read) => {
+        if (read === 3) {
+          keyAtRefresh = key.for(text);
+          if (refresh === "failed read") throw new Error("refresh failed");
+        }
+        const wait = read >= 3 && refresh === "replacement" ? { ...asked, waiting_question: "Ship it now?" } : asked;
+        return { item: detail(6 + read, read >= 3 ? "Updated" : "Before", wait), cursor: cursor(4 + read) };
       },
       add_comment: (_params, write) => {
         if (write === 1) throw conflict("version_mismatch");
@@ -787,69 +857,21 @@ describe("ItemController", () => {
       if (method === "add_comment") keys.push(meta?.idempotency_key);
       return fake.rpc(method, params, signal, meta);
     };
-    const controller = new ItemController(rpc, `${boardId}#4`, boardId);
+    const controller = new ItemController(rpc, `${boardId}#4`, boardId, { attachments: { upload: async () => { throw new Error("unused"); }, download: async () => replyFile } });
     await controller.load();
-    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card) };
-    let keyCount = 0;
-    const replies = quickReplies(controller, new DraftKey(() => `key-${++keyCount}`));
-    stillSent = () => replies.rows.get(draft.wait)?.sent !== undefined;
-    await expect(replies.send(draft, "agt_me")).rejects.toThrow(refusal);
-    expect(sentAtRefresh).toBe(false);
-    expect(replies.rows.get(draft.wait)?.sent).toBeUndefined();
-    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(3);
-    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([
-      { method: "add_comment", params: { item: itemId, body: "Yes.", kind: "comment", if_version: 8 } },
-    ]);
-    if (question !== null) expect(controller.store.card).toMatchObject({ ...fresh, version: 9 });
+    const wait = waitIdentity(controller.store.card);
+    const draft = { wait, text, files: [replyFile], key };
+    await expect(sendQuickReply(controller, draft, "agt_me")).rejects.toThrow(refresh === "replacement" ? "The question changed" : "The item changed");
+    expect(keyAtRefresh).toBe("key-2");
+    expect(keys).toEqual(["key-1"]);
+    expect(draft).toMatchObject({ wait, text, files: [replyFile] });
     expect(controller.store.commentCount).toBe(0);
-    if (question === asked.waiting_question || question === null) {
-      await replies.send(draft, "agt_me");
+    expect(controller.store.description).toBe(refresh === "failed read" ? "Before" : "Updated");
+    if (refresh !== "replacement") {
+      await (await sendQuickReply(controller, draft, "agt_me")).upload;
       expect(keys).toEqual(["key-1", "key-2"]);
       expect(fake.calls.filter((call) => call.method === "add_comment").at(-1)?.params.if_version).toBe(10);
     }
-  });
-
-  it("replays a committed quick reply after its response is lost and the wait is gone", async () => {
-    const posted = comment("cmt_r", 2);
-    const upload = vi.fn<AttachmentTransport["upload"]>(async () => ({
-      attachment: { id: "att_one", board_id: boardId, item_id: itemId, comment_id: posted.id, name: replyFile.name, size: replyFile.size, content_type: "text/plain", sha256: "0".repeat(64), uploader: asked.waiting_on, created_at: 7 },
-      cursor: cursor(8), replayed: false,
-    }));
-    let committed = false;
-    const fake = fakeRpc({
-      ...waitReads,
-      list_attachments: () => page([], 5),
-      get_item: (_params, read) => ({ item: detail(6 + read, "", committed ? {} : asked), cursor: cursor(4 + read) }),
-      add_comment: () => {
-        if (!committed) {
-          committed = true;
-          throw new Error("response lost");
-        }
-        return { comment: posted, comment_count: 1, cursor: cursor(7), replayed: true };
-      },
-    });
-    const keys: RequestMeta[] = [];
-    const rpc: Rpc = (method, params, signal, meta) => {
-      if (method === "add_comment" && meta !== undefined) keys.push(meta);
-      return fake.rpc(method, params, signal, meta);
-    };
-    const controller = new ItemController(rpc, `${boardId}#4`, boardId, { attachments: { upload, download: async () => replyFile } });
-    await controller.load();
-    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card) };
-    const replies = quickReplies(controller, new DraftKey(() => "reply-key"));
-    replies.setFiles(draft.wait, [replyFile]);
-    await expect(replies.send(draft, "agt_me")).rejects.toThrow("response lost");
-    expect(upload).not.toHaveBeenCalled();
-    controller.store.applyWritten(card(9));
-    await expect(quickReplies(controller).retry(draft.wait)).resolves.toMatchObject({ result: { comment: posted, replayed: true } });
-    expect(upload.mock.calls).toEqual([[{ item: itemId, name: replyFile.name, comment: posted.id }, replyFile, expect.anything()]]);
-    expect(replies.rows.has(draft.wait)).toBe(false);
-    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(2);
-    expect(fake.calls.filter((call) => call.method === "add_comment").map((call) => call.params)).toEqual([
-      { item: itemId, body: "Yes.", kind: "comment", if_version: 8 },
-      { item: itemId, body: "Yes.", kind: "comment", if_version: 8 },
-    ]);
-    expect(keys).toEqual([{ idempotency_key: "reply-key" }, { idempotency_key: "reply-key" }]);
   });
 
   it("loads the item, comments and history, and replays events received while loading", async () => {

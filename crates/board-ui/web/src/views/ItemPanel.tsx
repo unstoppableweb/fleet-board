@@ -2150,6 +2150,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const parts: PartContext = {
     slug: p.props.slug,
+    addressBoard: p.props.addressBoard,
     boardId: () => p.props.boardId,
     boardSlug: (board) => p.props.boardSlug?.(board),
     revision: (revision) => setOpenRevision(openRevision() === revision ? null : revision),

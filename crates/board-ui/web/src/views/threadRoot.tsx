@@ -16,6 +16,7 @@ import { withStyles } from "../lazyStyles";
 import { registerDraft } from "../navGuard";
 import { redactText } from "../safeLinks";
 import type { ItemController } from "../store/itemController";
+import type { OwedFile } from "../store/threads";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { ActorTag } from "./ActorTag";
@@ -36,12 +37,6 @@ export type Write = (what: string, busy: (value: boolean) => void, run: () => Pr
  * entry can be rebuilt (its comment read again from its event), and a task
  * switch or a panel close must never take a draft with it.
  */
-/** A file a reply's upload owes, with the idempotency key of its first upload. */
-export interface OwedFile {
-  file: File;
-  key: string;
-}
-
 export interface ThreadUi {
   draft: Accessor<string>;
   setDraft: (text: string) => void;
