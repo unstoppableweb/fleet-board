@@ -206,6 +206,8 @@ export function WaitingSection(p: {
   };
   // Whether the quick reply holds text (also after a remount, from `replyDrafts`).
   const [replyHasText, setReplyHasText] = createSignal(false);
+  const [replyFiles, setReplyFiles] = createSignal<File[]>([]);
+  onCleanup(registerDraft("a reply's files", () => replyFiles().length > 0));
   createEffect(() => {
     if (card()?.id !== undefined && p.self !== null) setReplyHasText((replyDrafts.get(formsKey())?.text ?? "").trim() !== "");
   });
@@ -337,7 +339,7 @@ export function WaitingSection(p: {
       </For>
       {/* The quick reply under a plain wait; kept (read-only) while it holds text after the asker
           turned the wait into questions, until dismissed. */}
-      <Show when={mineToAnswer() && (questions() === undefined || replyHasText())}>
+      <Show when={(mineToAnswer() && (questions() === undefined || replyHasText())) || replyFiles().length > 0}>
         <QuickReply
           controller={p.controller}
           write={p.write}
@@ -349,6 +351,9 @@ export function WaitingSection(p: {
           waitingOn={() => card()?.waiting_on?.id}
           draftKey={formsKey()}
           superseded={() => questions() !== undefined}
+          closed={() => !mineToAnswer()}
+          files={replyFiles}
+          setFiles={setReplyFiles}
           onText={setReplyHasText}
           attach={p.attach}
           onPosted={p.onAnswered}
@@ -430,6 +435,9 @@ function QuickReply(p: {
   draftKey: string;
   /** The asker turned the wait into questions: the reply is kept read-only, with a notice. */
   superseded: () => boolean;
+  closed: () => boolean;
+  files: () => File[];
+  setFiles: (files: File[]) => void;
   /** Told whether the reply holds text. */
   onText: (has: boolean) => void;
   /** The panel's attachments (with the feature): the quick reply attaches files as the comment box does. */
@@ -449,19 +457,17 @@ function QuickReply(p: {
     p.onText(value.trim() !== "");
   };
   // Files for the reply (picked, pasted or dropped), attached once it is posted, as in the comment box.
-  const [files, setFiles] = createSignal<File[]>([]);
+  const { files, setFiles } = p;
   const [busy, setBusy] = createSignal(false);
-  // The reply's text is kept for the page's life (`replyDrafts`, guarded for the unload at the top of
-  // this module). Its picked files are not kept, so they still ask before a move.
-  onCleanup(registerDraft("a reply's files", () => files().length > 0));
   /** The question a reply was posted for: posted until it is cleared or replaced. */
   const [postedFor, setPostedFor] = createSignal<string | null>(null);
   const posted = (): boolean => postedFor() !== null && postedFor() === p.wait();
   const keys = new DraftKey();
   const changed = (): boolean => draftFor() !== null && draftFor() !== p.wait();
+  const readOnly = (): boolean => busy() || posted() || p.superseded() || p.closed();
   const post = (): void => {
     const text = body();
-    if (busy() || posted() || p.frozen() || p.superseded() || text.trim() === "" || commentBytes(text) > MAX_COMMENT_BYTES) return;
+    if (readOnly() || p.frozen() || text.trim() === "" || commentBytes(text) > MAX_COMMENT_BYTES) return;
     const wait = p.wait();
     const key = keys.for(`${wait}\n${text}`);
     setDraftFor(wait);
@@ -483,13 +489,14 @@ function QuickReply(p: {
         if (!ok) return;
         keys.settle();
         setBody("");
-        setFiles([]);
         setDraftFor(null);
         setPostedFor(wait);
         p.onPosted?.();
+        setFiles([]);
       });
   };
   const status = (): string => {
+    if (p.closed()) return "";
     if (p.superseded()) return "The question became a set of questions: your reply stays here, read-only. Answer them above.";
     if (posted()) return "Posted. The question clears when the update arrives.";
     if (changed()) return "The question changed since you started: check your reply, it answers the new one.";
@@ -510,12 +517,12 @@ function QuickReply(p: {
         testid="waiting-reply-text"
         label="Reply (markdown)"
         size="reply"
-        readOnly={busy() || posted() || p.superseded()}
+        readOnly={readOnly()}
         placeholder={p.asker ? `Reply to @${p.asker}` : "Reply"}
         value={body()}
         directory={p.directory}
         waitingOn={p.waitingOn}
-        onFiles={p.attach ? (chosen) => !(busy() || posted()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
+        onFiles={p.attach ? (chosen) => !readOnly() && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
         onInput={(value) => {
           // A draft belongs to the question shown when it was started.
           if (value.trim() === "") setDraftFor(null);
@@ -541,9 +548,9 @@ function QuickReply(p: {
         </Show>
         <CommentSize text={body()} />
         <Show when={p.attach}>
-          <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || posted() || p.frozen() || p.superseded()} setNotice={(text) => p.attach?.setNotice(text)} />
+          <CommentFiles files={files} setFiles={(next) => { if (!busy()) setFiles(next); }} disabled={() => readOnly() || p.frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
         </Show>
-        <Button variant="primary" size="sm" type="submit" testid="waiting-reply-post" disabled={busy() || posted() || p.frozen() || p.superseded() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
+        <Button variant="primary" size="sm" type="submit" testid="waiting-reply-post" disabled={readOnly() || p.frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
           {busy() ? "Posting…" : "Reply"}
         </Button>
       </div>

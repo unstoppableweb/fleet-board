@@ -135,16 +135,12 @@
   border-radius: var(--radius-full);
 }
 
-.waiting-more {
-  display: flex;
-  justify-content: center;
-  padding: var(--space-item);
-}
-
 .waiting-pane {
   flex: 1 1 auto;
   min-width: 0;
   position: relative;
+  display: flex;
+  flex-direction: column;
 }
 
 .waiting-pane-note {
@@ -153,8 +149,10 @@
 
 /* The item panel's page layout, placed in the main panel rather than over the view. */
 .item-panel[data-layout="pane"] {
-  position: absolute;
+  position: relative;
   inset: 0;
+  flex: 1 1 auto;
+  min-height: 0;
   z-index: auto;
 }
 

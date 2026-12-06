@@ -83,6 +83,7 @@ export function pageLink(hash: string): string {
 export interface PageHeaderProps {
   /** The board's slug (the first crumb). */
   slug: string;
+  addressBoard?: string;
   /** The board view's address (the first crumb's link). */
   boardHref: string;
   /** The task's project or parent, as a crumb: its text and address. */
@@ -117,7 +118,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
     void copy(name).then((ok) => props.notify(ok ? `Copied branch ${name}` : "Could not copy the branch name", ok));
   };
   const copyLink = (): void => {
-    const hash = itemHash(props.slug, props.kind, props.number, parseRoute(location.hash)?.tab);
+    const hash = itemHash(props.addressBoard ?? props.slug, props.kind, props.number, parseRoute(location.hash)?.tab);
     void copy(pageLink(hash)).then((ok) => props.notify(ok ? "Copied the link" : "Could not copy the link", ok));
   };
   const step = (to: (() => void) | null | undefined): void => to?.();
@@ -154,7 +155,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
           ›
         </span>
         <span class="item-ref" data-testid="item-ref" aria-current="page">
-          {props.itemRef}
+          {props.addressBoard === undefined ? props.itemRef : `${props.slug}#${props.number}`}
         </span>
       </nav>
       <span class="spacer" />

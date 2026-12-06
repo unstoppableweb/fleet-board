@@ -18,14 +18,16 @@ const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 
 const pagedRpc = (all: () => ItemCard[]) => {
   const pending: Array<() => void> = [];
   let hold = false;
+  let reads = 0;
   const rpc = ((_method: string, params: { after?: string; limit: number }) => {
+    reads++;
     const from = params.after === undefined ? 0 : Number(params.after);
     const items = all();
     const next = from + params.limit < items.length ? String(from + params.limit) : undefined;
     const page = { items: items.slice(from, from + params.limit), cursor: "c", ...(next === undefined ? {} : { next }) };
     return hold ? new Promise((resolve) => pending.push(() => resolve(page))) : Promise.resolve(page);
   }) as unknown as Rpc;
-  return { rpc, setHold: (on: boolean) => (hold = on), release: () => pending.splice(0).forEach((go) => go()) };
+  return { rpc, reads: () => reads, setHold: (on: boolean) => (hold = on), release: () => pending.splice(0).forEach((go) => go()) };
 };
 
 describe("WaitingPages (P)", () => {
@@ -38,10 +40,13 @@ describe("WaitingPages (P)", () => {
     expect(pages.items).toHaveLength(PAGE_CAP * 50);
     expect(pages.more).toBe(true);
     expect(pages.items?.[0]?.id).toBe("itm_499");
+    await pages.loadMore();
+    expect(fake.reads()).toBe(PAGE_CAP);
+    expect(pages.items).toHaveLength(500);
     pages.dispose();
   });
 
-  it("a read that started before a reset never publishes after it; the read after the reset does", async () => {
+  it.each(["board", "inbox"] as const)("a read that started before a %s reset never publishes after it; the read after the reset does", async (stream) => {
     let list = [card(1), card(2)];
     const fake = pagedRpc(() => list);
     const told: boolean[] = [];
@@ -50,9 +55,12 @@ describe("WaitingPages (P)", () => {
     pages.refresh();
     await flush();
     // The reset: the old timeline's read is in flight; a new read is asked for.
-    pages.clear();
     list = [card(3)];
-    pages.refresh();
+    if (stream === "inbox") pages.onInboxReset();
+    else {
+      pages.clear();
+      pages.refresh();
+    }
     fake.release();
     await flush();
     expect(pages.items).toBeNull();
@@ -79,6 +87,7 @@ describe("rows (P plus A)", () => {
 describe("the selection when its row leaves", () => {
   it("the next row takes it, else the one above, else none", () => {
     expect(nextAfter(["a", "b", "c"], "b", ["a", "c"])).toBe("c");
+    expect(nextAfter(["selected", "filtered-out", "visible"], "selected", ["visible"])).toBe("visible");
     expect(nextAfter(["a", "b", "c"], "c", ["a", "b"])).toBe("b");
     expect(nextAfter(["a", "b", "c"], "b", ["a"])).toBe("a");
     expect(nextAfter(["a"], "a", [])).toBeNull();

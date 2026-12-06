@@ -35,6 +35,7 @@ export interface RelationsProps {
   adder: AddForm;
   /** This board's slug and id. */
   slug: () => string;
+  addressBoard?: string;
   boardId: string;
   /** Another board's slug, when known. */
   boardSlug: (board: string) => string | undefined;
@@ -174,7 +175,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const href = (item: { board_id: string; number: number }): string =>
     // Another board by its id, which survives a rename (the board view then
     // shows its current slug); the cached slug is only for the name.
-    itemHash(item.board_id === p.boardId ? p.slug() : item.board_id, "task", item.number);
+    itemHash(item.board_id === p.boardId ? (p.addressBoard ?? p.slug()) : item.board_id, "task", item.number);
   const typedName = (typed: TypedTask): string => (typed.number === 0 ? "that task" : typed.board === null ? `#${typed.number}` : `${typed.board}#${typed.number}`);
 
   /** Relates the task in the field, or a picked one (`text`). */
@@ -184,7 +185,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     const shown = relateInput();
     const submitted = text ?? shown;
     if (busy() || submitted.trim() === "") return;
-    const typed = parseTask(submitted, p.slug());
+    const typed = parseTask(submitted, p.addressBoard ?? p.slug());
     if (typed === null) return void setRelateError("Enter a task, like #12 or board#12.");
     if (typed.board === null && typed.number === p.number) return void setRelateError("A task cannot be related to itself.");
     if (relations().related.length >= MAX_RELATIONS) return void setRelateError(`A task can have at most ${MAX_RELATIONS} related tasks.`);
@@ -244,7 +245,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const mark = (e?: SubmitEvent, override?: TypedTask): void => {
     e?.preventDefault();
     if (busy()) return;
-    const typed = override ?? parseTask(markInput(), p.slug());
+    const typed = override ?? parseTask(markInput(), p.addressBoard ?? p.slug());
     if (typed === null) return void setMarkError({ text: "Enter the task this one duplicates, like #12 or board#12." });
     if (override === undefined && typed.board === null && typed.number === p.number) return void setMarkError({ text: "A task cannot duplicate itself." });
     const local = repointRefusal(typed, repoint(), p.crossBoard === true);

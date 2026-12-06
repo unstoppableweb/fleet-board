@@ -6,7 +6,7 @@
 //
 // - Rows come from the view's own pages (`WaitingPages`: every page up to a
 //   cap, read when the view opens; the session feed's one page shows until
-//   then; "Load more" past the cap), plus the address item while its own read
+//   then), plus the address item while its own read
 //   shows it waits on the viewer (`store/triage.ts`). A wait that ends (an
 //   answer, a reply, Clear, from anywhere) leaves the list on the next read,
 //   and when it was the selected row, the next row takes the selection.
@@ -19,20 +19,20 @@
 // - Keys: J/K and the arrows, Home/End and Enter/O in the list (local to the
 //   listbox); in the panel, the page's J/K walk the list (`walk`) and Esc
 //   returns to the list without closing the panel.
-import { createEffect, createMemo, createResource, createSignal, For, getOwner, Match, on, onCleanup, Show, Switch, untrack, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, Show, untrack, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import { EventStream, type ConnectionState } from "../api/sse";
 import { cursorSeq, CROSS_BOARD_DEPENDENCIES_FEATURE, ITEM_DUE_FEATURE, ITEM_FIELDS_FEATURE, MENTIONS_FEATURE, OWNER_GUARD_FEATURE, RELATIONS_FEATURE, BOARD_ROLES_FEATURE, type EventEnvelope, type ItemCard, type Rpc } from "../api/types";
 import { setHash } from "../egress";
 import { hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
-import { relocate } from "../navGuard";
+import { onDraftsChanged, relocate, unsavedPlaces } from "../navGuard";
 import { itemHash, parseUnifiedRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { waitingEntry, type Identity } from "../session";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
-import { askedBy, countText } from "../store/waiting";
-import { boardsToDrop, nextAfter, rowsOf, WaitingPages, type TriageRow } from "../store/triage";
+import { askedBy, countText, WAITING_PAGE } from "../store/waiting";
+import { boardsToDrop, nextAfter, PAGE_CAP, rowsOf, WaitingPages, type TriageRow } from "../store/triage";
 import { Button } from "../ui/Button";
 import { SearchField } from "../ui/SearchField";
 import { Connection } from "./BoardView";
@@ -53,8 +53,6 @@ const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel)
 /** One column below this width (docs/design/layout.md). */
 const NARROW = "(max-width: 767px)";
 const narrow = (): boolean => matchMedia(NARROW).matches;
-/** The list loads its next page this close to the end of its scroll (px). */
-const LOAD_AHEAD = 240;
 /** An item selected in the view: `#/waiting/b/<board>/i/<number>`. */
 const waitingItemHash = (board: string, item: number): string => `#/waiting/b/${encodeURIComponent(board)}/i/${item}`;
 /**
@@ -123,6 +121,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     }
     setPagesTick(0);
   });
+  if (props.inbox !== null) onCleanup(props.inbox.onReset(pages.onInboxReset));
   /**
    * Address visits: every change of the address (a pick, a link, Back,
    * Forward) is a new one, and nothing known about the item in one visit is
@@ -135,7 +134,10 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
    * the viewer: then it adds no row. `read` is the item as read (null when the
    * read failed): the only source of the pane's link.
    */
-  const [extra, setExtra] = createSignal<{ visit: number; card: ItemCard | null; read: ItemCard | null } | null>(null);
+  type AddressRead = { visit: number; id: string | null; card: ItemCard | null; read: ItemCard | null };
+  const [extra, setExtra] = createSignal<AddressRead | null>(null);
+  const [failedVisit, setFailedVisit] = createSignal<number | null>(null);
+  const addressFailed = (): boolean => failedVisit() === visit();
   /** The id of the row the viewer picked for this visit (the address read decides when it says otherwise). */
   const [pickedId, setPickedId] = createSignal<string | null>(null);
   /** A pick made just before its address change: the next visit takes it if the address is the picked one. */
@@ -153,7 +155,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     asking = null;
   }
   /** The address read of this visit, if any. */
-  const addressRead = (): { visit: number; card: ItemCard | null; read: ItemCard | null } | null => {
+  const addressRead = (): AddressRead | null => {
     const known = extra();
     return known !== null && known.visit === visit() ? known : null;
   };
@@ -177,9 +179,20 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
         ({ item }) => {
           if (read !== generation) return;
           feed.readSlug(item.board_id);
-          setExtra({ visit: mine, card: item.waiting_on?.id === feed.self ? item : null, read: item });
+          setExtra({ visit: mine, id: item.id, card: item.waiting_on?.id === feed.self ? item : null, read: item });
+          setFailedVisit(null);
         },
-        () => read === generation && setExtra({ visit: mine, card: null, read: null }),
+        (error: unknown) => {
+          if (read !== generation) return;
+          if (isApiError(error) && (error.code === "not_found" || error.code === "forbidden")) {
+            setExtra({ visit: mine, id: addressId(), card: null, read: null });
+            setFailedVisit(null);
+          } else {
+            setFailedVisit(mine);
+            const last = selection()?.row.card;
+            if (addressRead() === null && last !== undefined) setExtra({ visit: mine, id: last.id, card: last, read: null });
+          }
+        },
       )
       .finally(() => {
         if (read !== generation) return;
@@ -195,7 +208,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     if (pages.items !== null) return { items: pages.items, more: pages.more };
     return feedFallback ? { items: feed.items, more: feed.more } : { items: [], more: false };
   };
-  const loadMore = (): void => void pages.loadMore();
   // Each new read of the feed (a notice, a board event) starts a new list read.
   let seen = feed.items;
   createEffect(() => {
@@ -204,9 +216,15 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     seen = feed.items;
     pages.refresh();
   });
-  const rows = createMemo((): TriageRow[] => rowsOf(listed().items, addressRead()?.card ?? null));
-  /** "Load more" shows: the pages are read and more wait past them. In script, not JSX: there `a && b` memoizes `a` alone, and `more` stays true from the feed's page to the pages read. */
-  const moreToLoad = (): boolean => listed().more && pages.items !== null;
+  const rows = createMemo((): TriageRow[] => {
+    const read = addressRead();
+    const { items } = listed();
+    const current = read?.card === null && read.id !== null
+      ? items.filter((card) => card.id !== read.id || (read.read !== null && card.version > read.read.version))
+      : items;
+    return rowsOf(current, read?.card ?? null);
+  });
+  const capped = (): boolean => listed().more && pages.items !== null;
   const visible = createMemo((): TriageRow[] => {
     const text = filter().trim().toLowerCase();
     if (text === "") return rows();
@@ -245,12 +263,25 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     }),
   );
   /** The address's item id this visit: the address read's, else the viewer's pick. */
-  const addressId = (): string | null => addressRead()?.read?.id ?? pickedId();
+  const addressId = (): string | null => addressRead()?.id ?? pickedId();
   /** The selected row: the address's item, by id. */
   const selected = createMemo((): TriageRow | null => {
     const id = addressId();
     return id === null ? null : (rows().find((row) => row.card.id === id) ?? null);
   });
+  const selection = createMemo<{ visit: number; row: TriageRow; order: string[] } | null>((last) => {
+    const mine = visit();
+    const row = selected();
+    if (row !== null) return { visit: mine, row, order: listIds() };
+    return last?.visit === mine ? last : null;
+  }, null);
+  const paneRow = (): TriageRow | null => selection()?.row ?? null;
+  const [draftsTick, setDraftsTick] = createSignal(0, { equals: false });
+  onCleanup(onDraftsChanged(() => setDraftsTick(0)));
+  const paneDirty = (): boolean => {
+    draftsTick();
+    return unsavedPlaces().some((place) => place === "a comment" || place === "a reply's files" || place === "a question to ask");
+  };
   // The address read: once each visit, whatever the list holds, and again after a list read that does not list the item.
   createEffect(() => {
     const key = addressKey();
@@ -264,12 +295,17 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     untrack(() => readExtra(key, mine));
   });
   /** The address's item was read and does not wait on the viewer (or is not readable). */
-  const notListed = (): boolean => addressRead()?.card === null;
+  const notListed = (): boolean => !addressFailed() && addressRead()?.card === null && selected() === null;
   /** The item whose panel reported its deletion: the pane says so (its form cannot send). */
   const [deletedId, setDeletedId] = createSignal<string | null>(null);
   /** By id: the rows are new objects on every read, the selection is not. */
   const selectedId = createMemo(() => selected()?.card.id ?? null);
+  const activeDescendant = (): string | undefined => {
+    const id = selectedId();
+    return id !== null && rowById().has(id) ? `waiting-row-${id}` : undefined;
+  };
   let gutter: HTMLUListElement | undefined;
+  let filterInput: HTMLInputElement | undefined;
   /** The list's scroll when an item took the page (narrow), restored on the way back. */
   let listScroll = 0;
   /** Focus the panel once it mounts (Enter, or a move made from the panel). */
@@ -290,27 +326,27 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   };
   // The selected row left the list (its wait ended, or it moved): the next row takes the selection
   // (else the one above), at the same scroll. Nothing else overrides a selection.
-  let shownIds: string[] = [];
-  createEffect(
-    on(listIds, (ids) => {
-      const before = shownIds;
-      shownIds = ids;
-      const id = addressId();
-      if (id === null || ids.includes(id) || !before.includes(id) || parseUnifiedRoute(location.hash, "waiting") === null) return;
-      const next = nextAfter(before, id, ids);
-      const row = next === null ? undefined : rows().find((r) => r.card.id === next);
-      if (row === undefined) return;
+  createEffect(() => {
+    const last = selection();
+    if (last === null || !notListed() || paneDirty() || parseUnifiedRoute(location.hash, "waiting")?.item === undefined) return;
+    const ids = rowIds();
+    const id = last.row.card.id;
+    const visibleRows = rowById();
+    const before = last.order.filter((candidate) => candidate === id || visibleRows.has(candidate));
+    const next = nextAfter(before, id, ids);
+    const row = next === null ? undefined : visibleRows.get(next);
+    if (row === undefined) relocate("#/waiting");
+    else {
       keepScroll = true;
-      // Working in the pane (or the answered form went, leaving no focus): the next item's pane takes the focus.
       select(row, paneHasFocus() || document.activeElement === null || document.activeElement === document.body);
-    }),
-  );
+    }
+  });
   const backToList = (): void => {
     if (narrow()) {
       setHash("#/waiting");
       return;
     }
-    gutter?.focus();
+    (visible().length === 0 ? filterInput : gutter)?.focus();
   };
   // Wide, with nothing selected: the first row, as Linear's Inbox, once every page is read (the feed's one
   // page is in board order). A link or a row the viewer picked meanwhile wins.
@@ -368,7 +404,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const run = go[key];
     if (run === undefined || e.shiftKey) return;
     e.preventDefault();
-    run();
+    if (!e.repeat) run();
   };
   /** Keeps the selected row where it is on screen when rows come in above it (a new wait). */
   let anchor: { id: string; top: number } | null = null;
@@ -392,11 +428,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       remember();
     }),
   );
-  const onListScroll = (): void => {
-    remember();
-    // The end of the scroll asks for one page at a time: while a read runs, it waits (the press of Load more never does).
-    if (gutter !== undefined && pages.items !== null && listed().more && !pages.busy && gutter.scrollHeight - gutter.scrollTop - gutter.clientHeight < LOAD_AHEAD) loadMore();
-  };
 
   // ---- Boards and their stream ----
   const roles = manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false;
@@ -517,7 +548,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     });
   // Boards that no row and not the pane use: their controller and their place in the stream go (bounded by the rows).
   createEffect(() => {
-    const drop = boardsToDrop(entries.keys(), rows(), selected()?.card.board_id ?? null);
+    const drop = boardsToDrop(entries.keys(), rows(), paneRow()?.card.board_id ?? null);
     if (drop.length === 0) return;
     untrack(() => {
       for (const id of drop) {
@@ -552,8 +583,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     ? { upload: props.client.uploadAttachment.bind(props.client), download: props.client.downloadAttachment.bind(props.client) }
     : undefined;
   const panelKey = (): string | undefined => {
-    const row = selected();
-    return row === null || row.card.id === deletedId() ? undefined : `${row.card.board_id} ${row.card.number} ${panelMount()}`;
+    const row = paneRow();
+    return row === null || (row.card.id === deletedId() && !paneDirty()) ? undefined : `${row.card.board_id} ${row.card.number} ${panelMount()}`;
   };
   /** The pane's three writes that can end the wait outlive their panel (another row selected meanwhile). */
   const paneRpc = ((method, params, signal, meta) => props.client.rpc(method, params, method === "answer_wait" || method === "add_comment" || method === "clear_waiting" ? undefined : signal, meta)) as Rpc;
@@ -586,7 +617,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
             </Button>
           </div>
           <div class="waiting-gutter-filter">
-            <SearchField label="Filter" placeholder="Filter by title or ID" value={filter()} onInput={setFilter} testid="waiting-filter" />
+            <SearchField label="Filter" placeholder="Filter by title or ID" value={filter()} onInput={setFilter} testid="waiting-filter" ref={(el) => (filterInput = el)} />
           </div>
           {/* Until every page is read, the list says so; a failed read offers Retry and keeps the rows shown. */}
           <Show when={pagesState() !== "ok"}>
@@ -623,10 +654,10 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                 role="listbox"
                 aria-label="Items waiting on you"
                 tabindex="0"
-                aria-activedescendant={selectedId() === null ? undefined : `waiting-row-${selectedId() ?? ""}`}
+                aria-activedescendant={activeDescendant()}
                 data-testid="waiting-rows"
                 onKeyDown={onListKey}
-                onScroll={onListScroll}
+                onScroll={remember}
               >
                 <For each={rowIds()}>
                   {(id) => {
@@ -669,46 +700,46 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                 </For>
               </ul>
             </Show>
-            {/* Outside the list: a filter with no match keeps it. */}
-            <Show when={moreToLoad()}>
-              <div class="waiting-more">
-                <Button size="sm" testid="waiting-load-more" onClick={loadMore}>
-                  Load more
-                </Button>
-              </div>
+            <Show when={capped()}>
+              <p class="muted waiting-gutter-note">Showing the first {PAGE_CAP * WAITING_PAGE}.</p>
             </Show>
           </Show>
         </section>
         <div class="waiting-pane" data-testid="waiting-pane">
+          <Show when={addressFailed()}>
+            <div class="waiting-pane-note">
+              <Button size="sm" testid="waiting-address-retry" onClick={() => {
+                const key = addressKey();
+                if (key !== null) readExtra(key, visit());
+              }}>
+                Retry
+              </Button>
+            </div>
+          </Show>
+          <Show when={notListed()}>
+            <p class="muted waiting-pane-note" data-testid="waiting-not-listed">
+              This item is not waiting on you.
+              <Show when={addressRead()?.read}>
+                {(read) => (
+                  <>
+                    {" "}
+                    <a href={itemHash(read().board_id, read().kind, read().number)}>Open it on its board</a>
+                  </>
+                )}
+              </Show>
+            </p>
+          </Show>
           <Show
             when={panelKey()}
             keyed
             fallback={
-              <Switch>
-                <Match when={selectedId() !== null && selectedId() === deletedId()}>
-                  <p class="muted waiting-pane-note" data-testid="waiting-deleted">
-                    This item was deleted.
-                  </p>
-                </Match>
-                <Match when={notListed()}>
-                  <p class="muted waiting-pane-note" data-testid="waiting-not-listed">
-                    This item is not waiting on you.
-                    {/* A link only to the item as read, by its board id; none when the read failed. */}
-                    <Show when={extra()?.read}>
-                      {(read) => (
-                        <>
-                          {" "}
-                          <a href={itemHash(read().board_id, read().kind, read().number)}>Open it on its board</a>
-                        </>
-                      )}
-                    </Show>
-                  </p>
-                </Match>
-              </Switch>
+              <Show when={paneRow()?.card.id === deletedId()}>
+                <p class="muted waiting-pane-note" data-testid="waiting-deleted">This item was deleted.</p>
+              </Show>
             }
           >
             {(_key: string) => {
-              const row = selected();
+              const row = paneRow();
               if (row === null) return null;
               const card = row.card;
               const entry = entryFor(card.board_id);
@@ -728,6 +759,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   number={card.number}
                   mount={panelMount()}
                   boardId={card.board_id}
+                  addressBoard={card.board_id}
                   slug={slug}
                   estimateScale={() => {
                     entry.view.board();

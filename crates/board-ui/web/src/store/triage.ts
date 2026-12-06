@@ -49,7 +49,7 @@ export const PAGE_CAP = 10;
 
 /**
  * The view's pages of `find_items { waiting_on }`: every page up to
- * `PAGE_CAP`, more on "Load more" past it. Each read re-reads every kept
+ * `PAGE_CAP`. Each read re-reads every kept
  * page, so the list stays whole and lists each item once (one read at a time;
  * a call meanwhile is one read after it). Null until the first read: the
  * feed's page shows meanwhile.
@@ -64,7 +64,6 @@ export class WaitingPages {
   gen = 0;
   /** Reads started so far: a read numbered above this value at some moment started after that moment. */
   started = 0;
-  private pages = PAGE_CAP;
   /** Bumped by `clear` (a stream reset): a read that started before it never publishes. */
   private epoch = 0;
   private state: "idle" | "running" | "again" = "idle";
@@ -77,11 +76,15 @@ export class WaitingPages {
     private readonly changed: (ok: boolean) => void,
   ) {}
 
-  /** One more page past the cap from now on; while a read runs, the next read (queued) covers it. */
+  /** Every available page up to the cap is already covered by refresh. */
   loadMore(): Promise<void> {
-    this.pages++;
-    return this.read();
+    return Promise.resolve();
   }
+
+  onInboxReset = (): void => {
+    this.epoch++;
+    this.refresh();
+  };
 
   /** A stream reset: the list read so far, and any read in flight, belong to the old timeline. */
   clear(): void {
@@ -122,14 +125,14 @@ export class WaitingPages {
         const page = await this.rpc("find_items", { waiting_on: this.self, limit: WAITING_PAGE, ...(after === undefined ? {} : { after }) }, this.abort.signal);
         for (const item of page.items) items.set(item.id, item);
         after = page.next;
-      } while (after !== undefined && ++read < this.pages);
+      } while (after !== undefined && epoch === this.epoch && ++read < PAGE_CAP);
       if (epoch !== this.epoch) return;
       this.items = [...items.values()].sort(newest);
       this.more = after !== undefined;
       this.gen = mine;
       ok = true;
     } catch {
-      // The list stays as it was; "Load more" or the next change reads again.
+      // The list stays as it was; Retry or the next change reads again.
     } finally {
       // Set by calls made while this read was in flight (TypeScript cannot see across the await).
       const again = (this.state as WaitingPages["state"]) === "again";
