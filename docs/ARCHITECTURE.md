@@ -4288,10 +4288,8 @@ under the lock.
   into every backup's `attachments/`. The collector
   refuses to delete anything, logging an error on every pass, when the
   recorded id differs from the database's (a new `board.db` gets a new
-  id), and it won't adopt a blob store that records no id yet while blobs
-  exist and the database references no attachment bytes; an upload into
-  such a root is refused too, so its row can't make the wrong database the
-  root's owner. So a daemon
+  id), and it won't adopt a blob store that records no id yet unless it holds
+  no blob; an upload into such a root is refused too. So a daemon
   started on the wrong or an empty `board.db` (for example by a CLI
   command's auto-start in the middle of a restore) leaves the restored blobs
   alone, while a live store whose last attachment was deleted still
@@ -4307,7 +4305,23 @@ under the lock.
   it checked. An upload to a root that another database owns is refused with a
   non-retryable `unavailable`. A delete request gives a retryable refusal when
   the attachments directory does not open. A root with no marker is adopted by
-  this database when the database references attachment bytes.
+  this database only when it holds no blob. A root that holds files and no
+  marker is refused with a non-retryable `unavailable`, and nothing in it is
+  deleted. Nothing in the files shows which database wrote them, so the
+  operator decides. Write the marker only when you know that every file in
+  `attachments/` belongs to this database. After a restore, copy
+  `attachments/store_id` from the backup. Write the id by hand only for the
+  root this daemon always used, and only when the id that `board --json daemon
+  status` prints (field `store_id`) equals the id in the backup's
+  `attachments/store_id`: a running daemon can be on a wrong or empty
+  `board.db`, and its id is then not the owner of the files. In that case stop
+  the daemon, write the id into `attachments/store_id` with no trailing newline
+  and mode 0600, and start the daemon. A marker makes the daemon treat
+  every file in the root as its own, and a later collection pass can delete a
+  file that no attachment of this database references. If the origin of the
+  files is unknown, or they belong to another database, do not write the
+  marker: stop the daemon, move the files out of `attachments/` to a place
+  outside the data root, and start the daemon.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,

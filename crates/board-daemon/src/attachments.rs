@@ -1124,11 +1124,9 @@ impl AttachmentService {
     }
 
     /// Makes sure the blob store records this database's `store_id` before
-    /// anything is published to it. A fresh root (no id, no blobs) is
-    /// adopted here, so a store whose first attachments are deleted before
-    /// the first collection pass still collects them. A root that records
-    /// another database's id refuses uploads, and so does one with blobs but
-    /// no id while this database references no attachment bytes.
+    /// the daemon publishes a blob. This adopts a fresh root (no id, no blobs).
+    /// Only the marker proves the owner. This refuses an upload if the root
+    /// holds any blob and has no id, or if it has another database's id.
     async fn ensure_store_id_recorded(&self) -> Result<Arc<dyn PinnedBlobRoot>, ApiError> {
         let pinned = self
             .blobs
@@ -1144,37 +1142,17 @@ impl AttachmentService {
     }
 
     async fn adopt_root(&self, pin: &Arc<dyn PinnedBlobRoot>, path: Gate) -> Result<(), ApiError> {
-        let page = pin
-            .list_page(None, 1)
-            .await
-            .map_err(|_| gate_unavailable())?;
+        let store_id = self.store.store_id();
+        let page = pin.list_group(None).await.map_err(|_| gate_unavailable())?;
         if page.skipped {
             return Err(ApiError::unavailable(
                 "attachment storage could not be inspected; retry later",
                 true,
             ));
         }
-        if !page.keys.is_empty()
-            && self
-                .store
-                .attachment_bytes_total()
-                .await
-                .map_err(map_store_error)?
-                == 0
-        {
-            match path {
-                Gate::Collection => {
-                    tracing::error!("attachment.collector.blobs_without_attachment_rows");
-                }
-                Gate::UploadAdopt => tracing::error!("attachment.upload.unadopted_blob_store"),
-                _ => {}
-            }
-            return Err(ApiError::unavailable(
-                "attachment storage cannot be used by this database; see the daemon log",
-                false,
-            ));
+        if !page.keys.is_empty() {
+            return refuse_adoption(pin, store_id, path, page.keys.len()).await;
         }
-        let store_id = self.store.store_id();
         pin.install_marker(store_id)
             .await
             .map_err(|_| gate_unavailable())?;
@@ -1404,6 +1382,38 @@ enum Gate {
     Collection,
     UploadCheck,
     UploadAdopt,
+}
+
+async fn refuse_adoption(
+    pin: &Arc<dyn PinnedBlobRoot>,
+    store_id: StoreId,
+    path: Gate,
+    count: usize,
+) -> Result<(), ApiError> {
+    const HINT: &str = "the blob root has no marker and holds files; \
+        restore the marker only if every file is known to belong to this database; \
+        otherwise move the files out without marking them; see the restore guide";
+    const REFUSAL: &str = "attachment storage has files but no owner record; see the daemon log and the restore guide";
+
+    match prove_owner(pin, store_id).await {
+        OwnerProof::Same => return Ok(()),
+        OwnerProof::Absent => {}
+        proof => return Err(refuse(proof, path)),
+    }
+    match path {
+        Gate::Collection => {
+            tracing::error!(
+                count,
+                hint = HINT,
+                "attachment.collector.blobs_without_attachment_rows"
+            );
+        }
+        Gate::UploadAdopt => {
+            tracing::error!(count, hint = HINT, "attachment.upload.unadopted_blob_store");
+        }
+        _ => {}
+    }
+    Err(ApiError::unavailable(REFUSAL, false))
 }
 
 fn refuse(proof: OwnerProof, path: Gate) -> ApiError {

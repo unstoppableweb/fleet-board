@@ -21,7 +21,7 @@ pub mod conformance;
 #[cfg(feature = "conformance")]
 pub use local::{
     after_leaf_check, after_marker_parse, directory_syncs, fail_directory_sync, fail_marker_sync,
-    last_directory_sync, links_unsupported, short_marker_write, sync_clock,
+    last_directory_sync, links_unsupported, shard_reads, short_marker_write, sync_clock,
 };
 
 pub use local::LocalBlobStore;
