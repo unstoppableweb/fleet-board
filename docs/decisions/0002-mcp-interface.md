@@ -46,13 +46,24 @@ It **departs** to keep agents first-class:
 | What | Pin |
 |---|---|
 | MCP core | **`2026-07-28`** (stateless, POST-only Streamable HTTP; per-request `_meta`; optional `server/discover`), plus **`2025-11-25`** (the `initialize` handshake) for older clients, tools only |
-| Rust SDK | **`rmcp` `=3.10.x`** (3.10.0, 2026-11-12: `2026-07-28` and `2025-11-25`), features `server`, `transport-io`, `transport-streamable-http-server`. `cargo deny` acceptance is checked in M1a. |
+| Rust SDK | **`rmcp` `~3.12.1`** (moved from `=3.10.x` on 2026-12-06, see the amendment below; `2026-07-28` and `2025-11-25`), features `server`, `transport-io`, `transport-streamable-http-server`. `cargo deny` acceptance is checked in M1a. |
 | Tasks | **`io.modelcontextprotocol/tasks` v0.2.3**, `ext-tasks` commit `cc9aaac1047a` (2026-11-04). No legacy `2025-11-25` Tasks (`params.task`, `tasks/result`, `tasks/list`) unless a named client needs it. |
 | Events | **`experimental-ext-triggers-events` at `47d95c979faa`** (2026-11-12), design sketch of 2026-02-19. Not an official specification; its error codes `-32023`…`-32027` are provisional. No `waitMs` until upstream PR #5 merges. |
 | Target clients | stdio: **Claude Code** and **Codex CLI**. HTTP: **Claude Code**'s HTTP transport, plus the **MCP Inspector CLI** (headless) for conformance. Exact versions are recorded in the M1a PR. Which hosts support `2026-07-28` and the Tasks extension is **unverified**; M1 and M3 each gate on a real target-client test. |
 
 Re-pinning a draft or extension is a reviewed change to this record, never
 silent.
+
+**Amendment 2026-12-06: the SDK pin.** The pin moves from `rmcp` `=3.10.x`
+to `~3.12.1`, with default features still off. Reason: rmcp 3.10 turned on
+the `chrono04` feature of `schemars`, which brought in `chrono`
+(RUSTSEC-2026-0543, unmaintained). rmcp 3.12 puts `chrono` behind a feature
+that default features enable, so with default features off `chrono` is not in
+the build, and the advisory ignore in `deny.toml` is removed. The MCP tests
+and the golden files pass unchanged; no tool, schema or protocol text
+changed. rmcp 3.12 adds `jiff` 1.1 (a second major version beside the
+workspace's own `jiff` 0.2; `cargo deny` warns about the duplicate and does
+not fail), `unicode-general-category` and `unicode-normalization`.
 
 ## Tools
 

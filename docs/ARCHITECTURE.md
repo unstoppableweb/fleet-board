@@ -4815,7 +4815,7 @@ its 250 ms budget is left out of that reply).
 
 - **Baseline.** MCP core `2026-07-28` (stateless, POST-only Streamable
   HTTP), plus `2025-11-25` for older clients (tools only), through `rmcp`
-  `=3.10.x`. Tasks: `io.modelcontextprotocol/tasks` v0.2.3. Events: the
+  `~3.12.1`. Tasks: `io.modelcontextprotocol/tasks` v0.2.3. Events: the
   working-group draft, pinned to one commit and labelled experimental.
 - **Thin adapters.** Both transports go through `Board::dispatch(ctx,
   RequestBody)` and the same authorization as RPC; no logic moves into
