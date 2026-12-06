@@ -5822,6 +5822,95 @@ async fn a_channel_freed_during_a_pass_runs_its_due_batch_before_a_probe() -> Te
     probe_after_job_ended(true).await
 }
 
+/// A job of a channel ends while the worker is about to answer a late probe,
+/// and the caller sends its next probe at once. The pause holds the worker
+/// before that answer. The late probe is either a request of the pass or a
+/// waiting probe that cannot finish in time (the elapsed-time seam); its
+/// caller waits in both.
+async fn probe_after_a_late_answer(waiting_late: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow_one = case.slow(dir.path(), "slow-one", 83).await?;
+    let slow_two = case.slow(dir.path(), "slow-two", 84).await?;
+    let gap = process::Gap::default();
+    let seams = process::Seams {
+        late_answer: Some(Arc::clone(&gap)),
+        ..process::Seams::default()
+    };
+    let elapsed = Arc::clone(&seams.probe_elapsed);
+    let (task, probes, shutdown) = case.worker(dir.path(), seams);
+    let (first, first_answer) = HeldCase::probe(&slow_one);
+    probes.send(first).await?;
+    wait_for_file(&dir.path().join("slow-one-started")).await?;
+
+    let (paused, at_pause) = oneshot::channel();
+    let (go, resume) = oneshot::channel();
+    let late_answer = if waiting_late {
+        let (filler, filler_answer) = HeldCase::probe(&slow_two);
+        probes.send(filler).await?;
+        wait_for_file(&dir.path().join("slow-two-started")).await?;
+        let (waiting, waiting_answer) = HeldCase::probe(&case.other);
+        probes.send(waiting).await?;
+        let (barrier, barrier_answer) = HeldCase::probe(&slow_one);
+        probes.send(barrier).await?;
+        let error = tokio::time::timeout(Duration::from_secs(10), barrier_answer)
+            .await??
+            .err()
+            .ok_or("a probe of a running channel does not run")?;
+        assert_eq!(error.message, busy().message, "{error:?}");
+        *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+        elapsed.store(3_600_000, std::sync::atomic::Ordering::Relaxed);
+        tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+        tokio::time::timeout(Duration::from_secs(30), filler_answer).await???;
+        waiting_answer
+    } else {
+        *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+        let (mut late, answer) = HeldCase::probe(&case.other);
+        late.deadline = tokio::time::Instant::now();
+        probes.send(late).await?;
+        answer
+    };
+    tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
+    elapsed.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), first_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    let (next, next_answer) = HeldCase::probe(&slow_one);
+    probes.send(next).await?;
+    go.send(()).map_err(|()| "the worker waits in the pause")?;
+
+    let result = tokio::time::timeout(Duration::from_secs(30), late_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
+    let result = tokio::time::timeout(Duration::from_secs(30), next_answer).await???;
+    assert_eq!(
+        result.outcome,
+        TestDeliveryOutcome::Delivered,
+        "a probe of a channel whose job ended is admitted"
+    );
+
+    shutdown.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .map_err(|_| "the worker ends at shutdown")??;
+    Ok(())
+}
+
+/// A late request of the pass does not hold the next probe of a channel
+/// whose job just ended.
+#[tokio::test]
+async fn a_probe_after_a_job_ended_during_a_late_answer_is_admitted_not_busy() -> TestResult {
+    probe_after_a_late_answer(false).await
+}
+
+/// A late waiting probe does not hold the next probe of a channel whose job
+/// just ended.
+#[tokio::test]
+async fn a_probe_after_a_job_ended_during_a_waiting_probes_answer_is_admitted_not_busy()
+-> TestResult {
+    probe_after_a_late_answer(true).await
+}
+
 /// Starts a delivery job of a new channel and waits until it has ended.
 async fn ended_short_job(reservations: &mut Reservations, deliveries: &mut Jobs, channel: String) {
     let job = deliveries.spawn(async { None });

@@ -5166,7 +5166,8 @@ pending | retrying → cancelled
   requests. While it is full, the retryable `unavailable` error "delivery
   worker is busy" answers a request whatever the state of its channel. A
   waiting probe that cannot finish before its caller deadline holds no
-  waiting place; a caller that still waits gets the retrying answer. A pass
+  waiting place; a caller that still waits gets the retrying answer after
+  the pass has admitted and started its probes. A pass
   reads at most eight probe requests. A pass admits at most two probe
   requests. A pass sends at most two wake-up nudges. After shutdown is
   requested no queued or carried probe starts, and the worker closes its

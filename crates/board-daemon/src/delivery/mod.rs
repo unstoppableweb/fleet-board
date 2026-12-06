@@ -984,8 +984,28 @@ fn too_late(probe: &Probe) -> bool {
     probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
 }
 
+/// The test pause before a late answer that reads the cursor, that is, of a
+/// probe whose caller still waits: taken once (tests).
+#[cfg(test)]
+async fn late_answer_pause(probe: &Probe) {
+    if probe.reply.is_closed() {
+        return;
+    }
+    let pause = process::seams().late_answer.and_then(|gap| {
+        gap.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    });
+    if let Some((paused, go)) = pause {
+        let _ = paused.send(());
+        let _ = go.await;
+    }
+}
+
 /// A late probe answers retrying only while its caller waits and the store can supply a cursor.
 async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
+    #[cfg(test)]
+    late_answer_pause(&probe).await;
     if !probe.reply.is_closed()
         && let Ok(cursor) = store.head().await
     {
@@ -1391,24 +1411,28 @@ fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: 
     }
 }
 
-/// A waiting probe that cannot finish before its caller's deadline holds no waiting place.
-async fn drop_late(store: &Arc<dyn Store>, waiting: &mut VecDeque<Probe>) {
+/// A waiting probe that cannot finish before its caller's deadline holds no
+/// waiting place. Returns those probes for the caller to answer.
+fn drop_late(waiting: &mut VecDeque<Probe>) -> Vec<Probe> {
+    let mut late = Vec::new();
     for _ in 0..waiting.len() {
         let Some(probe) = waiting.pop_front() else {
             break;
         };
         if too_late(&probe) {
-            answer_late(store, probe).await;
+            late.push(probe);
         } else {
             waiting.push_back(probe);
         }
     }
+    late
 }
 
 /// Reads at most [`PROBES_INSPECTED_PER_PASS`] requests and admits at most
 /// [`PROBE_SLOTS`] live ones per pass, including busy answers and refusals.
 /// Dead or late requests hold no place; a late caller still waiting gets the
-/// retrying answer. No waiting probe starts after shutdown.
+/// retrying answer after the pass has admitted and started its probes. No
+/// waiting probe starts after shutdown.
 #[expect(
     clippy::too_many_arguments,
     reason = "probe admission uses both queues, the receiver registry and shutdown"
@@ -1426,12 +1450,12 @@ async fn drain_probes(
     if *shutdown.borrow() {
         return;
     }
-    drop_late(store, waiting).await;
+    let mut late = drop_late(waiting);
     let mut admitted = 0;
     for (offset, probe) in incoming.enumerate() {
         let inspected = offset + 1;
         if too_late(&probe) {
-            answer_late(store, probe).await;
+            late.push(probe);
         } else {
             admit(reservations, waiting, probe);
             admitted += 1;
@@ -1440,7 +1464,7 @@ async fn drain_probes(
             break;
         }
     }
-    let late = start_probes(
+    late.extend(start_probes(
         store,
         transports,
         reservations,
@@ -1448,7 +1472,7 @@ async fn drain_probes(
         tasks,
         disables,
         shutdown,
-    );
+    ));
     for probe in late {
         answer_late(store, probe).await;
     }

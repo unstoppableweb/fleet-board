@@ -179,6 +179,9 @@ pub(super) struct Seams {
     /// When set, the worker pauses once in its maintenance await, at a pass
     /// where a waiting manual probe can start.
     pub(super) maintenance: Option<Gap>,
+    /// When set, the worker pauses once before it reads the cursor for a late
+    /// probe whose caller still waits.
+    pub(super) late_answer: Option<Gap>,
     /// Sets the shutdown flag after each manual or recovery probe starts.
     pub(super) shutdown_after_probe_start: Option<tokio::sync::watch::Sender<bool>>,
     /// Pauses once before the wait when all manual probe slots are occupied.
