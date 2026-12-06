@@ -5991,13 +5991,9 @@ default is a later step.
     The second is an underscore two reference levels deeper: the deeper
     pass decodes one more level, not two. The third is a chain of four
     decoding layers: each pass runs once. None of the three is a contiguous
-    token in the raw text. One known note, by design, pinned by
-    shared vectors and a control row in the HTTP guard test: a list marker
-    after a line break, between two parts of a token, does not join the
-    parts. The raw text holds no whole token there, and the web shows the
-    parts apart too. A Markdown-escaped backslash right before a line break
-    (`\\`, shown as `\`) is a hard break in the Markdown reading, so the
-    daemon refuses that text as the web hides it. Between the `t` and the
+    token in the raw text. A Markdown-escaped backslash right before a line
+    break (`\\`, shown as `\`) is a hard break in the Markdown reading, so
+    the daemon refuses that text as the web hides it. Between the `t` and the
     first body character, one break on each side of the underscore is read
     (two in all); a blank line never joins. The Markdown reading hides more than a renderer does
     (an intraword `_` a parser keeps as text), so only the complete shape

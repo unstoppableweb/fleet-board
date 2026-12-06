@@ -7628,8 +7628,6 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         assert_eq!(status, StatusCode::OK, "{context}");
     }
 
-    // The known note by design (ARCHITECTURE §9), pinned by shared vectors
-    // too: a list marker after the line break stays between the two parts.
     // The write runs, and no reader output holds a contiguous token (the
     // text is built at run time).
     assert!(
