@@ -4307,11 +4307,19 @@ under the lock.
   the attachments directory does not open. A root with no marker is adopted by
   this database only when it holds no blob. A root that holds files and no
   marker is refused with a non-retryable `unavailable`, and nothing in it is
-  deleted. If the files belong to this database, stop the daemon, write this
-  database's `store_id` into `attachments/store_id` with no trailing newline
-  and mode 0600, and start the daemon. A backup holds this file. Read the id
-  before you stop the daemon with `board --json daemon status` (field `store_id`).
-  If the files do not belong to this database, move them out of `attachments/`.
+  deleted. Nothing in the files shows which database wrote them, so the
+  operator decides. Write the marker only when you know that every file in
+  `attachments/` belongs to this database: when you restored them from a backup
+  of this database (the backup holds `attachments/store_id`; copy it), or when
+  this is the root this daemon always used and only the marker was lost. To
+  write it, read the id with `board --json daemon status` (field `store_id`),
+  stop the daemon, write the id into `attachments/store_id` with no trailing
+  newline and mode 0600, and start the daemon. A marker makes the daemon treat
+  every file in the root as its own, and a later collection pass can delete a
+  file that no attachment of this database references. If the origin of the
+  files is unknown, or they belong to another database, do not write the
+  marker: stop the daemon, move the files out of `attachments/` to a place
+  outside the data root, and start the daemon.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,

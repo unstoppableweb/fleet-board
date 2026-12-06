@@ -1391,7 +1391,8 @@ async fn refuse_adoption(
     count: usize,
 ) -> Result<(), ApiError> {
     const HINT: &str = "the blob root has no marker and holds files; \
-        restore or write the marker, or move the files out";
+        restore the marker from a backup of this database, or move the files out; \
+        see the restore guide";
     const REFUSAL: &str = "attachment storage has files but no owner record; see the daemon log and the restore guide";
 
     match prove_owner(pin, store_id).await {
