@@ -13,6 +13,24 @@ use crate::result;
 use crate::tools::{self, Kind, NEVER_EXPOSED, NOT_YET_EXPOSED};
 use crate::toolset::{Toolset, Toolsets};
 
+/// A `board_inbox_read` reply that is not a read result is an error, not an
+/// empty list; a reply that decodes, also with no messages, is unchanged.
+#[test]
+fn an_inbox_read_reply_of_the_wrong_type_is_an_error() {
+    let wrong = json!({ "messages": 5, "cursor": "x", "replayed": false });
+    let error = result::read_messages(wrong, None).unwrap_err();
+    assert_eq!(&*error.message, "invalid result for method `read_messages`");
+    let reply = board_protocol::ReadMessagesResult {
+        messages: Vec::new(),
+        cursor: board_core::Cursor::start(board_core::StoreId::new()),
+        inbox_cursor: None,
+        replayed: false,
+    };
+    let reply = serde_json::to_value(reply).unwrap();
+    let shown = result::read_messages(reply.clone(), None).unwrap();
+    assert_eq!(shown.structured_content, Some(reply));
+}
+
 #[test]
 fn every_method_is_one_tool_or_never_exposed() {
     let mut placed: BTreeMap<&str, Vec<&str>> = BTreeMap::new();

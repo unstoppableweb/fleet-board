@@ -250,7 +250,7 @@ impl<B: Backend> McpServer<B> {
             .await;
         match outcome {
             Ok(Outcome::Value(value)) if spec.name == "board_inbox_read" => {
-                Ok(result::read_messages(value, unread))
+                result::read_messages(value, unread)
             }
             Ok(Outcome::Value(value)) => Ok(result::success(value, unread)),
             Err(error) => result::from_error(error, unread),
