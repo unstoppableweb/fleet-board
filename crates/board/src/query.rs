@@ -12,9 +12,9 @@ use board_core::{
     StatusRef,
 };
 use board_protocol::rpc::{
-    BoardInfo, GetBoardMethod, GetBoardParams, GetItemMethod, GetItemParams, ListLabelsMethod,
-    ListLabelsParams, ParseFilterParams, QueryItemsMethod, QueryItemsParams, QueryItemsResult,
-    RequestBody,
+    BoardInfo, GetBoardMethod, GetBoardParams, GetBoardViewMethod, GetBoardViewParams,
+    GetItemMethod, GetItemParams, ParseFilterParams, QueryItemsMethod, QueryItemsParams,
+    QueryItemsResult, RequestBody,
 };
 use board_protocol::{ApiError, ErrorCode};
 use serde::Deserialize as _;
@@ -497,25 +497,18 @@ async fn read_statuses(client: &Client, board: &BoardRef) -> Result<BoardInfo> {
         .await?)
 }
 
-/// Every label of the board, all pages.
+/// Every label of the board, in one read: the board view returns the whole
+/// list from one snapshot, so a label that is renamed between two pages
+/// cannot be skipped.
 async fn read_labels(client: &Client, board: &BoardRef) -> Result<Vec<Label>> {
-    let mut labels = Vec::new();
-    let mut after = None;
-    loop {
-        let page = client
-            .call::<ListLabelsMethod>(ListLabelsParams {
-                board: board.clone(),
-                limit: None,
-                after,
-            })
-            .await?;
-        labels.extend(page.items);
-        match page.next {
-            Some(next) => after = Some(next),
-            None => break,
-        }
-    }
-    Ok(labels)
+    let view = client
+        .call::<GetBoardViewMethod>(GetBoardViewParams {
+            board: board.clone(),
+            kind: ItemKind::Task,
+            per_status: Some(1),
+        })
+        .await?;
+    Ok(view.labels)
 }
 
 /// The `--status`, `--project`, `--parent` and `--label` terms made to select

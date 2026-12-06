@@ -7176,6 +7176,11 @@ enum ProxyMode {
     /// counts the `query_items` requests it saw: a catalog change inside the
     /// window between a lookup and its query.
     ChangeCatalog(Arc<Vec<String>>, Arc<AtomicUsize>),
+    /// Two catalog changes at exact points of a label scan: the first RPC
+    /// goes out before the first `query_items` request, the second before
+    /// the first continuation page of `list_labels` after that query. The
+    /// counter holds the state (0, 1 after the first, 2 after the second).
+    ChangeLabelsMidScan(Arc<Vec<String>>, Arc<AtomicUsize>),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -7249,6 +7254,7 @@ impl TestProxy {
             ProxyMode::RefuseAttachments => "run/refuse-attachments.sock",
             ProxyMode::LoseUpload => "run/lose-upload.sock",
             ProxyMode::ChangeCatalog(..) => "run/change-catalog.sock",
+            ProxyMode::ChangeLabelsMidScan(..) => "run/change-labels-mid-scan.sock",
         });
         // A proxy of the same mode may have run in this home before.
         let _ = fs::remove_file(&socket);
@@ -7491,7 +7497,8 @@ fn proxy(
                 );
             }
         }
-        if let ProxyMode::ChangeCatalog(rpcs, seen) = mode
+        if let ProxyMode::ChangeCatalog(rpcs, seen) | ProxyMode::ChangeLabelsMidScan(rpcs, seen) =
+            mode
             && head.starts_with(b"POST ")
         {
             let length = request_line
@@ -7507,7 +7514,17 @@ fn proxy(
             body.resize(length, 0);
             client.read_exact(&mut body)?;
             let request: Value = serde_json::from_slice(&body)?;
-            if request["method"] == "query_items" {
+            if matches!(mode, ProxyMode::ChangeLabelsMidScan(..)) {
+                let state = seen.load(Ordering::SeqCst);
+                let continuation =
+                    request["method"] == "list_labels" && request["params"]["after"].is_string();
+                if (state == 0 && request["method"] == "query_items")
+                    || (state == 1 && continuation)
+                {
+                    seen.store(state + 1, Ordering::SeqCst);
+                    side_rpc(upstream, &head, &rpcs[state])?;
+                }
+            } else if request["method"] == "query_items" {
                 let at = seen.fetch_add(1, Ordering::SeqCst);
                 if let Some(rpc) = rpcs.get(at) {
                     side_rpc(upstream, &head, rpc)?;
@@ -7546,6 +7563,7 @@ fn proxy(
         | ProxyMode::EndAfterHello
         | ProxyMode::RefuseAttachments
         | ProxyMode::ChangeCatalog(..)
+        | ProxyMode::ChangeLabelsMidScan(..)
         | ProxyMode::LoseUpload => None,
     };
     if let (Some(removed), Some(features)) =
@@ -8738,6 +8756,64 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
             message.starts_with("--label Head with --filter names a label group")
         }),
         "the page was widened: {grouped}"
+    );
+
+    // The second read of the catalog must not skip a label either: a board
+    // with more than one page of labels, a member that is created in the
+    // group of the `--label` label before the query, and is renamed to sort
+    // first while the second read is between two pages. One read of the
+    // whole list sees it.
+    for index in 0..101 {
+        board.json(&["-b", "api", "label", "create", &format!("Fill{index:03}")])?;
+    }
+    board.json(&["-b", "api", "label", "create", "ScanHead"])?;
+    // The board view holds the whole label list in one read, not one page.
+    let view = board.json(&["-b", "api", "view"])?;
+    assert!(
+        view["labels"]
+            .as_array()
+            .is_some_and(|labels| labels.len() > 100),
+        "the board view holds only a page of labels"
+    );
+    board.json(&[
+        "-b",
+        "api",
+        "task",
+        "create",
+        "Scan head item",
+        "--label",
+        "ScanHead",
+        "--priority",
+        "low",
+    ])?;
+    let scan_rpcs = vec![
+        json!({"method":"create_label","params":{
+            "board":"api","name":"zzScanMember","group":"ScanHead"}})
+        .to_string(),
+        json!({"method":"update_label","params":{
+            "board":"api","label":"zzScanMember","name":"AaScanMember"}})
+        .to_string(),
+    ];
+    let proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeLabelsMidScan(Arc::new(scan_rpcs), Arc::new(AtomicUsize::new(0))),
+    )?;
+    let scanned = error(&[
+        "-b",
+        "api",
+        "task",
+        "list",
+        "--label",
+        "ScanHead",
+        "--filter",
+        "priority>=low",
+    ])?;
+    drop(proxy);
+    assert!(
+        scanned["message"].as_str().is_some_and(|message| {
+            message.starts_with("--label ScanHead with --filter names a label group")
+        }),
+        "the second read skipped the member: {scanned}"
     );
 
     // The local refusals come before credentials and the connection: a home
