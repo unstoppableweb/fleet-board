@@ -1708,7 +1708,8 @@ fn second_join(
 /// deliveries, serves recovery nudges, joins ready completions again (a pass
 /// that finds one starts again, at most four times in a row), starts
 /// recovery and manual probes, then queries due work and waits. A channel
-/// freed with a due batch runs that batch before another probe.
+/// freed with a due batch runs that batch before another probe, except after
+/// four restarts in a row: then a probe may run first.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
