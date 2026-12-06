@@ -538,6 +538,23 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "internal error",
       "retryable": false
     },
+    "invalid_request_malformed_request": {
+      "code": "invalid_request",
+      "details": {
+        "reason": "malformed_request"
+      },
+      "message": "the request does not match the method's schema; compare it with the schema",
+      "retryable": false
+    },
+    "invalid_request_malformed_request_field": {
+      "code": "invalid_request",
+      "details": {
+        "field": "name",
+        "reason": "malformed_request"
+      },
+      "message": "the request does not match the method's schema; compare it with the schema",
+      "retryable": false
+    },
     "invalidrequest": {
       "code": "invalid_request",
       "message": "invalid request",

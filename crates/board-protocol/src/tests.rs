@@ -3612,6 +3612,14 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         )),
     );
     error_values.insert(
+        "invalid_request_malformed_request".to_owned(),
+        round_trip(&ApiError::malformed_request(None)),
+    );
+    error_values.insert(
+        "invalid_request_malformed_request_field".to_owned(),
+        round_trip(&ApiError::malformed_request(Some("name"))),
+    );
+    error_values.insert(
         "unavailable_query_budget".to_owned(),
         round_trip(&ApiError::query_budget(
             "the query used all of its time budget (500 ms); narrow the filter or the scope",
