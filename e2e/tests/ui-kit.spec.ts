@@ -5,6 +5,7 @@
 // which scripts/build-ui.sh builds into dist-catalogue/ (never shipped).
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
+import { frames } from "../helpers";
 import { existsSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 
@@ -86,7 +87,12 @@ test("a waiting pick: typed before the first answer, dropped by a failed ask or 
   await page.keyboard.press("Enter");
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.press("Backspace");
-  await page.waitForTimeout(700);
+  // The list asks again for the cleared text and is busy until the answer is on the page:
+  // the dropped pick must not take that answer, so the check waits for it.
+  const popoverBusy = page.locator('.ui-popover [aria-busy="true"]');
+  await expect(popoverBusy).toHaveCount(1);
+  await expect(popoverBusy).toHaveCount(0);
+  await frames(page);
   await expect(picked).toHaveText("infra");
   await expect(pickField).toHaveAttribute("aria-expanded", "true");
   await page.keyboard.press("Escape");
@@ -104,7 +110,8 @@ test("a waiting pick: typed before the first answer, dropped by a failed ask or 
   // Retry's answer for "inf" (the stale rows for "" held infra too).
   await expect(page.getByRole("option", { name: "bug" })).toHaveCount(0);
   await expect(page.getByRole("option", { name: "infra" })).toBeVisible();
-  await page.waitForTimeout(200);
+  // The answer is on the page: a pick it made would follow in the same turn.
+  await frames(page);
   await expect(picked).toHaveText("infra");
   await expect(retryField).toHaveAttribute("aria-expanded", "true");
   await page.keyboard.press("Escape");
@@ -119,7 +126,7 @@ test("a waiting pick: typed before the first answer, dropped by a failed ask or 
   await page.keyboard.press("Escape");
   await expect(menu.getByRole("menuitemcheckbox", { name: "docs" })).toBeVisible();
   await expect(menu.locator('[role="menu"]')).not.toHaveAttribute("aria-busy", "true");
-  await page.waitForTimeout(200);
+  await frames(page);
   await expect(picked).toHaveText("infra");
 });
 
