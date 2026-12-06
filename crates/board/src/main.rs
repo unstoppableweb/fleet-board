@@ -653,7 +653,7 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     if let Command::Mcp { toolsets, command } = cli.command {
         let toolsets = toolsets.parse::<board_mcp::Toolsets>().map_err(|_| {
             ApiError::invalid_request(
-                "unknown toolset; expected core, items, board_admin or agents",
+                "unknown toolset; expected core, items, board_admin, agents or all",
             )
         })?;
         return match command {
