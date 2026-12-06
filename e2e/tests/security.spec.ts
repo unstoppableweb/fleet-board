@@ -1,7 +1,7 @@
 import { type Locator, type Page } from "@playwright/test";
-import { expectQuiet, installBackstop, quietRoutes, test, expect } from "../backstop";
+import { expectQuiet, flagsArrived, installBackstop, quietRoutes, test, expect } from "../backstop";
 import { randomBytes } from "node:crypto";
-import { authorize, boardUrl, createBoard, createProjectItem, createTask, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
 import { Shown } from "../inject";
 import { PROTOCOL, adminRpc, registerAgent } from "../rpc";
 
@@ -1363,10 +1363,17 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await page.goto(`${boardUrl(state, board)}/settings`);
   await expect(page.getByTestId("board-settings")).toHaveAttribute("data-access", "edit", { timeout: 15_000 });
   await check("settings general");
+  // The rows this case seeded: the scan runs once they are on the page and drawn.
+  const sectionRows: Record<string, Locator> = {
+    statuses: page.getByTestId("status-row").filter({ hasText: "QA" }),
+    labels: page.getByTestId("label-row"),
+    members: page.getByTestId("settings-member").filter({ hasText: "gate-member" }),
+  };
   for (const section of ["statuses", "labels", "members"]) {
     await page.locator(`[data-testid="settings-nav"][data-section="${section}"]`).click();
     await expect(page.getByTestId("board-settings")).toHaveAttribute("data-section", section);
-    await page.waitForTimeout(200);
+    await expect(sectionRows[section]!.first()).toBeVisible();
+    await frames(page);
     await check(`settings ${section}`);
   }
 
@@ -1654,7 +1661,7 @@ test("the backstop flags a token in text that stops being editable", async ({ br
     box.textContent = t;
     document.body.append(box);
   }, `bat_${"u4".repeat(26)}`);
-  await page.waitForTimeout(200);
+  await flagsArrived(page, hits);
   expect(hits.length, "editable text is the viewer's own: not flagged").toBe(0);
   await page.evaluate(() => document.getElementById("e2e-editable")?.setAttribute("contenteditable", "false"));
   await expect.poll(() => hits.length > 0, { message: "flagged once it stops being editable" }).toBe(true);
@@ -2009,7 +2016,7 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
   const text = `Deploy with bat_${BOARD_TAIL} now`;
   await page.keyboard.insertText(text);
   const sent = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string } | null)?.method === "add_comment");
-  await page.waitForTimeout(300);
+  await flagsArrived(page, tokenBackstop);
   expect(tokenBackstop.length, "no token on the page before the post").toBe(0);
   await panel.locator('[data-testid="comment-post"]').click();
   expect(((await sent).postDataJSON() as { params: { body: string } }).params.body === text, "the comment goes out as written").toBe(true);
