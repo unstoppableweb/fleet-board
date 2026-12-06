@@ -2404,6 +2404,168 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         "REST"
     );
     assert!(stdin_answered["item"].get("waiting_on").is_none());
+
+    // Unkeyed `task answer` can answer the latest cleared structured wait, with
+    // or without `--wait`, while keeping wait-id, answered, and plain-wait guards.
+    let cleared_structured = board.json(&[
+        "-b",
+        "web",
+        "task",
+        "ask",
+        tid,
+        "wait-owner",
+        "--questions",
+        &questions_path,
+    ])?;
+    let cleared_wait_id = cleared_structured["item"]["wait_id"]
+        .as_str()
+        .context("cleared structured wait id")?
+        .to_owned();
+    board.json_as(
+        "wait-owner",
+        &["-b", "web", "comment", "add", tid, "Clearing wait"],
+    )?;
+    let wrong_cleared_wait = board.output_as(
+        "wait-owner",
+        &[
+            "--json",
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--wait",
+            &wait_id,
+            "--answers",
+            &answers_path,
+        ],
+        4,
+    )?;
+    let wrong_cleared_wait: Value = serde_json::from_slice(&wrong_cleared_wait.stderr)?;
+    assert_eq!(
+        wrong_cleared_wait["error"]["details"]["reason"],
+        "wait_cleared"
+    );
+    let answered_cleared = board.json_as(
+        "wait-owner",
+        &[
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--wait",
+            &cleared_wait_id,
+            "--answers",
+            &answers_path,
+        ],
+    )?;
+    assert_eq!(
+        answered_cleared["comment"]["structured"]["wait_id"],
+        cleared_wait_id
+    );
+    assert_eq!(
+        answered_cleared["comment"]["structured"]["answers"][0]["selected"][0]["label"],
+        "REST"
+    );
+    assert_eq!(
+        answered_cleared["comment"]["structured"]["answers"][0]["freeform"],
+        "Keep current clients working."
+    );
+    assert!(answered_cleared["item"].get("waiting_on").is_none());
+    let already_answered = board.output_as(
+        "wait-owner",
+        &[
+            "--json",
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--answers",
+            &answers_path,
+        ],
+        4,
+    )?;
+    let already_answered: Value = serde_json::from_slice(&already_answered.stderr)?;
+    assert_eq!(
+        already_answered["error"]["details"]["reason"],
+        "wait_cleared"
+    );
+
+    let cleared_without_flag = board.json(&[
+        "-b",
+        "web",
+        "task",
+        "ask",
+        tid,
+        "wait-owner",
+        "--questions",
+        &questions_path,
+    ])?;
+    let cleared_without_flag_id = cleared_without_flag["item"]["wait_id"]
+        .as_str()
+        .context("cleared structured wait id without --wait")?
+        .to_owned();
+    board.json_as(
+        "wait-owner",
+        &["-b", "web", "comment", "add", tid, "Clearing again"],
+    )?;
+    let answered_without_flag = board.json_as(
+        "wait-owner",
+        &[
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--answers",
+            &answers_path,
+        ],
+    )?;
+    assert_eq!(
+        answered_without_flag["comment"]["structured"]["wait_id"],
+        cleared_without_flag_id
+    );
+    assert_eq!(
+        answered_without_flag["comment"]["structured"]["answers"][0]["selected"][0]["label"],
+        "REST"
+    );
+    assert!(answered_without_flag["item"].get("waiting_on").is_none());
+
+    board.json(&[
+        "-b",
+        "web",
+        "task",
+        "ask",
+        tid,
+        "wait-owner",
+        "Plain wait to clear",
+    ])?;
+    board.json_as(
+        "wait-owner",
+        &["-b", "web", "comment", "add", tid, "Clear plain wait"],
+    )?;
+    let cleared_plain = board.output_as(
+        "wait-owner",
+        &[
+            "--json",
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--answers",
+            &answers_path,
+        ],
+        64,
+    )?;
+    let cleared_plain: Value = serde_json::from_slice(&cleared_plain.stderr)?;
+    assert_eq!(cleared_plain["error"]["code"], "invalid_request");
+    assert_eq!(
+        cleared_plain["error"]["message"],
+        "item is not waiting on a structured question group"
+    );
     let project_structured_ask = board.output_as(
         "test",
         &[
