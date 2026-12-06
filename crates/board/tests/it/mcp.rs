@@ -488,6 +488,14 @@ fn mcp_stdio_smoke() -> Result<()> {
         !unknown.to_string().contains("board_shutdown"),
         "the unknown tool error repeats the name: {unknown}"
     );
+    // A toolset that does not exist is refused (exit 64) without its name.
+    let toolsets = home.run(Some("alice"), &["mcp", "--toolsets", "toolset-marker-text"])?;
+    let shown = String::from_utf8_lossy(&toolsets.stderr);
+    assert_eq!(toolsets.status.code(), Some(64), "{shown}");
+    assert!(
+        shown.contains("unknown toolset") && !shown.contains("toolset-marker-text"),
+        "the toolsets error repeats the value: {shown}"
+    );
 
     // No token ever reaches stdout: not in a frame, not in a client
     // configuration (AGENTS.md: token handling).
