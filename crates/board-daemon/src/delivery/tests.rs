@@ -3694,8 +3694,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
 /// Starts a real child in the group that `group` leads (a group of its own
 /// with no pin), as `process::run` does. The child starts a real grandchild
 /// (`sleep <secs>`, in the same group), writes the grandchild's pid to
-/// `pid_file`, and, unless `exit_first`, waits for it. Both end by
-/// themselves within `secs`.
+/// `pid_file` (written to a temporary name first and moved, so the file
+/// exists only with the whole pid in it), and, unless `exit_first`, waits for
+/// it. Both end by themselves within `secs`.
 async fn group_with_grandchild(
     dir: &Path,
     group: &process::ProcessGroup,
@@ -3707,9 +3708,9 @@ async fn group_with_grandchild(
     script(
         &path,
         &format!(
-            "#!/bin/sh\n/bin/sleep {secs} &\necho $! > '{}'\n{}\n",
-            pid_file.display(),
-            if exit_first { "exit 0" } else { "wait" }
+            "#!/bin/sh\n/bin/sleep {secs} &\necho $! > '{pid}.tmp'\nmv '{pid}.tmp' '{pid}'\n{wait}\n",
+            pid = pid_file.display(),
+            wait = if exit_first { "exit 0" } else { "wait" }
         ),
     )
     .await?;
