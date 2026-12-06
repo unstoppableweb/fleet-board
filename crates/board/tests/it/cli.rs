@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -3842,6 +3842,8 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
     assert_eq!(error["code"], "unavailable", "{refused}");
     assert_eq!(error["retryable"], true, "{refused}");
     assert!(error["details"].is_null(), "{refused}");
+    // The error names the refused connect, so another listener cannot satisfy this row.
+    assert!(is_refused(error), "{refused}");
     let content = board.cli().with_identity_env(
         &[
             "--json",
@@ -3862,6 +3864,7 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
     let content = serde_json::from_slice::<Value>(&content.stderr)?;
     assert_eq!(content["error"]["code"], "unavailable", "{content}");
     assert_eq!(content["error"]["retryable"], true, "{content}");
+    assert!(is_refused(&content["error"]), "{content}");
     for args in [
         vec![
             "--json",
@@ -3884,6 +3887,7 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
         let error = serde_json::from_slice::<Value>(&out.stderr)?;
         assert_eq!(error["error"]["code"], "unavailable", "{args:?}: {error}");
         assert_eq!(error["error"]["retryable"], true, "{args:?}: {error}");
+        assert!(is_refused(&error["error"]), "{args:?}: {error}");
     }
 
     // An upload that went out and got no reply is the unknown outcome: exit 9.
@@ -3895,6 +3899,11 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
         9,
         &env,
     )?;
+    // The fixture read the whole upload body before it dropped the connection.
+    assert_eq!(
+        proxy.uploaded_bytes(),
+        usize::try_from(fs::metadata(file)?.len())?
+    );
     drop(proxy);
     let lost = serde_json::from_slice::<Value>(&lost.stdout)?;
     let error = &lost["failed"][0]["error"];
@@ -7019,6 +7028,13 @@ fn reset_proxy_resumes() -> Result<Vec<String>> {
         .clone())
 }
 
+/// Whether an error object names a refused connect (the OS text).
+fn is_refused(error: &Value) -> bool {
+    error["message"]
+        .as_str()
+        .is_some_and(|message| message.to_lowercase().contains("connection refused"))
+}
+
 /// The filter term of `ProxyMode::FutureField` for a field this CLI does not know.
 const FUTURE_TERM: &str = " future:x";
 
@@ -7038,9 +7054,17 @@ struct TestProxy {
     original: Vec<u8>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
+    /// The body bytes of the last upload that `ProxyMode::LoseUpload` read.
+    uploaded: Arc<AtomicUsize>,
 }
 
 impl TestProxy {
+    /// The body bytes of the last upload that `ProxyMode::LoseUpload` read in
+    /// full before it dropped the connection.
+    fn uploaded_bytes(&self) -> usize {
+        self.uploaded.load(Ordering::SeqCst)
+    }
+
     fn start(home: &std::path::Path, mode: ProxyMode) -> Result<Self> {
         let record = home.join("run/daemon.json");
         let original = fs::read(&record)?;
@@ -7069,30 +7093,42 @@ impl TestProxy {
                 info["http_url"] = json!(format!("http://{}", upload.local_addr()?));
                 Some(upload)
             }
-            ProxyMode::RefuseAttachments => {
-                let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
-                info["http_url"] = json!(format!("http://{}", closed.local_addr()?));
-                None
-            }
             _ => None,
         };
+        // A port that nothing listens on: std has no bound socket that refuses
+        // (a listening one accepts), so `start` checks below that it is refused.
+        let refused = if matches!(mode, ProxyMode::RefuseAttachments) {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let address = closed.local_addr()?;
+            drop(closed);
+            info["http_url"] = json!(format!("http://{address}"));
+            Some(address)
+        } else {
+            None
+        };
+        let uploaded = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let accept = thread::spawn({
             let stop = Arc::clone(&stop);
+            let uploaded = Arc::clone(&uploaded);
             move || {
                 while !stop.load(Ordering::Relaxed) {
                     if let Some((stream, _)) = upload.as_ref().and_then(|tcp| tcp.accept().ok()) {
-                        thread::spawn(move || lose_upload(stream));
+                        let uploaded = Arc::clone(&uploaded);
+                        thread::spawn(move || lose_upload(stream, &uploaded));
                     }
                     match listener.accept() {
                         Ok((client, _)) => {
                             let upstream = upstream.clone();
-                            let end = matches!(mode, ProxyMode::EndAfterHello);
                             let mode = mode.clone();
-                            thread::spawn(move || proxy(client, &upstream, &mode));
-                            if end {
+                            if matches!(mode, ProxyMode::EndAfterHello) {
+                                // Close the listener first: the client gets the
+                                // welcome only after a new connect is refused.
+                                drop(listener);
+                                let _ = proxy(client, &upstream, &mode);
                                 return;
                             }
+                            thread::spawn(move || proxy(client, &upstream, &mode));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(POLL_INTERVAL);
@@ -7104,12 +7140,22 @@ impl TestProxy {
         });
         info["socket"] = json!(socket);
         fs::write(&record, serde_json::to_vec(&info)?)?;
-        Ok(Self {
+        let proxy = Self {
             record,
             original,
             stop,
             accept: Some(accept),
-        })
+            uploaded,
+        };
+        if let Some(address) = refused
+            && !matches!(
+                std::net::TcpStream::connect(address),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+            )
+        {
+            bail!("the attachment port {address} is not refused");
+        }
+        Ok(proxy)
     }
 }
 
@@ -7128,13 +7174,25 @@ impl Drop for TestProxy {
     }
 }
 
-/// One upload of `ProxyMode::LoseUpload`: reads the head and the whole body,
-/// then drops the connection without a reply.
-fn lose_upload(mut client: std::net::TcpStream) -> std::io::Result<()> {
+/// The most bytes that `lose_upload` reads for a request head.
+const LOSE_UPLOAD_MAX_HEAD: usize = 16 * 1024;
+
+/// The most body bytes that `lose_upload` accepts.
+const LOSE_UPLOAD_MAX_BODY: usize = 1024 * 1024;
+
+/// One upload of `ProxyMode::LoseUpload`: reads the head and the whole body
+/// (both bounded), records the body length in `uploaded`, then drops the
+/// connection without a reply.
+fn lose_upload(mut client: std::net::TcpStream, uploaded: &AtomicUsize) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     client.set_nonblocking(false)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut head = Vec::new();
     let mut byte = [0_u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= LOSE_UPLOAD_MAX_HEAD {
+            return Err(Error::new(ErrorKind::InvalidData, "the head is too long"));
+        }
         if client.read(&mut byte)? == 0 {
             return Ok(());
         }
@@ -7150,7 +7208,19 @@ fn lose_upload(mut client: std::net::TcpStream) -> std::io::Result<()> {
                 .ok()
         })
         .unwrap_or_default();
-    client.read_exact(&mut vec![0; length])?;
+    if length > LOSE_UPLOAD_MAX_BODY {
+        return Err(Error::new(ErrorKind::InvalidData, "the body is too long"));
+    }
+    let mut chunk = [0_u8; 8192];
+    let mut left = length;
+    while left > 0 {
+        let read = client.read(&mut chunk[..left.min(8192)])?;
+        if read == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        left -= read;
+    }
+    uploaded.store(length, Ordering::SeqCst);
     Ok(())
 }
 
