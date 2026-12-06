@@ -4649,6 +4649,8 @@ struct McpRequest<'a> {
     host: Option<&'a str>,
     token: Option<&'a str>,
     message: Option<&'a Value>,
+    /// The body as it is, instead of `message` (a body that is no JSON).
+    raw: Option<&'a [u8]>,
     extra: &'a [(&'a str, &'a str)],
 }
 
@@ -4661,6 +4663,7 @@ impl Default for McpRequest<'_> {
             host: None,
             token: None,
             message: None,
+            raw: None,
             extra: &[],
         }
     }
@@ -4698,9 +4701,10 @@ impl Harness {
         for (name, value) in request.extra {
             builder = builder.header(*name, *value);
         }
-        let body = match request.message {
-            Some(message) => Bytes::from(serde_json::to_vec(message)?),
-            None => Bytes::new(),
+        let body = match (request.raw, request.message) {
+            (Some(raw), _) => Bytes::copy_from_slice(raw),
+            (None, Some(message)) => Bytes::from(serde_json::to_vec(message)?),
+            (None, None) => Bytes::new(),
         };
         let http_request = builder.body(Full::new(body))?;
         let response = if request.tcp {
@@ -4933,6 +4937,40 @@ async fn mcp_refuses_large_bodies_and_is_absent_when_off() -> TestResult {
         StatusCode::PAYLOAD_TOO_LARGE,
         "the large body was not refused"
     );
+    // A body that is not valid JSON, or valid JSON that is no JSON-RPC
+    // message, is HTTP 400 with a JSON-RPC error (rmcp 3.12; rmcp 3.10 sent
+    // HTTP 415); an unsupported Content-Type stays HTTP 415.
+    for (raw, code, id) in [
+        (&b"{"[..], -32700, Value::Null),
+        (&b""[..], -32700, Value::Null),
+        (&b"[]"[..], -32600, Value::Null),
+        (
+            &br#"{"jsonrpc":"1.0","id":8,"method":"ping"}"#[..],
+            -32600,
+            json!(8),
+        ),
+    ] {
+        let reply = on
+            .mcp_send(McpRequest {
+                token: Some(&on.token),
+                raw: Some(raw),
+                ..McpRequest::default()
+            })
+            .await?;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{raw:?}");
+        assert_eq!(reply.headers["content-type"], "application/json", "{raw:?}");
+        assert_eq!(reply.body["error"]["code"], code, "{raw:?}");
+        assert_eq!(reply.body["id"], id, "{raw:?}");
+    }
+    let unsupported = on
+        .mcp_send(McpRequest {
+            token: Some(&on.token),
+            message: Some(&mcp_list(1)),
+            extra: &[("Content-Type", "text/plain")],
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(unsupported.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let announces = |welcome: &Value| {
         welcome["manifest"]["features"]
             .as_array()

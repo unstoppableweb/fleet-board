@@ -46,13 +46,31 @@ It **departs** to keep agents first-class:
 | What | Pin |
 |---|---|
 | MCP core | **`2026-07-28`** (stateless, POST-only Streamable HTTP; per-request `_meta`; optional `server/discover`), plus **`2025-11-25`** (the `initialize` handshake) for older clients, tools only |
-| Rust SDK | **`rmcp` `=3.10.x`** (3.10.0, 2026-11-12: `2026-07-28` and `2025-11-25`), features `server`, `transport-io`, `transport-streamable-http-server`. `cargo deny` acceptance is checked in M1a. |
+| Rust SDK | **`rmcp` `~3.12.1`** (moved from `=3.10.x` on 2026-12-06, see the amendment below; `2026-07-28` and `2025-11-25`), features `server`, `transport-io`, `transport-streamable-http-server`. `cargo deny` acceptance is checked in M1a. |
 | Tasks | **`io.modelcontextprotocol/tasks` v0.2.3**, `ext-tasks` commit `cc9aaac1047a` (2026-11-04). No legacy `2025-11-25` Tasks (`params.task`, `tasks/result`, `tasks/list`) unless a named client needs it. |
 | Events | **`experimental-ext-triggers-events` at `47d95c979faa`** (2026-11-12), design sketch of 2026-02-19. Not an official specification; its error codes `-32023`…`-32027` are provisional. No `waitMs` until upstream PR #5 merges. |
 | Target clients | stdio: **Claude Code** and **Codex CLI**. HTTP: **Claude Code**'s HTTP transport, plus the **MCP Inspector CLI** (headless) for conformance. Exact versions are recorded in the M1a PR. Which hosts support `2026-07-28` and the Tasks extension is **unverified**; M1 and M3 each gate on a real target-client test. |
 
 Re-pinning a draft or extension is a reviewed change to this record, never
 silent.
+
+**Amendment 2026-12-06: the SDK pin.** The pin moves from `rmcp` `=3.10.x`
+to `~3.12.1`, with default features still off. Reason: rmcp 3.10 turned on
+the `chrono04` feature of `schemars`, which brought in `chrono`
+(RUSTSEC-2026-0543, unmaintained). rmcp 3.12 puts `chrono` behind a feature
+that default features enable, so with default features off `chrono` is not in
+the build, and the advisory ignore in `deny.toml` is removed. Two answers on
+the wire change. On HTTP, a request body that is not valid JSON, or valid JSON
+that is not a JSON-RPC message, gets HTTP 400 with a JSON-RPC error (`-32700`
+or `-32600`); rmcp 3.10 answered HTTP 415 with a plain text, and the Errors
+table says so. On stdio, a line longer than the maximum line length (rmcp's
+default of 16 MiB; the board does not set it) gets an Invalid Request reply
+when its `id` can be read; rmcp 3.10 dropped such a line and logged it. A
+comparison of 38 HTTP requests on both versions found no other difference. The
+MCP tests and the golden files pass unchanged; no tool or schema changed.
+rmcp 3.12 adds `jiff` 1.1 (a second major version beside the
+workspace's own `jiff` 0.2; `cargo deny` warns about the duplicate and does
+not fail), `unicode-general-category` and `unicode-normalization`.
 
 ## Tools
 
@@ -247,7 +265,7 @@ lists these methods:
 | A missing required argument (including one derived from the params type), a null explicitly required argument, arguments that do not decode into the params type, or arguments that name a field outside the schema | Tool execution error, `invalid_request` with a fixed message, `details.reason` `malformed_request` and `details.field` (the spec treats input validation as an execution error). The field is a schema path: it names a required argument, stops before a caller's map key, and for an unknown field names only the object that holds it (absent at the top level). The error holds no part of the input. An unknown field is refused, not ignored. |
 | A repeated or unparsable `/mcp` toolsets query parameter | HTTP 400, `invalid_request` with the fixed decode message, `details.reason` `malformed_request` and `details.field` `toolsets`. |
 | An undecodable board event stream query | HTTP 400, `invalid_request` with the fixed decode message and `details.reason` `malformed_request`. No `details.field`. |
-| A malformed `CallToolRequest`, a request body that is not valid JSON, a header mismatch, an unsupported MCP version | rmcp's protocol errors, as rmcp classifies them (a `tools/call` whose params do not decode is `-32601` in rmcp 3.10; a body that is not valid JSON gets rmcp's own reply with HTTP 415, which the uniform reply does not cover); `-32020` with HTTP 400; HTTP 400 for the version. |
+| A malformed `CallToolRequest`, a request body that is not valid JSON, a header mismatch, an unsupported MCP version | rmcp's protocol errors, as rmcp classifies them (a `tools/call` whose params do not decode is `-32601` in rmcp 3.10 and 3.12; a request body that is not valid JSON is HTTP 400 with the JSON-RPC error `-32700` and a null id, and valid JSON that is not a JSON-RPC message is HTTP 400 with `-32600` and the request's id when it has a readable one; an unsupported `Content-Type` stays HTTP 415; the uniform reply does not cover these); `-32020` with HTTP 400; HTTP 400 for the version. |
 | Tasks (M3): a missing client capability; an unknown **or foreign** `taskId` | `-32021`; `-32602` (one answer for both, so there is no existence oracle). |
 | Events (M2): an unknown event name; a missing subscription target; the stream or poll cap; an invalid or foreign cursor or an argument over a limit; a missing `name` in poll or stream parameters, or parameters or subscription arguments that do not decode | `-32023` (`data.kind`: `event`, `board`, `item` or `agent`); `-32025` (`data.limit`, `retryable: true`); `-32602`; `-32602` with a fixed message and `data: {reason: "malformed_request", field?}`. The field is a schema path (for example `name` or `maxEvents`). Provisional codes, pinned with the draft commit. |
 | Events (M2): a daemon error | `data` keeps the daemon's code (`reason`), `retryable` and `details`, redacted. `forbidden` and `unauthorized` (a token revoked during the poll on stdio; on HTTP the reply's last check makes it a 401) are `-32024` Forbidden; `invalid_request` and `not_found` are `-32602`; `rate_limited`, and `unavailable` with `details.reason` `query_busy` or `query_budget`, are `-32025`; others are `-32603`. |
