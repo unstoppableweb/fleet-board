@@ -130,6 +130,26 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
     Ok(())
 }
 
+/// Waits until the process is gone, a zombie or exiting. Returns its last
+/// state when it is still running at the bound.
+async fn wait_until_not_running(pid: &board_core::SignalPid) -> TestResult<Option<String>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = tokio::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .await?;
+        let state = String::from_utf8_lossy(&status.stdout).trim().to_owned();
+        if state.is_empty() || state.starts_with('Z') || state.contains('E') {
+            return Ok(None);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Some(state));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_timeout_kills_grandchildren_and_caps_output() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -176,16 +196,11 @@ wait
             .await??
             .is_err()
     );
-    // A killed orphan can briefly remain a zombie, which is no longer running.
-    let status = tokio::process::Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .await?;
-    let state = String::from_utf8_lossy(&status.stdout);
-    assert!(
-        state.trim().is_empty() || state.trim().starts_with('Z'),
-        "grandchild survived: {state}"
-    );
+    // A killed orphan can still be exiting or a zombie; wait until it is
+    // gone. The bound only ends a wait on a process that does not exit.
+    if let Some(state) = wait_until_not_running(&pid).await? {
+        return Err(format!("grandchild survived: {state}").into());
+    }
     script(
         &path,
         "#!/bin/sh\n/usr/bin/head -c 200000 /dev/zero\n/usr/bin/head -c 200000 /dev/zero >&2\n",
@@ -791,10 +806,18 @@ async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
     let channel = stored.delivery_channels[0].clone();
     let limit = attempt_timeout(&channel.registration) + process::REAP_BOUND;
     assert_eq!(limit, Duration::from_secs(5 + 2 + 10));
+    // The clock is held: both probes read the same instant, and the timeouts
+    // of the attempt do not fire, so the row does not depend on the time that
+    // passes between its steps.
+    let now = tokio::time::Instant::now();
+    let held = process::Seams {
+        probe_now: Some(now),
+        hold_attempt_timeout: true,
+        ..process::Seams::default()
+    };
     let probe_with = |slack: Duration, late: bool| {
         let (mut probe, answer) = manual_probe(channel.clone());
         probe.agent = AgentRef::from(&stored);
-        let now = tokio::time::Instant::now();
         probe.deadline = if late {
             now + limit - slack
         } else {
@@ -804,24 +827,27 @@ async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
     };
     let deliver = |probe: Probe| {
         let epochs = Disables::default().watch(probe.agent.id, inactive_shutdown());
-        deliver_probe(
-            Arc::clone(&store),
-            WebhookChannel {
-                home: dir.path().to_path_buf(),
-                allow_remote_https: false,
-            },
-            Arc::new(FleetChannel::default()),
-            probe,
-            epochs,
+        process::SEAMS.scope(
+            held.clone(),
+            deliver_probe(
+                Arc::clone(&store),
+                WebhookChannel {
+                    home: dir.path().to_path_buf(),
+                    allow_remote_https: false,
+                },
+                Arc::new(FleetChannel::default()),
+                probe,
+                epochs,
+            ),
         )
     };
-    let (late, answer) = probe_with(Duration::from_secs(1), true);
+    let (late, answer) = probe_with(Duration::from_millis(1), true);
     assert!(deliver(late).await.is_none());
     let result = answer.await??;
     assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
     assert_eq!(result.failure, None);
     assert!(!pid_file.exists(), "no probe runs past its admission");
-    let (in_time, answer) = probe_with(Duration::from_secs(5), false);
+    let (in_time, answer) = probe_with(Duration::from_millis(1), false);
     assert!(
         tokio::time::timeout(Duration::from_secs(30), deliver(in_time))
             .await?

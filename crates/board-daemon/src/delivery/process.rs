@@ -197,6 +197,12 @@ pub(super) struct Seams {
         Option<std::sync::Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub(super) credential_read: Option<Gap>,
     pub(super) probe_elapsed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// When set, a manual probe reads this instant as its now, so a deadline
+    /// check does not depend on the time that passed.
+    pub(super) probe_now: Option<tokio::time::Instant>,
+    /// When set, the timeouts of an attempt do not fire: its process runs
+    /// until it ends.
+    pub(super) hold_attempt_timeout: bool,
     pub(super) scheduler: Option<std::sync::Arc<super::tests::SchedulerSeed>>,
 }
 
@@ -759,6 +765,10 @@ pub(super) async fn run(
     input: Input<'_>,
     timeout: Duration,
 ) -> Result<ProcessOutput, RunError> {
+    #[cfg(test)]
+    if seams().hold_attempt_timeout {
+        return run_until(kind, command, input, std::future::pending()).await;
+    }
     // The deadline is absolute and taken before the spawn:
     // a slow spawn counts against the timeout, so the attempt
     // still ends before the worker's backstop.
