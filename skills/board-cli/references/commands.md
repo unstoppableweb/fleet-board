@@ -305,7 +305,7 @@ With a parent `--idempotency-key K`, `comment add --attach` uses `K/c` for the c
 
 `attach get` with no `-o` on a terminal saves to `./<sanitised-name>`, turning a leading `.` into `_` so it never creates a dotfile; every download is checked against the attachment's SHA-256, and a mismatch removes the partial file and fails.
 
-`attach rm`: After the delete commits, the file erase can still fail. The answer then says the attachment is deleted and the daemon erases the file later.
+`attach rm`: After the delete commits, the file erase can still fail. The daemon tries the pending erase again at its next start and at each collector pass. If the owner of the blob root refuses the erase, the answer is non-retryable, and the file and its pending record stay until the operator resolves the owner or follows the restore guide.
 
 `admin delivery-report` is local-administrator only and read-only (feature `delivery.urgency`): per topic (`direct` for direct messages) and urgency it prints the notices, how many name an item (`with_item`) and how many the recipient acted on (`acted`: a board event by the recipient on the same item after the notice's source event, not earlier than the notice, and within 10 minutes; the source event itself does not count). It prints counts only, no message text, subject, id or agent. `--board` limits it to that board's notices, which leaves out direct messages without `--about`; `--since` is Unix milliseconds. Messages removed by the read retention are not counted; urgency `-` marks a message stored before the classifier existed.
 

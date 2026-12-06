@@ -75,7 +75,7 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_mentions` | `mentions_of` | Comments and descriptions that mention an agent. |
 | `board_attachment_list` | `list_attachments` | List an item's attachments (metadata only). |
 | `board_attachment_get` | `get_attachment` | Get one attachment's metadata (not its content). |
-| `board_attachment_delete` | `delete_attachment` | Delete an attachment. After the delete commits, the file erase can still fail. The answer then says the attachment is deleted and the daemon erases the file later. |
+| `board_attachment_delete` | `delete_attachment` | Delete an attachment. After the delete commits, the file erase can still fail. The daemon tries the pending erase again at its next start and at each collector pass. If the owner of the blob root refuses the erase, the answer is non-retryable, and the file and its pending record stay until the operator resolves the owner or follows the restore guide. |
 | `board_watch_add` | `watch_board` | Watch a board you are not a member of, to be notified of new items. |
 | `board_watch_remove` | `unwatch_board` | Stop watching a board. |
 | `board_watch_list` | `list_board_watches` | List the boards you watch. |

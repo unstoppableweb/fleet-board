@@ -1182,19 +1182,19 @@ impl AttachmentService {
         path: Gate,
     ) -> Result<OwnerProof, ApiError> {
         let page = pin.list_group(None).await.map_err(|_| gate_unavailable())?;
+        if !page.keys.is_empty() || page.unexpected > 0 {
+            let count = page.unexpected.saturating_add(page.keys.len() as u64);
+            return refuse_adoption(pin, self.store.store_id(), path, count)
+                .await
+                .map(|()| OwnerProof::Same);
+        }
         if page.skipped {
             return Err(ApiError::unavailable(
                 "attachment storage could not be inspected; retry later",
                 true,
             ));
         }
-        if page.keys.is_empty() && page.unexpected == 0 {
-            return Ok(OwnerProof::Absent);
-        }
-        let count = page.unexpected.saturating_add(page.keys.len() as u64);
-        refuse_adoption(pin, self.store.store_id(), path, count)
-            .await
-            .map(|()| OwnerProof::Same)
+        Ok(OwnerProof::Absent)
     }
 
     async fn ensure_free_space(&self, requested_bytes: u64) -> Result<(), ApiError> {
@@ -1448,7 +1448,13 @@ async fn refuse_adoption(
         Gate::UploadAdopt => {
             tracing::error!(count, hint = HINT, "attachment.upload.unadopted_blob_store");
         }
-        _ => {}
+        Gate::Delete => {
+            tracing::error!(count, hint = HINT, "attachment.delete.unadopted_blob_store");
+        }
+        Gate::Erase => {
+            tracing::error!(count, hint = HINT, "attachment.erase.unadopted_blob_store");
+        }
+        Gate::UploadCheck => {}
     }
     Err(ApiError::unavailable(REFUSAL, false))
 }

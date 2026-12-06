@@ -7089,6 +7089,15 @@ reactivated: false,
         &self,
         source: board_store::ErasureSource,
     ) -> Result<Vec<String>> {
+        #[cfg(feature = "test-support")]
+        if self
+            .next_delete_blob_erasures_error
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "the delete erasure lookup fails (test)".to_owned(),
+            ));
+        }
         // `blob_erasure_sources.comment_id` holds the id of the deleted object.
         let id = match source {
             board_store::ErasureSource::Comment(comment) => comment.to_string(),

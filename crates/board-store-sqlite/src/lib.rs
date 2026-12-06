@@ -195,6 +195,8 @@ pub struct SqliteStore {
     /// with `test-support`.
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
+    #[cfg(feature = "test-support")]
+    next_delete_blob_erasures_error: AtomicBool,
     pub(crate) redaction: Arc<RedactionCounters>,
     /// The WAL file that [`board_store::Store::checked_blob_erasures`] syncs.
     pub(crate) wal: Arc<WalFile>,
@@ -331,6 +333,8 @@ impl SqliteStore {
             unread_delay_ms: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            next_delete_blob_erasures_error: AtomicBool::new(false),
             redaction,
             wal,
             #[cfg(feature = "test-support")]
@@ -1338,6 +1342,13 @@ pub mod test_support {
         store
             .wal
             .fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Sets or clears a failure for the next delete erasure lookup.
+    pub fn fail_next_delete_blob_erasures(store: &crate::SqliteStore, fail: bool) {
+        store
+            .next_delete_blob_erasures_error
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 

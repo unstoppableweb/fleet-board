@@ -2147,6 +2147,9 @@ of every deleted item (below, "What an item or board delete clears").
   the blob store cannot delete keeps its record. Each record names the
   deletes that own it (`blob_erasure_sources`). It stores only ids: a
   comment, a deleted item or board, or a removed attachment.
+  A delete request takes one of four delete permits before it starts.
+  If none is free, the answer is a retryable `unavailable` that says the delete
+  capacity is busy, and nothing is deleted.
   The `unavailable` answer of a delete is
   `retryable: true` when a retry acts on the same deleted object:
   a keyed retry replays the result and runs the erase again, and an
@@ -2154,10 +2157,12 @@ of every deleted item (below, "What an item or board delete clears").
   runs it too; the retry answers success once the file is gone. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
-  which can now name another item or board. The daemon tries to erase the
-  file at its next start or collector pass.
+  which can now name another item or board. The daemon tries the pending
+  erase again at its next start and at each collector pass.
   If a delete has committed and the owner of the blob root refuses the file
   erase, the answer is a non-retryable `unavailable`.
+  The file and its pending record stay until the operator resolves the owner
+  or follows the restore guide.
   A keyed retry of an item or board delete that
   named its target by number, key or slug cannot resolve that reference
   any more: it reads the deleted id from the delete's own `item_deleted`

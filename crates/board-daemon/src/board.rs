@@ -49,6 +49,9 @@ use crate::hub::EventHub;
 use crate::presence::{PresenceRegistry, PresenceStreamGuard};
 use board_blob::{BlobLock, BlobStore};
 
+// Four permits let one delete write while another erases.
+const DELETE_WORKERS: usize = 4;
+
 /// Metadata shared by the daemon status endpoint and discovery record.
 #[derive(Debug, Clone)]
 pub struct DaemonMeta {
@@ -84,6 +87,7 @@ pub struct Board {
     pub(crate) delivery_counts: Arc<crate::delivery::DeliveryCounts>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
+    delete_workers: Arc<tokio::sync::Semaphore>,
     /// Pauses a delete after its write and before its erase.
     #[cfg(feature = "test-support")]
     delete_committed_hook: Option<crate::attachments::HookSlot>,
@@ -426,6 +430,7 @@ impl Board {
             delivery_counts: Arc::default(),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
+            delete_workers: Arc::new(tokio::sync::Semaphore::new(DELETE_WORKERS)),
             #[cfg(feature = "test-support")]
             delete_committed_hook: None,
             mcp_http: false,
@@ -592,6 +597,15 @@ impl Board {
     #[must_use]
     pub fn with_delete_committed_hook(mut self, hook: crate::attachments::UploadHook) -> Self {
         self.delete_committed_hook = Some(crate::attachments::HookSlot(hook));
+        self
+    }
+
+    /// Sets the delete worker limit for tests.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_delete_workers_for_testing(mut self, workers: usize) -> Self {
+        self.delete_workers = Arc::new(tokio::sync::Semaphore::new(workers));
         self
     }
 
@@ -1375,14 +1389,22 @@ impl Board {
         let Some(attachments) = self.attachments.as_ref() else {
             return Ok(());
         };
+        let permit = self.delete_permit()?;
         let service = Arc::clone(attachments);
         let store = Arc::clone(&self.store);
         let owned = what.to_owned();
         tokio::spawn(async move {
+            let _permit = permit;
             erase_for_delete(&service, store.as_ref(), source, &owned, true).await
         })
         .await
         .unwrap_or_else(|_| Err(unfinished_erase(what, true)))
+    }
+
+    fn delete_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+        Arc::clone(&self.delete_workers)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::unavailable("delete capacity is busy; retry later", true))
     }
 
     /// Runs the store write and erase in one detached task and waits for both.
@@ -1406,12 +1428,14 @@ impl Board {
         W: std::future::Future<Output = Result<Written<T>, StoreError>> + Send + 'static,
         S: FnOnce(&Written<T>) -> board_store::ErasureSource + Send + 'static,
     {
+        let permit = self.delete_permit()?;
         let attachments = self.attachments.clone();
         let store = Arc::clone(&self.store);
         #[cfg(feature = "test-support")]
         let hook = self.delete_committed_hook.clone();
         // The task has its own commit note scope. Return the note with the result.
         let (result, note) = tokio::spawn(async move {
+            let _permit = permit;
             let mut note = board_store::commit_note::CommitNote::default();
             let result = async {
                 if let Some(service) = &attachments {
@@ -5636,38 +5660,34 @@ async fn erase_for_delete(
         Some(source) => store.delete_blob_erasures(source).await,
         None => Ok(Vec::new()),
     };
-    let (retry, next) = erase_retry(what, keyed);
-    match own {
-        Ok(own) if own.is_empty() => Ok(()),
-        Ok(_) => {
-            if let Some(error) = refusal {
-                return Err(ApiError::unavailable(
-                    format!(
-                        "the {what} is deleted, but its file erase was refused: {}",
-                        error.message
-                    ),
-                    false,
-                ));
-            }
-            Err(ApiError::unavailable(
-                format!(
-                    "the {what} is deleted, but a file that only it used could not be erased \
-                     yet; {next}"
-                ),
-                retry,
-            ))
-        }
+    match &own {
+        Ok(own) if own.is_empty() => return Ok(()),
+        Ok(_) => {}
         Err(error) => {
             tracing::warn!(
-                error_class = store_error_class(&error),
+                error_class = store_error_class(error),
                 "attachment.erase.check_failed"
             );
-            Err(ApiError::unavailable(
-                format!("the {what} is deleted, but its file erase could not be checked; {next}"),
-                retry,
-            ))
         }
     }
+    if let Some(error) = refusal {
+        return Err(ApiError::unavailable(
+            format!(
+                "the {what} is deleted, but its file erase was refused: {}",
+                error.message
+            ),
+            false,
+        ));
+    }
+    let (retry, next) = erase_retry(what, keyed);
+    let message = if own.is_ok() {
+        format!(
+            "the {what} is deleted, but a file that only it used could not be erased yet; {next}"
+        )
+    } else {
+        format!("the {what} is deleted, but its file erase could not be checked; {next}")
+    };
+    Err(ApiError::unavailable(message, retry))
 }
 
 /// [`Board::replay_stored`]'s answer when the stored result is gone or
