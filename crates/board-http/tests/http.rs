@@ -7995,6 +7995,14 @@ async fn mcp_events_poll_board_events() -> TestResult {
         !unknown.body.to_string().contains("nope"),
         "the unknown event error repeats the name"
     );
+    // An unknown method gets the same kind of reply.
+    let method = json!({ "jsonrpc": "2.0", "id": 7, "method": "plain_method_marker" });
+    let method = h.mcp(true, Some(&h.token), &method).await?;
+    assert_eq!(method.body["error"]["code"], -32601, "{}", method.body);
+    assert!(
+        !method.body.to_string().contains("plain_method_marker"),
+        "the unknown method error repeats the name"
+    );
     h.finish().await
 }
 

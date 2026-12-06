@@ -651,6 +651,11 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
         return inbox::settings(&app, command).await;
     }
     if let Command::Mcp { toolsets, command } = cli.command {
+        let toolsets = toolsets.parse::<board_mcp::Toolsets>().map_err(|_| {
+            ApiError::invalid_request(
+                "unknown toolset; expected core, items, board_admin or agents",
+            )
+        })?;
         return match command {
             Some(args::Mcp::Config { client }) => {
                 mcp::config(&app.home, home_given, app.agent.as_ref(), toolsets, client)

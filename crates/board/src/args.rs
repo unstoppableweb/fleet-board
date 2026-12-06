@@ -135,7 +135,7 @@ pub(crate) enum Command {
     Mcp {
         /// Toolsets to list: `core` (default), `items`, `board_admin`, `agents`, or `all`.
         #[arg(long, global = true, default_value = "core")]
-        toolsets: board_mcp::Toolsets,
+        toolsets: String,
         #[command(subcommand)]
         command: Option<Mcp>,
     },

@@ -586,7 +586,7 @@ impl<B: Backend> ServerHandler for McpServer<B> {
             },
             _ => Err(ErrorData::new(
                 rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-                format!("Method not found: {}", result::shown_tool_name(method)),
+                "Method not found",
                 None,
             )),
         };
