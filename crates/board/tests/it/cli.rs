@@ -7180,6 +7180,9 @@ enum ProxyMode {
     /// `field.team` condition with a new op, and a `query_items` request whose
     /// `params.filter` has none of them is refused.
     FutureField,
+    /// As `FutureField`, but a `parse_filter` result is the `BROKEN_RESULTS`
+    /// entry of this index (a result that is not what the daemon sends).
+    BrokenParseFilter(usize),
     /// Answers the first event-stream request with a `reset` frame to the
     /// cursor in `RESET_PROXY`, and records the `Last-Event-ID` of each
     /// event-stream request there; the other requests are copied.
@@ -7243,6 +7246,10 @@ const FUTURE_OP_TERM: &str = " future:op";
 /// know, on the known field `field` with the key `team`.
 const FUTURE_KEY_OP_TERM: &str = " future:keyop";
 
+/// The `parse_filter` results of `ProxyMode::BrokenParseFilter`: not an
+/// object, an object whose `filter` is not an object, and a string.
+const BROKEN_RESULTS: [&str; 3] = ["[]", r#"{"filter":1}"#, r#""x""#];
+
 /// A Unix-socket proxy in front of the test daemon (see `ProxyMode`). While
 /// it lives, the home's `daemon.json` names the proxy socket; drop restores
 /// it.
@@ -7271,6 +7278,7 @@ impl TestProxy {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::FutureField => "run/future.sock",
+            ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
             ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
             ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
@@ -7479,8 +7487,15 @@ fn proxy(
     let request_line = String::from_utf8_lossy(&head);
     let target = request_line.split(' ').nth(1).unwrap_or("");
     if !(head.starts_with(b"GET ") && target.ends_with("/api/v1/hello")) {
-        if matches!(mode, ProxyMode::FutureField) {
-            return future_field(client, server, &head);
+        if matches!(
+            mode,
+            ProxyMode::FutureField | ProxyMode::BrokenParseFilter(_)
+        ) {
+            let broken = match mode {
+                ProxyMode::BrokenParseFilter(index) => Some(*index),
+                _ => None,
+            };
+            return future_field(client, server, &head, broken);
         }
         if matches!(mode, ProxyMode::ResetFirstEvents)
             && head.starts_with(b"GET ")
@@ -7583,6 +7598,7 @@ fn proxy(
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
         ProxyMode::FutureField
+        | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents
         | ProxyMode::ProbeError(..)
         | ProxyMode::EndAfterHello
@@ -7605,6 +7621,7 @@ fn future_field(
     mut client: std::os::unix::net::UnixStream,
     mut server: std::os::unix::net::UnixStream,
     head: &[u8],
+    broken: Option<usize>,
 ) -> std::io::Result<()> {
     let head = String::from_utf8_lossy(head).into_owned();
     let length = head
@@ -7674,7 +7691,9 @@ fn future_field(
         .map_or(response.len(), |at| at + 4);
     let (status, body) = response.split_at(split);
     let mut reply: Value = serde_json::from_slice(body)?;
-    if parse_filter && reply["ok"] == true {
+    if let (Some(index), true) = (broken, parse_filter) {
+        reply["result"] = serde_json::from_str(BROKEN_RESULTS[index])?;
+    } else if parse_filter && reply["ok"] == true {
         let result = &mut reply["result"];
         let mut canonical = result["canonical"].as_str().unwrap_or("").to_owned();
         let all = result["filter"]["all"].as_array_mut();
@@ -8575,6 +8594,32 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
             &key_filter,
         ])?;
         assert_eq!(ids(&other_key), ids(&area_listed), "{other_key}");
+    }
+
+    // A `parse_filter` result that is not what the daemon sends is a protocol
+    // error (exit 1).
+    for index in 0..BROKEN_RESULTS.len() {
+        let _proxy = TestProxy::start(board.home.path(), ProxyMode::BrokenParseFilter(index))?;
+        let future_filter = format!("label:bug{FUTURE_TERM}");
+        for args in [
+            vec!["-b", "web", "task", "query", future_filter.as_str()],
+            vec![
+                "-b",
+                "web",
+                "task",
+                "list",
+                "--filter",
+                future_filter.as_str(),
+            ],
+        ] {
+            let broken = refusal(&args, 1)?;
+            assert!(
+                broken["message"].as_str().is_some_and(
+                    |message| message.contains("invalid result for method `parse_filter`")
+                ),
+                "{args:?}: {broken}"
+            );
+        }
     }
 
     // The explain output escapes terminal controls of a stdin filter.
