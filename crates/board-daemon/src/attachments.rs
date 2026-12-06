@@ -752,7 +752,9 @@ impl AttachmentService {
                 .store
                 .pending_blob_erasures()
                 .await
-                .map_err(map_store_error)?;
+                .map_err(map_store_error)?
+                .into_iter()
+                .collect::<HashSet<_>>();
             let mut eligible = Vec::new();
             let grace = self.collection_grace();
             for key in &keys {

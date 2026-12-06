@@ -2155,12 +2155,12 @@ of every deleted item (below, "What an item or board delete clears").
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
   which can now name another item or board. The daemon tries to erase the
-  file at its next start or collector pass. A keyed retry of an item or board delete that
-  named its target by number, key or slug cannot resolve that reference
-  any more: it reads the deleted id from the delete's own `item_deleted`
-  or `board_deleted` event at or before the stored result's cursor
-  (`Store::deleted_at`), so it too fails while that delete's own record
-  stays pending. The pass also tries every other pending record,
+  file at its next start or collector pass. If a keyed result exists for
+  an item or board delete, the daemon does not resolve a number, key or
+  slug again. The daemon reads the deleted id from the delete's own
+  `item_deleted` or `board_deleted` event at or before the stored result's
+  cursor (`Store::deleted_at`). The retry fails while that delete's own
+  erasure record stays pending. The pass also tries every other pending record,
   but a file of another comment that keeps failing is only logged (the
   error kind), so it never blocks another delete's answer. A record goes only as the erase found it: an
   erased file's record goes, and a record whose key an attachment still
@@ -2200,11 +2200,11 @@ of every deleted item (below, "What an item or board delete clears").
   `unavailable` (`retryable: false`, `details.read_first: true`). Never
   the other row, never a key reuse `conflict` and never the result held
   from before the wait.
-  The attachment row is gone after the first try, so only a keyed retry
-  can replay it: without `--idempotency-key`, `board attach rm` sends the
-  fixed key `attach-rm:<attachment>`, and the same command again replays
-  the remove and runs the erase. The web UI sends the same fixed key, so
-  its delete answers the stored result read again after the erase too.
+  After an attachment delete commits, only a keyed retry can replay it.
+  Without `--idempotency-key`, `board attach rm` sends the fixed key
+  `attach-rm:<attachment>`. While the record exists, the same command
+  replays the remove and runs the erase. The web UI sends the same fixed
+  key, so its delete answers the stored result read again after the erase too.
   Erase, collector stat and delete, and backup failures log the error kind
   without a blob key. A record that a stopped daemon left behind
   is completed at the next start and at each collector pass;
@@ -3099,8 +3099,11 @@ fn feed(&self) -> EventFeed;
 - `lookup_idempotency(agent, key, method, fingerprint, now) -> Option<StoredResult
   { value, cursor }>` (records are keyed by `(agent, key)`, so one agent can
   never replay another's result; results that carry a token are never stored) lets the daemon answer a retried mutation **before**
-  resolving its refs: a retried `delete_board web` must replay its stored
-  result even though `web` no longer resolves. The daemon checks it first
+  resolving its refs. For example, a retry of `delete_board web` replays
+  the stored result if the record still exists. Without a record, the
+  daemon resolves the reference again. A slug, number, key or name can
+  then refer to another object. Use an immutable id from the first attempt
+  when you retry a delete. The daemon checks the record first
   when a request carries an idempotency key, and again after a resolution
   `not_found` (a concurrent identical request may have just committed); the
   transactional check inside each write stays the authority.
@@ -3981,6 +3984,13 @@ One database file `$BOARD_HOME/board.db`.
   rotate any secret that a deleted comment held even so. The same holds for
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
+  The step also refuses while `meta.vacuum_pending` exists. Start the
+  daemon again to finish compaction. The store tries when it opens.
+  If it cannot finish then, the writer tries again when idle. The store removes the
+  marker only after `VACUUM` and a verified WAL truncate. Do not remove
+  the marker by hand. Wait for the store to remove it. Then stop the
+  daemon and run the downgrade from the current schema version.
+
   Stop the daemon and every agent that can start it, in the launchd order
   above. To return to the schema-37 binary, run 43 → 42, 42 → 41, 41 → 40,
   40 → 39 and 39 → 38 (above), then 38 → 37. For an older
@@ -3994,7 +4004,10 @@ One database file `$BOARD_HOME/board.db`.
   PRAGMA foreign_keys=ON;
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
-  CREATE TEMP TABLE downgrade_guard (safe INTEGER NOT NULL CHECK(safe=1));
+  CREATE TEMP TABLE downgrade_guard (
+    safe INTEGER NOT NULL CHECK(safe=1),
+    compacted INTEGER NOT NULL
+      CONSTRAINT "Compaction is not complete. Finish it and retry." CHECK(compacted=1));
   INSERT INTO downgrade_guard SELECT
     (SELECT user_version FROM pragma_user_version)=38
     AND NOT EXISTS (
@@ -4007,7 +4020,8 @@ One database file `$BOARD_HOME/board.db`.
     AND NOT EXISTS (
       SELECT 1 FROM comments WHERE revision>0 OR deleted_at IS NOT NULL)
     AND NOT EXISTS (SELECT 1 FROM comment_reactions)
-    AND NOT EXISTS (SELECT 1 FROM blob_erasures);
+    AND NOT EXISTS (SELECT 1 FROM blob_erasures),
+    NOT EXISTS (SELECT 1 FROM meta WHERE key='vacuum_pending');
   DROP TABLE blob_erasure_sources;
   DROP TABLE blob_erasures;
   ALTER TABLE events DROP COLUMN redacted;
@@ -4024,7 +4038,6 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN edited_by;
   ALTER TABLE comments DROP COLUMN edited_at;
   ALTER TABLE comments DROP COLUMN revision;
-  DELETE FROM meta WHERE key='vacuum_pending';
   PRAGMA user_version=37;
   DROP TABLE downgrade_guard;
   COMMIT;

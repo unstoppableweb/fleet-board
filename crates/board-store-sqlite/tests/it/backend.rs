@@ -13411,19 +13411,29 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         assert_eq!(version(&path)?, before, "{clause}: nothing changed");
     }
 
-    // A store with no 0038 data steps down, with no 0038 marker left:
-    // a vacuum marker that a busy truncate left goes too.
     let (_plain_dir, plain) = comment_store("plain.db", Data::None).await?;
-    Connection::open(&plain)?
+    let connection = Connection::open(&plain)?;
+    connection
         .execute_batch("INSERT OR REPLACE INTO meta(key,value) VALUES('vacuum_pending','0038');")?;
-    Connection::open(&plain)?.execute_batch(&sql)?;
+    let refused = match connection.execute_batch(&sql) {
+        Ok(()) => return Err("the step ran while compaction was pending".into()),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused
+            .contains("CHECK constraint failed: Compaction is not complete. Finish it and retry."),
+        "{refused}"
+    );
+    drop(connection);
+    assert_eq!(version(&plain)?, 38);
+    let connection = Connection::open(&plain)?;
+    assert_eq!(
+        connection.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?,
+        1
+    );
+    connection.execute_batch(&sql)?;
+    drop(connection);
     assert_eq!(version(&plain)?, 37);
-    let marker: bool = Connection::open(&plain)?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM meta WHERE key='vacuum_pending')",
-        [],
-        |row| row.get(0),
-    )?;
-    assert!(!marker, "the downgraded store holds no 0038 marker");
     let reopened = SqliteStore::open(&plain)?;
     assert_eq!(version(&plain)?, SCHEMA_VERSION);
     reopened.close().await?;

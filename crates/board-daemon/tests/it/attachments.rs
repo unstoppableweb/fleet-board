@@ -1847,6 +1847,8 @@ async fn marker_errors_refuse_by_class() -> TestResult {
     assert_storage_refusal(service.erase_pending_blobs().await, false, ANOTHER)?;
     assert_deletes_refused(&board, &actor, item, &comment, &attachment, false, ANOTHER).await?;
     assert_eq!(tokio::fs::read(&marker).await?, [b'a'; 129]);
+    tokio::fs::write(&marker, b"invalid id").await?;
+    assert_deletes_refused(&board, &actor, item, &comment, &attachment, false, ANOTHER).await?;
     assert_eq!(local.stat(&blob.key).await?.size, 12);
     assert_eq!(store.pending_blob_erasures().await?, pending);
     Ok(())
@@ -1860,10 +1862,14 @@ async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
     let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
     let service = board.attachments().ok_or("attachments were not enabled")?;
     let store = board.store();
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = erase_case_upload(&board, &actor, item, &comment, b"retained blob").await?;
+    let attachment = upload.attachment;
     let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
     let blob = local.publish(staged).await?;
     let pending = vec![blob.key.to_string()];
     store.record_blob_erasure(blob.key.to_string()).await?;
+    let files = local.list(None, 100).await?;
     let marker = root.join("store_id");
     fs::write(&marker, b"")?;
 
@@ -1874,6 +1880,16 @@ async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
                 .open(&marker)?
                 .set_modified(SystemTime::now() - Duration::from_secs(60))?;
         }
+        assert_deletes_refused(
+            &board,
+            &actor,
+            item,
+            &comment,
+            &attachment,
+            retryable,
+            message,
+        )
+        .await?;
         let mut body = Cursor::new(b"new upload");
         let upload = service
             .upload(upload_request(item, 10), &actor, None, &mut body)
@@ -1886,8 +1902,11 @@ async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
         let attachments = store
             .list_attachments(item, None, PageRequest::first())
             .await?;
-        assert_eq!(attachments.items, Vec::<Attachment>::new());
-        assert_eq!(local.list(None, 100).await?, vec![blob.key.clone()]);
+        assert_eq!(
+            attachments.items.as_slice(),
+            std::slice::from_ref(&attachment)
+        );
+        assert_eq!(local.list(None, 100).await?, files);
         assert_eq!(local.stat(&blob.key).await?.size, 12);
         assert_eq!(fs::read(&marker)?, Vec::<u8>::new());
     }
