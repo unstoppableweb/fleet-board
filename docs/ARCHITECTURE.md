@@ -5132,7 +5132,11 @@ pending | retrying → cancelled
   job ends or a reap is confirmed. The slots allow at most 14 `Running`
   reservations, so the cap is reached only with held channels.
   Each pass joins all ready reaps, recovery probes, manual probes and
-  deliveries, in that order, before claiming; claims precede manual probes.
+  deliveries, in that order, before claiming. It joins them again before it
+  starts recovery and manual probes; when that join ends a job, the pass
+  starts again, so claims still precede manual probes. The pass starts again
+  at most four times in a row; after that it starts its probes at once. A
+  probe may run before the due batch of a channel that the second join freed.
 - **Exclusion snapshot.** `claim_delivery` and `next_delivery_due` take a
   set of channel ids that the worker cannot admit now. The store skips
   those channels, in every delivery lane, for fresh, retrying and

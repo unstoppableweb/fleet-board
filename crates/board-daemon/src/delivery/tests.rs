@@ -5605,6 +5605,162 @@ async fn a_waiting_probe_does_not_start_after_shutdown() -> TestResult {
     Ok(())
 }
 
+/// A job of a channel ends while the worker is in a pass that began before
+/// it. The maintenance pause holds the worker after its first join of the
+/// pass. With `batch_due`, a batch for the channel is due as well.
+async fn probe_after_job_ended(batch_due: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow = ["slow-one", "slow-two"];
+    let mut slow_agents = Vec::new();
+    for (name, digest) in slow.into_iter().zip([83, 84]) {
+        slow_agents.push(case.slow(dir.path(), name, digest).await?);
+    }
+    let gap = process::Gap::default();
+    let (steps_sender, steps) = std::sync::mpsc::channel();
+    let seams = process::Seams {
+        maintenance: Some(Arc::clone(&gap)),
+        steps: Some(steps_sender),
+        ..process::Seams::default()
+    };
+    let (task, probes, shutdown) = case.worker(dir.path(), seams);
+    let mut answers = Vec::new();
+    for (agent, name) in slow_agents.iter().zip(slow) {
+        let (probe, answer) = HeldCase::probe(agent);
+        probes.send(probe).await?;
+        answers.push(answer);
+        wait_for_file(&dir.path().join(format!("{name}-started"))).await?;
+    }
+    let [one_answer, two_answer] = answers
+        .try_into()
+        .map_err(|_| "expected two probe answers")?;
+
+    let (waiting_probe, waiting_answer) = HeldCase::probe(&case.other);
+    probes.send(waiting_probe).await?;
+    let (barrier, barrier_answer) = HeldCase::probe(&slow_agents[1]);
+    probes.send(barrier).await?;
+    let error = tokio::time::timeout(Duration::from_secs(10), barrier_answer)
+        .await??
+        .err()
+        .ok_or("a probe of a running channel does not run")?;
+    assert_eq!(error.message, busy().message, "{error:?}");
+
+    let (paused, at_pause) = oneshot::channel();
+    let (go, resume) = oneshot::channel();
+    *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+    tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
+    tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
+    steps.try_iter().for_each(drop);
+
+    tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), two_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+
+    if batch_due {
+        tokio::fs::remove_file(dir.path().join("slow-two-go")).await?;
+        case.send(&slow_agents[1], &case.other_ctx).await?;
+    }
+    let (again_probe, again_answer) = HeldCase::probe(&slow_agents[1]);
+    probes.send(again_probe).await?;
+    go.send(()).map_err(|()| "the worker waits in the pause")?;
+
+    if batch_due {
+        let error = tokio::time::timeout(Duration::from_secs(10), again_answer)
+            .await??
+            .err()
+            .ok_or("the due batch runs before a probe of its channel")?;
+        assert_eq!(error.message, busy().message, "{error:?}");
+        let steps = steps.try_iter().collect::<Vec<_>>();
+        let claims_before_probe = steps
+            .iter()
+            .take_while(|step| **step != "probe")
+            .filter(|step| **step == "claims")
+            .count();
+        assert_eq!(
+            claims_before_probe, 2,
+            "the pass starts again before it admits the probe: {steps:?}"
+        );
+        tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+    } else {
+        let result = tokio::time::timeout(Duration::from_secs(30), again_answer).await???;
+        assert_eq!(
+            result.outcome,
+            TestDeliveryOutcome::Delivered,
+            "a probe of a channel whose job ended is admitted"
+        );
+    }
+    let result = tokio::time::timeout(Duration::from_secs(30), waiting_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    let result = tokio::time::timeout(Duration::from_secs(30), one_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+
+    shutdown.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .map_err(|_| "the worker ends at shutdown")??;
+    Ok(())
+}
+
+/// A manual probe is admitted after its channel's job ends, not answered busy.
+#[tokio::test]
+async fn a_probe_of_a_channel_whose_job_just_ended_is_admitted_not_busy() -> TestResult {
+    probe_after_job_ended(false).await
+}
+
+/// A channel freed during a pass runs its due batch before a probe of it.
+#[tokio::test]
+async fn a_channel_freed_during_a_pass_runs_its_due_batch_before_a_probe() -> TestResult {
+    probe_after_job_ended(true).await
+}
+
+/// Starts a delivery job of a new channel and waits until it has ended.
+async fn ended_short_job(reservations: &mut Reservations, deliveries: &mut Jobs, channel: String) {
+    let job = deliveries.spawn(async { None });
+    reservations
+        .channels
+        .insert(channel.clone(), Reservation::Running);
+    reservations.tasks.insert(job.id(), channel);
+    while !job.is_finished() {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A pass whose second join ends a job starts again at most `MAX_JOIN_RESTARTS`
+/// times in a row; a pass that does not start again resets the count.
+#[tokio::test]
+async fn a_pass_starts_again_at_most_four_times_in_a_row() {
+    let mut reservations = Reservations::new(Arc::default());
+    let mut recoveries = Jobs::new();
+    let mut probes = Jobs::new();
+    let mut deliveries = Jobs::new();
+    let mut restarts = 0;
+    let mut again = Vec::new();
+    for round in 0..MAX_JOIN_RESTARTS + 2 {
+        let channel = format!("short-{round}");
+        ended_short_job(&mut reservations, &mut deliveries, channel).await;
+        again.push(second_join(
+            &mut reservations,
+            &mut recoveries,
+            &mut probes,
+            &mut deliveries,
+            &mut restarts,
+        ));
+        assert!(
+            reservations.channels.is_empty(),
+            "the second join joins the job that ended, also in the pass that does not start again"
+        );
+    }
+    assert_eq!(again, [true, true, true, true, false, true]);
+    assert!(!second_join(
+        &mut reservations,
+        &mut recoveries,
+        &mut probes,
+        &mut deliveries,
+        &mut restarts
+    ));
+    assert_eq!(restarts, 0, "a pass that joins nothing resets the count");
+}
+
 #[tokio::test]
 async fn a_waiting_probe_whose_caller_left_holds_no_place_and_reserves_no_channel() -> TestResult {
     let dir = tempfile::tempdir()?;
