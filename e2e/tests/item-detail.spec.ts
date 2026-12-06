@@ -1,11 +1,16 @@
-import { type Page } from "@playwright/test";
+import { type Locator, type Page, type Request } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { gzipSync } from "node:zlib";
-import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
+import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, frames, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
 import { adminRpc, SEED, type Credential } from "../rpc";
 
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
 const SEED_REF = { board: SEED.board, queued: `${SEED.board}#4`, builder: SEED.builder, reviewer: SEED.reviewer };
+
+/** The picker queue's own limit (CATCH_UP_MS in the picker queue module): the longest it waits for an item to show the previous write before it sends or drops the next one. */
+const QUEUE_CATCH_UP_MS = 2000;
+/** The actor card's close delay (HOVER_CLOSE_MS in ActorTag.tsx): a card under the pointer must stay open for longer than this. */
+const ACTOR_CARD_CLOSE_MS = 150;
 
 // The item detail panel (`#/b/<slug>/i/<n>`), the drop-message prompt, the
 // instructions editor and inbox links to items. Tests that write make their
@@ -600,9 +605,15 @@ test("labels: added, swapped within a group and removed in the panel, live in an
 // each write bound to its board with `if_version`. `holdNext` holds the next
 // matching RPC (and fails it with `fail`); `answered` counts the answers.
 type Hold = { match: (method: string, params: Record<string, any>) => boolean; fail: boolean; gate: Promise<void> };
-async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match"], fail?: boolean) => () => void; answered: (method: string) => number }> {
+async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match"], fail?: boolean) => () => void; answered: (method: string) => number; requested: (method: string) => number }> {
   let held: Hold | null = null;
   const answers = new Map<string, number>();
+  const requests = new Map<string, number>();
+  page.on("request", (request) => {
+    if (!request.url().endsWith("/api/v1/rpc")) return;
+    const method = (request.postDataJSON() as { method?: string } | null)?.method ?? "";
+    requests.set(method, (requests.get(method) ?? 0) + 1);
+  });
   page.on("response", (response) => {
     if (!response.url().endsWith("/api/v1/rpc")) return;
     const method = (response.request().postDataJSON() as { method?: string } | null)?.method ?? "";
@@ -624,7 +635,24 @@ async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match
       return () => release();
     },
     answered: (method) => answers.get(method) ?? 0,
+    requested: (method) => requests.get(method) ?? 0,
   };
+}
+
+/** The held write is out, and no second write follows it: the next write of the queue waits for the held one's answer. */
+async function heldAlone(page: Page, requested: (method: string) => number, method: string, base: number): Promise<void> {
+  await expect.poll(() => requested(method), { message: "the held write is sent" }).toBeGreaterThanOrEqual(base + 1);
+  await frames(page);
+  expect(requested(method), "no second write is sent while the first is held").toBe(base + 1);
+}
+
+/**
+ * The item shows the newest version the daemon has, so the queue has no earlier write to wait for.
+ * The held-write checks then count only the write that was picked.
+ */
+async function itemShowsLatest(state: E2EState, ref: string, shown: Locator): Promise<void> {
+  const version = (await rpc(state, "get_item", { item: ref })).item.version as number;
+  await expect(shown, "the item shows its earlier writes").toHaveAttribute("data-version", String(version));
 }
 
 async function closeMenus(page: Page): Promise<void> {
@@ -644,7 +672,7 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   const created = await createTask(state, board, "Order me");
   const ref = `${board}#${created.item.number}`;
   await openItem(page, state, board, created.item.number);
-  const { holdNext, answered } = await pickerRoutes(page);
+  const { holdNext, answered, requested } = await pickerRoutes(page);
   const names = async (): Promise<string[]> => {
     const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as Array<{ id: string; name: string }>;
     return (((await rpc(state, "get_item", { item: ref })).item.labels ?? []) as string[]).map((id) => catalog.find((c) => c.id === id)?.name ?? "?").sort();
@@ -655,6 +683,8 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   // A Group/Name creation holds its place in the queue from the pick, through its catalog writes:
   // a later pick of S waits for it, so S (the last pick) is what the item keeps.
   let release = holdNext((method, params) => method === "create_label" && params.name === "L");
+  const createdBase = requested("create_label");
+  const writtenBase = requested("update_item");
   await edit.click();
   await expect(menu).toBeVisible();
   await page.keyboard.type("Size/L");
@@ -663,8 +693,10 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   await edit.click();
   await menu.getByTestId("label-group").click();
   await page.getByRole("menuitemradio", { name: "S", exact: true }).click();
-  // Time for a write sent out of order to land first (none is).
-  await page.waitForTimeout(500);
+  // The creation is held, and the pick of S waits behind it: no property write is sent yet.
+  await expect.poll(() => requested("create_label"), { message: "the held creation is sent" }).toBe(createdBase + 1);
+  await frames(page);
+  expect(requested("update_item"), "no property write is sent behind the held creation").toBe(writtenBase);
   const before = answered("update_item");
   release();
   await expect.poll(() => answered("update_item")).toBe(before + 2);
@@ -694,9 +726,11 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
     await expect(page.getByTestId("project-menu")).toHaveCount(0);
   };
   const sent = answered("update_item");
+  const projectBase = requested("update_item");
+  await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
   await pickProject("Alpha project");
   await pickProject("Beta project");
-  await page.waitForTimeout(500);
+  await heldAlone(page, requested, "update_item", projectBase);
   release();
   await expect.poll(() => answered("update_item")).toBe(sent + 2);
   expect((await rpc(state, "get_item", { item: ref })).item.project_id).toBe(beta.item.id);
@@ -717,9 +751,11 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
   release = holdNext((method, params) => method === "update_item" && params.parent === first.item.id);
   const parents = answered("update_item");
+  const parentBase = requested("update_item");
+  await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
   await pickParent("First parent");
   await pickParent("Second parent");
-  await page.waitForTimeout(500);
+  await heldAlone(page, requested, "update_item", parentBase);
   release();
   await expect.poll(() => answered("update_item")).toBe(parents + 2);
   expect(await parent()).toBe(second.item.id);
@@ -728,9 +764,11 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   // An undo while the pick is unanswered: "No parent" waits for the held pick's answer, then undoes it.
   release = holdNext((method, params) => method === "update_item" && params.parent === first.item.id);
   const undo = answered("update_item");
+  const undoBase = requested("update_item");
+  await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
   await pickParent("First parent");
   await pickParent(null);
-  await page.waitForTimeout(500);
+  await heldAlone(page, requested, "update_item", undoBase);
   expect(answered("update_item")).toBe(undo);
   release();
   await expect.poll(() => answered("update_item")).toBe(undo + 2);
@@ -766,7 +804,7 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   const created = await createTask(state, board, "Scalar picks", { status: "Queued" });
   const ref = `${board}#${created.item.number}`;
   await openItem(page, state, board, created.item.number);
-  const { holdNext, answered } = await pickerRoutes(page);
+  const { holdNext, answered, requested } = await pickerRoutes(page);
   const item = async (): Promise<{ priority: string; status_id: string }> => (await rpc(state, "get_item", { item: ref })).item;
   const statusId = async (name: string): Promise<string> => ((await rpc(state, "get_board", { board })).task_statuses as Array<{ id: string; name: string }>).find((status) => status.name === name)?.id ?? "";
   const panel = itemPanel(page);
@@ -774,13 +812,14 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   // The panel's priority menu (`P`), the first pick held: the last pick (Low) is kept.
   let release = holdNext((method, params) => method === "update_item" && params.priority === "high");
   const sent = answered("update_item");
+  const priorityBase = requested("update_item");
   await panel.getByTestId("labels-edit").focus();
   await page.keyboard.press("p");
   await page.getByTestId("priority-high").click();
   await panel.getByTestId("labels-edit").focus();
   await page.keyboard.press("p");
   await page.getByTestId("priority-low").click();
-  await page.waitForTimeout(500);
+  await heldAlone(page, requested, "update_item", priorityBase);
   release();
   await expect.poll(() => answered("update_item")).toBe(sent + 2);
   expect((await item()).priority).toBe("low");
@@ -801,13 +840,15 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   const card = page.locator(`article.card[data-ref="${ref}"]`);
   release = holdNext((method) => method === "move_item");
   const moves = answered("move_item");
+  const moveBase = requested("move_item");
+  await itemShowsLatest(state, ref, card);
   await card.focus();
   await page.keyboard.press("s");
   await page.getByTestId("status-option").filter({ hasText: "In Progress" }).click();
   await card.focus();
   await page.keyboard.press("s");
   await page.getByTestId("status-option").filter({ hasText: "Queued" }).click();
-  await page.waitForTimeout(500);
+  await heldAlone(page, requested, "move_item", moveBase);
   release();
   await expect.poll(() => answered("move_item"), { timeout: 10_000 }).toBe(moves + 2);
   expect((await item()).status_id).toBe(await statusId("Queued"));
@@ -817,6 +858,7 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   // (its `if_owner` is the first pick, not the owner shown before it), so the last pick is kept.
   release = holdNext((method, params) => method === "set_owner" && params.owner === state.agent.id);
   const owners = answered("set_owner");
+  const ownerBase = requested("set_owner");
   const pickOwner = async (testid: "owner-me" | "owner-none"): Promise<void> => {
     await card.focus();
     await page.keyboard.press("a");
@@ -824,9 +866,10 @@ test("status, priority and owner picks keep pick order; a panel status change ma
     await page.getByTestId(testid).click();
     await expect(page.getByTestId("owner-menu")).toHaveCount(0);
   };
+  await itemShowsLatest(state, ref, card);
   await pickOwner("owner-me");
   await pickOwner("owner-none");
-  await page.waitForTimeout(500);
+  await heldAlone(page, requested, "set_owner", ownerBase);
   expect(answered("set_owner")).toBe(owners);
   release();
   await expect.poll(() => answered("set_owner"), { timeout: 10_000 }).toBe(owners + 2);
@@ -843,7 +886,7 @@ test("a queued picker write is dropped once its task moved to another board, and
   const created = await createTask(state, intake, "Route me", { status: "Queued" });
   const id = created.item.id as string;
   await openItem(page, state, intake, created.item.number);
-  const { holdNext, answered } = await pickerRoutes(page);
+  const { holdNext, answered, requested } = await pickerRoutes(page);
   const notice = itemPanel(page).getByTestId("item-notice");
 
   // A label pick held, and a plain-name creation queued behind it; then the task moves to web.
@@ -884,13 +927,16 @@ test("a queued picker write is dropped once its task moved to another board, and
   const intakePlan = await createProjectItem(state, intake, "Intake plan");
   await rpc(state, "update_item", { item: id, project: intakePlan.item.id });
   const sent = answered("update_item");
+  const detachBase = requested("update_item");
   release();
   await expect(page).toHaveURL(new RegExp(`#/b/${intake}/i/`));
   await expect(notice).toContainText("moved to another board, so the change was not sent");
   await expect.poll(() => answered("update_item")).toBe(sent + 1);
-  // The queued detach is decided only after the queue's wait for the item to catch up (2 s at most):
-  // check after that, so a detach sent then would be counted.
-  await page.waitForTimeout(3000);
+  // The queued detach is decided only after the queue's wait for the item to catch up (2 s at most), and a
+  // write that is dropped leaves nothing to wait on: wait for that limit and a margin, so a detach sent then
+  // would be counted.
+  await page.waitForTimeout(QUEUE_CATCH_UP_MS + 1000);
+  expect(requested("update_item"), "no detach was sent").toBe(detachBase);
   expect(answered("update_item")).toBe(sent + 1);
   const after = (await rpc(state, "get_item", { item: id })).item;
   expect(after.project_id).toBe(intakePlan.item.id);
@@ -1053,7 +1099,8 @@ test("activity: each actor shows a person or agent badge, its delegate parent, h
   await expect(card).not.toHaveAttribute("role", "dialog");
   await expect(panel.locator('[data-testid="comment-text"]')).toBeFocused();
   await card.hover();
-  await page.waitForTimeout(300);
+  // The pointer rests on the card for longer than the close delay: the card stays open.
+  await page.waitForTimeout(2 * ACTOR_CARD_CLOSE_MS);
   await expect(card).toBeVisible();
   await page.mouse.move(0, 0);
   await expect(card).toHaveCount(0);
@@ -1575,8 +1622,9 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   // Ctrl+Enter, the rich input's post shortcut, starts nothing while frozen either: no request, and no
   // "Could not add the comment" refusal (the controller would refuse it), as for the disabled Post button.
   await panel.locator('[data-testid="comment-text"]').press("Control+Enter");
-  // A refusal would surface within a moment; give it the chance before checking there is none.
-  await page.waitForTimeout(500);
+  // The key press is handled in the page before the next frame: a write or a refusal would show by then.
+  await frames(page);
+  expect(commentWrites, "no comment write while frozen").toBe(0);
   await expect(page.getByText("Could not add the comment")).toHaveCount(0);
   // A forced click on the disabled control sends nothing.
   await more.click({ force: true });
@@ -1878,6 +1926,16 @@ test("a typical task open loads at most 160 KB of script and CSS (gzip level 9)"
   await upload(state, { item: ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));
   await rpc(state, "relate_items", { a: ref, b: `${board}#${peer.item.number}` });
   const sizes: Array<Promise<[string, number]>> = [];
+  let pending = 0;
+  const isAsset = (url: string): boolean => /\.(js|css)$/.test(new URL(url).pathname);
+  page.on("request", (request) => {
+    if (isAsset(request.url())) pending += 1;
+  });
+  const ended = (request: Request): void => {
+    if (isAsset(request.url())) pending -= 1;
+  };
+  page.on("requestfinished", ended);
+  page.on("requestfailed", ended);
   page.on("response", (response) => {
     const path = new URL(response.url()).pathname;
     if (!/\.(js|css)$/.test(path)) return;
@@ -1891,11 +1949,12 @@ test("a typical task open loads at most 160 KB of script and CSS (gzip level 9)"
   await expect(panel.getByTestId("attachments-section")).toBeVisible();
   await expect(panel.getByTestId("relations-section")).toBeVisible();
   await expect(panel.locator('[data-testid="comment-text"][contenteditable]')).toBeVisible();
-  // Settled: no new script or stylesheet for half a second (the event stream keeps the network busy).
-  for (let seen = -1; seen !== sizes.length; ) {
-    seen = sizes.length;
-    await page.waitForTimeout(500);
-  }
+  // Settled: every script and stylesheet the page asked for has arrived, and none was asked for in the next
+  // two frames (the product loads no chunk on a timer or at idle; the event stream keeps the network busy).
+  do {
+    await expect.poll(() => pending, { timeout: 15_000 }).toBe(0);
+    await frames(page);
+  } while (pending !== 0);
   const files = new Map(await Promise.all(sizes));
   const total = [...files.values()].reduce((sum, size) => sum + size, 0);
   console.log(`UI typical task open: ${total} B gzipped, ${files.size} files (cap ${160 * 1024} B = 160 KB)`);
