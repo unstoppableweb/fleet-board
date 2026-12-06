@@ -3812,6 +3812,96 @@ fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {
         "{error}"
     );
 
+    // After the hello, an attachment upload or download whose connection is
+    // refused sent nothing: the file's error is retryable `unavailable`,
+    // exit 1, like every other command; a list and a removal agree (the
+    // contract of the client: a failure before the request went out is
+    // retryable).
+    let item = board.json(&["-b", "web", "task", "create", "Not sent"])?;
+    let item_id = item["item"]["id"].as_str().context("item id")?;
+    let files = tempfile::tempdir()?;
+    let file = files.path().join("note.txt");
+    fs::write(&file, b"note")?;
+    let file = file.to_str().context("file path")?;
+    board.json(&["-b", "web", "attach", "add", item_id, file])?;
+    let listed = board.json(&["-b", "web", "attach", "list", item_id])?;
+    let attachment_id = listed["items"][0]["id"].as_str().context("attachment id")?;
+    let download = files.path().join("note.out");
+    let download = download.to_str().context("download path")?;
+    let env = [("BOARD_REQUEST_TIMEOUT", "5s")];
+    let proxy = TestProxy::start(board.home.path(), ProxyMode::RefuseAttachments)?;
+    let refused = board.cli().with_identity_env(
+        &["--json", "-b", "web", "attach", "add", item_id, file],
+        Some("test"),
+        None,
+        1,
+        &env,
+    )?;
+    let refused = serde_json::from_slice::<Value>(&refused.stdout)?;
+    let error = &refused["failed"][0]["error"];
+    assert_eq!(error["code"], "unavailable", "{refused}");
+    assert_eq!(error["retryable"], true, "{refused}");
+    assert!(error["details"].is_null(), "{refused}");
+    let content = board.cli().with_identity_env(
+        &[
+            "--json",
+            "-b",
+            "web",
+            "attach",
+            "get",
+            attachment_id,
+            "-o",
+            download,
+        ],
+        Some("test"),
+        None,
+        1,
+        &env,
+    )?;
+    drop(proxy);
+    let content = serde_json::from_slice::<Value>(&content.stderr)?;
+    assert_eq!(content["error"]["code"], "unavailable", "{content}");
+    assert_eq!(content["error"]["retryable"], true, "{content}");
+    for args in [
+        vec![
+            "--json",
+            "-b",
+            "web",
+            "attach",
+            "get",
+            attachment_id,
+            "-o",
+            download,
+        ],
+        vec!["--json", "-b", "web", "attach", "list", item_id],
+        vec!["--json", "-b", "web", "attach", "rm", attachment_id],
+    ] {
+        let proxy = TestProxy::start(board.home.path(), ProxyMode::EndAfterHello)?;
+        let out = board
+            .cli()
+            .with_identity_env(&args, Some("test"), None, 1, &env)?;
+        drop(proxy);
+        let error = serde_json::from_slice::<Value>(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unavailable", "{args:?}: {error}");
+        assert_eq!(error["error"]["retryable"], true, "{args:?}: {error}");
+    }
+
+    // An upload that went out and got no reply is the unknown outcome: exit 9.
+    let proxy = TestProxy::start(board.home.path(), ProxyMode::LoseUpload)?;
+    let lost = board.cli().with_identity_env(
+        &["--json", "-b", "web", "attach", "add", item_id, file],
+        Some("test"),
+        None,
+        9,
+        &env,
+    )?;
+    drop(proxy);
+    let lost = serde_json::from_slice::<Value>(&lost.stdout)?;
+    let error = &lost["failed"][0]["error"];
+    assert_eq!(error["code"], "timeout", "{lost}");
+    assert_eq!(error["retryable"], true, "{lost}");
+    assert_eq!(error["details"]["outcome"], "unknown", "{lost}");
+
     // Gate re-check item 3: `board mcp` retries a keyed change once after a
     // stalled reply, so a timeout is at most 24 h: the call stays inside the
     // 7-day key retention, and a late retry replays. Longer is a usage error.
@@ -6899,6 +6989,17 @@ enum ProxyMode {
     /// event-stream request there; the other requests are copied.
     ResetFirstEvents,
     ProbeError(String, &'static str),
+    /// Answers the hello and then stops listening: every later connect to
+    /// the socket is refused, so a request after the hello is not sent.
+    EndAfterHello,
+    /// Copies every request, and points the record's attachment (TCP)
+    /// endpoint at a closed port: an upload or a download of content is
+    /// refused at the connect, so nothing is sent.
+    RefuseAttachments,
+    /// Points the record's attachment (TCP) endpoint at a listener that reads
+    /// an upload (its head and its whole body) and closes the connection
+    /// without a reply: the request went out.
+    LoseUpload,
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -6953,19 +7054,45 @@ impl TestProxy {
             ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
             ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
             ProxyMode::ProbeError(..) => "run/probe-lost.sock",
+            ProxyMode::EndAfterHello => "run/end-after-hello.sock",
+            ProxyMode::RefuseAttachments => "run/refuse-attachments.sock",
+            ProxyMode::LoseUpload => "run/lose-upload.sock",
         });
+        // A proxy of the same mode may have run in this home before.
+        let _ = fs::remove_file(&socket);
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
+        let upload = match &mode {
+            ProxyMode::LoseUpload => {
+                let upload = std::net::TcpListener::bind("127.0.0.1:0")?;
+                upload.set_nonblocking(true)?;
+                info["http_url"] = json!(format!("http://{}", upload.local_addr()?));
+                Some(upload)
+            }
+            ProxyMode::RefuseAttachments => {
+                let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+                info["http_url"] = json!(format!("http://{}", closed.local_addr()?));
+                None
+            }
+            _ => None,
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let accept = thread::spawn({
             let stop = Arc::clone(&stop);
             move || {
                 while !stop.load(Ordering::Relaxed) {
+                    if let Some((stream, _)) = upload.as_ref().and_then(|tcp| tcp.accept().ok()) {
+                        thread::spawn(move || lose_upload(stream));
+                    }
                     match listener.accept() {
                         Ok((client, _)) => {
                             let upstream = upstream.clone();
+                            let end = matches!(mode, ProxyMode::EndAfterHello);
                             let mode = mode.clone();
                             thread::spawn(move || proxy(client, &upstream, &mode));
+                            if end {
+                                return;
+                            }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(POLL_INTERVAL);
@@ -6999,6 +7126,32 @@ impl Drop for TestProxy {
             panic!("restore daemon.json: {error}");
         }
     }
+}
+
+/// One upload of `ProxyMode::LoseUpload`: reads the head and the whole body,
+/// then drops the connection without a reply.
+fn lose_upload(mut client: std::net::TcpStream) -> std::io::Result<()> {
+    client.set_nonblocking(false)?;
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if client.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        head.push(byte[0]);
+    }
+    let length = String::from_utf8_lossy(&head)
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")?
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or_default();
+    client.read_exact(&mut vec![0; length])?;
+    Ok(())
 }
 
 /// One proxied connection: the hello goes upstream with `connection: close`
@@ -7094,7 +7247,12 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
-        ProxyMode::FutureField | ProxyMode::ResetFirstEvents | ProxyMode::ProbeError(..) => None,
+        ProxyMode::FutureField
+        | ProxyMode::ResetFirstEvents
+        | ProxyMode::ProbeError(..)
+        | ProxyMode::EndAfterHello
+        | ProxyMode::RefuseAttachments
+        | ProxyMode::LoseUpload => None,
     };
     if let (Some(removed), Some(features)) =
         (removed, welcome["manifest"]["features"].as_array_mut())
