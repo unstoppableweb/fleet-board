@@ -1090,7 +1090,7 @@ impl Client {
     ) -> Result<HttpReply, ClientError> {
         let use_tcp = matches!(self.options.credential, Credential::Agent(_))
             && self.daemon.http_url.is_some();
-        self.send_http_body_with_transport(request_options, full_body(body), &[], use_tcp)
+        self.send_http_body_with_transport(request_options, full_body(body), &[], use_tcp, true)
             .await
     }
 
@@ -1100,7 +1100,7 @@ impl Client {
         body: ClientBody,
         extra_headers: &[(String, String)],
     ) -> Result<HttpReply, ClientError> {
-        self.send_http_body_with_transport(request_options, body, extra_headers, false)
+        self.send_http_body_with_transport(request_options, body, extra_headers, false, false)
             .await
     }
 
@@ -1112,7 +1112,7 @@ impl Client {
     ) -> Result<HttpReply, ClientError> {
         let use_tcp = matches!(self.options.credential, Credential::Agent(_))
             && self.daemon.http_url.is_some();
-        self.send_http_body_with_transport(request_options, body, extra_headers, use_tcp)
+        self.send_http_body_with_transport(request_options, body, extra_headers, use_tcp, true)
             .await
     }
 
@@ -1122,19 +1122,33 @@ impl Client {
         body: ClientBody,
         extra_headers: &[(String, String)],
         use_tcp: bool,
+        attachment: bool,
     ) -> Result<HttpReply, ClientError> {
+        // An attachment request whose connect fails sent nothing: not sent. A
+        // stream open keeps its transport error, which it reconnects on.
+        let connect = |error: ClientError| {
+            if attachment {
+                connect_not_sent(error)
+            } else {
+                error
+            }
+        };
         let (mut connection, uri, host) = if use_tcp {
             let (uri, host, address) =
                 self.attachment_tcp_target(request_options.path_and_query)?;
-            let socket = TcpStream::connect(address).await?;
+            let socket = TcpStream::connect(address)
+                .await
+                .map_err(|error| connect(ClientError::Io(error)))?;
             let (sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
                 .await
-                .map_err(hyper_io_error)?;
+                .map_err(|error| connect(hyper_io_error(error)))?;
             let task = tokio::spawn(driver);
             (HttpConnection { sender, task }, uri, host)
         } else {
             (
-                unix_connection(&self.daemon.socket).await?,
+                unix_connection(&self.daemon.socket)
+                    .await
+                    .map_err(connect)?,
                 format!("http://localhost{}", request_options.path_and_query),
                 "localhost".to_owned(),
             )
@@ -1814,6 +1828,14 @@ async fn hello(
     unread: &UnreadCount,
 ) -> Result<Welcome, ClientError> {
     hello_on(&mut unix_connection(socket).await?, credential, unread).await
+}
+
+/// A connect that fails sent nothing: [`ClientError::NotSent`].
+fn connect_not_sent(error: ClientError) -> ClientError {
+    match error {
+        ClientError::Io(source) => ClientError::NotSent(source),
+        other => other,
+    }
 }
 
 /// One HTTP/1 connection to the daemon's Unix socket.

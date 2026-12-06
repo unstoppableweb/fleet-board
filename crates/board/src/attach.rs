@@ -394,6 +394,8 @@ fn api_error(error: &anyhow::Error, context: &str) -> ApiError {
             ClientError::Forbidden => ApiError::forbidden(client.to_string()),
             ClientError::Unsupported(message) => ApiError::unsupported(message.clone()),
             ClientError::NotRunning => ApiError::unavailable(client.to_string(), false),
+            // Nothing went out, so a retry cannot apply the upload twice.
+            ClientError::NotSent(_) => ApiError::unavailable(format!("{context}: {error:#}"), true),
             _ => ApiError::unavailable(format!("{context}: {error:#}"), false),
         };
     }
