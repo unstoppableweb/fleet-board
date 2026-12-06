@@ -113,12 +113,31 @@ pub trait DeliveryChannel: Send + Sync + std::fmt::Debug {
 }
 
 /// Direct argv execution (never shell interpolation).
+#[cfg(not(feature = "test-support"))]
+#[derive(Debug, Default, Clone)]
+pub struct ExecChannel;
+
+/// Direct argv execution (never shell interpolation).
+#[cfg(feature = "test-support")]
 #[derive(Debug, Default, Clone)]
 pub struct ExecChannel {
     /// Tests can run the command without a process.
     /// With `None`, the channel calls `process::run`.
-    #[cfg(feature = "test-support")]
     runner: Option<std::sync::Arc<dyn ExecRunner>>,
+}
+
+impl ExecChannel {
+    /// The channel that starts the command with `process::run`.
+    #[cfg(not(feature = "test-support"))]
+    pub(super) const fn real() -> Self {
+        Self
+    }
+
+    /// The channel that starts the command with `process::run`.
+    #[cfg(feature = "test-support")]
+    pub(super) fn real() -> Self {
+        Self { runner: None }
+    }
 }
 
 /// Runs an exec delivery without starting a process or sending a signal.
@@ -236,7 +255,7 @@ impl ExecChannel {
         };
         #[cfg(not(feature = "test-support"))]
         let ran = {
-            let Self {} = self;
+            let Self = self;
             process::run("exec", command, input, timeout).await
         };
         Ok(match ran {

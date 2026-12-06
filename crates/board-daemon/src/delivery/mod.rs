@@ -124,7 +124,7 @@ async fn attempt(
     check: &SendCheck<'_>,
 ) -> Result<Attempt, process::Overdue> {
     attempt_checked(
-        &ExecChannel::default(),
+        &ExecChannel::real(),
         webhook,
         fleet,
         registration,
@@ -1765,7 +1765,7 @@ pub(crate) async fn run(
                         channel,
                         deliver_batch(
                             Arc::clone(&store),
-                            ExecChannel::default(),
+                            ExecChannel::real(),
                             transports.webhook.clone(),
                             Arc::clone(&transports.fleet),
                             batch,

@@ -2451,7 +2451,8 @@ generation right before they send:
   of a due agent that has a live entry before its store call. After a
   restart, the worker reads the stored agent state. The check does not wait.
   `process::write_checked` checks before it writes bytes to the pipe.
-  The webhook body checks before it hands bytes to the connection.
+  The webhook body checks in `poll_frame`, right before it returns the
+  frame to hyper.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap
@@ -2729,9 +2730,9 @@ A delete **cannot remove**:
   `events_after` client, exec and `fleet` deliveries already sent, and
   message text already shown to an agent. The store rewrites its own read
   notices, but cannot remove copies an agent saw through `read_messages`
-  or a hook. For a webhook, a delete that commits before the payload is
-  handed to the connection stops that payload. A payload already handed to
-  the connection is not recalled.
+  or a hook. For a webhook, a delete that commits before the webhook
+  body's final check stops the stale payload. A payload whose final check
+  has passed is not recalled.
 - after an item or board delete, a quote of a deleted title that is not
   found by the rules above: a duplicate notice about an item that is not
   linked to the deleted item any more (a duplicate relation removed
