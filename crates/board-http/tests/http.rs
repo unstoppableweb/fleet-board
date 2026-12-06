@@ -5185,6 +5185,10 @@ async fn mcp_task_wait_sees_passing_statuses_and_renames() -> TestResult {
         "{}",
         unknown.body
     );
+    assert!(
+        !unknown.body.to_string().contains("Dnoe"),
+        "the unknown status error repeats the status"
+    );
 
     let passing = wait(2, &item, "In Review");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -5381,6 +5385,18 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(
         !unknown.body.to_string().contains(&sent_token),
         "unknown tool: the error repeats the tool name"
+    );
+    // A plain name gets the same reply.
+    let plain = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(5, "board_plain_name_marker", &json!({})),
+        )
+        .await?;
+    assert!(
+        !plain.body.to_string().contains("plain_name_marker"),
+        "unknown tool: the error repeats a plain tool name"
     );
     // rmcp logs a request it rejects at `warn`, with the parse error, which
     // can repeat what the client sent.
@@ -7975,6 +7991,10 @@ async fn mcp_events_poll_board_events() -> TestResult {
         "an unknown event type was not refused"
     );
     assert_eq!(unknown.body["error"]["data"]["kind"], "event");
+    assert!(
+        !unknown.body.to_string().contains("nope"),
+        "the unknown event error repeats the name"
+    );
     h.finish().await
 }
 

@@ -191,10 +191,7 @@ pub(crate) async fn watch(
             .iter()
             .any(|status| status.name.as_str().eq_ignore_ascii_case(wanted.as_str()))
     {
-        return Err(ApiError::invalid_request(format!(
-            "unknown task status `{wanted}` on this board"
-        ))
-        .into());
+        return Err(ApiError::invalid_request("unknown task status on this board").into());
     }
     if observed.matches(condition) {
         return Ok(2);

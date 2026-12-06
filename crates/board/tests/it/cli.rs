@@ -2222,6 +2222,31 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     )?;
     let malformed_answers: Value = serde_json::from_slice(&malformed_answers.stderr)?;
     assert_eq!(malformed_answers["error"]["code"], "invalid_request");
+    // A value of the wrong type is named by its place, never repeated.
+    let wrong_type = board.cli().with_identity_stdin(
+        &[
+            "--json",
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--wait",
+            &wait_id,
+            "--answers",
+            "-",
+        ],
+        Some("wait-owner"),
+        br#"[{"question_id":"x","selected":"wrong-type-marker"}]"#,
+        64,
+    )?;
+    let wrong_type: Value = serde_json::from_slice(&wrong_type.stderr)?;
+    let message = wrong_type["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("input must be valid JSON (line 1, column ")
+            && !message.contains("wrong-type-marker"),
+        "the answers error repeats the input: {message}"
+    );
     let invalid_utf8_answers = board.cli().with_identity_stdin(
         &[
             "--json",

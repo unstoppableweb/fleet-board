@@ -1297,9 +1297,9 @@ impl HttpBackend {
                 .iter()
                 .any(|status| status.board == observed.board && name_matches(&status.name, wanted))
         {
-            return Err(ApiError::invalid_request(format!(
-                "unknown task status `{wanted}` on this board"
-            )));
+            return Err(ApiError::invalid_request(
+                "unknown task status on this board",
+            ));
         }
         loop {
             if observed.meets(&target.condition) {
