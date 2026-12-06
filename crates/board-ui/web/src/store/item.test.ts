@@ -727,6 +727,23 @@ describe("ItemController", () => {
     expect(fake.calls.filter((call) => call.method === "clear_waiting").at(-1)?.params).toEqual({ item: itemId, wait: "wqt_rendered", if_version: 7 });
   });
 
+  it("keeps Clear for a plain wait without a wait id, with the version only", async () => {
+    // A plain wait without a wait id keeps its Clear.
+    expect(asked).not.toHaveProperty("wait_id");
+    expect(waitIdentity(card(7, asked))).not.toBe("");
+    expect(waitIdentity(card(7, asked))).not.toBe(waitIdentity(card(7, { ...asked, waiting_question: "Ship it now?" })));
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }),
+      clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    // Without a wait id the press sends the version only.
+    await controller.clearWaiting({ version: 7 });
+    expect(fake.calls.find((call) => call.method === "clear_waiting")?.params).toEqual({ item: itemId, if_version: 7 });
+  });
+
   it.each(["current", "caught up", "still behind"] as const)("checks the exact preflight version (%s)", async (readState) => {
     let controller: ItemController;
     const fake = fakeRpc({
