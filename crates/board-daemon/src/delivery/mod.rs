@@ -124,6 +124,7 @@ async fn attempt(
     check: &SendCheck<'_>,
 ) -> Result<Attempt, process::Overdue> {
     attempt_checked(
+        &ExecChannel::real(),
         webhook,
         fleet,
         registration,
@@ -172,9 +173,10 @@ impl From<Stale> for Halt {
 /// delivered); a cut before any spawn stays `timeout`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one attempt needs both transports, the batch fields and the check"
+    reason = "one attempt needs the transports, the batch fields and the check"
 )]
 async fn attempt_checked(
+    exec: &ExecChannel,
     webhook: &WebhookChannel,
     fleet: &FleetChannel,
     registration: &DeliveryChannelRegistration,
@@ -195,8 +197,7 @@ async fn attempt_checked(
             // after it, right before it writes the payload.
             DeliveryChannelRegistration::Exec { .. } => {
                 check.current().await?;
-                ExecChannel
-                    .deliver_checked(registration, agent, payload, check)
+                exec.deliver_checked(registration, agent, payload, check)
                     .await
             }
             DeliveryChannelRegistration::Webhook { .. } => {
@@ -591,8 +592,13 @@ fn retry_delay(attempt: u32) -> Duration {
 /// One claimed batch: its attempts and its outcome. `Some`: a child of the
 /// channel is not reaped within the bound, so nothing is recorded and the
 /// scheduler keeps the channel `Held` until the reaps end.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one batch needs the transports, the generation, the receiver epoch and a test pause"
+)]
 async fn deliver_batch(
     store: Arc<dyn Store>,
+    exec: ExecChannel,
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
     mut batch: DeliveryBatch,
@@ -710,6 +716,7 @@ async fn deliver_batch(
             pause: pause.as_deref(),
         };
         match attempt_checked(
+            &exec,
             &webhook,
             &fleet,
             &batch.channel.registration,
@@ -1804,6 +1811,7 @@ pub(crate) async fn run(
                         channel,
                         deliver_batch(
                             Arc::clone(&store),
+                            ExecChannel::real(),
                             transports.webhook.clone(),
                             Arc::clone(&transports.fleet),
                             batch,
