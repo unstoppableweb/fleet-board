@@ -176,8 +176,8 @@ export function stripToken(): LinkToken {
 /**
  * Runs `write` (a read and a write of the stored token, together) under the
  * one same-origin Web Lock every tab's token writes take, so another tab's
- * write never falls between this one's read and write (PR #93 review run 3:
- * localStorage has no compare-and-set). Without Web Locks it runs at once.
+ * write never falls between this one's read and write (localStorage has no
+ * compare-and-set). Without Web Locks it runs at once.
  */
 function underTokenLock(write: () => void): void {
   const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
@@ -198,9 +198,8 @@ type TokenEffect = { drop: string };
  * This tab's own writes queued on the lock, oldest first, each removed when
  * it lands (one lock grants in request order), so a read right after a write
  * sees it at once. A read applies them, in order, to what storage holds now:
- * a queued forget hides only its own
- * rejected token, so a link still asks before it replaces another tab's
- * token (PR #93 review run 5).
+ * a queued forget hides only its own rejected token, so a link still asks
+ * before it replaces another tab's token.
  */
 const pending: TokenEffect[] = [];
 
