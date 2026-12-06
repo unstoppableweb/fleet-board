@@ -17,7 +17,7 @@
 // own typing and is not checked. Each hit reports only where it was, never
 // the value, and the test fails after it runs if there was any. Specs
 // import `test` and `expect` from here instead of `@playwright/test`.
-import { test as base, expect, type BrowserContext } from "@playwright/test";
+import { test as base, expect, type BrowserContext, type Page } from "@playwright/test";
 
 export { expect };
 
@@ -317,6 +317,23 @@ export async function installBackstop(context: BrowserContext): Promise<string[]
 /** Fails when the backstop found a token. Labels only: where a token showed, never what it was. */
 export function expectQuiet(hits: readonly string[]): void {
   expect(hits.length === 0, `a sign-in token reached the page (${[...new Set(hits)].join(", ")})`).toBe(true);
+}
+
+/**
+ * Returns once every flag the page raised so far is in `hits`. The page calls the flag
+ * binding once more, two frames later, and waits for the answer. Calls reach the test in
+ * the order they were made, so the flags before this call are in `hits` when it returns.
+ * The call's own entry is taken out of `hits`.
+ */
+export async function flagsArrived(page: Page, hits: string[]): Promise<void> {
+  const label = "fence";
+  await page.evaluate(async (where) => {
+    await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    await (window as unknown as { __boardTokenBackstop: (where: string) => Promise<void> }).__boardTokenBackstop(where);
+  }, label);
+  const at = hits.lastIndexOf(label);
+  expect(at, "the fence reached the test").toBeGreaterThanOrEqual(0);
+  hits.splice(at, 1);
 }
 
 /**

@@ -1,7 +1,7 @@
 import { type Locator, type Page } from "@playwright/test";
-import { expectQuiet, installBackstop, quietRoutes, test, expect } from "../backstop";
+import { expectQuiet, flagsArrived, installBackstop, quietRoutes, test, expect } from "../backstop";
 import { randomBytes } from "node:crypto";
-import { authorize, boardUrl, createBoard, createProjectItem, createTask, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
 import { Shown } from "../inject";
 import { PROTOCOL, adminRpc, registerAgent } from "../rpc";
 
@@ -1266,7 +1266,7 @@ test("the property pickers show no token: label, group, agent and item names, th
 // preview, and a deleted board. Each fake is checked whole and by halves, so a token split across
 // two lines or elements is found too. Each surface's result is a boolean, all asserted at the end:
 // a failure names every surface that leaked and never prints a token.
-const GATE = { board: "v2".repeat(26), status: "w3".repeat(26), label: "x4".repeat(26), member: "y5".repeat(26), project: "z6".repeat(26), pr: "a7".repeat(26), pr2: "f7".repeat(26), wrapped: "c3".repeat(26), file: "b2".repeat(26), cutA: "g5".repeat(26), cutB: "h6".repeat(26), gone: "e5".repeat(26) };
+const GATE = { board: "v2".repeat(26), status: "w3".repeat(26), label: "x4".repeat(26), member: "y5".repeat(26), candidate: "n3".repeat(26), project: "z6".repeat(26), pr: "a7".repeat(26), pr2: "f7".repeat(26), wrapped: "c3".repeat(26), file: "b2".repeat(26), cutA: "g5".repeat(26), cutB: "h6".repeat(26), gone: "e5".repeat(26) };
 
 test("every gate surface shows no token, whole or in part", async ({ page }) => {
   const state = readState();
@@ -1296,6 +1296,8 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await rpc(state, "create_label", { board, name: labelName }, viewer);
   const member = await newAgent(state, "gate-member", "agent", `Ops ${shown.seed(`bat_${GATE.member}`)}`);
   await joinBoard(state, board, member);
+  // Not a member: it appears only in the Add Member picker.
+  const candidate = await newAgent(state, "gate-candidate", "agent", `Ops ${shown.seed(`bat_${GATE.candidate}`)}`);
   await rpc(state, "create_item", { board, kind: "project", title: `Plan ${shown.seed(`bat_${GATE.project}`)}` }, viewer);
   const task = await createTask(state, board, "Gate task", { labels: [labelName], pull_requests: ["acme/web#2", `acme/${shown.seed(`bat_${GATE.pr}`)}#1`] }, viewer);
   const ref = `${board}#${task.item.number}`;
@@ -1363,10 +1365,19 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await page.goto(`${boardUrl(state, board)}/settings`);
   await expect(page.getByTestId("board-settings")).toHaveAttribute("data-access", "edit", { timeout: 15_000 });
   await check("settings general");
+  // The rows this case seeded: the scan runs once they are on the page and drawn.
+  const sectionRows: Record<string, Locator> = {
+    statuses: page.getByTestId("status-row").filter({ hasText: "QA" }),
+    labels: page.getByTestId("label-row"),
+    members: page.getByTestId("settings-member").filter({ hasText: "gate-member" }),
+  };
   for (const section of ["statuses", "labels", "members"]) {
     await page.locator(`[data-testid="settings-nav"][data-section="${section}"]`).click();
     await expect(page.getByTestId("board-settings")).toHaveAttribute("data-section", section);
-    await page.waitForTimeout(200);
+    await expect(sectionRows[section]!.first()).toBeVisible();
+    // The picker's agents load after the section opens: its option for the candidate is the sign that it is drawn.
+    if (section === "members") await expect(page.getByTestId("member-add-agent").locator(`option[value="${candidate.agent.id}"]`)).toHaveCount(1);
+    await frames(page);
     await check(`settings ${section}`);
   }
 
@@ -1654,7 +1665,7 @@ test("the backstop flags a token in text that stops being editable", async ({ br
     box.textContent = t;
     document.body.append(box);
   }, `bat_${"u4".repeat(26)}`);
-  await page.waitForTimeout(200);
+  await flagsArrived(page, hits);
   expect(hits.length, "editable text is the viewer's own: not flagged").toBe(0);
   await page.evaluate(() => document.getElementById("e2e-editable")?.setAttribute("contenteditable", "false"));
   await expect.poll(() => hits.length > 0, { message: "flagged once it stops being editable" }).toBe(true);
@@ -2009,7 +2020,7 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
   const text = `Deploy with bat_${BOARD_TAIL} now`;
   await page.keyboard.insertText(text);
   const sent = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string } | null)?.method === "add_comment");
-  await page.waitForTimeout(300);
+  await flagsArrived(page, tokenBackstop);
   expect(tokenBackstop.length, "no token on the page before the post").toBe(0);
   await panel.locator('[data-testid="comment-post"]').click();
   expect(((await sent).postDataJSON() as { params: { body: string } }).params.body === text, "the comment goes out as written").toBe(true);
