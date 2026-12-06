@@ -269,9 +269,9 @@ comment stays as a tombstone, and the text is removed from the board's store.
 A delete cannot call back copies that already left the board (events that
 clients received, deliveries already sent, message text already shown) or
 older backups. Rotate a pasted secret
-(for an agent token, `board agent rotate-token`) even after the delete. After a
-retryable `unavailable`, run the same command again with the same
-`--idempotency-key`, if you gave one. If an earlier text
+(for an agent token, `board agent rotate-token`) even after the delete. A
+retryable `unavailable` can occur before or after the delete commits. Follow
+[the delete retry rules](#retry-after-an-unknown-outcome). If an earlier text
 held a secret and the current text is correct, use
 `board comment purge-revisions <comment>`. React with
 `board comment react <item> <name> [--comment C]` and remove the reaction with
@@ -533,6 +533,16 @@ board task wait web/phase-6/client --status Done
 A client-side request timeout exits **9** with error code `timeout`, `retryable: true` and `details.outcome: "unknown"`. A connection that breaks after any request went out also exits **9** (`unavailable` with `details.outcome: "unknown"`). The daemon may already have applied the request. A failure before the request went out sent nothing: a welcome (handshake) that times out, or a socket that refuses the connection. That is retryable `unavailable`, exit **1**. A request that the client took but could not write (the first write failed) is exit **9** too: the client cannot tell that nothing went out. Retry with the same key, or read the item first with `board task show`. A keyed retry with the same parameters replays the recorded result (`replayed: true`); the same key with different parameters conflicts (`idempotency_key_reused`).
 
 Set the key with the global `--idempotency-key` or with `BOARD_IDEMPOTENCY_KEY`. Key every `task next`, `task claim` and `task create` with a key derived from the work item, such as `orch-<run>-<item>-claim`, so a retry after exit 9 replays instead of acting twice. Keys are kept for seven days.
+
+Before you delete a board, item, comment or attachment, get its immutable id
+(`brd_...`, `tsk_...`, `prj_...`, `cmt_...` or `att_...`). Use that id on the
+first attempt and on every retry. Never retry with a slug, number, key or name.
+A mutable reference can identify a different object.
+
+Retry a delete only within seven days of the first attempt. Use the same
+`--idempotency-key` if you gave one. If the first attempt returns a retryable
+error, read the target by id before you retry. If it still exists, confirm
+that it is the same object.
 
 ```bash
 board task claim web/phase-6/client --idempotency-key "orch-$RUN-client-claim" --message "Starting"

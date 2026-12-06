@@ -13239,8 +13239,9 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
 
 /// The 38 → 37 downgrade runs only before any comment-history data exists:
 /// a schema-37 binary cannot read the new event kinds or keyed methods. The
-/// guard refuses a store with an edited comment and leaves it at schema 38;
-/// a store without such data steps down and upgrades again.
+/// guard refuses a store with an edited comment and leaves it at schema 38,
+/// and each of its clauses refuses alone; a store without
+/// such data steps down with no 0038 marker left and upgrades again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
     // The comment-history data in each store: none, an edited comment, a reaction on
@@ -13371,8 +13372,67 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         assert_eq!(version(&path)?, 38);
     }
 
+    // One case per guard clause: a store with no 0038
+    // data, changed by SQL so that only that clause is false.
+    for (clause, change) in [
+        ("user_version", "PRAGMA user_version=39;"),
+        (
+            "redacted event",
+            "UPDATE events SET redacted=1 WHERE seq=(SELECT MAX(seq) FROM events);",
+        ),
+        (
+            "event kind",
+            "UPDATE events SET kind='comment_edited' WHERE seq=(SELECT MAX(seq) FROM events);",
+        ),
+        (
+            "idempotency method",
+            "INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
+             SELECT id,'guard-key','react','f','{}','c',1 FROM agents LIMIT 1;",
+        ),
+        ("comment revision", "UPDATE comments SET revision=1;"),
+        ("deleted comment", "UPDATE comments SET deleted_at=1;"),
+        (
+            "comment_reactions",
+            "INSERT INTO comment_reactions(item,comment_id,agent,name,at) \
+             SELECT items.id,NULL,agents.id,'eyes',1 FROM items, agents LIMIT 1;",
+        ),
+        (
+            "blob_erasures",
+            "INSERT INTO blob_erasures(key,at) VALUES('guard-key',1);",
+        ),
+    ] {
+        let (_dir, path) = comment_store("clause.db", Data::None).await?;
+        Connection::open(&path)?.execute_batch(change)?;
+        let before = version(&path)?;
+        assert!(
+            Connection::open(&path)?.execute_batch(&sql).is_err(),
+            "the {clause} clause alone refuses the step"
+        );
+        assert_eq!(version(&path)?, before, "{clause}: nothing changed");
+    }
+
     let (_plain_dir, plain) = comment_store("plain.db", Data::None).await?;
-    Connection::open(&plain)?.execute_batch(&sql)?;
+    let connection = Connection::open(&plain)?;
+    connection
+        .execute_batch("INSERT OR REPLACE INTO meta(key,value) VALUES('vacuum_pending','0038');")?;
+    let refused = match connection.execute_batch(&sql) {
+        Ok(()) => return Err("the step ran while compaction was pending".into()),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused
+            .contains("CHECK constraint failed: Compaction is not complete. Finish it and retry."),
+        "{refused}"
+    );
+    drop(connection);
+    assert_eq!(version(&plain)?, 38);
+    let connection = Connection::open(&plain)?;
+    assert_eq!(
+        connection.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?,
+        1
+    );
+    connection.execute_batch(&sql)?;
+    drop(connection);
     assert_eq!(version(&plain)?, 37);
     let reopened = SqliteStore::open(&plain)?;
     assert_eq!(version(&plain)?, SCHEMA_VERSION);
@@ -16481,6 +16541,28 @@ async fn the_token_count_refuses_a_wal_copy_and_a_file_that_is_not_a_board_datab
         Some("refused: the database copy is not a regular file"),
         "a named pipe"
     );
+    Ok(())
+}
+
+/// Data deletion: the WAL sync before an unlink covers the WAL file that SQLite writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wal_sync_covers_the_wal_file_that_sqlite_writes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let real = dir.path().join("real");
+    let links = dir.path().join("links");
+    std::fs::create_dir(&real)?;
+    std::fs::create_dir(&links)?;
+    std::fs::File::create(real.join("board.db"))?;
+    let link = links.join("board.db");
+    std::os::unix::fs::symlink(real.join("board.db"), &link)?;
+    let store: Arc<dyn Store> =
+        Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&link)).await??);
+    board_store::conformance::attachment_usage_contract(Arc::clone(&store)).await?;
+    assert!(
+        real.join("board.db-wal").exists(),
+        "SQLite writes its WAL next to the resolved database file"
+    );
+    drop(store);
     Ok(())
 }
 

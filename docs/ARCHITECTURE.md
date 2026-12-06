@@ -1599,7 +1599,8 @@ Upload: `PUT /api/v1/attachments`
   blob lock (else retryable `unavailable`, the staged file discarded),
   calls `publish`, then `add_attachment`, which rechecks everything in its
   transaction. A failure before publish discards the staged bytes; a published
-  blob whose row never committed is left for the collector.
+  blob whose row never committed gets a `blob_erasures` record and is
+  erased before the upload answers (§5, comment delete).
 - **Bounded staging.** At most 4 uploads stage at once per daemon, so staged
   bytes stay under 4 × the file cap, and at most 2 per agent (beyond that,
   retryable `rate_limited`), so one agent can't hold every slot. Once it has
@@ -2133,28 +2134,33 @@ of every deleted item (below, "What an item or board delete clears").
   hash, and the removal events and the delete's own result carry only that
   metadata (id, size, uploader and time stay); each blob file that no
   attachment uses any more gets a durable `blob_erasures` record in the
-  same transaction. The store does no file I/O: the daemon's attachment
-  service, which owns the blob files and the collector, erases those files
-  before the delete answers (under the exclusive blob lock, with the
-  references checked again, so a file that an upload of the same bytes uses
-  again stays), then removes the records. The erase runs in its own task,
-  so a client that drops the request after the commit does not stop it. A
-  file that the blob store cannot delete keeps its record. Each record
-  names the deletes that made it (`blob_erasure_sources`, ids only: a
-  comment, or a deleted item or board). The `unavailable` answer of a delete is
+  same transaction. SQLite reads the records and checks their references in
+  one snapshot. It syncs the WAL before the attachment service unlinks a file.
+  Writes use `synchronous=NORMAL`. The attachment service holds the exclusive
+  blob lock. It keeps files still in use and erases unused files before the
+  delete answers. It then removes the records. The store write and the erase
+  run in one detached task that the request waits for:
+  the writer can commit after a client drops the request, and the erase
+  then still runs. A file that the blob store cannot delete keeps its record.
+  Each record names the deletes that made it (`blob_erasure_sources`, ids only: a
+  comment, a deleted item or board, or a removed attachment). An `unavailable`
+  answer can come before the delete commits or after it. After the commit,
+  a file erase error affects only a delete with its own pending record.
+  The `unavailable` answer of a delete is
   `retryable: true` when a retry acts on the same deleted object:
   a keyed retry replays the result and runs the erase again, and an
   unkeyed second comment delete (by the comment id) changes nothing and
-  runs it too; the retry answers success once the file is gone. An unkeyed
+  runs it too; the retry answers success once the file is gone. A refusal
+  for an unmarked root with files or a foreign root is not retryable. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
   which can now name another item or board. The daemon tries to erase the
-  file at its next start or collector pass. A keyed retry of an item or board delete that
-  named its target by number, key or slug cannot resolve that reference
-  any more: it reads the deleted id from the delete's own `item_deleted`
-  or `board_deleted` event at or before the stored result's cursor
-  (`Store::deleted_at`), so it too fails while that delete's own record
-  stays pending. The pass also tries every other pending record,
+  file at its next start or collector pass. If a keyed result exists for
+  an item or board delete, the daemon does not resolve a number, key or
+  slug again. The daemon reads the deleted id from the delete's own
+  `item_deleted` or `board_deleted` event at or before the stored result's
+  cursor (`Store::deleted_at`). The retry fails while that delete's own
+  erasure record stays pending. The pass also tries every other pending record,
   but a file of another comment that keeps failing is only logged (the
   error kind), so it never blocks another delete's answer. A record goes only as the erase found it: an
   erased file's record goes, and a record whose key an attachment still
@@ -2163,8 +2169,44 @@ of every deleted item (below, "What an item or board delete clears").
   An upload is admitted again under the publication lock, so an upload
   admitted before a delete cannot publish the erased file again; a file
   that an upload published before its attachment commit failed gets a
-  record at once and is erased before the upload answers. Logs carry the
-  error kind, never a blob key. A record that a stopped daemon left behind
+  record at once and is erased before the upload answers, in the task of
+  the commit, so a dropped upload request does not stop it. A standalone
+  attachment delete (`delete_attachment`, `board attach rm`) uses the same
+  rules for a file whose last use it removes: the record
+  is owned by the attachment delete and by the attachment's comment (or its
+  item, when it has no comment), so that delete, its keyed retry and a
+  later delete of that comment or item answer `unavailable` while the
+  record stays pending. A delete of another attachment of the same comment
+  or item does not answer for it. An item, board or comment delete
+  can redact a keyed result while a delete or its keyed replay waits for
+  its erase, so a keyed delete answers its stored result read again after
+  the erase, with no await before the reply. That read must find
+  the ledger row read before the erase: the same stored cursor and the
+  same `created_at`. A replay takes both from its first
+  lookup. A first run takes them from its own write (its row's
+  `created_at` is its own `now`); when the writer replays the key instead
+  (a concurrent request with the key committed first), one lookup right
+  after the write and before the erase reads that row. The stored result
+  is not compared: a redaction rewrites it in place during the wait, and
+  the answer is that rewritten result. Method and fingerprint are exact
+  through the lookup. A new row under the key comes only after the
+  original expired, so its `created_at` differs, also with the same
+  cursor. The ledger's `rowid` is not the identity: the table has no
+  `INTEGER PRIMARY KEY`, so the idle compaction's `VACUUM` can renumber
+  its rowids (often during the erase wait), and SQLite can give a pruned
+  newest row's rowid to the next insert. A row that is gone or another answers
+  `unavailable` with no result (retryable only for a delete by id); a
+  row with another method or fingerprint answers the read-first
+  `unavailable` (`retryable: false`, `details.read_first: true`). Never
+  the other row, never a key reuse `conflict` and never the result held
+  from before the wait.
+  After an attachment delete commits, only a keyed retry can replay it.
+  Without `--idempotency-key`, `board attach rm` sends the fixed key
+  `attach-rm:<attachment>`. While the record exists, the same command
+  replays the remove and runs the erase. The web UI sends the same fixed
+  key, so its delete answers the stored result read again after the erase too.
+  Erase, collector stat and delete, and backup failures log the error kind
+  without a blob key. A record that a stopped daemon left behind
   is completed at the next start and at each collector pass;
 
 - appends `comment_deleted` and `item_counters`.
@@ -2703,7 +2745,11 @@ wrote its own events, it clears every stored copy:
   `blob_erasures` record owned by the deleted item or board (in
   `blob_erasure_sources`), and the daemon erases it before the delete
   answers, with the rules of a comment delete (a retryable `unavailable`
-  while one of its own records stays pending).
+  while one of its own records stays pending). In the same transaction the
+  delete also becomes an owner of each record still pending from an
+  earlier delete of something that it removes (an attachment or comment of
+  a deleted item), so it does not answer success while
+  that file stays. A record of another item or board is never its own.
 - **Writer**: the delete runs alone in its writer batch, raises the
   redaction generation, truncates the WAL after the commit, and records the
   compaction marker, as a comment delete does.
@@ -3053,8 +3099,11 @@ fn feed(&self) -> EventFeed;
 - `lookup_idempotency(agent, key, method, fingerprint, now) -> Option<StoredResult
   { value, cursor }>` (records are keyed by `(agent, key)`, so one agent can
   never replay another's result; results that carry a token are never stored) lets the daemon answer a retried mutation **before**
-  resolving its refs: a retried `delete_board web` must replay its stored
-  result even though `web` no longer resolves. The daemon checks it first
+  resolving its refs. For example, a retry of `delete_board web` replays
+  the stored result if the record still exists. Without a record, the
+  daemon resolves the reference again. A slug, number, key or name can
+  then refer to another object. Use an immutable id from the first attempt
+  when you retry a delete. The daemon checks the record first
   when a request carries an idempotency key, and again after a resolution
   `not_found` (a concurrent identical request may have just committed); the
   transactional check inside each write stays the authority.
@@ -3935,6 +3984,13 @@ One database file `$BOARD_HOME/board.db`.
   rotate any secret that a deleted comment held even so. The same holds for
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
+  The step also refuses while `meta.vacuum_pending` exists. Start the
+  daemon again to finish compaction. The store tries when it opens.
+  If it cannot finish then, the writer tries again when idle. The store removes the
+  marker only after `VACUUM` and a verified WAL truncate. Do not remove
+  the marker by hand. Wait for the store to remove it. Then stop the
+  daemon and run the downgrade from the current schema version.
+
   Stop the daemon and every agent that can start it, in the launchd order
   above. To return to the schema-37 binary, run 43 → 42, 42 → 41, 41 → 40,
   40 → 39 and 39 → 38 (above), then 38 → 37. For an older
@@ -3948,7 +4004,10 @@ One database file `$BOARD_HOME/board.db`.
   PRAGMA foreign_keys=ON;
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
-  CREATE TEMP TABLE downgrade_guard (safe INTEGER NOT NULL CHECK(safe=1));
+  CREATE TEMP TABLE downgrade_guard (
+    safe INTEGER NOT NULL CHECK(safe=1),
+    compacted INTEGER NOT NULL
+      CONSTRAINT "Compaction is not complete. Finish it and retry." CHECK(compacted=1));
   INSERT INTO downgrade_guard SELECT
     (SELECT user_version FROM pragma_user_version)=38
     AND NOT EXISTS (
@@ -3961,7 +4020,8 @@ One database file `$BOARD_HOME/board.db`.
     AND NOT EXISTS (
       SELECT 1 FROM comments WHERE revision>0 OR deleted_at IS NOT NULL)
     AND NOT EXISTS (SELECT 1 FROM comment_reactions)
-    AND NOT EXISTS (SELECT 1 FROM blob_erasures);
+    AND NOT EXISTS (SELECT 1 FROM blob_erasures),
+    NOT EXISTS (SELECT 1 FROM meta WHERE key='vacuum_pending');
   DROP TABLE blob_erasure_sources;
   DROP TABLE blob_erasures;
   ALTER TABLE events DROP COLUMN redacted;
@@ -4264,6 +4324,7 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 |---|---|---|
 | upload | shared | from `publish` until its row commits or fails; it waits at most 30 s for the lock |
 | backup | shared | for the whole backup |
+| erase | exclusive | while it deletes the files of pending `blob_erasures` records (a delete before it answers, a failed upload, start, each collector pass): a delete's erase waits for a running backup, which still copies the files of its snapshot |
 | collector | exclusive | per page: while it lists one page of `BlobStore::list`, asks `attachment_keys_referenced` about it and deletes the eligible keys (`delete_many`, one directory fsync per shard); released between pages |
 
 A published blob is never deleted before its row exists, including content that
@@ -4280,8 +4341,9 @@ under the lock.
   **and** the object itself is at least 10 minutes old (a deduplicating
   upload refreshes it). `list` skips and logs unexpected entries
   (`.DS_Store`, stray links) instead of failing the pass, and a failed
-  delete is logged and the pass goes on. Staging is emptied when the local
-  backend opens, not by the collector.
+  delete is logged and the pass goes on. A pass counts stat and delete
+  failures without logging a blob key. The local backend empties staging
+  when it opens, not during collection.
 - **Restore guard.** The blob store records the `store_id` it belongs to
   (`attachments/store_id`): written before the first upload publishes to a
   fresh, empty root, otherwise on the collector's first adoption, and copied
@@ -4307,7 +4369,9 @@ under the lock.
   the attachments directory does not open. A root with no marker is adopted by
   this database only when it holds no blob. A root that holds files and no
   marker is refused with a non-retryable `unavailable`, and nothing in it is
-  deleted. Nothing in the files shows which database wrote them, so the
+  deleted. A delete never writes a marker. A delete can proceed without a
+  marker only if the root is empty. Nothing in the files shows which database
+  wrote them, so the
   operator decides. Write the marker only when you know that every file in
   `attachments/` belongs to this database. After a restore, copy
   `attachments/store_id` from the backup. Write the id by hand only for the

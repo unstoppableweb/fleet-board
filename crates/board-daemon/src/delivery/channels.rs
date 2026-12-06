@@ -113,8 +113,36 @@ pub trait DeliveryChannel: Send + Sync + std::fmt::Debug {
 }
 
 /// Direct argv execution (never shell interpolation).
-#[derive(Debug, Default)]
-pub struct ExecChannel;
+#[derive(Debug, Default, Clone)]
+pub struct ExecChannel {
+    /// A test's runner of the exec command, so a test spawns no process;
+    /// `None` runs `process::run`.
+    runner: Option<std::sync::Arc<dyn ExecRunner>>,
+}
+
+/// Runs the command of one exec delivery. Production uses `process::run`;
+/// a test replaces it (as [`FleetRunner`] does for `fleet`), so it spawns
+/// no process and its interleavings need no process or signal code.
+#[async_trait]
+pub(super) trait ExecRunner: Send + Sync + std::fmt::Debug {
+    async fn run(
+        &self,
+        command: Command,
+        input: process::Input<'_>,
+        timeout: Duration,
+    ) -> Result<process::ProcessOutput, process::RunError>;
+}
+
+impl ExecChannel {
+    /// A channel whose command goes to `runner` (test only).
+    #[cfg(test)]
+    pub(super) fn with_runner(runner: std::sync::Arc<dyn ExecRunner>) -> Self {
+        Self {
+            runner: Some(runner),
+        }
+    }
+}
+
 #[async_trait]
 impl DeliveryChannel for ExecChannel {
     async fn deliver(
@@ -199,21 +227,18 @@ impl ExecChannel {
             return Ok(Attempt::refused());
         };
         let current = || check.is_current();
-        Ok(
-            match process::run(
-                "exec",
-                command,
-                process::Input::checked(&input, &current),
-                Duration::from_secs(u64::from(*timeout_secs)),
-            )
-            .await
-            {
-                Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                Ok(output) => Attempt::retry(exit_failure(&output)),
-                Err(process::RunError::Stale) => return Err(Stale),
-                Err(error) => Attempt::retry(run_failure(error)),
-            },
-        )
+        let input = process::Input::checked(&input, &current);
+        let timeout = Duration::from_secs(u64::from(*timeout_secs));
+        let ran = match &self.runner {
+            Some(runner) => runner.run(command, input, timeout).await,
+            None => process::run("exec", command, input, timeout).await,
+        };
+        Ok(match ran {
+            Ok(output) if output.code == Some(0) => Attempt::Delivered,
+            Ok(output) => Attempt::retry(exit_failure(&output)),
+            Err(process::RunError::Stale) => return Err(Stale),
+            Err(error) => Attempt::retry(run_failure(error)),
+        })
     }
 }
 

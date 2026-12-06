@@ -194,6 +194,9 @@ pub struct SqliteStore {
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
+    /// The WAL file that the sync before an unlink covers
+    /// ([`board_store::Store::pending_blob_erasures`]).
+    pub(crate) wal: Arc<WalFile>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
@@ -289,6 +292,13 @@ impl SqliteStore {
             vacuum == db::PendingVacuum::Truncate,
             Arc::clone(&compaction),
         );
+        // SQLite names the WAL file after the database file name that it
+        // resolved for the connection.
+        let wal = Arc::new(WalFile::new(
+            connection
+                .path()
+                .map(|name| PathBuf::from(format!("{name}-wal"))),
+        ));
         let writer = thread::Builder::new()
             .name("board-sqlite-writer".into())
             .spawn(move || {
@@ -326,6 +336,7 @@ impl SqliteStore {
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
             redaction,
+            wal,
             #[cfg(feature = "test-support")]
             compaction,
         })
@@ -769,6 +780,46 @@ fn writer_loop(
             "elapsed_ms",
             start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         );
+    }
+}
+
+/// The WAL file of the store's database.
+#[derive(Debug)]
+pub(crate) struct WalFile {
+    path: Option<PathBuf>,
+    /// Makes each sync fail (`test_support::fail_wal_sync`). Built only
+    /// with `test-support`.
+    #[cfg(feature = "test-support")]
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl WalFile {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            #[cfg(feature = "test-support")]
+            fail: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Syncs the WAL file to disk (what synchronous=FULL does at a
+    /// commit), so every commit before the call is durable. It opens the
+    /// file by the name that SQLite gives it at each call: while the store
+    /// is open, SQLite keeps that file (a checkpoint truncates it, never
+    /// removes it). A missing file is an error, so the caller fails
+    /// closed.
+    pub(crate) fn sync(&self) -> std::io::Result<()> {
+        #[cfg(feature = "test-support")]
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("the WAL sync fails (test)"));
+        }
+        let path = self.path.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the store has no WAL file name",
+            )
+        })?;
+        std::fs::File::open(path)?.sync_all()
     }
 }
 
@@ -1258,6 +1309,14 @@ pub mod test_support {
     use std::sync::Arc;
 
     pub use crate::CommitProbe;
+
+    /// Makes each WAL sync of `store` fail while `fail` is set.
+    pub fn fail_wal_sync(store: &crate::SqliteStore, fail: bool) {
+        store
+            .wal
+            .fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
 
     /// Sets (or clears) a callback that the writer thread calls after each
     /// committed batch, before it publishes the batch's events and returns
