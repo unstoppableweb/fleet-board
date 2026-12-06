@@ -984,9 +984,13 @@ fn too_late(probe: &Probe) -> bool {
     probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
 }
 
-/// The test pause before a late answer: taken once (tests).
+/// The test pause before a late answer that reads the cursor, that is, of a
+/// probe whose caller still waits: taken once (tests).
 #[cfg(test)]
-async fn late_answer_pause() {
+async fn late_answer_pause(probe: &Probe) {
+    if probe.reply.is_closed() {
+        return;
+    }
     let pause = process::seams().late_answer.and_then(|gap| {
         gap.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1001,7 +1005,7 @@ async fn late_answer_pause() {
 /// A late probe answers retrying only while its caller waits and the store can supply a cursor.
 async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
     #[cfg(test)]
-    late_answer_pause().await;
+    late_answer_pause(&probe).await;
     if !probe.reply.is_closed()
         && let Ok(cursor) = store.head().await
     {

@@ -5824,7 +5824,8 @@ async fn a_channel_freed_during_a_pass_runs_its_due_batch_before_a_probe() -> Te
 /// A job of a channel ends while the worker is about to answer a late probe,
 /// and the caller sends its next probe at once. The pause holds the worker
 /// before that answer. The late probe is either a request of the pass or a
-/// waiting probe whose caller left.
+/// waiting probe that cannot finish in time (the elapsed-time seam); its
+/// caller waits in both.
 async fn probe_after_a_late_answer(waiting_late: bool) -> TestResult {
     let dir = tempfile::tempdir()?;
     let case = HeldCase::new(dir.path()).await?;
@@ -5835,6 +5836,7 @@ async fn probe_after_a_late_answer(waiting_late: bool) -> TestResult {
         late_answer: Some(Arc::clone(&gap)),
         ..process::Seams::default()
     };
+    let elapsed = Arc::clone(&seams.probe_elapsed);
     let (task, probes, shutdown) = case.worker(dir.path(), seams);
     let (first, first_answer) = HeldCase::probe(&slow_one);
     probes.send(first).await?;
@@ -5842,8 +5844,7 @@ async fn probe_after_a_late_answer(waiting_late: bool) -> TestResult {
 
     let (paused, at_pause) = oneshot::channel();
     let (go, resume) = oneshot::channel();
-    let mut late_answer = None;
-    if waiting_late {
+    let late_answer = if waiting_late {
         let (filler, filler_answer) = HeldCase::probe(&slow_two);
         probes.send(filler).await?;
         wait_for_file(&dir.path().join("slow-two-started")).await?;
@@ -5857,17 +5858,19 @@ async fn probe_after_a_late_answer(waiting_late: bool) -> TestResult {
             .ok_or("a probe of a running channel does not run")?;
         assert_eq!(error.message, busy().message, "{error:?}");
         *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
-        drop(waiting_answer);
+        elapsed.store(3_600_000, std::sync::atomic::Ordering::Relaxed);
         tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
         tokio::time::timeout(Duration::from_secs(30), filler_answer).await???;
+        waiting_answer
     } else {
         *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
         let (mut late, answer) = HeldCase::probe(&case.other);
         late.deadline = tokio::time::Instant::now();
         probes.send(late).await?;
-        late_answer = Some(answer);
-    }
+        answer
+    };
     tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
+    elapsed.store(0, std::sync::atomic::Ordering::Relaxed);
 
     tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
     let result = tokio::time::timeout(Duration::from_secs(30), first_answer).await???;
@@ -5876,10 +5879,8 @@ async fn probe_after_a_late_answer(waiting_late: bool) -> TestResult {
     probes.send(next).await?;
     go.send(()).map_err(|()| "the worker waits in the pause")?;
 
-    if let Some(answer) = late_answer {
-        let result = tokio::time::timeout(Duration::from_secs(30), answer).await???;
-        assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
-    }
+    let result = tokio::time::timeout(Duration::from_secs(30), late_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
     let result = tokio::time::timeout(Duration::from_secs(30), next_answer).await???;
     assert_eq!(
         result.outcome,
