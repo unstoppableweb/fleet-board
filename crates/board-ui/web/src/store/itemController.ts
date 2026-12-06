@@ -1281,11 +1281,12 @@ export class ItemController {
   }
 
   /** Clears the wait (`clear_waiting`); nothing changes when the item is not waiting. */
-  async clearWaiting(): Promise<void> {
+  /** Clears the wait: the given wait (`wait.identity`) and version, else the held version. */
+  async clearWaiting(target?: { wait?: string; version?: number }): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const version = this.store.card?.version;
-    this.written((await this.call("clear_waiting", { item: id, ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
+    const version = target === undefined ? this.store.card?.version : target.version;
+    this.written((await this.call("clear_waiting", { item: id, ...(target?.wait === undefined ? {} : { wait: target.wait }), ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */

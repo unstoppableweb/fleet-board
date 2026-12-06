@@ -53,14 +53,18 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
   let read = await preflight();
   if (newer(read.version)) read = await preflight();
   const matches = (card: ItemCard): boolean => agent !== null && card.waiting_on?.id === agent && !card.waiting_questions?.length && waitIdentity(card) === draft.wait;
-  const sameWait = matches(read);
-  // Only a changed question settles the key here: a read still behind the panel decides nothing.
-  if (!sameWait) {
+  // A read still behind the panel decides nothing (checked first); only a fresh read that shows another question settles the key.
+  if (newer(read.version)) throw new Error(itemChanged);
+  if (!matches(read)) {
     draft.key.settle();
     throw new Error(questionChanged);
   }
-  if (newer(read.version)) throw new Error(itemChanged);
   const { key, params: version } = draft.key.sent(draft.text, read.version);
+  // A bound version ahead of this verified read is not sent: a new attempt follows.
+  if (version > read.version) {
+    draft.key.settle(key);
+    throw new Error(itemChanged);
+  }
   const result = await controller.addComment(draft.text, "comment", key, version).catch(async (error: unknown) => {
     if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;
     draft.key.settle(key);

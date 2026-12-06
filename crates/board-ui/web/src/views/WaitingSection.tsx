@@ -6,7 +6,7 @@
 // A structured wait shows the waited-on agent its question
 // form (`QuestionGroupForm`, a lazy chunk) in place of the quick reply, and
 // everyone else its questions, read-only.
-import { batch, createEffect, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { batch, createEffect, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode } from "../api/client";
@@ -126,9 +126,11 @@ export function WaitingSection(p: {
         setAsking(false);
       });
   };
-  const clear = (): void => {
+  /** Clears the rendered wait: its id (`wait.identity`) and the version at the press; a replacement question is refused. */
+  const clear = (wait: string | undefined): void => {
     setRefused(null);
-    void p.write("clear the question", setBusy, () => p.controller.clearWaiting());
+    const target = { ...(wait !== undefined && p.features?.includes("wait.identity") ? { wait } : {}), version: card()?.version };
+    void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
   };
   const readOnly = (): boolean => p.account !== "signed-in" || p.self === null;
   const questions = (): WaitQuestion[] | undefined => {
@@ -273,9 +275,17 @@ export function WaitingSection(p: {
                   {redactText(questions() !== undefined ? `${questionCount(questions()?.length ?? 0)}: @${on().name} answers them all at once.` : `A comment by @${on().name} answers and clears it.`)}
                 </span>
                 <span class="spacer" />
-                <Button variant="secondary" size="sm" testid="waiting-clear" disabled={busy() || frozen()} onClick={clear}>
-                  Clear
-                </Button>
+                {/* Keyed by the wait: a replacement question mounts a new button, so a press begun on the old one clicks nothing. */}
+                <Show when={waitId()} keyed>
+                  {(_wait: string) => {
+                    const wait = untrack(() => card()?.wait_id);
+                    return (
+                      <Button variant="secondary" size="sm" testid="waiting-clear" disabled={busy() || frozen()} onClick={() => clear(wait)}>
+                        Clear
+                      </Button>
+                    );
+                  }}
+                </Show>
               </div>
             </Show>
           </div>

@@ -2101,7 +2101,9 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
   kinds): who is waited on, who asked (`waiting_by`), when, the question;
   Clear
-  (`clear_waiting` with the loaded item version); "Ask…" (an agent picker
+  (`clear_waiting` with the shown wait's id under `wait.identity` and the item
+  version at the press; the button belongs to the shown question, so a press
+  begun before a replacement clears nothing); "Ask…" (an agent picker
   without the signed-in human, a question, `set_waiting`; asking again
   replaces the wait). A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
@@ -2123,7 +2125,7 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   success. It is also read-only while a reload is pending. If the answer
   is lost, sending the same draft while its wait still passes preflight
   resends the first attempt's exact params (its text and version) with
-  the same key. Once the wait closes, the panel does not resend;
+  the same key, never a version ahead of the read that verified it. Once the wait closes, the panel does not resend;
   the draft stays read-only and removable. A replacement wait gets an
   empty editor with its own undo history.
 - **History** (`history.ts`): a wait asked or asked again is the row
