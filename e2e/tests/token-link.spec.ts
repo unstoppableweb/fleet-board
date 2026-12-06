@@ -877,6 +877,11 @@ test("a 401 while the switch question is open closes it, and nothing is stored",
   await openBoard(page, state, board);
   await pasteLink(page, other.token);
   await expect(switchDialog(page)).toBeVisible();
+  // A hello with the pasted token from here on would be an adoption starting (the question's own hello is already in).
+  let adoptions = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/hello" && request.headers().authorization === `Bearer ${other.token}`) adoptions += 1;
+  });
   await page.route("**/api/v1/**", async (route) => {
     if (route.request().headers().authorization === `Bearer ${state.token}`) {
       await route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "unauthorized", message: "unauthorized", retryable: false } }) });
@@ -886,6 +891,7 @@ test("a 401 while the switch question is open closes it, and nothing is stored",
   await expect(page.locator('[data-testid="unauthorized"]')).toBeVisible();
   await expect(switchDialog(page)).toHaveCount(0);
   await settled(page);
+  expect(adoptions, "no sign-in started for the pasted token").toBe(0);
   await expect(switchDialog(page)).toHaveCount(0);
   await expect(page.locator('[data-testid="signed-in"]')).toHaveCount(0);
   const stored = await page.evaluate((token) => ({ any: localStorage.getItem("board.token") !== null, pasted: localStorage.getItem("board.token") === token }), other.token);
