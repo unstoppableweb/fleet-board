@@ -2412,18 +2412,17 @@ generation right before they send:
   delivered copy.
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload
-  that the delete rewrote (`deliveries.batch_data`). The channel checks
-  `started` before the transport starts (for a webhook, after its DNS
-  lookup, client set-up and secret load; for `exec`, right before the
-  process starts; for `fleet`, right before each `send`: the guarded send,
-  the retry after a steering refusal, and an older fleet's fallback send
-  after `session show`), and again when the transport takes the payload:
-  the webhook body checks when hyper polls it for its bytes, after the
-  connect and a TLS handshake, and a process run checks after the process
-  starts, right before each write to stdin (a full pipe takes the payload
-  in parts). When it changed, the attempt sends nothing more (the webhook
-  request fails before its body; the process gets stdin closed without the
-  rest of the payload). When no byte of the payload went out, the worker
+  that the delete rewrote (`deliveries.batch_data`). Each channel checks
+  `started` before it starts the transport and again before it passes bytes
+  to the transport. The webhook channel checks after DNS lookup, client
+  setup and secret load. The webhook body checks after the connection opens
+  and any TLS handshake ends. If that check fails, the request sends no body.
+  The `exec` channel checks right before it starts the command. The `fleet`
+  channel checks before each send, including retries after a steering refusal
+  and the fallback after `session show` on an older fleet. Both process
+  channels check again before each write to stdin. If a check fails, the
+  worker closes stdin without writing any more bytes.
+  When no byte of the payload went out, the worker
   reloads and tries again at once, also when the child then runs past its
   deadline. Before each such retry it renews the batch's lease and checks
   that the batch is still in flight on an active channel of an active
@@ -2450,9 +2449,9 @@ generation right before they send:
   At handoff the check compares the epoch and stops at or after
   `expires_at`, without waiting for the sweep. The sweep raises the epoch
   of a due agent that has a live entry before its store call. After a
-  restart, the worker reads the stored agent state. The check runs with
-  no await: in `process::write_checked` before `poll_write`, and in the
-  webhook body's `poll_frame` before handing the frame to hyper.
+  restart, the worker reads the stored agent state. The check does not wait.
+  `process::write_checked` checks before it writes bytes to the pipe.
+  The webhook body checks before it hands bytes to the connection.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap
@@ -2727,10 +2726,12 @@ stay in its events: they name the board's vocabulary, not an item's text.
 A delete **cannot remove**:
 
 - copies that already left boardd: event bytes already written to an SSE or
-  `events_after` client, webhook, exec and `fleet` deliveries already sent,
-  and message text already shown to an agent (a notice that an agent read
-  through `read_messages` or a hook). The store rewrites its own read
-  notices too; the copy that the agent saw is out of reach;
+  `events_after` client, exec and `fleet` deliveries already sent, and
+  message text already shown to an agent. The store rewrites its own read
+  notices, but cannot remove copies an agent saw through `read_messages`
+  or a hook. For a webhook, a delete that commits before the payload is
+  handed to the connection stops that payload. A payload already handed to
+  the connection is not recalled.
 - after an item or board delete, a quote of a deleted title that is not
   found by the rules above: a duplicate notice about an item that is not
   linked to the deleted item any more (a duplicate relation removed
