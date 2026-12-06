@@ -7171,6 +7171,11 @@ enum ProxyMode {
     /// an upload (its head and its whole body) and closes the connection
     /// without a reply: the request went out.
     LoseUpload,
+    /// Before it forwards the n-th `query_items` request, sends the n-th of
+    /// these RPC bodies to the daemon (with the caller's own headers), and
+    /// counts the `query_items` requests it saw: a catalog change inside the
+    /// window between a lookup and its query.
+    ChangeCatalog(Arc<Vec<String>>, Arc<AtomicUsize>),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -7243,6 +7248,7 @@ impl TestProxy {
             ProxyMode::EndAfterHello => "run/end-after-hello.sock",
             ProxyMode::RefuseAttachments => "run/refuse-attachments.sock",
             ProxyMode::LoseUpload => "run/lose-upload.sock",
+            ProxyMode::ChangeCatalog(..) => "run/change-catalog.sock",
         });
         // A proxy of the same mode may have run in this home before.
         let _ = fs::remove_file(&socket);
@@ -7386,6 +7392,38 @@ fn lose_upload(mut client: std::net::TcpStream, uploaded: &AtomicUsize) -> std::
     Ok(())
 }
 
+/// One RPC of `ProxyMode::ChangeCatalog`: `body` goes to the daemon on its own
+/// connection with the headers of the request in `head` (so with the caller's
+/// credential), and the reply must be a success.
+fn side_rpc(upstream: &std::path::Path, head: &[u8], body: &str) -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    let mut request = String::new();
+    for line in String::from_utf8_lossy(head).split("\r\n") {
+        let lower = line.to_ascii_lowercase();
+        if line.is_empty()
+            || lower.starts_with("content-length:")
+            || lower.starts_with("connection:")
+        {
+            continue;
+        }
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    request.push_str("content-length: ");
+    request.push_str(&body.len().to_string());
+    request.push_str("\r\nconnection: close\r\n\r\n");
+    let mut daemon = UnixStream::connect(upstream)?;
+    daemon.write_all(request.as_bytes())?;
+    daemon.write_all(body.as_bytes())?;
+    let mut reply = Vec::new();
+    daemon.read_to_end(&mut reply)?;
+    if String::from_utf8_lossy(&reply).contains("\"ok\":true") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("the catalog change was refused"))
+    }
+}
+
 /// One proxied connection: the hello goes upstream with `connection: close`
 /// and comes back changed by `mode`; other requests are copied, or, with
 /// `FutureField`, changed by `future_field`.
@@ -7453,6 +7491,29 @@ fn proxy(
                 );
             }
         }
+        if let ProxyMode::ChangeCatalog(rpcs, seen) = mode
+            && head.starts_with(b"POST ")
+        {
+            let length = request_line
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or_default();
+            body.resize(length, 0);
+            client.read_exact(&mut body)?;
+            let request: Value = serde_json::from_slice(&body)?;
+            if request["method"] == "query_items" {
+                let at = seen.fetch_add(1, Ordering::SeqCst);
+                if let Some(rpc) = rpcs.get(at) {
+                    side_rpc(upstream, &head, rpc)?;
+                }
+            }
+        }
         server.write_all(&head)?;
         server.write_all(&body)?;
         let (mut from_client, mut to_server) = (client.try_clone()?, server.try_clone()?);
@@ -7484,6 +7545,7 @@ fn proxy(
         | ProxyMode::ProbeError(..)
         | ProxyMode::EndAfterHello
         | ProxyMode::RefuseAttachments
+        | ProxyMode::ChangeCatalog(..)
         | ProxyMode::LoseUpload => None,
     };
     if let (Some(removed), Some(features)) =
@@ -8528,6 +8590,155 @@ fn task_query_json_golden_list_parity_and_exit_codes() -> Result<()> {
     let raw = String::from_utf8(out.stderr)?;
     assert!(raw.contains('\u{9b}'), "{raw:?}");
     assert_eq!(serde_json::from_str::<Value>(raw.trim())?["error"], escaped);
+
+    // A catalog change between the lookup of `--status` or `--label` and the
+    // query must not widen the page: the CLI reads the catalog again after the
+    // query and, when it differs, looks up and queries again (three rounds at
+    // most). The proxy changes the catalog just before it forwards the query.
+    let status_id = |name: &str| -> Result<String> {
+        Ok(
+            board.json(&["-b", "api", "status", "create", name])?["status"]["id"]
+                .as_str()
+                .context("status id")?
+                .to_owned(),
+        )
+    };
+    let (alpha, bravo) = (status_id("Alpha")?, status_id("Bravo")?);
+    for (title, status) in [("In alpha", "Alpha"), ("In bravo", "Bravo")] {
+        board.json(&[
+            "-b",
+            "api",
+            "task",
+            "create",
+            title,
+            "--status",
+            status,
+            "--priority",
+            "low",
+        ])?;
+    }
+    let rename = |status: &str, name: &str| {
+        json!({"method":"update_status","params":{
+            "board":"api","kind":"task","status":status,"name":name}})
+        .to_string()
+    };
+    let titles = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["title"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let list_alpha = [
+        "-b",
+        "api",
+        "task",
+        "list",
+        "--status",
+        "Alpha",
+        "--filter",
+        "priority>=low",
+    ];
+    // No change in the window: one query, only the Alpha item.
+    let seen = Arc::new(AtomicUsize::new(0));
+    let proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeCatalog(Arc::new(Vec::new()), Arc::clone(&seen)),
+    )?;
+    let quiet = board.json(&list_alpha)?;
+    drop(proxy);
+    assert_eq!(titles(&quiet), ["In alpha"], "{quiet}");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "a quiet catalog is queried once"
+    );
+    // Bravo is renamed to the text of Alpha's id in the window: the id would
+    // now name both statuses, so the page must still hold only Alpha's item.
+    let seen = Arc::new(AtomicUsize::new(0));
+    let proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeCatalog(Arc::new(vec![rename(&bravo, &alpha)]), Arc::clone(&seen)),
+    )?;
+    let raced = board.json(&list_alpha)?;
+    drop(proxy);
+    assert_eq!(
+        titles(&raced),
+        ["In alpha"],
+        "the page was widened: {raced}"
+    );
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        2,
+        "the query was repeated once"
+    );
+    // The catalog changes in every round: three rounds, then a retryable refusal.
+    let seen = Arc::new(AtomicUsize::new(0));
+    let renames: Vec<String> = ["Bb1", "Bb2", "Bb3", "Bb4"]
+        .iter()
+        .map(|name| rename(&bravo, name))
+        .collect();
+    let proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeCatalog(Arc::new(renames), Arc::clone(&seen)),
+    )?;
+    let busy = refusal(&list_alpha, 1)?;
+    drop(proxy);
+    assert_eq!(busy["code"], "unavailable", "{busy}");
+    assert_eq!(busy["retryable"], true, "{busy}");
+    assert_eq!(seen.load(Ordering::SeqCst), 3, "three rounds at most");
+    // A label that joins the group of the `--label` label in the window: the
+    // lookup then refuses the group, as it does when the group is not new.
+    let label_id = |name: &str| -> Result<String> {
+        Ok(
+            board.json(&["-b", "api", "label", "create", name])?["label"]["id"]
+                .as_str()
+                .context("label id")?
+                .to_owned(),
+        )
+    };
+    let (head_label, member) = (label_id("Head")?, label_id("Member")?);
+    for (title, label) in [("Has head", "Head"), ("Has member", "Member")] {
+        board.json(&[
+            "-b",
+            "api",
+            "task",
+            "create",
+            title,
+            "--label",
+            label,
+            "--priority",
+            "low",
+        ])?;
+    }
+    let join = json!({"method":"update_label","params":{
+        "board":"api","label":member,"group":head_label}})
+    .to_string();
+    let proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeCatalog(Arc::new(vec![join]), Arc::new(AtomicUsize::new(0))),
+    )?;
+    let grouped = error(&[
+        "-b",
+        "api",
+        "task",
+        "list",
+        "--label",
+        "Head",
+        "--filter",
+        "priority>=low",
+    ])?;
+    drop(proxy);
+    assert!(
+        grouped["message"].as_str().is_some_and(|message| {
+            message.starts_with("--label Head with --filter names a label group")
+        }),
+        "the page was widened: {grouped}"
+    );
 
     // The local refusals come before credentials and the connection: a home
     // with no agent token and no daemon still gets the rank refusal.
