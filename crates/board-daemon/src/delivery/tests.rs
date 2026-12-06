@@ -5605,6 +5605,110 @@ async fn a_waiting_probe_does_not_start_after_shutdown() -> TestResult {
     Ok(())
 }
 
+/// A job of a channel ends while the worker is in a pass that began before
+/// it. The maintenance pause holds the worker after its first join of the
+/// pass. With `batch_due`, a batch for the channel is due as well.
+async fn probe_after_job_ended(batch_due: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow = ["slow-one", "slow-two"];
+    let mut slow_agents = Vec::new();
+    for (name, digest) in slow.into_iter().zip([83, 84]) {
+        slow_agents.push(case.slow(dir.path(), name, digest).await?);
+    }
+    let gap = process::Gap::default();
+    let seams = process::Seams {
+        maintenance: Some(Arc::clone(&gap)),
+        ..process::Seams::default()
+    };
+    let (task, probes, shutdown) = case.worker(dir.path(), seams);
+    let idle = Arc::strong_count(&case.store);
+    let mut answers = Vec::new();
+    for (agent, name) in slow_agents.iter().zip(slow) {
+        let (probe, answer) = HeldCase::probe(agent);
+        probes.send(probe).await?;
+        answers.push(answer);
+        wait_for_file(&dir.path().join(format!("{name}-started"))).await?;
+    }
+    let [one_answer, two_answer] = answers
+        .try_into()
+        .map_err(|_| "expected two probe answers")?;
+
+    let (waiting_probe, waiting_answer) = HeldCase::probe(&case.other);
+    probes.send(waiting_probe).await?;
+    let (barrier, barrier_answer) = HeldCase::probe(&slow_agents[1]);
+    probes.send(barrier).await?;
+    let error = tokio::time::timeout(Duration::from_secs(10), barrier_answer)
+        .await??
+        .err()
+        .ok_or("a probe of a running channel does not run")?;
+    assert_eq!(error.message, busy().message, "{error:?}");
+
+    let (paused, at_pause) = oneshot::channel();
+    let (go, resume) = oneshot::channel();
+    *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+    tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
+    tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
+
+    tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), two_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while Arc::strong_count(&case.store) != idle {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "the job of the channel ends")?;
+    tokio::task::yield_now().await;
+
+    if batch_due {
+        tokio::fs::remove_file(dir.path().join("slow-two-go")).await?;
+        case.send(&slow_agents[1], &case.other_ctx).await?;
+    }
+    let (again_probe, again_answer) = HeldCase::probe(&slow_agents[1]);
+    probes.send(again_probe).await?;
+    go.send(()).map_err(|()| "the worker waits in the pause")?;
+
+    if batch_due {
+        let error = tokio::time::timeout(Duration::from_secs(10), again_answer)
+            .await??
+            .err()
+            .ok_or("the due batch runs before a probe of its channel")?;
+        assert_eq!(error.message, busy().message, "{error:?}");
+        tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+    } else {
+        let result = tokio::time::timeout(Duration::from_secs(30), again_answer).await???;
+        assert_eq!(
+            result.outcome,
+            TestDeliveryOutcome::Delivered,
+            "a probe of a channel whose job ended is admitted"
+        );
+    }
+    let result = tokio::time::timeout(Duration::from_secs(30), waiting_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    let result = tokio::time::timeout(Duration::from_secs(30), one_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+
+    shutdown.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .map_err(|_| "the worker ends at shutdown")??;
+    Ok(())
+}
+
+/// A manual probe is admitted after its channel's job ends, not answered busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_of_a_channel_whose_job_just_ended_is_admitted_not_busy() -> TestResult {
+    probe_after_job_ended(false).await
+}
+
+/// A channel freed during a pass runs its due batch before a probe of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_freed_during_a_pass_runs_its_due_batch_before_a_probe() -> TestResult {
+    probe_after_job_ended(true).await
+}
+
 #[tokio::test]
 async fn a_waiting_probe_whose_caller_left_holds_no_place_and_reserves_no_channel() -> TestResult {
     let dir = tempfile::tempdir()?;

@@ -1658,12 +1658,35 @@ const fn with_seams<F: Future>(job: F) -> F {
     job
 }
 
+/// Joins every finished job and confirmed reap, without waiting, so that the
+/// reservations match the jobs that ended. Returns whether it joined any.
+fn join_ended(
+    reservations: &mut Reservations,
+    recovery_tasks: &mut Jobs,
+    probe_tasks: &mut Jobs,
+    tasks: &mut Jobs,
+) -> bool {
+    let mut joined = false;
+    while let Some(ended) = reservations.reaps.try_join_next_with_id() {
+        reservations.reap_ended(ended);
+        joined = true;
+    }
+    for jobs in [recovery_tasks, probe_tasks, tasks] {
+        while let Some(ended) = jobs.try_join_next_with_id() {
+            reservations.job_ended(ended);
+            joined = true;
+        }
+    }
+    joined
+}
+
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
 /// Each pass joins ready completions, runs maintenance (when due), claims
-/// deliveries, serves recovery nudges, starts recovery and manual probes,
-/// then queries due work and waits. A channel freed with a due batch runs
-/// that batch before another probe.
+/// deliveries, serves recovery nudges, joins ready completions again (a pass
+/// that finds one starts again), starts recovery and manual probes, then
+/// queries due work and waits. A channel freed with a due batch runs that
+/// batch before another probe.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
@@ -1708,14 +1731,12 @@ pub(crate) async fn run(
     let mut carried_nudge: Option<AgentId> = None;
     let mut maintenance = Timestamp(0);
     while !*shutdown.borrow() {
-        while let Some(ended) = reservations.reaps.try_join_next_with_id() {
-            reservations.reap_ended(ended);
-        }
-        for jobs in [&mut recovery_tasks, &mut probe_tasks, &mut tasks] {
-            while let Some(ended) = jobs.try_join_next_with_id() {
-                reservations.job_ended(ended);
-            }
-        }
+        join_ended(
+            &mut reservations,
+            &mut recovery_tasks,
+            &mut probe_tasks,
+            &mut tasks,
+        );
         let now = Timestamp::now();
         #[cfg(test)]
         let pause = maintenance_pause(&waiting, &probe_tasks);
@@ -1786,6 +1807,14 @@ pub(crate) async fn run(
             &shutdown,
         )
         .await;
+        if join_ended(
+            &mut reservations,
+            &mut recovery_tasks,
+            &mut probe_tasks,
+            &mut tasks,
+        ) {
+            continue;
+        }
         start_channel_probes(
             &store,
             &transports,
