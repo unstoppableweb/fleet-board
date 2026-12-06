@@ -1802,6 +1802,21 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             }
           },
           {
+            "added": [
+              {
+                "board": {
+                  "id": "brd_00000000000000000000000000",
+                  "slug": "ops"
+                },
+                "id": "tsk_0000000000000000000000000g",
+                "number": 9,
+                "title": "Cross-board dependent"
+              }
+            ],
+            "field": "dependents",
+            "removed": []
+          },
+          {
             "field": "waiting_on",
             "from": {
               "agent": {
@@ -1858,21 +1873,6 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               ],
               "wait_id": "wqt_00000000000000000000000000"
             }
-          },
-          {
-            "added": [
-              {
-                "board": {
-                  "id": "brd_00000000000000000000000000",
-                  "slug": "ops"
-                },
-                "id": "tsk_0000000000000000000000000g",
-                "number": 9,
-                "title": "Cross-board dependent"
-              }
-            ],
-            "field": "dependents",
-            "removed": []
           }
         ],
         "fields": [

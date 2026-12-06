@@ -1633,6 +1633,10 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     reactivated: true,
                     target_expired: false,
                 },
+                ItemChange::Dependents {
+                    added: vec![cross_board_snapshot.clone()],
+                    removed: Vec::new(),
+                },
                 ItemChange::WaitingOn {
                     from: Some(WaitingSnapshot {
                         agent: AgentRef {
@@ -1660,10 +1664,6 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     answers: None,
                     reactivated: false,
                     target_expired: true,
-                },
-                ItemChange::Dependents {
-                    added: vec![cross_board_snapshot.clone()],
-                    removed: Vec::new(),
                 },
             ]),
         },
