@@ -257,6 +257,12 @@ pub trait PinnedBlobRoot: Send + Sync + fmt::Debug + 'static {
 
     async fn list_page(&self, after: Option<&BlobKey>, limit: u32) -> Result<BlobPage, BlobError>;
 
+    /// Returns the keys of the next group after `after`.
+    /// A group is a shard where the backend has shards.
+    async fn list_group(&self, after: Option<&BlobKey>) -> Result<BlobPage, BlobError> {
+        self.list_page(after, 500).await
+    }
+
     /// Returns blob metadata in this root without reading its contents.
     async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError>;
 

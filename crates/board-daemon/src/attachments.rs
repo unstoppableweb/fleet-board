@@ -1126,9 +1126,10 @@ impl AttachmentService {
     /// Makes sure the blob store records this database's `store_id` before
     /// anything is published to it. A fresh root (no id, no blobs) is
     /// adopted here, so a store whose first attachments are deleted before
-    /// the first collection pass still collects them. A root that records
-    /// another database's id refuses uploads, and so does one with blobs but
-    /// no id while this database references no attachment bytes.
+    /// the first collection pass still collects them. A root with blobs but no id is
+    /// adopted only when every blob in it is referenced by an attachment or waits for
+    /// erasure and at least one is referenced; another database's id, or an unknown
+    /// blob, refuses the upload.
     async fn ensure_store_id_recorded(&self) -> Result<Arc<dyn PinnedBlobRoot>, ApiError> {
         let pinned = self
             .blobs
@@ -1144,6 +1145,7 @@ impl AttachmentService {
     }
 
     async fn adopt_root(&self, pin: &Arc<dyn PinnedBlobRoot>, path: Gate) -> Result<(), ApiError> {
+        let store_id = self.store.store_id();
         let pending: HashSet<String> = self
             .store
             .pending_blob_erasures()
@@ -1152,9 +1154,11 @@ impl AttachmentService {
             .into_iter()
             .collect();
         let mut after = None;
+        let mut listed = 0;
+        let mut referenced_any = false;
         loop {
             let page = pin
-                .list_page(after.as_ref(), COLLECT_PAGE_SIZE)
+                .list_group(after.as_ref())
                 .await
                 .map_err(|_| gate_unavailable())?;
             if page.skipped {
@@ -1163,44 +1167,31 @@ impl AttachmentService {
                     true,
                 ));
             }
-            let keys = page.keys;
-            if keys.is_empty() {
+            if page.keys.is_empty() {
                 break;
             }
-            let strings = keys.iter().map(ToString::to_string).collect::<Vec<_>>();
-            let referenced = self
-                .store
-                .attachment_keys_referenced(&strings)
-                .await
-                .map_err(map_store_error)?;
-            let unknown = strings
-                .iter()
-                .filter(|key| !referenced.contains(*key) && !pending.contains(*key))
-                .count();
-            if unknown > 0 {
-                match path {
-                    Gate::Collection => {
-                        tracing::error!(
-                            count = unknown,
-                            "attachment.collector.blobs_without_attachment_rows"
-                        );
-                    }
-                    Gate::UploadAdopt => {
-                        tracing::error!(count = unknown, "attachment.upload.unadopted_blob_store");
-                    }
-                    _ => {}
+            listed += page.keys.len();
+            for keys in page.keys.chunks(COLLECT_PAGE_SIZE_USIZE) {
+                let strings = keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+                let referenced = self
+                    .store
+                    .attachment_keys_referenced(&strings)
+                    .await
+                    .map_err(map_store_error)?;
+                referenced_any |= !referenced.is_empty();
+                let unknown = strings
+                    .iter()
+                    .filter(|key| !referenced.contains(*key) && !pending.contains(*key))
+                    .count();
+                if unknown > 0 {
+                    return refuse_adoption(pin, store_id, path, unknown).await;
                 }
-                return Err(ApiError::unavailable(
-                    "attachment storage cannot be used by this database; see the daemon log",
-                    false,
-                ));
             }
-            after = keys.last().cloned();
-            if keys.len() < COLLECT_PAGE_SIZE_USIZE {
-                break;
-            }
+            after = page.keys.last().cloned();
         }
-        let store_id = self.store.store_id();
+        if listed > 0 && !referenced_any {
+            return refuse_adoption(pin, store_id, path, listed).await;
+        }
         pin.install_marker(store_id)
             .await
             .map_err(|_| gate_unavailable())?;
@@ -1430,6 +1421,30 @@ enum Gate {
     Collection,
     UploadCheck,
     UploadAdopt,
+}
+
+async fn refuse_adoption(
+    pin: &Arc<dyn PinnedBlobRoot>,
+    store_id: StoreId,
+    path: Gate,
+    count: usize,
+) -> Result<(), ApiError> {
+    if matches!(prove_owner(pin, store_id).await, OwnerProof::Same) {
+        return Ok(());
+    }
+    match path {
+        Gate::Collection => {
+            tracing::error!(count, "attachment.collector.blobs_without_attachment_rows");
+        }
+        Gate::UploadAdopt => {
+            tracing::error!(count, "attachment.upload.unadopted_blob_store");
+        }
+        _ => {}
+    }
+    Err(ApiError::unavailable(
+        "attachment storage cannot be used by this database; see the daemon log",
+        false,
+    ))
 }
 
 fn refuse(proof: OwnerProof, path: Gate) -> ApiError {

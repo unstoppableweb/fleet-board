@@ -4288,9 +4288,10 @@ under the lock.
   into every backup's `attachments/`. The collector
   refuses to delete anything, logging an error on every pass, when the
   recorded id differs from the database's (a new `board.db` gets a new
-  id), and it won't adopt a blob store that records no id yet unless every
-  blob in it is referenced by an attachment or waits for erasure; an upload
-  into such a root is refused too. So a daemon
+  id), and it won't adopt a blob store that records no id yet unless it holds
+  no blob, or every blob in it is referenced by an attachment or waits for
+  erasure and at least one is referenced by an attachment; an upload into
+  such a root is refused too. So a daemon
   started on the wrong or an empty `board.db` (for example by a CLI
   command's auto-start in the middle of a restore) leaves the restored blobs
   alone, while a live store whose last attachment was deleted still
@@ -4306,8 +4307,9 @@ under the lock.
   it checked. An upload to a root that another database owns is refused with a
   non-retryable `unavailable`. A delete request gives a retryable refusal when
   the attachments directory does not open. A root with no marker is adopted by
-  this database when every blob in it is referenced by an attachment or waits
-  for erasure; an empty root qualifies.
+  this database when it holds no blob, or when every blob in it is referenced
+  by an attachment or waits for erasure and at least one is referenced by an
+  attachment.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,

@@ -145,6 +145,7 @@ fn scripted_failure(internal: &AtomicBool, message: &str) -> BlobError {
 enum MarkerRead {
     Real,
     Hidden,
+    HiddenOnce,
     Fail,
 }
 
@@ -293,13 +294,20 @@ impl fmt::Debug for ControlledBlobRoot {
 #[async_trait]
 impl PinnedBlobRoot for ControlledBlobRoot {
     async fn confirm_marker(&self, expected: StoreId) -> Result<Marker, BlobError> {
-        let mode = *self
-            .marker_read
-            .lock()
-            .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
+        let mode = {
+            let mut mode = self
+                .marker_read
+                .lock()
+                .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
+            if matches!(*mode, MarkerRead::HiddenOnce) {
+                std::mem::replace(&mut *mode, MarkerRead::Real)
+            } else {
+                *mode
+            }
+        };
         match mode {
             MarkerRead::Real => self.inner.confirm_marker(expected).await,
-            MarkerRead::Hidden => Ok(Marker::Absent),
+            MarkerRead::Hidden | MarkerRead::HiddenOnce => Ok(Marker::Absent),
             MarkerRead::Fail => Err(scripted_failure(
                 &self.internal,
                 "scripted marker read failure",
@@ -323,7 +331,7 @@ impl PinnedBlobRoot for ControlledBlobRoot {
             .lock()
             .map_err(|_| BlobError::Internal("marker read lock failed".to_owned()))?;
         match mode {
-            MarkerRead::Real => self.inner.read_store_id().await,
+            MarkerRead::Real | MarkerRead::HiddenOnce => self.inner.read_store_id().await,
             MarkerRead::Hidden => Ok(None),
             MarkerRead::Fail => Err(scripted_failure(
                 &self.internal,
@@ -383,6 +391,13 @@ impl PinnedBlobRoot for ControlledBlobRoot {
             return Err(scripted_failure(&self.internal, "scripted listing failure"));
         }
         self.inner.list_page(after, limit).await
+    }
+
+    async fn list_group(&self, after: Option<&BlobKey>) -> Result<BlobPage, BlobError> {
+        if self.fail_listing.load(Ordering::Acquire) {
+            return Err(scripted_failure(&self.internal, "scripted listing failure"));
+        }
+        self.inner.list_group(after).await
     }
 
     async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
@@ -919,23 +934,16 @@ async fn a_root_of_known_blobs_is_adopted() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_blob_on_a_later_page_blocks_adoption() -> TestResult {
+async fn a_database_without_attachments_does_not_adopt_a_root_of_pending_files() -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("attachments");
     let local = Arc::new(LocalBlobStore::open(&root).await?);
     let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
     let service = board.attachments().ok_or("attachments were not enabled")?;
     let store = board.store();
-    let mut keys = Vec::with_capacity(501);
-    for index in 0..501 {
-        let mut body = Cursor::new(index.to_string().into_bytes());
-        let staged = local.stage(&mut body, 1024).await?;
-        keys.push(local.publish(staged).await?.key);
-    }
-    keys.sort_unstable();
-    for key in keys.iter().take(500) {
-        store.record_blob_erasure(key.to_string()).await?;
-    }
+    let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    store.record_blob_erasure(blob.key.to_string()).await?;
     assert_eq!(store.attachment_bytes_total().await?, 0);
 
     let mut body = Cursor::new(b"new upload");
@@ -943,8 +951,81 @@ async fn an_unknown_blob_on_a_later_page_blocks_adoption() -> TestResult {
         .upload(upload_request(item, 10), &actor, None, &mut body)
         .await;
     assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert_storage_refusal(service.collect_garbage().await, false, UNADOPTED)?;
     assert!(!root.join("store_id").exists());
-    assert_eq!(local.list(None, 1000).await?.len(), 501);
+    assert_eq!(local.stat(&blob.key).await?.size, 12);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrent_adopter_is_not_a_refusal() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    *controlled
+        .marker_read
+        .lock()
+        .map_err(|_| "marker read lock failed")? = MarkerRead::HiddenOnce;
+    let (_board_home, board, _, _) = Box::pin(setup(Arc::new(controlled))).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    local.write_store_id(board.store().store_id()).await?;
+    let marker = root.join("store_id");
+    let original_marker = fs::read(&marker)?;
+    let staged = local.stage(&mut Cursor::new(b"unknown blob"), 1024).await?;
+    let blob = local.publish(staged).await?;
+
+    service.collect_garbage().await?;
+    assert_eq!(fs::read(&marker)?, original_marker);
+    assert_eq!(local.stat(&blob.key).await?.size, 12);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_blob_in_a_later_shard_blocks_adoption() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    local.write_store_id(store.store_id()).await?;
+    let mut blobs = Vec::with_capacity(41);
+    for index in 0..41 {
+        let payload = index.to_string().into_bytes();
+        let staged = local.stage(&mut Cursor::new(payload.clone()), 1024).await?;
+        blobs.push((local.publish(staged).await?.key, payload));
+    }
+    blobs.sort_unstable();
+    assert_ne!(&blobs[0].0.as_str()[7..9], &blobs[40].0.as_str()[7..9]);
+    let size = u64::try_from(blobs[0].1.len())?;
+    let uploaded = service
+        .upload(
+            upload_request(item, size),
+            &actor,
+            None,
+            &mut Cursor::new(blobs[0].1.clone()),
+        )
+        .await?;
+    assert_eq!(
+        format!("sha256/{}", uploaded.attachment.sha256),
+        blobs[0].0.as_str()
+    );
+    for (key, _) in &blobs[1..40] {
+        store.record_blob_erasure(key.to_string()).await?;
+    }
+    let marker = root.join("store_id");
+    fs::remove_file(&marker)?;
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert_storage_refusal(service.collect_garbage().await, false, UNADOPTED)?;
+    assert!(!marker.exists());
+    let keys = blobs.into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+    assert_eq!(local.list(None, 100).await?, keys);
     Ok(())
 }
 

@@ -5,6 +5,7 @@
 )]
 
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -20,7 +21,7 @@ use std::{
 use board_blob::{
     BlobError, BlobKey, BlobStore, LocalBlobStore, Marker, after_leaf_check, after_marker_parse,
     directory_syncs, fail_directory_sync, fail_marker_sync, last_directory_sync, links_unsupported,
-    short_marker_write, sync_clock,
+    shard_reads, short_marker_write, sync_clock,
 };
 use board_core::StoreId;
 use nix::{sys::stat::Mode, unistd::mkfifo};
@@ -479,6 +480,82 @@ async fn check_skipped_shard(mode: u32) -> TestResult {
     assert_eq!(page.keys, vec![second]);
     assert!(page.skipped);
     assert!(!pinned.list_page(None, 100).await?.skipped);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_listing_reads_every_shard_once() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let mut published = Vec::new();
+    let mut shards = BTreeSet::new();
+    for byte in 0..=u8::MAX {
+        let key = publish_bytes(&store, &[byte]).await?;
+        shards.insert(key.as_str()[7..9].to_owned());
+        published.push(key);
+        if shards.len() == 3 {
+            break;
+        }
+    }
+
+    let pinned = store.pin_root().await?;
+    let before = shard_reads(&root);
+    let mut shards = shards.into_iter();
+    let mut groups = Vec::new();
+    let mut after = None;
+    loop {
+        let page = pinned.list_group(after.as_ref()).await?;
+        assert!(!page.skipped);
+        let Some(last) = page.keys.last() else {
+            break;
+        };
+        let shard = shards.next().ok_or("extra group")?;
+        assert!(page.keys.is_sorted());
+        for key in &page.keys {
+            assert_eq!(&key.as_str()[7..9], shard.as_str());
+        }
+        after = Some(last.clone());
+        groups.push(page.keys);
+    }
+
+    assert_eq!(groups.len(), 3);
+    published.sort_unstable();
+    assert_eq!(groups.into_iter().flatten().collect::<Vec<_>>(), published);
+    assert_eq!(shard_reads(&root) - before, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_listing_reports_an_inaccessible_shard() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let [first, second] = publish_in_two_shards(&store).await?;
+    let pinned = store.pin_root().await?;
+    let leaf = blob_path(&root, &first);
+    let shard = leaf.parent().ok_or("shard path")?;
+
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o000))?;
+    let page = pinned.list_group(None).await;
+    fs::set_permissions(shard, fs::Permissions::from_mode(0o700))?;
+
+    let page = page?;
+    assert!(page.skipped);
+    assert_eq!(page.keys, Vec::<BlobKey>::new());
+
+    let page = pinned.list_group(None).await?;
+    assert!(!page.skipped);
+    assert_eq!(page.keys, vec![first]);
+    let page = pinned.list_group(page.keys.last()).await?;
+    assert!(!page.skipped);
+    assert_eq!(page.keys, vec![second]);
+    let page = pinned.list_group(page.keys.last()).await?;
+    assert!(!page.skipped);
+    assert_eq!(page.keys, Vec::<BlobKey>::new());
     Ok(())
 }
 
