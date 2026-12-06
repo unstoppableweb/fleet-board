@@ -450,8 +450,8 @@ that duplicate's board.
     and so does every structured wait, also one set before the change. Only
     a plain wait set before the change (before the daemon announced
     `wait.identity`) has none: for it, the guard is `if_version` (MCP and
-    RPC), and the CLI has no guard. A plain wait set before the change keeps
-    no `wait_id` until it ends (no migration).
+    RPC, and `--if-version` in the CLI). A plain wait set before the change
+    keeps no `wait_id` until it ends (no migration).
   - **Wait re-activation** (feature `wait.reactivate`): the questions of a
     wait that a comment or `clear_waiting` ended stay answerable, and the wait
     can come back. The card blanks the wait fields as before, but the event

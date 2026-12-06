@@ -1592,7 +1592,7 @@ pub struct ClearWaitingParams {
     /// and so does every structured wait, also one set before the change. Only
     /// a plain wait set before the change (before the daemon announced
     /// `wait.identity`) has none: for it, the guard is `if_version` (MCP and
-    /// RPC), and the CLI has no guard.
+    /// RPC, and `--if-version` in the CLI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitId>,
     /// Apply only when the item still has this version.

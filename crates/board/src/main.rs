@@ -2663,6 +2663,7 @@ async fn item_command(
             clear,
             reactivate,
             wait,
+            if_version,
             agent,
             question,
             questions,
@@ -2695,7 +2696,7 @@ async fn item_command(
                     item,
                     kind: Some(kind),
                     wait,
-                    if_version: None,
+                    if_version,
                     if_owner: None,
                 };
                 // An older daemon ignores `wait`, so the clear would not be
