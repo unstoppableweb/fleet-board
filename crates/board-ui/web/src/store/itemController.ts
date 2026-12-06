@@ -1168,20 +1168,19 @@ export class ItemController {
    * carries it as its idempotency key, so a retry of the same draft (a lost
    * answer) posts one comment and replays the first answer.
    */
-  async addComment(body: string, kind: "comment" | "progress", key?: string): Promise<CommentWritten> {
+  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const params = { item: id, body, kind };
+    const params = { item: id, body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
     const result = await (key === undefined ? this.call("add_comment", params) : this.callKeyed("add_comment", params, key));
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
   }
 
   /**
-   * The quick reply: reads the item again and posts the comment only while
-   * the item still shows the wait the reply was written for (`same`); else it
-   * shows the item as read and refuses, keeping the draft (the caller's).
-   * shortcut: the read narrows the window but is not atomic; an optional `if_version` on `add_comment` would close it (a protocol change).
+   * The quick reply: reads the item again to check the wait (`same`).
+   * `if_version` makes the store post only at the version just read.
+   * If either check fails, shows the latest read and refuses so the caller keeps the draft.
    */
   async replyToWait(body: string, key: string, same: (card: ItemCard) => boolean): Promise<CommentWritten> {
     const id = this.requireId();
@@ -1191,7 +1190,14 @@ export class ItemController {
       if (this.current(timeline)) this.written(item, timeline);
       throw new Error("The question changed. Read the new question first.");
     }
-    return this.addComment(body, "comment", key);
+    try {
+      return await this.addComment(body, "comment", key, item.version);
+    } catch (error) {
+      if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;
+      const { item: fresh } = await this.call("get_item", { item: id });
+      this.written(fresh, timeline);
+      throw new Error(same(fresh) ? "The item changed. Check it, then send again." : "The question changed. Read the new question first.");
+    }
   }
 
   /**

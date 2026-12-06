@@ -2170,10 +2170,11 @@ describe("ItemController: waits", () => {
   });
 
   it("the quick reply reads the item again and refuses, posting nothing, when the wait changed", async () => {
-    let read = 0;
     const asked = { waiting_on: me, waiting_since: 100, waiting_question: "Ship it?" };
+    const replaced = { ...asked, waiting_since: 200, waiting_question: "Ship it now?" };
     const fake = fakeRpc({
-      ...reads(() => (read++ === 0 ? asked : { ...asked, waiting_since: 200, waiting_question: "Ship it now?" })),
+      ...reads(() => asked),
+      get_item: (_params, read) => ({ item: detail(6 + read, "", read === 1 ? asked : replaced), cursor: cursor(4 + read) }),
       add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(7) }),
     });
     const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
@@ -2181,9 +2182,34 @@ describe("ItemController: waits", () => {
     await expect(c.replyToWait("Yes.", "key-1", (fresh) => fresh.waiting_since === 100)).rejects.toThrow("The question changed");
     expect(fake.calls.some((x) => x.method === "add_comment")).toBe(false);
     // The same wait still shown: it posts.
-    read = 0;
-    await c.replyToWait("Yes.", "key-2", (fresh) => fresh.waiting_since !== undefined);
-    expect(fake.calls.filter((x) => x.method === "add_comment")).toHaveLength(1);
+    await c.replyToWait("Yes.", "key-2", (fresh) => fresh.waiting_since === 200);
+    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([
+      { method: "add_comment", params: { item: itemId, body: "Yes.", kind: "comment", if_version: 9 } },
+    ]);
+  });
+
+  it.each([
+    { question: "Ship it?", refusal: "The item changed. Check it, then send again." },
+    { question: "Ship it now?", refusal: "The question changed. Read the new question first." },
+  ])("the quick reply refreshes and refuses a version conflict when the current question is $question", async ({ question, refusal }) => {
+    const asked = { waiting_on: me, waiting_since: 100, waiting_question: "Ship it?" };
+    const fresh = { ...asked, title: "New title", waiting_question: question };
+    const fake = fakeRpc({
+      ...reads(() => asked),
+      get_item: (_params, read) => ({ item: detail(6 + read, "", read === 3 ? fresh : asked), cursor: cursor(4 + read) }),
+      add_comment: () => Promise.reject(conflict("version_mismatch")),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const shown = waitIdentity(controller.store.card);
+    await expect(controller.replyToWait("Yes.", "key-1", (item) => waitIdentity(item) === shown)).rejects.toThrow(refusal);
+    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(3);
+    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([
+      { method: "add_comment", params: { item: itemId, body: "Yes.", kind: "comment", if_version: 8 } },
+    ]);
+    expect(controller.store.card).toMatchObject({ ...fresh, version: 9 });
+    expect(controller.store.commentCount).toBe(0);
+    expect(controller.store.comments.items).toEqual([]);
   });
 
   it("the quick reply refuses a replacement by another asker with the same text in the same millisecond", async () => {

@@ -1426,7 +1426,7 @@ export interface Methods {
   /** Comments in creation order (oldest first), paged forward. */
   list_comments: { params: { item: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
   /** `reply_to` (manifest feature `comment.threads`) names a root comment of the same item; a reply to a reply is `invalid_request`. */
-  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string }; result: CommentWritten };
+  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string; if_version?: number }; result: CommentWritten };
   /** One thread's replies in creation order, paged forward (`comment.threads`). */
   list_thread: { params: { root: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
   /** Resolves a thread, optionally with a reply of it as the answer; a resolved thread stays as it is (`comment.threads`). */
