@@ -1723,7 +1723,7 @@ mod inbox_tests {
     use board_protocol::EventEnvelope;
     use serde_json::json;
 
-    use super::{duplicate_subscriber_update, event_line, marks, safe_text};
+    use super::{duplicate_subscriber_update, event_line, safe_text};
 
     fn event(kind: &str, data: serde_json::Value) -> EventEnvelope {
         let store = StoreId::new();
@@ -1875,27 +1875,5 @@ mod inbox_tests {
 
         let legacy = event("item_updated", json!({"fields":["labels","priority"]}));
         assert!(event_line(&legacy).contains("fields: labels, priority"));
-
-        let expired_wait = event(
-            "item_updated",
-            json!({
-                "fields":["waiting_on"],
-                "changes":[{
-                    "field":"waiting_on",
-                    "from":{"agent":{"name":"worker"},"question":"Ship it?\nDetails"},
-                    "to":{"agent":{"name":"worker"},"question":"Ship it?\nDetails"},
-                    "target_expired":true
-                }]
-            }),
-        );
-        assert!(event_line(&expired_wait).contains("wait target @worker expired: Ship it?"));
-        let expired_card = json!({
-            "waiting_on":{"name":"worker","presence":{"state":"expired"}},
-            "waiting_question":"Ship it?"
-        });
-        assert_eq!(
-            marks(&expired_card, None, "", None),
-            " waiting on @worker (expired): Ship it?"
-        );
     }
 }

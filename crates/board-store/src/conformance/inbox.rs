@@ -4982,8 +4982,15 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         surface: None,
     };
     let swept = store.expire_agents(&admin_sweep, 10).await?;
-    assert!(swept.value.disabled.contains(&sweep_target_id));
-    assert!(!swept.value.more);
+    assert!(swept.value.contains(&sweep_target_id));
+    // The marker and the disable are one write: the events of this call hold
+    // the marker of the active wait and the update of the disabled agent.
+    assert!(swept.events.iter().any(|event| matches!(
+        &event.body,
+        EventBody::AgentUpdated { agent }
+            if agent.id == sweep_target_id
+                && agent.state == board_core::AgentState::Disabled
+    )));
 
     let after_card = store.get_item(active_task.id).await?.value.card;
     assert_eq!(after_card.version, before_card.version);
@@ -5056,7 +5063,10 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     let notice_body = asker_notices.items[0].body.as_str();
     assert_eq!(
         notice_body,
-        "@exp-sweep-target cannot answer: its credential expired. Ask another agent or clear the wait."
+        format!(
+            "@exp-sweep-target cannot answer the wait on {}#{}: its credential expired. Ask another agent or clear the wait.",
+            board.slug, active_task.number
+        )
     );
     assert!(!notice_body.contains(secret_question));
     assert!(
@@ -5075,8 +5085,7 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     // Second sweep writes no event and no notice.
     let before_second_head = store.head().await?;
     let second = store.expire_agents(&admin_sweep, 10).await?;
-    assert!(matches!(second.value.disabled.as_slice(), []));
-    assert!(!second.value.more);
+    assert!(matches!(second.value.as_slice(), []));
     assert!(matches!(second.events.as_slice(), []));
     assert_eq!(store.head().await?, before_second_head);
     assert_eq!(
@@ -5125,8 +5134,7 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         surface: None,
     };
     let swept_human = store.expire_agents(&admin_human_sweep, 10).await?;
-    assert!(swept_human.value.disabled.contains(&human_target_id));
-    assert!(!swept_human.value.more);
+    assert!(swept_human.value.contains(&human_target_id));
     assert!(
         !swept_human
             .events
@@ -5242,8 +5250,7 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
         surface: None,
     };
     let swept = store.expire_agents(&admin_sweep, 10).await?;
-    assert!(swept.value.disabled.contains(&target_id));
-    assert!(!swept.value.more);
+    assert!(swept.value.contains(&target_id));
     assert!(
         !swept
             .events
@@ -5301,12 +5308,18 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
             .map(MessageSubject::as_str),
         Some("Wait target expired")
     );
+    assert!(
+        notices.items[0]
+            .body
+            .as_str()
+            .contains(&format!("wait on {}#{}:", board.slug, clean_task.number))
+    );
     assert_eq!(
         notices.items[0]
             .reference
             .as_ref()
             .and_then(|reference| reference.item),
-        Some(clean_task.id)
+        None
     );
     assert!(!notices.items[0].body.as_str().contains(&refused_text));
     Ok(())
@@ -5424,7 +5437,10 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         .items
         .into_iter()
         .filter(|message| {
-            message.reference.as_ref().and_then(|r| r.item) == Some(comment_item.id)
+            message
+                .body
+                .as_str()
+                .contains(&format!("wait on {}#{}:", board.slug, comment_item.number))
                 && message.subject.as_ref().map(MessageSubject::as_str)
                     == Some("Wait target expired")
         })
@@ -5496,7 +5512,10 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         .items
         .into_iter()
         .filter(|message| {
-            message.reference.as_ref().and_then(|r| r.item) == Some(sweep_item.id)
+            message
+                .body
+                .as_str()
+                .contains(&format!("wait on {}#{}:", board.slug, sweep_item.number))
                 && message.subject.as_ref().map(MessageSubject::as_str)
                     == Some("Wait target expired")
         })
@@ -5605,7 +5624,10 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
             .items
             .into_iter()
             .filter(|message| {
-                message.reference.as_ref().and_then(|r| r.item) == Some(item.id)
+                message
+                    .body
+                    .as_str()
+                    .contains(&format!("wait on {}#{}:", board.slug, item.number))
                     && message.subject.as_ref().map(MessageSubject::as_str)
                         == Some("Wait target expired")
             })

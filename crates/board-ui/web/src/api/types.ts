@@ -1286,7 +1286,7 @@ export type ItemChange =
    * A wait set (`from` absent, or the previous wait on a re-ask) or cleared
    * (`to` absent; `comment` is the answering comment on an auto-clear).
    */
-  | { field: "waiting_on"; from?: WaitingSnapshot; to?: WaitingSnapshot; comment?: string; answers?: ResolvedWaitAnswer[] }
+  | { field: "waiting_on"; from?: WaitingSnapshot; to?: WaitingSnapshot; comment?: string; answers?: ResolvedWaitAnswer[]; targetExpired?: boolean }
   /** Fields set (`from` absent for a new key) or unset (with the value they had). */
   | { field: "fields"; set?: Record<string, FieldValueChange>; unset?: Record<string, string> }
   /** A subscription added (`from` absent), changed, or removed (`to` absent). */

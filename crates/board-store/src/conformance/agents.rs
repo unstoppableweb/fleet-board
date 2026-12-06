@@ -630,8 +630,8 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
             10,
         )
         .await?;
-    assert!(swept.value.disabled.contains(&first.id));
-    assert!(swept.value.disabled.contains(&second.id));
+    assert!(swept.value.contains(&first.id));
+    assert!(swept.value.contains(&second.id));
     let release = swept.events.iter().find_map(|event| match &event.body {
         EventBody::ItemReleased {
             item: released,

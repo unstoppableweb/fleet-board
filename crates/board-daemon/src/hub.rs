@@ -768,7 +768,7 @@ mod tests {
             &self,
             _ctx: &WriteCtx,
             _limit: u32,
-        ) -> Result<Written<board_store::ExpirySweep>, StoreError> {
+        ) -> Result<Written<Vec<board_core::AgentId>>, StoreError> {
             unimplemented!("not used by EventHub tests")
         }
         async fn next_agent_expiry(&self) -> Result<Option<Timestamp>, StoreError> {

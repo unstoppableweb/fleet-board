@@ -1309,10 +1309,15 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                             Topic::WaitingOn,
                             "Wait target expired",
                             &format!(
-                                "@{} cannot answer: its credential expired. Ask another agent or clear the wait.",
-                                snapshot.agent.name
+                                "@{} cannot answer the wait on {}#{}: its credential expired. Ask another agent or clear the wait.",
+                                snapshot.agent.name, change.board.slug, item.number
                             ),
-                            &item_reference(change.board.id, item.id, None, change.seq),
+                            // No item reference.
+                            &MessageRef {
+                                board: Some(change.board.id),
+                                seq: Some(change.seq),
+                                ..MessageRef::default()
+                            },
                         );
                     }
                     return out;
@@ -2747,10 +2752,21 @@ mod tests {
                 assert_eq!(notices[0].subject.as_str(), "Wait target expired");
                 assert_eq!(
                     notices[0].body.as_str(),
-                    "@target cannot answer: its credential expired. Ask another agent or clear the wait."
+                    format!(
+                        "@target cannot answer the wait on {}#{}: its credential expired. Ask another agent or clear the wait.",
+                        board.slug, card_state.item.number
+                    )
                 );
                 assert!(!notices[0].subject.as_str().contains(secret_question));
                 assert!(!notices[0].body.as_str().contains(secret_question));
+                assert!(
+                    !notices[0]
+                        .body
+                        .as_str()
+                        .contains(card_state.item.title.as_str())
+                );
+                assert_eq!(notices[0].reference.item, None);
+                assert_eq!(notices[0].reference.board, Some(board.id));
             }
         }
 

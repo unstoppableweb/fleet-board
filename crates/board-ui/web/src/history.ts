@@ -275,7 +275,7 @@ export function readChange(value: unknown): ItemChange | undefined {
       const sides = scalar(readWaiting);
       if (sides.from === undefined && sides.to === undefined) return undefined;
       const answers = readAnswers(v.answers);
-      return { field: "waiting_on", ...sides, ...(str(v.comment) ? { comment: v.comment } : {}), ...(answers && answers.length > 0 ? { answers } : {}) };
+      return { field: "waiting_on", ...sides, ...(str(v.comment) ? { comment: v.comment } : {}), ...(answers && answers.length > 0 ? { answers } : {}), ...(v.target_expired === true ? { targetExpired: true } : {}) };
     }
     case "fields":
       return { field: "fields", set: fieldChanges(v.set), unset: stringMap(v.unset) };
@@ -390,6 +390,8 @@ export function changeRow(change: ItemChange, viewKind: ItemKind = "task"): Part
       return dependentRows(change.added, change.removed)[0] ?? null;
     case "waiting_on": {
       // The question is not part of the row: `describeEvent` gives it as the entry's `question`.
+      // A marker for an expired target: the wait stays, nothing is asked again.
+      if (change.targetExpired) return [text("wait target"), { t: "agent", name: (change.to ?? change.from)?.agent.name ?? "" }, text("expired")];
       if (change.to) return [text("waiting on"), { t: "agent", name: change.to.agent.name }];
       if (change.from) return [text("no longer waiting on"), { t: "agent", name: change.from.agent.name }, text(change.answers !== undefined ? `(answered ${change.answers.length === 1 ? "1 question" : `${change.answers.length} questions`})` : change.comment !== undefined ? "(answered by comment)" : "(cleared)")];
       return null;
@@ -624,7 +626,7 @@ export function describeEvent(event: EventEnvelope, context: DescribeContext, vi
   let question: string | undefined;
   let questions: WaitQuestion[] | undefined;
   for (const change of readChanges(event.data) ?? []) {
-    if (change.field !== "waiting_on" || !change.to) continue;
+    if (change.field !== "waiting_on" || !change.to || change.targetExpired) continue;
     question = change.to.question;
     questions = change.to.questions;
   }

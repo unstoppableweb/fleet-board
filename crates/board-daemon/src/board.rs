@@ -903,67 +903,61 @@ impl Board {
     }
 
     pub(crate) async fn expire_due_agents(&self, limit: u32) -> Result<Vec<AgentId>, ApiError> {
-        let mut disabled = Vec::new();
-        loop {
-            #[cfg(feature = "test-support")]
-            let now = Timestamp(
-                Timestamp::now()
-                    .0
-                    .saturating_add(self.hooks().sweep_clock_ms()),
-            );
-            #[cfg(not(feature = "test-support"))]
-            let now = Timestamp::now();
-            let ctx = WriteCtx {
-                actor: ActorRef::LocalAdmin,
-                now,
-                idempotency: None,
-                surface: None,
-            };
-            let mut raised = HashSet::new();
-            let mut guards = Vec::new();
-            for agent_id in self.disables.live_agents() {
-                if self
-                    .store
-                    .get_agent(&AgentLookup::Id(agent_id))
-                    .await
-                    .is_ok_and(|agent| {
-                        agent.state == AgentState::Active
-                            && agent.expires_at.is_some_and(|at| at <= now)
-                    })
-                {
-                    guards.push(self.disables.begin(agent_id));
-                    raised.insert(agent_id);
-                }
-            }
-            #[cfg(all(test, feature = "test-support"))]
-            if let Ok(release) = SWEEP_HOLD.try_with(|(ready, release)| {
-                ready.notify_one();
-                Arc::clone(release)
-            }) {
-                release.notified().await;
-            }
-            let expired = self.store.expire_agents(&ctx, limit).await;
-            drop(guards);
-            let swept = expired.map_err(map_store_error)?.value;
-            for agent_id in &swept.disabled {
-                if !raised.contains(agent_id) {
-                    self.disables.raise(*agent_id);
-                }
-            }
-            for agent_id in &swept.disabled {
-                let agent = self
-                    .store
-                    .get_agent(&AgentLookup::Id(*agent_id))
-                    .await
-                    .map_err(map_store_error)?;
-                self.presence.update_agent(&agent, Timestamp::now());
-                self.revoke_stale(*agent_id).await?;
-            }
-            disabled.extend(swept.disabled);
-            if !swept.more {
-                return Ok(disabled);
+        #[cfg(feature = "test-support")]
+        let now = Timestamp(
+            Timestamp::now()
+                .0
+                .saturating_add(self.hooks().sweep_clock_ms()),
+        );
+        #[cfg(not(feature = "test-support"))]
+        let now = Timestamp::now();
+        let ctx = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now,
+            idempotency: None,
+            surface: None,
+        };
+        let mut raised = HashSet::new();
+        let mut guards = Vec::new();
+        for agent_id in self.disables.live_agents() {
+            if self
+                .store
+                .get_agent(&AgentLookup::Id(agent_id))
+                .await
+                .is_ok_and(|agent| {
+                    agent.state == AgentState::Active
+                        && agent.expires_at.is_some_and(|at| at <= now)
+                })
+            {
+                guards.push(self.disables.begin(agent_id));
+                raised.insert(agent_id);
             }
         }
+        #[cfg(all(test, feature = "test-support"))]
+        if let Ok(release) = SWEEP_HOLD.try_with(|(ready, release)| {
+            ready.notify_one();
+            Arc::clone(release)
+        }) {
+            release.notified().await;
+        }
+        let expired = self.store.expire_agents(&ctx, limit).await;
+        drop(guards);
+        let expired = expired.map_err(map_store_error)?.value;
+        for agent_id in &expired {
+            if !raised.contains(agent_id) {
+                self.disables.raise(*agent_id);
+            }
+        }
+        for agent_id in &expired {
+            let agent = self
+                .store
+                .get_agent(&AgentLookup::Id(*agent_id))
+                .await
+                .map_err(map_store_error)?;
+            self.presence.update_agent(&agent, Timestamp::now());
+            self.revoke_stale(*agent_id).await?;
+        }
+        Ok(expired)
     }
 
     pub(crate) fn start_expiry_sweeper(&self) -> tokio::task::JoinHandle<()> {

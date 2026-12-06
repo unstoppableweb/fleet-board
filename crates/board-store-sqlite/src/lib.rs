@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -232,8 +232,6 @@ pub struct SqliteStore {
     query_small_set_cap: AtomicUsize,
     /// Clock read when each write job starts on the writer thread.
     writer_clock: WriterClockSlot,
-    /// Maximum active waits marked per expiry sweep pass.
-    wait_mark_batch: AtomicU32,
     /// A test hook that budgeted pages call at each check
     /// (`test_support::set_query_probe`). Built only with `test-support`.
     #[cfg(feature = "test-support")]
@@ -376,7 +374,6 @@ impl SqliteStore {
             query_budget_ms: AtomicU64::new(board_core::limits::QUERY_PAGE_BUDGET_MS),
             query_small_set_cap: AtomicUsize::new(board_core::limits::QUERY_SMALL_SET_CAP),
             writer_clock: WriterClockSlot::new(),
-            wait_mark_batch: AtomicU32::new(operations::WAIT_MARK_BATCH),
             #[cfg(feature = "test-support")]
             query_probe: budget::ProbeSlot::default(),
             #[cfg(feature = "test-support")]
@@ -1546,13 +1543,6 @@ pub mod test_support {
         if let Ok(mut slot) = store.writer_clock.0.write() {
             *slot = clock;
         }
-    }
-
-    /// Sets the maximum number of active waits marked per expiry sweep pass.
-    pub fn set_wait_mark_batch(store: &crate::SqliteStore, batch: u32) {
-        store
-            .wait_mark_batch
-            .store(batch, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// For each small-set candidate of `query`, in the filter's order,

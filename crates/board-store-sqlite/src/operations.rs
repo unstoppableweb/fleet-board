@@ -26,9 +26,8 @@ use board_core::{
 };
 use board_store::{
     AgentListQuery, BoardView, BoardWithStatuses, CommentAdded, DeliveryReader, EventFeed,
-    EventFilter, ExpirySweep, ForbiddenReason, ItemCreated, ItemTransition, ItemUpdated,
-    MarkDuplicateResult, MemberListQuery, Snapshot, Store, StoreError, StoredResult, WaitAnswered,
-    WriteCtx, Written,
+    EventFilter, ForbiddenReason, ItemCreated, ItemTransition, ItemUpdated, MarkDuplicateResult,
+    MemberListQuery, Snapshot, Store, StoreError, StoredResult, WaitAnswered, WriteCtx, Written,
 };
 use rusqlite::{OptionalExtension, params, types::Value};
 use std::{
@@ -4109,56 +4108,36 @@ impl Store for SqliteStore {
     ) -> Result<Written<board_core::Agent>> {
         self.write(ctx, move |m| disable_agent(m, id, None)).await
     }
-    async fn expire_agents(&self, ctx: &WriteCtx, limit: u32) -> Result<Written<ExpirySweep>> {
-        let batch = self
-            .wait_mark_batch
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1);
+    async fn expire_agents(
+        &self,
+        ctx: &WriteCtx,
+        limit: u32,
+    ) -> Result<Written<Vec<board_core::AgentId>>> {
         self.write(ctx, move |m| {
             if limit == 0 {
-                return Ok(ExpirySweep::default());
+                return Ok(Vec::new());
             }
-            let due: Vec<(board_core::AgentId, String)> = {
+            let ids: Vec<board_core::AgentId> = {
                 let mut statement = m
                     .conn
-                    .prepare(
-                        "SELECT id,kind FROM agents WHERE state='active' AND expires_at<=? \
-                         ORDER BY expires_at,id LIMIT ?",
-                    )
+                    .prepare("SELECT id FROM agents WHERE state='active' AND expires_at<=? ORDER BY expires_at,id LIMIT ?")
                     .map_err(db::error)?;
                 let rows = statement
                     .query_map(params![m.ctx.now.0, i64::from(limit)], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        row.get::<_, String>(0)
                     })
                     .map_err(db::error)?;
-                rows.map(|row| {
-                    let (id, kind) = row.map_err(db::error)?;
-                    Ok((id.parse().map_err(db::invalid)?, kind))
-                })
-                .collect::<Result<Vec<_>>>()?
+                rows.map(|row| row.map_err(db::error)?.parse().map_err(db::invalid))
+                    .collect::<Result<Vec<_>>>()?
             };
-            let mut budget = batch;
-            let mut disabled = Vec::new();
-            let mut more = false;
-            let mut skipped = Vec::new();
-            for (id, kind) in due {
-                if budget == 0 {
-                    more = true;
-                    break;
-                }
-                if kind != "human" {
-                    let (marked, remaining) = mark_expired_waits(m, id, budget, &mut skipped)?;
-                    budget = budget.saturating_sub(marked);
-                    if remaining {
-                        more = true;
-                        break;
-                    }
-                }
-                let agent = disable_agent(m, id, Some(ReleaseDetail::Expired))?;
+            for id in &ids {
+                let agent = disable_agent(m, *id, Some(ReleaseDetail::Expired))?;
                 remove_agent_memberships(m, &board_core::AgentRef::from(&agent))?;
-                disabled.push(id);
+                if agent.kind != board_core::AgentKind::Human {
+                    mark_expired_waits(m, *id)?;
+                }
             }
-            Ok(ExpirySweep { disabled, more })
+            Ok(ids)
         })
         .await
     }
@@ -7735,12 +7714,6 @@ fn remove_agent_memberships(m: &mut Mutation<'_>, agent: &board_core::AgentRef) 
     Ok(())
 }
 
-/// Maximum active waits marked per expiry sweep pass.
-pub(crate) const WAIT_MARK_BATCH: u32 = 500;
-/// How many rows a pass reads, as a multiple of the batch size, while it looks
-/// for waits it may mark.
-const WAIT_MARK_SCAN_FACTOR: u32 = 20;
-
 /// Whether the guard refuses any key or string of `card`.
 fn card_holds_token(card: &ItemCard) -> bool {
     let Ok(value) = serde_json::to_value(card) else {
@@ -7749,139 +7722,71 @@ fn card_holds_token(card: &ItemCard) -> bool {
     crate::token_pass::json_holds_token(&value)
 }
 
-/// Marks up to `budget` unmarked active waits on an expired non-human agent
-/// without modifying item cards or versions. Cards that the guard refuses are
-/// left unmarked. Returns the number of waits marked and whether another pass
-/// is needed for the waits that are left.
-fn mark_expired_waits(
-    m: &mut Mutation<'_>,
-    agent: AgentId,
-    budget: u32,
-    skipped: &mut Vec<ItemId>,
-) -> Result<(u32, bool)> {
-    if budget == 0 {
-        return Ok((0, true));
+/// Writes one `target_expired` event for each active wait on an expired
+/// non-human agent, in the order the waits began, without changing the item
+/// cards or their versions. It reads the wait ids first and then one stored
+/// card at a time.
+fn mark_expired_waits(m: &mut Mutation<'_>, agent: AgentId) -> Result<()> {
+    let ids: Vec<ItemId> = {
+        let mut statement = m
+            .conn
+            .prepare(
+                "SELECT i.id FROM items i INDEXED BY items_waiting_since \
+                 WHERE i.waiting_on=?1 ORDER BY i.waiting_since,i.id",
+            )
+            .map_err(db::error)?;
+        let rows = statement
+            .query_map([agent.to_string()], |row| row.get::<_, String>(0))
+            .map_err(db::error)?;
+        rows.map(|row| row.map_err(db::error)?.parse().map_err(db::invalid))
+            .collect::<Result<Vec<_>>>()?
+    };
+    for item_id in ids {
+        let card_json: String = m
+            .conn
+            .query_row(
+                "SELECT card FROM items WHERE id=?1",
+                [item_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(db::error)?;
+        let card: ItemCard = db::decode(&card_json)?;
+        let Some(snapshot) = waiting_snapshot(&card) else {
+            continue;
+        };
+        if wait_text_is_refused(m, Some(&snapshot), &card)? || card_holds_token(&card) {
+            continue;
+        }
+        let board_id = card.board_id;
+        let before = ItemDetail {
+            card: card.clone(),
+            description: Description::default(),
+            mentions: Vec::new(),
+            links: Vec::new(),
+            subscribers: Vec::new(),
+            dependencies: Vec::new(),
+            dependents: Vec::new(),
+            relations: board_core::ItemRelations::default(),
+        };
+        m.emit_with_before(
+            board_id,
+            Some(item_id),
+            EventBody::ItemUpdated {
+                item: card,
+                fields: vec!["waiting_on".into()],
+                changes: Some(vec![ItemChange::WaitingOn {
+                    from: Some(snapshot.clone()),
+                    to: Some(snapshot),
+                    comment: None,
+                    answers: None,
+                    reactivated: false,
+                    target_expired: true,
+                }]),
+            },
+            before,
+        )?;
     }
-    // A card that a guard refuses is never marked. The scan reads past such
-    // cards inside this job, up to a cap, so they cannot hold back the rest.
-    let scan_cap = budget.saturating_mul(WAIT_MARK_SCAN_FACTOR);
-    let mut marked: u32 = 0;
-    let mut scanned: u32 = 0;
-    loop {
-        let want = budget - marked;
-        let rows = unmarked_waits(m, agent, want.saturating_add(1), skipped)?;
-        let limit = usize::try_from(want).map_err(db::invalid)?;
-        let more_rows = rows.len() > limit;
-        for (item_id, card) in rows.into_iter().take(limit) {
-            scanned = scanned.saturating_add(1);
-            let Some(snapshot) = waiting_snapshot(&card) else {
-                skipped.push(item_id);
-                continue;
-            };
-            if wait_text_is_refused(m, Some(&snapshot), &card)? || card_holds_token(&card) {
-                skipped.push(item_id);
-                continue;
-            }
-            let board_id = card.board_id;
-            let before = ItemDetail {
-                card: card.clone(),
-                description: Description::default(),
-                mentions: Vec::new(),
-                links: Vec::new(),
-                subscribers: Vec::new(),
-                dependencies: Vec::new(),
-                dependents: Vec::new(),
-                relations: board_core::ItemRelations::default(),
-            };
-            m.emit_with_before(
-                board_id,
-                Some(item_id),
-                EventBody::ItemUpdated {
-                    item: card,
-                    fields: vec!["waiting_on".into()],
-                    changes: Some(vec![ItemChange::WaitingOn {
-                        from: Some(snapshot.clone()),
-                        to: Some(snapshot),
-                        comment: None,
-                        answers: None,
-                        reactivated: false,
-                        target_expired: true,
-                    }]),
-                },
-                before,
-            )?;
-            marked += 1;
-        }
-        if !more_rows {
-            return Ok((marked, false));
-        }
-        if marked >= budget {
-            // A full batch was marked and unmarked waits are left.
-            return Ok((marked, true));
-        }
-        if scanned >= scan_cap {
-            // Only refused cards were read for a long stretch: stop here, so a
-            // pass that asks for another pass has always marked a full batch.
-            return Ok((marked, false));
-        }
-    }
-}
-
-/// The next `limit` active waits on `agent` that have no `target_expired`
-/// event since the wait began, in `(waiting_since, id)` order, leaving out the
-/// ids in `skipped`. It reads the stored card only.
-fn unmarked_waits(
-    m: &Mutation<'_>,
-    agent: AgentId,
-    limit: u32,
-    skipped: &[ItemId],
-) -> Result<Vec<(ItemId, ItemCard)>> {
-    let mut sql = String::from(
-        "SELECT i.id,i.card FROM items i INDEXED BY items_waiting_since \
-         WHERE i.waiting_on=?1 \
-           AND NOT EXISTS (\
-             SELECT 1 FROM events e \
-             WHERE e.item_id=i.id \
-               AND (i.waiting_since IS NULL OR e.at>=i.waiting_since) \
-               AND e.kind='item_updated' \
-               AND EXISTS (\
-                 SELECT 1 FROM json_each(e.data,'$.changes') c \
-                 WHERE json_extract(c.value,'$.field')='waiting_on' \
-                   AND json_extract(c.value,'$.target_expired')=1 \
-                   AND json_extract(c.value,'$.to.agent.id')=?1\
-               )\
-           )",
-    );
-    let mut values: Vec<Value> = vec![Value::Text(agent.to_string())];
-    if skipped.is_empty() {
-        sql.push_str(" ORDER BY i.waiting_since,i.id LIMIT ?2");
-    } else {
-        let skipped_json = serde_json::Value::Array(
-            skipped
-                .iter()
-                .map(|id| serde_json::Value::String(id.to_string()))
-                .collect(),
-        )
-        .to_string();
-        sql.push_str(" AND i.id NOT IN (SELECT value FROM json_each(?2))");
-        values.push(Value::Text(skipped_json));
-        sql.push_str(" ORDER BY i.waiting_since,i.id LIMIT ?3");
-    }
-    values.push(Value::Integer(i64::from(limit)));
-    let mut statement = m.conn.prepare(&sql).map_err(db::error)?;
-    let mapped = statement
-        .query_map(rusqlite::params_from_iter(values), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(db::error)?;
-    mapped
-        .map(|row| {
-            let (id, card_json) = row.map_err(db::error)?;
-            let id: ItemId = id.parse().map_err(db::invalid)?;
-            let card: ItemCard = db::decode(&card_json)?;
-            Ok((id, card))
-        })
-        .collect()
+    Ok(())
 }
 
 pub(crate) fn waiting_snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
