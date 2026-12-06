@@ -13,7 +13,7 @@ use board_store::{
     BATCH_FAILING_LIMIT_MS, CHANNEL_PROBE_INTERVAL_MS, DeliveryBatch, DeliveryOutcome,
     HookMessages, StoreError, WAIT_BACKOFF_CAP_MS,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 
 const ACTIVE: &str = "('pending','retrying','in_flight')";
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1351,24 +1351,28 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
         let mut statement = m
             .conn
             .prepare(
-                "SELECT d.batch_data,d.attempt FROM deliveries d
+                "SELECT d.batch_data,d.attempt,d.channel_id FROM deliveries d
                  JOIN delivery_channels c ON c.id=d.channel_id
                  WHERE d.state='in_flight' AND d.batch_data IS NOT NULL
-                   AND (d.started_at IS NULL OR d.started_at + (COALESCE(json_extract(c.data,'$.timeout_secs'),60)+60)*1000 < ?)
+                   AND (d.started_at IS NULL OR d.started_at + (COALESCE(CASE WHEN json_valid(c.data) THEN json_extract(c.data,'$.timeout_secs') END,60)+60)*1000 < ?)
                  ORDER BY d.seq",
             )
             .map_err(db::error)?;
         statement
             .query_map([m.ctx.now.0], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+                Ok((
+                    row.get::<_, Value>(0)?,
+                    row.get::<_, Value>(1)?,
+                    row.get::<_, Value>(2)?,
+                ))
             })
             .map_err(db::error)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db::error)?
     };
     let (mut unreadable, mut unwritable) = (0_u32, 0_u32);
-    for (data, attempt) in expired {
-        match reclaim_row(m, &data, attempt)? {
+    for (data, attempt, channel) in expired {
+        match reclaim_row(m, data, attempt, channel)? {
             None => {}
             Some(RowFailure::Decode) => unreadable += 1,
             Some(RowFailure::Store) => unwritable += 1,
@@ -1383,7 +1387,7 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
 }
 /// Why one expired row was skipped; the row's text is never logged.
 enum RowFailure {
-    /// A record of the row cannot be decoded.
+    /// A record of the row cannot be read.
     Decode,
     /// A statement or event write for the row failed.
     Store,
@@ -1398,10 +1402,26 @@ impl From<StoreError> for RowFailure {
 /// Reclaims one expired in-flight row in a savepoint of its own. `Ok(Some)`:
 /// the row is skipped and nothing of it stays (no state change, no event, no
 /// channel error). `Err`: the savepoint itself failed, so the pass fails.
-fn reclaim_row(m: &mut Mutation<'_>, data: &str, attempt: u32) -> Result<Option<RowFailure>> {
-    let Ok(batch) = db::decode::<DeliveryBatch>(data) else {
+fn reclaim_row(
+    m: &mut Mutation<'_>,
+    data: Value,
+    attempt: Value,
+    channel: Value,
+) -> Result<Option<RowFailure>> {
+    let (Value::Text(data), Value::Integer(attempt), Value::Text(channel)) =
+        (data, attempt, channel)
+    else {
         return Ok(Some(RowFailure::Decode));
     };
+    let Ok(attempt) = u32::try_from(attempt) else {
+        return Ok(Some(RowFailure::Decode));
+    };
+    let Ok(batch) = db::decode::<DeliveryBatch>(&data) else {
+        return Ok(Some(RowFailure::Decode));
+    };
+    if batch.channel.id != channel {
+        return Ok(Some(RowFailure::Decode));
+    }
     let lengths = (
         m.events.len(),
         m.inbox_events.len(),
@@ -1434,6 +1454,12 @@ fn reclaim_in_savepoint(
     batch: DeliveryBatch,
     attempt: u32,
 ) -> std::result::Result<(), RowFailure> {
+    m.conn
+        .execute(
+            "UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key=? AND state='in_flight'",
+            params![m.ctx.now.0, batch.key],
+        )
+        .map_err(db::error)?;
     let found = m
         .conn
         .query_row(
@@ -1444,21 +1470,9 @@ fn reclaim_in_savepoint(
         .optional()
         .map_err(db::error)?;
     let Some((channel, dead)) = found else {
-        m.conn
-            .execute(
-                "UPDATE deliveries SET state='cancelled',finished_at=? WHERE batch_key=? AND state='in_flight'",
-                params![m.ctx.now.0, batch.key],
-            )
-            .map_err(db::error)?;
-        return Ok(());
+        return Err(RowFailure::Decode);
     };
     let channel: DeliveryChannel = db::decode(&channel).map_err(|_| RowFailure::Decode)?;
-    m.conn
-        .execute(
-            "UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key=? AND state='in_flight'",
-            params![m.ctx.now.0, batch.key],
-        )
-        .map_err(db::error)?;
     crate::inbox::emit(
         m,
         batch.agent.id,
