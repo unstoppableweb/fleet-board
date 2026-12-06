@@ -1266,7 +1266,7 @@ test("the property pickers show no token: label, group, agent and item names, th
 // preview, and a deleted board. Each fake is checked whole and by halves, so a token split across
 // two lines or elements is found too. Each surface's result is a boolean, all asserted at the end:
 // a failure names every surface that leaked and never prints a token.
-const GATE = { board: "v2".repeat(26), status: "w3".repeat(26), label: "x4".repeat(26), member: "y5".repeat(26), project: "z6".repeat(26), pr: "a7".repeat(26), pr2: "f7".repeat(26), wrapped: "c3".repeat(26), file: "b2".repeat(26), cutA: "g5".repeat(26), cutB: "h6".repeat(26), gone: "e5".repeat(26) };
+const GATE = { board: "v2".repeat(26), status: "w3".repeat(26), label: "x4".repeat(26), member: "y5".repeat(26), candidate: "n3".repeat(26), project: "z6".repeat(26), pr: "a7".repeat(26), pr2: "f7".repeat(26), wrapped: "c3".repeat(26), file: "b2".repeat(26), cutA: "g5".repeat(26), cutB: "h6".repeat(26), gone: "e5".repeat(26) };
 
 test("every gate surface shows no token, whole or in part", async ({ page }) => {
   const state = readState();
@@ -1296,6 +1296,8 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await rpc(state, "create_label", { board, name: labelName }, viewer);
   const member = await newAgent(state, "gate-member", "agent", `Ops ${shown.seed(`bat_${GATE.member}`)}`);
   await joinBoard(state, board, member);
+  // Not a member: it appears only in the Add Member picker.
+  const candidate = await newAgent(state, "gate-candidate", "agent", `Ops ${shown.seed(`bat_${GATE.candidate}`)}`);
   await rpc(state, "create_item", { board, kind: "project", title: `Plan ${shown.seed(`bat_${GATE.project}`)}` }, viewer);
   const task = await createTask(state, board, "Gate task", { labels: [labelName], pull_requests: ["acme/web#2", `acme/${shown.seed(`bat_${GATE.pr}`)}#1`] }, viewer);
   const ref = `${board}#${task.item.number}`;
@@ -1373,6 +1375,8 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
     await page.locator(`[data-testid="settings-nav"][data-section="${section}"]`).click();
     await expect(page.getByTestId("board-settings")).toHaveAttribute("data-section", section);
     await expect(sectionRows[section]!.first()).toBeVisible();
+    // The picker's agents load after the section opens: its option for the candidate is the sign that it is drawn.
+    if (section === "members") await expect(page.getByTestId("member-add-agent").locator(`option[value="${candidate.agent.id}"]`)).toHaveCount(1);
     await frames(page);
     await check(`settings ${section}`);
   }
