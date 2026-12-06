@@ -15,16 +15,15 @@ import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { bridge } from "./bridge";
 import { Column } from "./Column";
-import { InboxButton, type InboxUi } from "./Inbox";
-import { WaitingEntry, type WaitingUi } from "./Waiting";
+import type { InboxUi } from "./Inbox";
+import type { WaitingUi } from "./Waiting";
 import { waitingEntry, type Identity } from "../session";
 import { hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
 import { FindPr, hasPullRequests } from "./PullRequests";
 import { filtersActive, matchesFilters, sortByActivity, STALE_OPTIONS, STATUS_CATEGORIES, type CardFilters } from "../filters";
 import { minuteNow } from "./clock";
 import { parsePrFilter } from "../pullRequests";
-import { SignedIn } from "./SignedIn";
-import { Brand, TopbarMore } from "./Topbar";
+import { createToast, Topbar, TopbarMore } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
 import { propertyPicker, propertyShortcuts } from "./properties";
@@ -48,27 +47,11 @@ const CreateItemForm = lazyPanel(() => import("./CreateItemForm").then((m) => m.
  * The item panel, loaded the first time a card (or an item link) opens:
  * the board, its cards and counts render without it.
  */
-const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item");
+export const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item");
 /** The Markdown renderer (parser and DOM builder), loaded when instructions first show: it isn't needed for the first paint. */
 const Markdown = lazyPanel(() => import("./Markdown").then((m) => m.Markdown), "the instructions");
 
 const CATEGORY_NAME: Record<string, string> = { backlog: "Backlog", queued: "Queued", active: "Active", review: "Review", blocked: "Blocked", done: "Done" };
-
-const STATE_LABEL: Record<ConnectionState, string> = {
-  connecting: "Connecting…",
-  live: "Live",
-  reconnecting: "Reconnecting…",
-  offline: "Offline",
-};
-
-export function Connection(props: { state: ConnectionState }): JSX.Element {
-  return (
-    <span class="conn" data-testid="connection" data-state={props.state} role="status" title={STATE_LABEL[props.state]}>
-      <span class="conn-dot" aria-hidden="true" />
-      <span class="conn-label">{STATE_LABEL[props.state]}</span>
-    </span>
-  );
-}
 
 /**
  * A board's orchestration instructions: markdown, rendered as DOM with raw
@@ -234,7 +217,7 @@ export function BoardView(props: {
   const [conn, setConn] = createSignal<ConnectionState>("connecting");
   const [loaded, setLoaded] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  const [toast, setToast] = createSignal<string | null>(null);
+  const { notify, view: toast, dispose: disposeToast } = createToast();
   const [announcement, setAnnouncement] = createSignal("");
   const [dragging, setDragging] = createSignal<string | null>(null);
   const [labelFilter, setLabelFilter] = createSignal("");
@@ -289,7 +272,6 @@ export function BoardView(props: {
     return b === null ? null : { id: b.id, slug: b.slug };
   });
   let stream: EventStream | null = null;
-  let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
   const filters = (): CardFilters => ({ label: labelFilter(), project: projectFilter(), pr: prFilter(), category: categoryFilter(), staleMs: ownerActivity ? staleFilter() : 0 });
   const filtering = (): boolean => filtersActive(filters()) || query().trim() !== "";
@@ -345,13 +327,6 @@ export function BoardView(props: {
     if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
     if (isApiError(e) && e.code === "not_found") setError(`No board named “${props.slug}”.`);
     else setError(e instanceof Error ? e.message : String(e));
-  };
-
-  const notify = (text: string): void => {
-    // Scanned when it is added (gate 2): the toast's text, its live region and any copy of it.
-    setToast(redactText(text));
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => setToast(null), 5000);
   };
 
   let untrackStream = (): void => undefined;
@@ -421,7 +396,7 @@ export function BoardView(props: {
     offMoved();
     offReloaded();
     controller.dispose();
-    clearTimeout(toastTimer);
+    disposeToast();
   });
 
   const statuses = createMemo(() => {
@@ -851,71 +826,72 @@ export function BoardView(props: {
 
   return (
     <div class="app">
-      <header class="topbar">
-        <Brand />
-        <span class="crumb-sep" aria-hidden="true">
-          /
-        </span>
-        <h1 class="board-name" title={redactText(board()?.name ?? props.slug)}>
-          {redactText(board()?.name ?? props.slug)}
-        </h1>
-        <Show when={board()}>
-          {(b) => (
-            <span class="board-slug" title={b().slug}>
-              {b().slug}
-            </span>
-          )}
-        </Show>
-        <span class="spacer" />
-        {/* The board's actions: inline when there is room, else behind ⋯ (shell.css). */}
-        <div class="topbar-actions">
+      <Topbar
+        client={props.client}
+        identity={props.identity}
+        title={redactText(board()?.name ?? props.slug)}
+        titleTooltip={redactText(board()?.name ?? props.slug)}
+        afterTitle={
           <Show when={board()}>
             {(b) => (
-              <button
-                type="button"
-                class="tool"
-                data-testid="instructions-toggle"
-                aria-expanded={showInstructions()}
-                aria-controls="instructions-panel"
-                onClick={toggleInstructions}
-              >
-                Instructions <span class="version">v{b().instructions_version}</span>
-              </button>
+              <span class="board-slug" title={b().slug}>
+                {b().slug}
+              </span>
             )}
           </Show>
-          <Show when={activityFeature && board()}>
-            <button type="button" class="tool" data-testid="activity-toggle" aria-expanded={showActivity()} aria-controls="activity-panel" onClick={toggleActivity}>
-              Activity
-            </button>
-          </Show>
-          <Show when={board()}>
-            <button type="button" class="tool" data-testid="members-toggle" aria-expanded={showMembers()} aria-controls="members-panel" onClick={toggleMembers}>
-              Members
-            </button>
-          </Show>
-          <Show when={board()}>
-            <a
-              class="tool gear"
-              href={settingsHash(slug())}
-              data-testid="board-settings-open"
-              aria-label="Board settings"
-              title="Board settings"
-              aria-current={settingsOpen() ? "page" : undefined}
-            >
-              ⚙
-            </a>
-          </Show>
-          <SettingsMenu settings={settings} change={changeSettings} />
-        </div>
-        <TopbarMore items={moreItems} onSelect={moreSelect} />
-        <Show when={prFeature}>
-          <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
-        </Show>
-        <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} />
-        <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-        <SignedIn agent={props.client.agent} identity={props.identity} />
-        <Connection state={outOfSync() ? "offline" : conn()} />
-      </header>
+        }
+        actions={
+          <>
+            {/* The board's actions: inline when there is room, else behind ⋯ (shell.css). */}
+            <div class="topbar-actions">
+              <Show when={board()}>
+                {(b) => (
+                  <button
+                    type="button"
+                    class="tool"
+                    data-testid="instructions-toggle"
+                    aria-expanded={showInstructions()}
+                    aria-controls="instructions-panel"
+                    onClick={toggleInstructions}
+                  >
+                    Instructions <span class="version">v{b().instructions_version}</span>
+                  </button>
+                )}
+              </Show>
+              <Show when={activityFeature && board()}>
+                <button type="button" class="tool" data-testid="activity-toggle" aria-expanded={showActivity()} aria-controls="activity-panel" onClick={toggleActivity}>
+                  Activity
+                </button>
+              </Show>
+              <Show when={board()}>
+                <button type="button" class="tool" data-testid="members-toggle" aria-expanded={showMembers()} aria-controls="members-panel" onClick={toggleMembers}>
+                  Members
+                </button>
+              </Show>
+              <Show when={board()}>
+                <a
+                  class="tool gear"
+                  href={settingsHash(slug())}
+                  data-testid="board-settings-open"
+                  aria-label="Board settings"
+                  title="Board settings"
+                  aria-current={settingsOpen() ? "page" : undefined}
+                >
+                  ⚙
+                </a>
+              </Show>
+              <SettingsMenu settings={settings} change={changeSettings} />
+            </div>
+            <TopbarMore items={moreItems} onSelect={moreSelect} />
+            <Show when={prFeature}>
+              <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
+            </Show>
+          </>
+        }
+        waiting={props.waiting}
+        inbox={props.inbox}
+        connection={outOfSync() ? "offline" : conn()}
+      />
       <div class="toolbar" hidden={settingsOpen()} inert={pageOpen()}>
         <Show when={board() && !deleted()}>
           <button
@@ -1337,13 +1313,7 @@ export function BoardView(props: {
         <Palette providers={paletteProviders} placeholder={kind === "project" ? "Find a project" : "Find a task"} onClose={() => setPaletteOpen(false)} />
       </Show>
       {picker.menu()}
-      <Show when={toast()}>
-        {(text) => (
-          <div class="toast" role="alert" data-testid="toast">
-            {redactText(text())}
-          </div>
-        )}
-      </Show>
+      {toast()}
       <div class="sr-only" aria-live="assertive">
         {redactText(announcement())}
       </div>
