@@ -619,8 +619,9 @@ Every UI response carries
   one), the tab signed out, with the "isn't valid" notice (
   #79's case of the listener's origin with nothing stored). Such a token is
   stored only once that `hello` names a human, and only compare-and-set
-  (`keepTokenIf`): over nothing, over itself, or, after the viewer chose
-  Sign in, over the token stored then. An adoption without asking (the
+  (`keepTokenIf`): over nothing or, after the viewer chose Sign in, over
+  the token stored then; a token that is already stored is not written
+  again. An adoption without asking (the
   tab's own link included) never replaces another token, so a token another
   tab stored meanwhile is never overwritten;
   until then a `hello` that failed some other way leaves the tab checking,
