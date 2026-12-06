@@ -1105,6 +1105,8 @@ it). Registered
   "Statuses", "Labels"; nothing counts once access is lost), through the
   page's `trackDirty`;
 - the comment box, "a comment": text typed or files chosen;
+- the item panel, "files uploading": files still being sent, even after
+  the posting editor has cleared its draft;
 - comment threads, "a reply": the page keeps each thread's draft (text
   typed, files chosen, its idempotency key, a reply in flight) for its
   life, by account, store, item and root (`keptThreadUi` in
@@ -1121,9 +1123,9 @@ it). Registered
   (`replyDrafts` in `waitingState.ts`), so a move or a switch asks
   nothing, and one registration at the top of `WaitingSection.tsx`, for
   the unload only, warns on a reload or a tab close while any text is
-  kept, also after its section unmounted; its chosen files are not kept
-  and ask before a move, "a reply's files"; and the open Ask form with a
-  question typed, "a question to ask";
+  kept, also after its section unmounted; its chosen files stay in the
+  section if the wait ends and ask before a move, "a reply's files"; and
+  the open Ask form with a question typed, "a question to ask";
 - the item panel's link form, "a link" (a target or a title typed), the
   pull-request input, "a pull request", and the move dialog's message, "a
   move message" (PR #93 gate);
@@ -2101,8 +2103,9 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
   kinds): who is waited on, who asked (`waiting_by`), when, the question;
   Clear
-  (`clear_waiting`); "Ask…" (an agent picker without the signed-in human,
-  a question, `set_waiting`; asking again replaces the wait). A question
+  (`clear_waiting` with the loaded item version); "Ask…" (an agent picker
+  without the signed-in human, a question, `set_waiting`; asking again
+  replaces the wait). A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
@@ -2111,15 +2114,16 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Quick reply** (`waiting-reply`, `WaitingSection.tsx`): directly below
   the highlight when the wait is on the signed-in agent, a markdown box
   (`waiting-reply-text`) whose Reply (`waiting-reply-post`) or Ctrl/Cmd+Enter
-  posts a normal comment through `ItemController.addComment` with an
-  idempotency key per draft (`draftKey.ts`, unit-tested; the draft is the
-  text and the question it answers: a retry of the same draft after a
-  failure replays rather than posting twice, while edited text or a
-  replaced question gets a fresh key). A question replaced under a draft
-  is said (`waiting-reply-status`, `data-changed`) and the text kept. The
+  posts a normal comment through `ItemController.replyToWait`. It re-reads
+  the item to confirm the wait and sends the version it read with an
+  idempotency key per draft (`draftKey.ts`, unit-tested). A retry after a
+  lost response resends the same parameters and key without re-reading the
+  wait. A confirmed version conflict, edited text, or a replaced question
+  gets a fresh key on the next send. A question replaced under a draft is
+  said (`waiting-reply-status`, `data-changed`) and the text kept. The
   box is read-only while posting and once posted, so nothing typed then is
-  lost; it says "Posted" and clears, and the highlight and the box go when
-  the clearing event updates the card.
+  lost; it says "Posted" and clears. If the wait ends while files are
+  selected, the draft stays visible and read-only while the files remain.
 - **History** (`history.ts`): a wait asked or asked again is the row
   `waiting on @x` with the question as `Described.question`; the item
   feed shows it like a comment (`wait-entry`: the asker as `@name` like a

@@ -67,6 +67,11 @@ export function relatedRef(item: { board_id: string; number: number }, board: st
   return other === undefined ? `#${item.number} (another board)` : `${other}#${item.number}`;
 }
 
+export function pickedTaskRef(ref: string, card: Pick<ItemCard, "board_id" | "number"> | undefined, boardId: string, addressBoard?: string): string {
+  if (addressBoard === undefined || card === undefined) return ref;
+  return card.board_id === boardId ? `#${card.number}` : `${card.board_id}#${card.number}`;
+}
+
 /** A task typed in the pickers: `#12` or `12` (this board), `board#12` (any board). */
 export interface TypedTask {
   /** The item ref sent: `<board-slug>#12`. */

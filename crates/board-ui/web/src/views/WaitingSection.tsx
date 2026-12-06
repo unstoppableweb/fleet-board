@@ -9,11 +9,11 @@
 import { createEffect, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
-import { errorCode } from "../api/client";
+import { errorCode, errorReason } from "../api/client";
 import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { DraftKey } from "../draftKey";
 import { agentLabel } from "../store/agents";
-import type { ItemController } from "../store/itemController";
+import { waitIdentity, type ItemController } from "../store/itemController";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
 import type { MentionDirectory } from "./MentionField";
@@ -95,10 +95,7 @@ export function WaitingSection(p: {
     return p.controller.reloading;
   };
   /** Which question waits: a re-ask (even of the same agent) is another one. */
-  const waitId = (): string => {
-    const c = card();
-    return `${c?.waiting_on?.id ?? ""}\n${c?.waiting_since ?? ""}\n${c?.waiting_question ?? ""}`;
-  };
+  const waitId = (): string => waitIdentity(card());
   const candidates = (): Agent[] => (p.agents() ?? []).filter((a) => a.state === "active" && a.id !== p.self);
   const ask = (e: SubmitEvent): void => {
     e.preventDefault();
@@ -206,6 +203,8 @@ export function WaitingSection(p: {
   };
   // Whether the quick reply holds text (also after a remount, from `replyDrafts`).
   const [replyHasText, setReplyHasText] = createSignal(false);
+  const [replyFiles, setReplyFiles] = createSignal<File[]>([]);
+  onCleanup(registerDraft("a reply's files", () => replyFiles().length > 0));
   createEffect(() => {
     if (card()?.id !== undefined && p.self !== null) setReplyHasText((replyDrafts.get(formsKey())?.text ?? "").trim() !== "");
   });
@@ -334,19 +333,22 @@ export function WaitingSection(p: {
           );
         }}
       </For>
-      {/* The quick reply under a plain wait; kept (read-only) while it holds text after the asker
-          turned the wait into questions, until dismissed. */}
-      <Show when={mineToAnswer() && (questions() === undefined || replyHasText())}>
+      {/* Keep the reply read-only when a changed or closed wait leaves a visible draft. */}
+      <Show when={(mineToAnswer() && (questions() === undefined || replyHasText())) || replyFiles().length > 0}>
         <QuickReply
           controller={p.controller}
           write={p.write}
           frozen={frozen}
           asker={card()?.waiting_by?.name}
           wait={waitId}
+          same={(fresh, wait) => fresh.waiting_on?.id === p.self && waitIdentity(fresh) === wait}
           directory={p.directory}
           waitingOn={() => card()?.waiting_on?.id}
           draftKey={formsKey()}
           superseded={() => questions() !== undefined}
+          closed={() => !mineToAnswer()}
+          files={replyFiles}
+          setFiles={setReplyFiles}
           onText={setReplyHasText}
           attach={p.attach}
         />
@@ -419,12 +421,16 @@ function QuickReply(p: {
   frozen: () => boolean;
   asker: string | undefined;
   wait: () => string;
+  same: (fresh: ItemCard, wait: string) => boolean;
   directory?: MentionDirectory;
   waitingOn: () => string | undefined;
   /** Where its text is kept for the page's life (by agent and item). */
   draftKey: string;
   /** The asker turned the wait into questions: the reply is kept read-only, with a notice. */
   superseded: () => boolean;
+  closed: () => boolean;
+  files: () => File[];
+  setFiles: (files: File[]) => void;
   /** Told whether the reply holds text. */
   onText: (has: boolean) => void;
   /** The panel's attachments (with the feature): the quick reply attaches files as the comment box does. */
@@ -442,19 +448,17 @@ function QuickReply(p: {
     p.onText(value.trim() !== "");
   };
   // Files for the reply (picked, pasted or dropped), attached once it is posted, as in the comment box.
-  const [files, setFiles] = createSignal<File[]>([]);
+  const { files, setFiles } = p;
   const [busy, setBusy] = createSignal(false);
-  // The reply's text is kept for the page's life (`replyDrafts`, guarded for the unload at the top of
-  // this module). Its picked files are not kept, so they still ask before a move.
-  onCleanup(registerDraft("a reply's files", () => files().length > 0));
   /** The question a reply was posted for: posted until it is cleared or replaced. */
   const [postedFor, setPostedFor] = createSignal<string | null>(null);
   const posted = (): boolean => postedFor() !== null && postedFor() === p.wait();
   const keys = new DraftKey();
   const changed = (): boolean => draftFor() !== null && draftFor() !== p.wait();
+  const readOnly = (): boolean => busy() || posted() || p.superseded() || p.closed();
   const post = (): void => {
     const text = body();
-    if (busy() || posted() || p.frozen() || p.superseded() || text.trim() === "" || commentBytes(text) > MAX_COMMENT_BYTES) return;
+    if (readOnly() || p.frozen() || text.trim() === "" || commentBytes(text) > MAX_COMMENT_BYTES) return;
     const wait = p.wait();
     const key = keys.for(`${wait}\n${text}`);
     setDraftFor(wait);
@@ -462,7 +466,10 @@ function QuickReply(p: {
     const chosen = env === undefined ? [] : files();
     void p
       .write("post the reply", setBusy, async () => {
-        const result = await p.controller.addComment(text, "comment", key);
+        const result = await p.controller.replyToWait(text, key, (fresh) => p.same(fresh, wait)).catch((error: unknown) => {
+          if (error instanceof Error && errorReason(error.cause) === "version_mismatch") keys.settle(key);
+          throw error;
+        });
         if (chosen.length === 0 || env === undefined) return;
         // The reply first (it answers and clears the wait), then each file on it.
         try {
@@ -481,6 +488,7 @@ function QuickReply(p: {
       });
   };
   const status = (): string => {
+    if (p.closed()) return "This question is no longer waiting on you.";
     if (p.superseded()) return "The question became a set of questions: your reply stays here, read-only. Answer them above.";
     if (posted()) return "Posted. The question clears when the update arrives.";
     if (changed()) return "The question changed since you started: check your reply, it answers the new one.";
@@ -501,12 +509,12 @@ function QuickReply(p: {
         testid="waiting-reply-text"
         label="Reply (markdown)"
         size="reply"
-        readOnly={busy() || posted() || p.superseded()}
+        readOnly={readOnly()}
         placeholder={p.asker ? `Reply to @${p.asker}` : "Reply"}
         value={body()}
         directory={p.directory}
         waitingOn={p.waitingOn}
-        onFiles={p.attach ? (chosen) => !(busy() || posted()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
+        onFiles={p.attach ? (chosen) => !readOnly() && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
         onInput={(value) => {
           // A draft belongs to the question shown when it was started.
           if (value.trim() === "") setDraftFor(null);
@@ -532,9 +540,9 @@ function QuickReply(p: {
         </Show>
         <CommentSize text={body()} />
         <Show when={p.attach}>
-          <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || posted() || p.frozen() || p.superseded()} setNotice={(text) => p.attach?.setNotice(text)} />
+          <CommentFiles files={files} setFiles={(next) => { if (!busy() && (!readOnly() || next.length < files().length)) setFiles(next); }} disabled={() => readOnly() || p.frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
         </Show>
-        <Button variant="primary" size="sm" type="submit" testid="waiting-reply-post" disabled={busy() || posted() || p.frozen() || p.superseded() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
+        <Button variant="primary" size="sm" type="submit" testid="waiting-reply-post" disabled={readOnly() || p.frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
           {busy() ? "Posting…" : "Reply"}
         </Button>
       </div>

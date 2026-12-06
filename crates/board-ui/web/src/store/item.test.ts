@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
+import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, RequestMeta, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
+import { unsavedPlaces } from "../navGuard";
 import { ItemStore, MAX_EARLY } from "./item";
-import { COMMENT_PAGE, ItemController, MAX_PENDING, ReloadPendingError, type AttachmentTransport } from "./itemController";
+import { COMMENT_PAGE, ItemController, MAX_PENDING, registerUploadGuard, ReloadPendingError, waitIdentity, type AttachmentTransport } from "./itemController";
 import { BoardController } from "./controller";
 import { mergeFeed } from "./feed";
 
@@ -663,10 +664,13 @@ describe("ItemController: replies and resolutions", () => {
   it("sends an owed reply file again with its first key, so the daemon replays it and the reply holds it once", async () => {
     const held: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, comment_id: "cmt_mine", name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
     const sent: UploadMeta[] = [];
+    let release = (): void => undefined;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
     // The daemon replays a known key: the second upload with "file-key" writes nothing new.
     const attachments: AttachmentTransport = {
       upload: async (meta) => {
         sent.push(meta);
+        await pending;
         return { attachment: held, cursor: cursor(9), replayed: sent.filter((m) => m.idempotency_key === meta.idempotency_key).length > 1 };
       },
       download: () => Promise.reject(new Error("unused")),
@@ -676,8 +680,20 @@ describe("ItemController: replies and resolutions", () => {
     await c.load();
     await settle();
     const file = { name: "one.txt", blob: new Blob(["one"]), key: "file-key" };
+    const removeGuard = registerUploadGuard(c);
+    const uploading = c.uploadAttachments([file], "cmt_mine");
+    try {
+      expect(c.uploadCount).toBe(1);
+      expect(unsavedPlaces()).toContain("files uploading");
+      release();
+      expect((await uploading).attached.map((attachment) => attachment.id)).toEqual(["att_one"]);
+      expect(c.uploadCount).toBe(0);
+      expect(unsavedPlaces()).not.toContain("files uploading");
+    } finally {
+      release();
+      removeGuard();
+    }
     // The first upload lands, but its panel closed before it learned that; the next panel sends the owed file again.
-    expect((await c.uploadAttachments([file], "cmt_mine")).attached.map((a) => a.id)).toEqual(["att_one"]);
     expect((await c.uploadAttachments([file], "cmt_mine")).attached.map((a) => a.id)).toEqual(["att_one"]);
     await settle();
     expect(sent.map((m) => m.idempotency_key)).toEqual(["file-key", "file-key"]);
@@ -700,6 +716,107 @@ describe("ItemController: replies and resolutions", () => {
 // ---- The controller ----------------------------------------------------------
 
 describe("ItemController", () => {
+  const asked = { waiting_on: { id: "agt_me", name: "me" }, waiting_by: { id: "agt_h", name: "human" }, waiting_since: 100, waiting_question: "Ship it?" };
+  const waitReads = {
+    get_board: () => boardInfo,
+    list_comments: () => page([], 5),
+    item_history: () => page([], 5),
+  };
+
+  it("guards Clear with the loaded version", async () => {
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }),
+      clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    await controller.clearWaiting();
+    expect(fake.calls.find((call) => call.method === "clear_waiting")?.params).toEqual({ item: itemId, if_version: 7 });
+  });
+
+  it("re-reads a wait before replying and refuses a replacement with the same text and time", async () => {
+    const replaced = { ...asked, waiting_by: { id: "agt_other", name: "other" } };
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: (_params, read) => ({ item: detail(6 + read, "", read === 1 ? asked : replaced), cursor: cursor(4 + read) }),
+      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(7), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const shown = waitIdentity(controller.store.card);
+    await expect(controller.replyToWait("Yes.", "key-1", (item) => waitIdentity(item) === shown)).rejects.toThrow("The question changed");
+    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([]);
+    const replacement = waitIdentity(controller.store.card);
+    await controller.replyToWait("Yes.", "key-2", (item) => waitIdentity(item) === replacement);
+    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([
+      { method: "add_comment", params: { item: itemId, body: "Yes.", kind: "comment", if_version: 9 } },
+    ]);
+  });
+
+  it.each([
+    { question: "Ship it?", refusal: "The item changed. Check it, then send again." },
+    { question: "Ship it now?", refusal: "The question changed. Read the new question first." },
+  ])("refreshes and refuses a version conflict when the current question is $question", async ({ question, refusal }) => {
+    const fresh = { ...asked, title: "New title", waiting_question: question };
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: (_params, read) => ({ item: detail(6 + read, "", read >= 3 ? fresh : asked), cursor: cursor(4 + read) }),
+      add_comment: (_params, write) => {
+        if (write === 1) throw conflict("version_mismatch");
+        return { comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(10), replayed: false };
+      },
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const shown = waitIdentity(controller.store.card);
+    const same = (item: ItemCard): boolean => waitIdentity(item) === shown;
+    await expect(controller.replyToWait("Yes.", "key-1", same)).rejects.toThrow(refusal);
+    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(3);
+    expect(fake.calls.filter((call) => call.method === "add_comment")).toEqual([
+      { method: "add_comment", params: { item: itemId, body: "Yes.", kind: "comment", if_version: 8 } },
+    ]);
+    expect(controller.store.card).toMatchObject({ ...fresh, version: 9 });
+    expect(controller.store.commentCount).toBe(0);
+    if (question === asked.waiting_question) {
+      await controller.replyToWait("Yes.", "key-2", same);
+      expect(fake.calls.filter((call) => call.method === "add_comment").at(-1)?.params.if_version).toBe(10);
+    }
+  });
+
+  it("replays a committed quick reply after its response is lost and the wait is gone", async () => {
+    const posted = comment("cmt_r", 2);
+    let committed = false;
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: (_params, read) => ({ item: detail(6 + read, "", committed ? {} : asked), cursor: cursor(4 + read) }),
+      add_comment: () => {
+        if (!committed) {
+          committed = true;
+          throw new Error("response lost");
+        }
+        return { comment: posted, comment_count: 1, cursor: cursor(7), replayed: true };
+      },
+    });
+    const keys: RequestMeta[] = [];
+    const rpc: Rpc = (method, params, signal, meta) => {
+      if (method === "add_comment" && meta !== undefined) keys.push(meta);
+      return fake.rpc(method, params, signal, meta);
+    };
+    const controller = new ItemController(rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const shown = waitIdentity(controller.store.card);
+    const same = (item: ItemCard): boolean => waitIdentity(item) === shown;
+    await expect(controller.replyToWait("Yes.", "reply-key", same)).rejects.toThrow("response lost");
+    await expect(controller.replyToWait("Yes.", "reply-key", same)).resolves.toMatchObject({ comment: posted, replayed: true });
+    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(2);
+    expect(fake.calls.filter((call) => call.method === "add_comment").map((call) => call.params)).toEqual([
+      { item: itemId, body: "Yes.", kind: "comment", if_version: 8 },
+      { item: itemId, body: "Yes.", kind: "comment", if_version: 8 },
+    ]);
+    expect(keys).toEqual([{ idempotency_key: "reply-key" }, { idempotency_key: "reply-key" }]);
+  });
+
   it("loads the item, comments and history, and replays events received while loading", async () => {
     let answer: (value: unknown) => void = () => undefined;
     const fake = fakeRpc({
