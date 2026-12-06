@@ -2079,6 +2079,43 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
             .is_some_and(|message| message.contains("cannot be used with")),
         "{wait_conflict}"
     );
+    // A stale `--if-version` refuses the clear and the wait stays; the current
+    // version clears it.
+    let wait_version = unchanged["item"]["version"]
+        .as_u64()
+        .context("version of the active wait")?;
+    let stale_clear = board.output(
+        &[
+            "--json",
+            "-b",
+            "web",
+            "task",
+            "ask",
+            tid,
+            "--clear",
+            "--if-version",
+            &(wait_version - 1).to_string(),
+        ],
+        4,
+    )?;
+    let stale_clear: Value = serde_json::from_slice(&stale_clear.stderr)?;
+    assert_eq!(
+        stale_clear["error"]["details"]["reason"],
+        "version_mismatch"
+    );
+    let still_waiting = board.json(&["-b", "web", "task", "show", tid])?;
+    assert_eq!(still_waiting["item"]["waiting_on"]["name"], "wait-owner");
+    let guarded_clear = board.json(&[
+        "-b",
+        "web",
+        "task",
+        "ask",
+        tid,
+        "--clear",
+        "--if-version",
+        &wait_version.to_string(),
+    ])?;
+    assert!(guarded_clear["item"].get("waiting_on").is_none());
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     board.json(&["-b", "web", "task", "subscribe", tid])?;

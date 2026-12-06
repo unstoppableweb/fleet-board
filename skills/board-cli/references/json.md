@@ -188,8 +188,8 @@ no `wait_id`". `if_version` works with or without `wait`, and a replacement
 wait changes the version. Every wait set after the change has a `wait_id`,
 and so does every structured wait, also one set before the change. Only a
 plain wait set before the change (before the daemon announced
-`wait.identity`) has none: for it, the guard is `if_version` (MCP and RPC),
-and the CLI has no guard. Each question has `id`, `header`, `question`, `options`,
+`wait.identity`) has none: for it, the guard is `if_version` (MCP and RPC,
+and `--if-version` in the CLI). Each question has `id`, `header`, `question`, `options`,
 `multi_select`, and optional `recommended` and `context`. The legacy
 `waiting_question` field remains a readable Markdown rendering.
 `task answer` returns the cleared item and a comment with

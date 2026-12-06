@@ -913,6 +913,11 @@ pub(crate) enum Item {
             conflicts_with_all = ["agent", "question", "questions"]
         )]
         wait: Option<board_core::WaitId>,
+        /// With `--clear`: clear only when the item still has this version. A
+        /// stale version is `conflict/version_mismatch` and nothing changes.
+        /// It works with or without `--wait`.
+        #[arg(long, value_name = "VERSION", requires = "clear")]
+        if_version: Option<u64>,
         /// Active agent expected to respond.
         #[arg(required_unless_present_any = ["clear", "reactivate", "questions"])]
         agent: Option<AgentLookup>,
