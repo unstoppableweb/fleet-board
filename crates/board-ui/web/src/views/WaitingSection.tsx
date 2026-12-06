@@ -13,7 +13,7 @@ import { errorCode } from "../api/client";
 import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
-import { editReplyDraft, quickReplyReadOnly, sendQuickReply, waitIdentity, type ReplyDraft } from "../store/quickReply";
+import { blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
 import type { MentionDirectory } from "./MentionField";
@@ -420,19 +420,15 @@ function QuickReply(p: {
   const posted = (): boolean => postedFor() !== null && postedFor() === currentWait();
   const readOnly = (): boolean => quickReplyReadOnly(p.frozen(), sending() !== null, posted(), earlierShown());
   /** Blank text as typed stays in the editor (it is not saved), so a blank edit is no reset that clears its undo history. */
-  const [blank, setBlank] = createSignal<{ wait: string; text: string } | null>(null);
+  const [blank, setBlank] = createSignal<BlankText>(null);
   const text = (): string => draft()?.text ?? (blank()?.wait === visibleWait() ? (blank()?.text ?? "") : "");
   let form: HTMLFormElement | undefined;
 
   const save = (wait: string, next?: ReplyDraft): void => {
-    const all = replyDrafts.get(p.draftKey) ?? [];
-    const updated = all.filter((d) => d.wait !== wait);
-    if (next !== undefined && next.text.trim() !== "") updated.push(next);
-    if (updated.length === 0) replyDrafts.delete(p.draftKey);
-    else replyDrafts.set(p.draftKey, updated);
+    const updated = saveReplyDraft(replyDrafts, p.draftKey, wait, next);
     // Together: the editor never sees an empty value in between (an empty value is a reset).
     batch(() => {
-      setBlank(next !== undefined && next.text.trim() === "" ? { wait, text: next.text } : null);
+      setBlank(blankAfterSave(blank(), wait, next));
       setDrafts(updated);
     });
     p.draftsChanged();

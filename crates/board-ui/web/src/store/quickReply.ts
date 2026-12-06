@@ -20,6 +20,23 @@ export function editReplyDraft(drafts: readonly ReplyDraft[], wait: string, text
   return { wait, text, key: drafts.find((draft) => draft.wait === wait)?.key ?? new DraftKey() };
 }
 
+/** Saves a wait's draft in the page's drafts under `key` (blank text is not saved) and returns the drafts kept there. */
+export function saveReplyDraft(drafts: Map<string, readonly ReplyDraft[]>, key: string, wait: string, next?: ReplyDraft): ReplyDraft[] {
+  const updated = (drafts.get(key) ?? []).filter((draft) => draft.wait !== wait);
+  if (next !== undefined && next.text.trim() !== "") updated.push(next);
+  if (updated.length === 0) drafts.delete(key);
+  else drafts.set(key, updated);
+  return updated;
+}
+
+export type BlankText = { wait: string; text: string } | null;
+
+/** The blank text the editor keeps as typed after a save (it is never saved); a save for another wait leaves it alone. */
+export function blankAfterSave(blank: BlankText, wait: string, next?: ReplyDraft): BlankText {
+  if (next !== undefined) return next.text.trim() === "" ? { wait, text: next.text } : null;
+  return blank?.wait === wait ? null : blank;
+}
+
 export function quickReplyReadOnly(frozen: boolean, sending: boolean, posted: boolean, earlier: boolean): boolean {
   return frozen || sending || posted || earlier;
 }
@@ -28,7 +45,7 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
   if (!features?.includes("comment.if_version")) throw new Error(needsVersionCheck);
   const timeline = controller.timeline;
   const preflight = async () => {
-    const read = await controller.repull();
+    const read = await controller.repull(true);
     if (!read || controller.timeline !== timeline) throw new ReloadPendingError();
     return read;
   };
@@ -37,10 +54,12 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
   if (newer(read.version)) read = await preflight();
   const matches = (card: ItemCard): boolean => agent !== null && card.waiting_on?.id === agent && !card.waiting_questions?.length && waitIdentity(card) === draft.wait;
   const sameWait = matches(read);
-  if (!sameWait || newer(read.version)) {
+  // Only a changed question settles the key here: a read still behind the panel decides nothing.
+  if (!sameWait) {
     draft.key.settle();
-    throw new Error(sameWait ? itemChanged : questionChanged);
+    throw new Error(questionChanged);
   }
+  if (newer(read.version)) throw new Error(itemChanged);
   const { key, params: version } = draft.key.sent(draft.text, read.version);
   const result = await controller.addComment(draft.text, "comment", key, version).catch(async (error: unknown) => {
     if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;

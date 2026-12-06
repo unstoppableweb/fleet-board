@@ -1447,8 +1447,9 @@ export class ItemController {
   /**
    * Applies a full item read and returns the exact detail it read, or false if
    * it could not apply it. The held card may already be newer than the read.
+   * With `rethrow`, a failed read rejects with its error instead of false.
    */
-  async repull(): Promise<ItemDetail | false> {
+  async repull(rethrow = false): Promise<ItemDetail | false> {
     const id = this.store.id;
     // A pending reload reads the item anyway (and replays what it missed).
     if (this.disposed || this.reloadPending || id === null) return false;
@@ -1468,6 +1469,7 @@ export class ItemController {
         this.store.markDeleted();
         this.dispose();
       }
+      if (rethrow) throw error;
       return false;
     } finally {
       this.settleDetailRead(start, adopted);
