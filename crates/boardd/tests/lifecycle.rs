@@ -453,6 +453,18 @@ async fn rpc(socket: &Path, value: Value) -> TestResult<Value> {
     )?)
 }
 
+/// Where a relay of the probe test stopped, from its three marker files.
+fn probe_phase(markers: &[PathBuf; 3]) -> &'static str {
+    match markers.each_ref().map(|marker| marker.exists()) {
+        [false, ..] => "BEFORE THE SCRIPT (the relay never started)",
+        [true, false, _] => "STDIN NEVER CLOSED (the relay started and did not pass cat)",
+        [true, true, false] => {
+            "INSIDE THE PROGRAMS (stdin closed, the env and grep steps did not finish)"
+        }
+        [true, true, true] => "AFTER THE SCRIPT (the relay finished and no reply came)",
+    }
+}
+
 /// Security boundary: boardd started directly (not by the
 /// CLI) with a fleet session credential restarts itself without `FLEET_*`
 /// and `CLAUDE_*` before its runtime starts, logs the names and never the
@@ -466,11 +478,18 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
     let home = temp.path().join("home");
     let count = temp.path().join("relay-count");
     let relay = temp.path().join("relay");
+    // The relay marks its three steps with a shell builtin (no new program),
+    // so a probe that is not delivered says where it stopped.
+    let markers =
+        ["relay-started", "relay-stdin-closed", "relay-done"].map(|name| temp.path().join(name));
     write_script(
         &relay,
         &format!(
-            "#!/bin/sh\ncat >/dev/null\nenv | grep -c -E '^(FLEET_|CLAUDE_)' > '{0}'\nenv | grep -c '{SECRET}' >> '{0}'\nexit 0\n",
-            count.display()
+            "#!/bin/sh\n: > '{1}'\ncat >/dev/null\n: > '{2}'\nenv | grep -c -E '^(FLEET_|CLAUDE_)' > '{0}'\nenv | grep -c '{SECRET}' >> '{0}'\n: > '{3}'\nexit 0\n",
+            count.display(),
+            markers[0].display(),
+            markers[1].display(),
+            markers[2].display(),
         ),
     )
     .await?;
@@ -544,7 +563,19 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
         json!({"method":"test_delivery","params":{"agent":"relay","channel":channel}}),
     )
     .await?;
-    assert_eq!(probe["result"]["outcome"], "delivered", "{probe}");
+    if probe["result"]["outcome"] != "delivered" {
+        let agent = rpc(
+            &info.socket,
+            json!({"method":"get_agent","params":{"agent":"relay"}}),
+        )
+        .await?;
+        panic!(
+            "the probe was not delivered: {}; outcome {}; last_error {}; reply {probe}",
+            probe_phase(&markers),
+            probe["result"]["outcome"],
+            agent["result"]["agent"]["delivery_channels"][0]["last_error"],
+        );
+    }
     assert_eq!(tokio::fs::read_to_string(&count).await?, "0\n0\n");
 
     rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
