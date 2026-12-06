@@ -150,7 +150,7 @@ export type LinkToken = { token: string } | "invalid" | null;
  * Strips every `token=` parameter from the address bar, fragment and query,
  * in each spelling `linkToken.ts` recognises, so none lands in history or a
  * screenshot, without storing anything: the caller decides whether to adopt
- * it (`keepToken`), after the unsaved-changes prompt and the
+ * it (`keepTokenIf`), after the unsaved-changes prompt and the
  * ask-before-switch rule. Never throws.
  */
 export function stripToken(): LinkToken {
@@ -191,15 +191,14 @@ function underTokenLock(write: () => void): void {
 /** The Web Lock every write of the stored token takes. */
 const TOKEN_LOCK = "board.token";
 
-/** What one of this tab's queued writes does: store a token, or remove a rejected one if it is still stored. */
-type TokenEffect = { keep: string } | { drop: string };
+/** What one of this tab's queued writes does: remove a rejected token if it is still stored. */
+type TokenEffect = { drop: string };
 
 /**
  * This tab's own writes queued on the lock, oldest first, each removed when
  * it lands (one lock grants in request order), so a read right after a write
  * sees it at once. A read applies them, in order, to what storage holds now:
- * a token another tab stores meanwhile stays visible unless a queued
- * `keepToken` will overwrite it, and a queued forget hides only its own
+ * a queued forget hides only its own
  * rejected token, so a link still asks before it replaces another tab's
  * token (PR #93 review run 5).
  */
@@ -215,11 +214,6 @@ function pendingWrite(effect: TokenEffect, write: () => void): void {
       pending.shift();
     }
   });
-}
-
-/** Stores an adopted token in localStorage (scoped to this origin, so to this daemon's port); a no-op when storage is unusable. */
-export function keepToken(token: string): void {
-  pendingWrite({ keep: token }, () => stored((store) => store.setItem(TOKEN_KEY, token), undefined));
 }
 
 /**
@@ -243,8 +237,7 @@ export function keepTokenIf(expected: string | null, token: string): void {
 export function storedToken(): string | null {
   let value = stored((store) => store.getItem(TOKEN_KEY) || null, null);
   for (const effect of pending) {
-    if ("keep" in effect) value = effect.keep;
-    else if (value === effect.drop) value = null;
+    if (value === effect.drop) value = null;
   }
   return value;
 }

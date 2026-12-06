@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiClient, forgetToken, isApiError, keepToken, PROTOCOL, storedToken, stripToken, keepTokenIf } from "./client";
+import { ApiClient, forgetToken, isApiError, PROTOCOL, storedToken, stripToken, keepTokenIf } from "./client";
+import * as client from "./client";
 import type { Agent } from "./types";
 
 const human: Agent = {
@@ -177,7 +178,7 @@ describe("token storage when every storage call throws", () => {
     };
     vi.stubGlobal("localStorage", { getItem: denied, setItem: denied, removeItem: denied });
     expect(storedToken()).toBeNull();
-    expect(() => keepToken("fake-value")).not.toThrow();
+    expect(() => keepTokenIf(null, "fake-value")).not.toThrow();
     expect(() => forgetToken("fake-value")).not.toThrow();
     vi.stubGlobal("localStorage", undefined);
     expect(storedToken()).toBeNull();
@@ -258,6 +259,10 @@ describe("stripToken", () => {
 // compare-and-set never overwrites a token another tab wrote under the lock
 // first. Two "tabs" share one storage and one fake lock manager here.
 describe("token writes under the same-origin lock", () => {
+  it("the client exports only the compared write of the stored token", () => {
+    expect(Object.keys(client).filter((name) => /^keep/.test(name))).toEqual(["keepTokenIf"]);
+  });
+
   it("a token store writes nothing when storage already holds a token", () => {
     const writes: string[] = [];
     const data = new Map<string, string>([["board.token", "fake-tab-a"]]);
