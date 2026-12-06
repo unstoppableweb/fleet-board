@@ -8003,6 +8003,42 @@ async fn mcp_events_poll_board_events() -> TestResult {
         !method.body.to_string().contains("plain_method_marker"),
         "the unknown method error repeats the name"
     );
+
+    // A decode error names the field when its position is known: `name` for
+    // omitted params, `arguments` for arguments of the wrong type. Params that
+    // are not an object are refused before the Events code (no field).
+    for method in ["events/poll", "events/stream"] {
+        let omitted = json!({ "jsonrpc": "2.0", "id": 8, "method": method });
+        let wrong_type = mcp_events(
+            9,
+            method,
+            &json!({ "name": "fleet_board.board_event", "arguments": 5 }),
+        );
+        for (message, field) in [(omitted, "name"), (wrong_type, "arguments")] {
+            let refused = h.mcp(true, Some(&h.token), &message).await?;
+            assert_eq!(
+                refused.body["error"]["code"], -32602,
+                "{method}: {}",
+                refused.body
+            );
+            assert_eq!(
+                refused.body["error"]["data"],
+                json!({ "reason": "malformed_request", "field": field }),
+                "{method}: {}",
+                refused.body
+            );
+        }
+        let not_object = h
+            .mcp(true, Some(&h.token), &mcp_events(10, method, &json!([1])))
+            .await?;
+        assert_eq!(not_object.status, StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(not_object.body["error"]["code"], -32600, "{method}");
+        assert!(
+            not_object.body["error"].get("data").is_none(),
+            "{method}: {}",
+            not_object.body
+        );
+    }
     h.finish().await
 }
 

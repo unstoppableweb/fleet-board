@@ -196,7 +196,8 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(params: Option<Value>) -> Result<Self, ErrorData> {
-        let params = params.unwrap_or(Value::Null);
+        // Omitted params are read as an empty object.
+        let params = params.unwrap_or_else(|| json!({}));
         let schema = schema_for::<PollParams>();
         if params.is_object()
             && let Some(field) = absent_required(&params, schema.as_value(), "")
