@@ -223,9 +223,10 @@ export function keepToken(token: string): void {
 }
 
 /**
- * Stores `token` only if storage holds nothing, `token` itself, or still
- * `expected` (what it held when the caller decided), as one step under the
- * token lock: a token another tab stored meanwhile is never overwritten.
+ * Stores `token` only if storage holds nothing or still `expected` (what it
+ * held when the caller decided), as one step under the token lock: a token
+ * another tab stored meanwhile is never overwritten, and a token that is
+ * already stored is not written again.
  * Nothing stored counts too (this tab's own forget of a rejected token may
  * land in between, and storing over nothing overwrites no one).
  */
@@ -233,7 +234,7 @@ export function keepTokenIf(expected: string | null, token: string): void {
   underTokenLock(() =>
     stored((store) => {
       const current = store.getItem(TOKEN_KEY) || null;
-      if (current === null || current === token || current === expected) store.setItem(TOKEN_KEY, token);
+      if (current !== token && (current === null || current === expected)) store.setItem(TOKEN_KEY, token);
     }, undefined),
   );
 }
@@ -343,8 +344,9 @@ export class ApiClient {
    */
   readonly rpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
+    const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = (): Promise<ResultOf<M>> =>
-      this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true);
+      this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true, readUnread);
     if (!RETRY_BUSY_METHODS.has(method)) return once();
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -403,7 +405,7 @@ export class ApiClient {
     throw this.failure(response, await readJson(response));
   }
 
-  private async send(path: string, init: RequestInit): Promise<Response> {
+  private async send(path: string, init: RequestInit, readUnread = true): Promise<Response> {
     this.sentCount += 1;
     const number = this.sentCount;
     let response: Response;
@@ -413,12 +415,12 @@ export class ApiClient {
       throw unreachable(error);
     }
     const unread = response.headers?.get("X-Board-Unread");
-    if (unread != null && /^\d+$/.test(unread)) this.onUnread?.(Number(unread), number);
+    if (readUnread && unread != null && /^\d+$/.test(unread)) this.onUnread?.(Number(unread), number);
     return response;
   }
 
-  private async request<T>(path: string, init: RequestInit, envelope: boolean): Promise<T> {
-    const response = await this.send(path, init);
+  private async request<T>(path: string, init: RequestInit, envelope: boolean, readUnread = true): Promise<T> {
+    const response = await this.send(path, init, readUnread);
     const body = await readJson(response);
     if (envelope && isRecord(body) && body.ok === true) return body.result as T;
     if (!envelope && response.ok && body !== null) return body as T;

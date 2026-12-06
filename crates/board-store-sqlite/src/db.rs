@@ -45,9 +45,16 @@ const QUERY_OWNER_RANK_INDEX_SCHEMA_VERSION: u32 = 40;
 /// Migration 0041 indexes one agent's waits in the waiting order, so a page
 /// of that order seeks to its token.
 const WAITING_ORDER_INDEX_SCHEMA_VERSION: u32 = 41;
+/// Migration 0042 changes nothing but the version: binaries from it on skip a
+/// stored inbox event of a kind they do not know; a binary before it stops
+/// its inbox replay at such a row, so it refuses the store instead.
+const INBOX_EVENT_KINDS_SCHEMA_VERSION: u32 = 42;
+/// Migration 0043 adds the delivery lane of each outbox row and a lane-aware
+/// live head index.
+const DELIVERY_LANES_SCHEMA_VERSION: u32 = 43;
 
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = WAITING_ORDER_INDEX_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = DELIVERY_LANES_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -965,6 +972,37 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", WAITING_ORDER_INDEX_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < INBOX_EVENT_KINDS_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0042_inbox_event_kinds.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", INBOX_EVENT_KINDS_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < DELIVERY_LANES_SCHEMA_VERSION {
+        // As for `0039`: a database that already has the column (one an
+        // older test stepped down without the 43 → 42 step) keeps it.
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deliveries') WHERE name='lane')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if present {
+            // Its index statements still run (they are safe to run again):
+            // every claim names the lane index.
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS deliveries_live_head;
+                 CREATE INDEX IF NOT EXISTS deliveries_live_head_lane ON deliveries(channel_id,lane,seq) WHERE state IN ('pending','retrying','in_flight');",
+            )
+            .map_err(error)?;
+        } else {
+            conn.execute_batch(include_str!("../migrations/0043_delivery_lanes.sql"))
+                .map_err(error)?;
+        }
+        conn.pragma_update(None, "user_version", DELIVERY_LANES_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1634,6 +1672,20 @@ pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
     }
 }
 
+/// Decodes a stored replay result and refuses an `answer_wait` result whose stored text a new wait
+/// would refuse.
+pub(crate) fn decode_replayed_result(method: &str, raw: &str) -> Result<serde_json::Value> {
+    if method == "answer_wait" {
+        let answered: board_store::WaitAnswered = decode(raw)?;
+        if crate::operations::replayed_answer_is_refused(&answered) {
+            return Err(StoreError::Invalid(
+                crate::operations::WAIT_TEXT_REFUSED.into(),
+            ));
+        }
+    }
+    decode(raw)
+}
+
 pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     let Some(idem) = &ctx.idempotency else {
         return Ok(None);
@@ -1674,7 +1726,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
-        value: decode(&result)?,
+        value: decode_replayed_result(&method, &result)?,
         events: vec![],
         inbox_events: vec![],
         cursor: cursor.parse().map_err(invalid)?,

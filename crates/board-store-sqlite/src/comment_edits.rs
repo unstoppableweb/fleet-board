@@ -420,6 +420,22 @@ const TEXT_DERIVED_SIBLINGS: &[&str] = &[
     "changes",
 ];
 
+/// Replaces a non-empty `answers` list on a waiting-on event change with an
+/// empty list. Keeping the key present preserves the answered state while
+/// removing every answer text; an empty list or absent key is left unchanged.
+pub(crate) fn clear_event_answers(map: &mut serde_json::Map<String, Value>) -> bool {
+    if map
+        .get("answers")
+        .and_then(Value::as_array)
+        .is_some_and(|answers| !answers.is_empty())
+    {
+        map.insert("answers".into(), Value::Array(Vec::new()));
+        true
+    } else {
+        false
+    }
+}
+
 /// What a redaction removes: copies of comment `id` whose body is not
 /// `keep_body` lose their body (replaced by `text`), mentions and structured
 /// answers.
@@ -519,7 +535,7 @@ impl Redaction<'_> {
                 let mut changed = false;
                 if self.keep_body.is_none()
                     && map.get("comment").and_then(Value::as_str) == Some(self.id)
-                    && map.remove("answers").is_some()
+                    && clear_event_answers(map)
                 {
                     changed = true;
                 }

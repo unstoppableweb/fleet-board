@@ -119,7 +119,7 @@ export function setPanelSurface(surface: PanelSurface): () => void {
 let hovered: HTMLElement | null = null;
 let tracking = false;
 const track = (e: MouseEvent): void => {
-  hovered = e.target instanceof Element ? e.target.closest<HTMLElement>("article.card[data-task]") : null;
+  hovered = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-task]") : null;
 };
 
 /**
@@ -140,7 +140,7 @@ export function propertyShortcuts(picker: PropertyPicker, ctxOf: (id: ItemId) =>
   };
   const target = (): Target => {
     const active = document.activeElement;
-    const focused = cardTarget(active instanceof Element ? active.closest<HTMLElement>("article.card[data-task]") : null);
+    const focused = cardTarget(active instanceof Element ? active.closest<HTMLElement>("[data-task]") : null);
     if (focused) return focused;
     if (panelSurface && active instanceof Node && panelSurface.contains(active)) return { panel: panelSurface };
     const under = cardTarget(hovered?.isConnected ? hovered : null);

@@ -52,7 +52,6 @@ pub async fn attachment_total_usage_contract(store: Arc<dyn Store>) -> CaseResul
         .await?
         .item;
     assert_eq!(store.attachment_bytes_total().await?, 0);
-    assert!(!store.has_attachments().await?);
 
     let first = store
         .add_attachment(
@@ -115,28 +114,6 @@ pub async fn attachment_total_usage_contract(store: Arc<dyn Store>) -> CaseResul
     );
     store.delete_attachment(&actor, second.id, None).await?;
     assert_eq!(store.attachment_bytes_total().await?, 0);
-    assert!(!store.has_attachments().await?);
-
-    // A zero-byte attachment adds no bytes but is a row (the adoption rule).
-    let empty = store
-        .add_attachment(
-            &actor,
-            attachment_input(
-                second_item.id,
-                None,
-                "total-empty",
-                "empty.bin",
-                0,
-                100,
-                None,
-            )?,
-        )
-        .await?
-        .value;
-    assert_eq!(store.attachment_bytes_total().await?, 0);
-    assert!(store.has_attachments().await?);
-    store.delete_attachment(&actor, empty.id, None).await?;
-    assert!(!store.has_attachments().await?);
     Ok(())
 }
 

@@ -402,7 +402,9 @@ impl Removal {
                     }
                 }
                 // A waiting-on change that a deleted comment answered.
-                if self.is_comment(map.get("comment")) && map.remove("answers").is_some() {
+                if self.is_comment(map.get("comment"))
+                    && crate::comment_edits::clear_event_answers(map)
+                {
                     changed = true;
                 }
                 // A notice about a deleted item, comment or board, or its

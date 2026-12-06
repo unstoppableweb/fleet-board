@@ -1,0 +1,6 @@
+-- This migration changes no table, column, index or data: it only raises the
+-- schema version. Binaries from this version on skip a stored private inbox
+-- event of a kind they do not know. A binary before this version decodes a
+-- closed set of kinds and stops its private inbox replay at such a row, so
+-- the higher version makes it refuse the store at start ("database schema is
+-- newer than this binary") instead.

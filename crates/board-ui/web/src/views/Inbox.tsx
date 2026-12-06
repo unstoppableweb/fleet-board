@@ -40,6 +40,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
       token: client.token,
       path: "/api/v1/inbox/events",
       after: cursor,
+      poll: (after, limit, signal) => client.rpc("inbox_after", { after, limit }, signal),
       // The session's presence source: frames are global, so one stream is enough.
       presence: presence !== null,
       handlers: {

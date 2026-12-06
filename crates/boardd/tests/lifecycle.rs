@@ -21,6 +21,29 @@ use tokio::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Writes an executable stub script. The test process never holds the stub
+/// open for write: a child writes it to a temporary name in the same directory
+/// and the test renames it, so no forked child of a test can keep it busy.
+async fn write_script(path: &Path, source: &str) -> TestResult {
+    use tokio::io::AsyncWriteExt as _;
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".writing");
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", r#"umask 077; cat > "$1" && chmod 700 "$1""#, "sh"])
+        .arg(&temp)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut stdin = writer.stdin.take().ok_or("the writer has no stdin")?;
+    stdin.write_all(source.as_bytes()).await?;
+    drop(stdin);
+    let status = writer.wait().await?;
+    if !status.success() {
+        return Err(format!("the stub writer failed: {status}").into());
+    }
+    tokio::fs::rename(&temp, path).await?;
+    Ok(())
+}
+
 /// The retained child's pid as a `kill` argument: the test
 /// signals the process it spawned, never a pid read from `daemon.json`, and
 /// first checks that discovery names that same process. Only a pid over 1:
@@ -436,7 +459,6 @@ async fn rpc(socket: &Path, value: Value) -> TestResult<Value> {
 /// values, and no delivery process gets them, even one that names them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
-    use std::os::unix::fs::PermissionsExt;
     const SECRET: &str = "gate-secret-value";
     let temp = tempfile::Builder::new()
         .prefix("fb-env-")
@@ -444,15 +466,14 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
     let home = temp.path().join("home");
     let count = temp.path().join("relay-count");
     let relay = temp.path().join("relay");
-    tokio::fs::write(
+    write_script(
         &relay,
-        format!(
+        &format!(
             "#!/bin/sh\ncat >/dev/null\nenv | grep -c -E '^(FLEET_|CLAUDE_)' > '{0}'\nenv | grep -c '{SECRET}' >> '{0}'\nexit 0\n",
             count.display()
         ),
     )
     .await?;
-    tokio::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o700)).await?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_boardd"))
         .arg("--home")
         .arg(&home)

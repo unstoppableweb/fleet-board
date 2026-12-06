@@ -28,6 +28,7 @@ pub mod refs;
 mod schema;
 pub mod secret;
 pub mod signal;
+pub mod stats;
 pub mod status;
 pub mod text;
 pub mod time;
@@ -99,13 +100,17 @@ pub use rank::Rank;
 pub use refs::{BoardRef, ItemRef, PullRequestRef, RepoRef, StatusRef};
 pub use secret::holds_token;
 pub use signal::SignalPid;
+pub use stats::{Stats, StatsDay, StatsTruncated, StatsTruncation};
 pub use status::{Color, Status, StatusCategory, StatusName, StatusRole, default_statuses};
 pub use text::{Fingerprint, IdempotencyKey};
 pub use time::Timestamp;
-pub use urgency::{RecipientRole, Urgency, classify};
+pub use urgency::{
+    DeliveryLane, DeliveryPrefs, DeliveryPrefsPatch, RecipientRole, Urgency, classify,
+};
 pub use wait::{
     ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitOption,
-    WaitQuestion, render_wait_answers, render_wait_questions, resolve_wait_answers,
+    WaitQuestion, WaitRead, WaitState, WaitView, render_wait_answers, render_wait_questions,
+    resolve_wait_answers,
 };
 
 /// Delivery channel configuration and safe notification payloads.

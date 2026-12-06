@@ -165,6 +165,7 @@ fn agent() -> Agent {
         created_at: Timestamp(1_799_999_900_000),
         last_seen_at: Some(Timestamp(1_800_000_000_000)),
         delivery: None,
+        delivery_prefs: board_core::DeliveryPrefs::default(),
     }
 }
 
@@ -650,7 +651,21 @@ fn delivery_payload() -> board_core::DeliveryPayload {
     payload.messages[0].status_from = Some("Queued".to_owned());
     payload.messages[0].status_to = Some("Active".to_owned());
     payload.messages[1].sender_name = Some("builder".to_owned());
+    // Only a digest batch names its lane.
+    payload.lane = Some(board_core::DeliveryLane::Digest);
     payload
+}
+
+/// Delivery lanes: an agent with delivery lanes and digests on.
+fn agent_with_delivery_prefs() -> Agent {
+    Agent {
+        delivery_prefs: board_core::DeliveryPrefs {
+            digest_secs: 1_800,
+            immediate_topics: vec![board_core::Topic::Status],
+            digest_topics: vec![board_core::Topic::Comment, board_core::Topic::Reaction],
+        },
+        ..agent()
+    }
 }
 
 fn structured_wait_message() -> board_core::Message {
@@ -723,6 +738,11 @@ fn requests() -> Vec<Request> {
             harness: Some(Some(Harness::Cursor)),
             harness_ref: Some(Some("session-456".to_owned())),
             delivery_channels: None,
+            delivery_prefs: Some(board_core::DeliveryPrefsPatch {
+                digest_secs: Some(1_800),
+                immediate_topics: Some(vec![board_core::Topic::Status]),
+                digest_topics: Some(vec![board_core::Topic::Comment]),
+            }),
         })),
         request(RequestBody::RepointFleetChannel(
             RepointFleetChannelParams {
@@ -981,6 +1001,16 @@ fn requests() -> Vec<Request> {
             property: board_core::filter::GroupBy::Status,
             today: None,
         })),
+        request(RequestBody::Stats(StatsParams {
+            boards: vec![board_ref()],
+            all_boards: false,
+            projects: vec![item_ref()],
+            owners: vec![AgentLookup::Name(AgentName::parse("protocol-agent").unwrap())],
+            kind: None,
+            from: board_core::DueDate::parse("2026-11-01").unwrap(),
+            to: board_core::DueDate::parse("2026-11-02").unwrap(),
+            tz_offset_min: Some(60),
+        })),
         request(RequestBody::GetBoardView(GetBoardViewParams {
             board: board_ref(),
             kind: ItemKind::Project,
@@ -1082,6 +1112,17 @@ fn requests() -> Vec<Request> {
             if_version: Some(13),
             if_owner: Some(None),
         })),
+        request(RequestBody::ReactivateWait(ReactivateWaitParams {
+            item: item_ref(),
+            kind: Some(ItemKind::Task),
+            wait: Some(wait_id()),
+            if_version: Some(14),
+            if_owner: Some(None),
+        })),
+        request(RequestBody::GetWait(GetWaitParams {
+            item: item_ref(),
+            kind: Some(ItemKind::Task),
+        })),
         request(RequestBody::AnswerWait(AnswerWaitParams {
             item: item_ref(),
             kind: Some(ItemKind::Task),
@@ -1168,6 +1209,7 @@ fn requests() -> Vec<Request> {
             since: Some(ActivitySince::Cursor(cursor())),
             limit: Some(50),
             after: Some(PageToken("history-next".to_owned())),
+            newest_first: true,
         })),
         request(RequestBody::Activity(ActivityParams {
             board: Some(board_ref()),
@@ -1204,6 +1246,7 @@ fn requests() -> Vec<Request> {
             item: item_ref(),
             limit: Some(20),
             after: Some(PageToken("comments-next".to_owned())),
+            newest_first: true,
         })),
         request(RequestBody::ListThread(ListThreadParams {
             root: comment_id(),
@@ -1569,6 +1612,24 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     to: None,
                     comment: Some(comment_id()),
                     answers: Some(resolved_wait_answers().into_boxed_slice()),
+reactivated: false,
+                },
+                ItemChange::WaitingOn {
+                    from: None,
+                    to: Some(WaitingSnapshot {
+                        agent: AgentRef {
+                            id: subscriber_agent_id(),
+                            name: "waiting-agent".parse().unwrap(),
+                            presence: None,
+                        },
+                        question: "Which response API should we use?".to_owned(),
+                        wait_id: Some(wait_id()),
+                        questions: Some(wait_questions().into_boxed_slice()),
+                        asker: Some(Box::new(agent_ref())),
+                    }),
+                    comment: None,
+                    answers: None,
+                    reactivated: true,
                 },
                 ItemChange::Dependents {
                     added: vec![cross_board_snapshot.clone()],
@@ -1856,6 +1917,20 @@ fn event_envelopes() -> Vec<EventEnvelope> {
         .collect()
 }
 
+#[test]
+fn an_older_daemon_status_omits_delivery_counts() {
+    let mut value = results()
+        .into_iter()
+        .find(|(method, _)| method == "daemon_status")
+        .unwrap()
+        .1;
+    let status = value.as_object_mut().unwrap();
+    status.remove("delivery_held");
+    status.remove("delivery_unresolved");
+    let decoded: DaemonStatus = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+}
+
 fn results() -> Vec<(String, Value)> {
     let board = board();
     let board_info = BoardInfo {
@@ -1896,6 +1971,8 @@ fn results() -> Vec<(String, Value)> {
                 cursor: cursor(),
                 http_url: Some("http://127.0.0.1:4740".to_owned()),
                 subscribers: 2,
+                delivery_held: Some(1),
+                delivery_unresolved: Some(1),
                 fleet_bin: Some("/usr/local/bin/fleet".to_owned()),
             })
             .unwrap(),
@@ -2341,6 +2418,38 @@ fn results() -> Vec<(String, Value)> {
             .unwrap(),
         ),
         (
+            "stats",
+            serde_json::to_value(StatsResult {
+                days: vec![
+                    board_core::StatsDay {
+                        day: board_core::DueDate::parse("2026-11-01").unwrap(),
+                        created: 3,
+                        completed: 1,
+                        scope: 40,
+                        done: 12,
+                        comments: 9,
+                        status_changes: 5,
+                    },
+                    board_core::StatsDay {
+                        day: board_core::DueDate::parse("2026-11-02").unwrap(),
+                        created: 0,
+                        completed: 2,
+                        scope: 40,
+                        done: 14,
+                        comments: 4,
+                        status_changes: 2,
+                    },
+                ],
+                waits_open_now: 2,
+                truncated: Some(board_core::StatsTruncated {
+                    reason: board_core::StatsTruncation::EventCap,
+                    walked_until: Timestamp(1_793_620_800_000),
+                }),
+                cursor: cursor(),
+            })
+            .unwrap(),
+        ),
+        (
             "get_unified_column",
             serde_json::to_value(UnifiedColumnResult {
                 items: vec![card.clone()],
@@ -2485,6 +2594,41 @@ fn results() -> Vec<(String, Value)> {
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
                 cleared_relation: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "reactivate_wait",
+            serde_json::to_value(ItemWritten {
+                item: card.clone(),
+                created: false,
+                cursor: cursor(),
+                replayed: false,
+                inbox_cursor: None,
+                mentions: board_core::MentionOutcome::default(),
+                cleared_relation: None,
+            })
+            .unwrap(),
+        ),
+        (
+            "get_wait",
+            serde_json::to_value(GetWaitResult {
+                wait: Some(board_core::WaitView {
+                    state: board_core::WaitState::Cleared,
+                    wait_id: wait_id(),
+                    agent: AgentRef {
+                        id: subscriber_agent_id(),
+                        name: "waiting-agent".parse().unwrap(),
+                        presence: None,
+                    },
+                    asker: Some(agent_ref()),
+                    question: "Which response API should we use?".to_owned(),
+                    questions: Some(wait_questions()),
+                    since: None,
+                    ended_at: Some(Timestamp(1_700_000_000_000)),
+                    comment: Some(comment_id()),
+                }),
+                cursor: cursor(),
             })
             .unwrap(),
         ),
@@ -2931,6 +3075,7 @@ fn results() -> Vec<(String, Value)> {
                     rewritten
                 }],
                 cursor: private_cursor,
+                more: true,
             })
             .unwrap(),
         ),
@@ -3147,7 +3292,21 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         session: "session-123".to_owned(),
         through: Seq(1),
     };
-    let private_events = json!({"delivery_failed":round_trip(&failed),"hook_acknowledged":round_trip(&acknowledged)});
+    let maybe_started = board_core::InboxEventBody::DeliveryMaybeStarted {
+        channel: "chn-test".to_owned(),
+        batch: "batch-test".to_owned(),
+        attempt: 2,
+        message_ids: vec![message_id()],
+    };
+    let private_events = json!({
+        "delivery_failed":round_trip(&failed),
+        "delivery_maybe_started":round_trip(&maybe_started),
+        "hook_acknowledged":round_trip(&acknowledged),
+        "maybe_started_failure":round_trip(&board_core::DeliveryFailure::new(
+            board_core::DeliveryFailureReason::MaybeStarted,
+            timestamp(),
+        )),
+    });
     let handoff_reasons = [
         HandOffReason::Assigned,
         HandOffReason::Claimed,
@@ -3203,6 +3362,27 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             group: Some(agent_id().to_string()),
             sub_group: Some("none".to_owned()),
             today: None,
+        }))),
+    );
+    // The newest-first option is a field only when it is true: a request
+    // without it carries no `newest_first` on the wire.
+    request_values.insert(
+        "item_history_default".to_owned(),
+        round_trip(&request(RequestBody::ItemHistory(ItemHistoryParams {
+            item: item_ref(),
+            since: None,
+            limit: Some(50),
+            after: None,
+            newest_first: false,
+        }))),
+    );
+    request_values.insert(
+        "list_comments_default".to_owned(),
+        round_trip(&request(RequestBody::ListComments(ListCommentsParams {
+            item: item_ref(),
+            limit: Some(20),
+            after: None,
+            newest_first: false,
         }))),
     );
     // The due filter and order, with the caller's `today`.
@@ -3542,6 +3722,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             "daemon_info": daemon_info,
             "structured_wait_message": round_trip(&structured_message),
             "delivery_payload": round_trip(&delivery_payload()),
+            "agent_delivery_prefs": round_trip(&agent_with_delivery_prefs()),
             "structured_wait_message_summary": round_trip(&structured_message_summary),
         })
     );
@@ -3642,6 +3823,19 @@ fn manifest_lists_exact_methods_events_and_features() {
     }
 }
 
+/// `more` on an `inbox_after` batch is
+/// additive. A batch from an older daemon (no `more`) decodes as `false` and
+/// encodes again with no `more`; `more: true` survives a round trip.
+#[test]
+fn inbox_batch_more_is_optional() {
+    let old = json!({"events": [], "cursor": cursor()});
+    let batch: InboxEventBatch = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), old);
+    let more = json!({"events": [], "cursor": cursor(), "more": true});
+    let batch: InboxEventBatch = serde_json::from_value(more.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&batch).unwrap(), more);
+}
+
 #[test]
 fn dependency_counters_are_omitted_without_dependencies() {
     let card = item_card();
@@ -3693,6 +3887,7 @@ fn request_mutation_classification_is_consistent() {
         "set_owner",
         "set_waiting",
         "clear_waiting",
+        "reactivate_wait",
         "answer_wait",
         "add_subscribers",
         "set_subscription_level",
@@ -3941,6 +4136,23 @@ fn token_fields_are_redacted_from_debug() {
     assert!(!format!("{response:?}").contains("test-secret-token"));
 }
 
+/// The delivery failure reasons of a client from before `maybe_started`,
+/// with its `serde(other)`.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OldReason {
+    UnauthorizedCaller,
+    ExitStatus,
+    Timeout,
+    SpawnFailed,
+    FleetNotFound,
+    HttpStatus,
+    Network,
+    Refused,
+    #[serde(other)]
+    Unknown,
+}
+
 #[test]
 fn unknown_event_kinds_and_error_codes_are_forward_compatible() {
     let envelope = EventEnvelope {
@@ -3966,6 +4178,20 @@ fn unknown_event_kinds_and_error_codes_are_forward_compatible() {
     .unwrap();
     assert_eq!(error.code, ErrorCode::Unknown);
     assert_eq!(ErrorCode::Unknown.http_status(), 500);
+
+    // A client from before `maybe_started` reads it as
+    // `Unknown`.
+    let wire = serde_json::to_value(board_core::DeliveryFailureReason::MaybeStarted).unwrap();
+    assert_eq!(wire, "maybe_started");
+    assert_eq!(
+        serde_json::from_value::<OldReason>(wire).unwrap(),
+        OldReason::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<board_core::DeliveryFailureReason>(json!("future_reason"))
+            .unwrap(),
+        board_core::DeliveryFailureReason::Unknown
+    );
 }
 
 #[test]

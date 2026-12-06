@@ -1089,6 +1089,18 @@ mod tests {
         ) -> StoreResult<Written<ItemCard>> {
             unimplemented!("not used by EventHub tests")
         }
+        async fn reactivate_wait(
+            &self,
+            _ctx: &WriteCtx,
+            _item: ItemId,
+            _expected: Option<board_core::WaitId>,
+            _pre: Precondition,
+        ) -> StoreResult<Written<ItemCard>> {
+            unimplemented!("not used by EventHub tests")
+        }
+        async fn get_wait(&self, _item: ItemId) -> StoreResult<board_core::WaitRead> {
+            unimplemented!("not used by EventHub tests")
+        }
         async fn answer_wait(
             &self,
             _ctx: &WriteCtx,
@@ -1184,6 +1196,9 @@ mod tests {
             _query: board_store::FilterQuery,
             _property: board_core::filter::Grouping,
         ) -> StoreResult<board_core::filter::FacetCounts> {
+            unimplemented!("not used by EventHub tests")
+        }
+        async fn stats(&self, _query: board_store::StatsQuery) -> StoreResult<board_core::Stats> {
             unimplemented!("not used by EventHub tests")
         }
         async fn query_items_in_scope(
@@ -1384,6 +1399,15 @@ mod tests {
             unimplemented!("not used by EventHub tests")
         }
 
+        async fn item_history_newest_first(
+            &self,
+            _item: ItemId,
+            _since: Option<board_core::ActivitySince>,
+            _page: PageRequest,
+        ) -> StoreResult<Page<Event>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
         async fn activity(
             &self,
             _query: board_core::ActivityQuery,
@@ -1421,6 +1445,14 @@ mod tests {
         }
 
         async fn list_comments(
+            &self,
+            _item: ItemId,
+            _page: PageRequest,
+        ) -> StoreResult<Page<Comment>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
+        async fn list_comments_newest_first(
             &self,
             _item: ItemId,
             _page: PageRequest,
@@ -1499,12 +1531,6 @@ mod tests {
         }
 
         async fn attachment_bytes_total(&self) -> StoreResult<u64> {
-            Err(StoreError::Unavailable(
-                "attachments are unused in EventHub tests".into(),
-            ))
-        }
-
-        async fn has_attachments(&self) -> StoreResult<bool> {
             Err(StoreError::Unavailable(
                 "attachments are unused in EventHub tests".into(),
             ))

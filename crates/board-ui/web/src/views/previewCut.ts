@@ -3,7 +3,7 @@
 // (markdown.test.ts) reach it without a DOM.
 import { TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachments";
 import { cutTokenStart } from "../cutToken";
-import { decodedView, redactTracked, type View } from "../safeLinks";
+import { decodedView, mayRedact, redactEdits, redactTracked, type View } from "../safeLinks";
 
 /**
  * Bytes read past the preview's cap, and the characters then withheld from
@@ -74,13 +74,30 @@ function markdownCut(text: string, at: number): number {
   return cut;
 }
 
-/** A cut preview's text: redacted whole (both readings), then at most the preview's 256 KB, never its withheld tail; Markdown at a safe boundary. */
+/**
+ * A cut preview's text: redacted whole (both readings), then at most the
+ * preview's 256 KB, never its withheld tail; Markdown at a safe boundary.
+ * Cut the preview at a boundary that all three reads agree on.
+ */
 export function withheldTail(text: string, kind: PreviewKind): string {
-  // Markdown with its line endings unified to LF first (the renderer reads CRLF and CR as LF).
   // Both readings, as the daemon reads all text: a body that inline marks split is hidden in plain text too.
-  const redacted = redactTracked(text, true).text;
-  const shown = kind === "markdown" ? redacted.replace(/\r\n?/g, "\n") : redacted;
-  const open = openToken(shown);
-  const at = Math.max(0, Math.min(TEXT_PREVIEW_MAX, shown.length - PREVIEW_WITHHELD, open ?? Number.POSITIVE_INFINITY));
-  return shown.slice(0, kind === "markdown" ? markdownCut(shown, at) : at);
+  const { text: redacted, at: mapOffset } = redactTracked(text, true);
+  const open = openToken(text);
+  const redactedOpen = redacted === text ? open : openToken(redacted);
+  const end = Math.min(text.length - PREVIEW_WITHHELD, open ?? Infinity);
+  const cut = Math.max(0, Math.min(TEXT_PREVIEW_MAX, mapOffset(Math.max(0, end)), redacted.length - PREVIEW_WITHHELD, redactedOpen ?? Infinity));
+  const probed = (cut === redacted.length ? redactedOpen : openToken(redacted.slice(0, cut))) ?? cut;
+  // Cut the preview at a span boundary of the redacted text.
+  const span = mayRedact(redacted) ? redactEdits(redacted, null, true).find((e) => e.start < probed && probed < e.start + e.removed) : undefined;
+  const at = span?.start ?? probed;
+  if (kind !== "markdown") return redacted.slice(0, at);
+  // Markdown with its line endings unified to LF after the redaction (the renderer reads CRLF and CR as LF).
+  const shown = redacted.slice(0, at).replace(/\r\n?/g, "\n");
+  return shown.slice(0, markdownCut(shown, shown.length));
+}
+
+/** The text the page shows. */
+export function redactShown(read: string, whole: boolean): string {
+  const once = redactTracked(read, true).text;
+  return whole ? redactTracked(once, true).text : once;
 }

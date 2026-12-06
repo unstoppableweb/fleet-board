@@ -11,6 +11,7 @@ import { Button, IconButton } from "../ui/Button";
 import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
+import type { ConnectionState } from "../api/sse";
 import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type Link, LINK_KINDS, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
@@ -56,7 +57,6 @@ import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
-import { Popover } from "../ui/Popover";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
@@ -143,6 +143,7 @@ export interface ItemPanelProps {
   tap: (fn: (event: EventEnvelope) => void) => () => void;
   /** Subscribes to the board view's reloads (after a reset); returns the unsubscribe. */
   onReload: (fn: () => void) => () => void;
+  streamState?: Accessor<ConnectionState>;
   close: () => void;
   /**
    * How the item shows: `page`, the full task page over the view (a
@@ -152,7 +153,7 @@ export interface ItemPanelProps {
   layout?: "page" | "peek";
   /** The view the page came from, walked by previous and next ("3 / 89"). */
   walk?: PageWalk;
-  /** Opens this item as the full page (the peek's "Open" button). */
+  /** Opens this item as the full page (the peek's expand button). */
   expand?: () => void;
   /** Told when the panel is up and gone, so the view goes inert under the page only then. */
   shown?: (up: boolean) => void;
@@ -164,6 +165,15 @@ export interface ItemPanelProps {
 }
 
 const KIND_NAME: Record<string, string> = { task: "Task", project: "Project" };
+
+const ProjectPage = lazyPanel(() => import("./ProjectPage").then((m) => m.ProjectPage), "the project page");
+
+/** The peek's "Open as full page" glyph (here, not in ui/icons.tsx, which is in the first load). */
+const ExpandIcon = (): JSX.Element => (
+  <svg class="ui-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 3h4v4M7 13H3V9" />
+  </svg>
+);
 
 /** How many rows a relationship list shows in the page's gutter before "Show N more" (Linear's sidebar). */
 const GUTTER_LIST_CAP = 5;
@@ -709,11 +719,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <span class="spacer" />
           {moveButton()}
           <Show when={props.expand}>
-            {(expand) => (
-              <Button size="sm" shortcut="Enter" testid="item-expand" onClick={() => expand()()}>
-                Open
-              </Button>
-            )}
+            {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
           </Show>
           <IconButton size="sm" label="Close item" shortcut="Escape" icon={CloseIcon} testid="item-close" onClick={() => props.close()} />
         </header>
@@ -725,7 +731,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           middle={crumb()}
           itemRef={itemRef()}
           title={card()?.title ?? ""}
-          hash={itemHash(props.slug(), props.kind, props.number)}
+          kind={props.kind}
           number={props.number}
           siblings={siblings?.() ?? null}
           close={() => props.close()}
@@ -779,7 +785,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <Match when={card()}>
             {(c) => {
               const title = <Title card={c()} controller={controller} track={track} write={write} directory={directory} namer={namer} />;
-              const fields = <Fields card={c()} props={props} controller={controller} track={track} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
+              /** A project's page: its own chunk adds tabs and gutter sections around this body. */
+              const projectPage = (): boolean => page() && c().kind === "project";
+              const fields = <Fields lead={projectPage} card={c()} props={props} controller={controller} track={track} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
                   <WaitingShell
@@ -801,6 +809,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   />
                 </Show>
               );
+              const top = [title, waiting];
               const prs = (
                 <Show when={props.pullRequests && c().kind === "task"}>
                   <PullRequestsSection controller={controller} track={track} write={write} />
@@ -882,15 +891,14 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 </Show>
               );
               const activity = <Activity controller={controller} track={track} write={write} now={now} props={props} directory={directory} namer={namer} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
+              const body = <>{description}{subTasks}{attachments}</>;
               // One DOM for both layouts, in the page's reading order: the peek shows the same
               // containers as a single column (`display: contents`), so expanding a peek moves no
               // node, and the visual order is the DOM's for Tab and screen readers.
-              return (
+              // `extra` adds gutter sections; `lane` adds activity or tab panels; `overview` wraps the body for the project page.
+              const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element, overview?: (body: JSX.Element) => JSX.Element): JSX.Element => (
                 <div class="page-grid">
-                  <div class="page-top">
-                    {title}
-                    {waiting}
-                  </div>
+                  {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
                     {prs}
@@ -899,14 +907,29 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     {relations}
                     {itemFields}
                     {links}
+                    {extra}
                   </section>
                   <div class="page-lane" data-testid="page-lane">
-                    {description}
-                    {subTasks}
-                    {attachments}
-                    {activity}
+                    {overview ? overview(body) : body}
+                    {lane}
                   </div>
                 </div>
+              );
+              return (
+                <Show when={projectPage()} fallback={grid(undefined, activity, <div class="page-top">{top}</div>)}>
+                  <ProjectPage
+                    panel={props}
+                    project={c}
+                    statuses={() => {
+                      track();
+                      return controller.statuses();
+                    }}
+                    grid={grid}
+                    top={top}
+                    activity={activity}
+                    refreshComments={runLoad}
+                  />
+                </Show>
               );
             }}
           </Match>
@@ -1004,9 +1027,11 @@ const AnsweredQuestions = lazyPanel(() => import("./QuestionSummary").then((m) =
 const AskedQuestions = lazyPanel(() => import("./QuestionSummary").then((m) => m.AskedQuestions), "the questions");
 const SubTasksSection = lazyPanel(() => import("./SubTasks").then((m) => m.default), "the sub-tasks");
 
-/** The inline title editor, loaded the first time Rename is used. */
-const LazyDuePicker = lazyPanel(() => import("./DuePicker").then((m) => m.default), "the date picker");
+// With its popover: the menu kit's chunk loads with it, not with the task. Pointing at or
+// focusing the due button preloads it, so the picker opens at once.
+const LazyDuePopover = lazyPanel(() => import("./DuePicker").then((m) => m.DuePopover), "the date picker");
 const DUE_KEY = "Shift+d";
+/** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");
 
 function Title(p: { card: ItemCard; controller: ItemController; track: () => void; write: Write; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
@@ -1089,7 +1114,7 @@ const PANEL_WHAT: Record<PropertyKind, string> = {
   parent: "set the parent",
 };
 
-function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
   const [busy, setBusy] = createSignal(false);
   /** A reload's read is in flight: nothing may start a page or a write. */
@@ -1189,7 +1214,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
       key: DUE_KEY,
       scope: "panel",
       label: "Set due date",
-      when: () => !!props.due && !busy() && !frozen(),
+      when: () => !!props.due && !busy() && !frozen() && dueButton?.closest("[hidden]") === null,
       // From the row, so the picker gives the focus back to it (the popover returns it to its opener).
       run: () => {
         dueButton?.focus();
@@ -1197,6 +1222,49 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
       },
     }),
   );
+  // Escape, an outside press or focus leaving the due row cancels a pending open.
+  // Focus returns to the due-date button unless it moved to another control.
+  createEffect(() => {
+    if (!dueOpen()) return;
+    const pending = (): boolean => document.querySelector('[data-testid="due-popover"]') === null;
+    const inRow = (target: EventTarget | null): boolean => target instanceof Node && dueButton?.closest("dd")?.contains(target) === true;
+    const restoreFocus = (): void => {
+      const at = document.activeElement;
+      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape" || !pending()) return;
+      e.preventDefault();
+      setDueOpen(false);
+      restoreFocus();
+    };
+    const onPress = (e: PointerEvent): void => {
+      if (!pending() || inRow(e.target)) return;
+      setDueOpen(false);
+      setTimeout(restoreFocus, 0);
+    };
+    let blurTimer = 0;
+    const onFocusOut = (e: FocusEvent): void => {
+      if (!pending()) return;
+      if (e.relatedTarget instanceof Node && !inRow(e.relatedTarget)) setDueOpen(false);
+      if (e.relatedTarget !== null || !inRow(e.target)) return;
+      clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!pending() || inRow(document.activeElement)) return;
+        setDueOpen(false);
+        restoreFocus();
+      }, 0);
+    };
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPress, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    onCleanup(() => {
+      clearTimeout(blurTimer);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPress, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    });
+  });
   /** The priority select shows the item's priority again (the new one, or the old one after a failure). */
   const syncPriority = (): void => {
     if (priorityPicker) priorityPicker.value = card().priority;
@@ -1450,6 +1518,8 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
               ref={dueButton}
               type="button"
               class="picker-select due-button"
+              onPointerEnter={LazyDuePopover.preload}
+              onFocus={LazyDuePopover.preload}
               data-testid="item-due"
               data-mark={dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done")}
               aria-haspopup="dialog"
@@ -1463,9 +1533,9 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
                 {keyLabel(DUE_KEY)}
               </span>
             </button>
-            <Popover open={dueOpen()} anchor={() => dueButton} onClose={() => setDueOpen(false)} role="dialog" label={dueNoun()} testid="due-popover">
-              <LazyDuePicker value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
-            </Popover>
+            <Show when={dueOpen()}>
+              <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
+            </Show>
           </dd>
         </Show>
         <dt>Labels</dt>
@@ -1496,7 +1566,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
           </dd>
         </Show>
         <dt>
-          <label for="owner-picker">Owner</label>
+          <label for="owner-picker">{p.lead?.() ? "Lead" : "Owner"}</label>
         </dt>
         <dd>
           <Show when={card().owner}>{(owner) => <PresenceDot ui={props.presence ?? null} agent={owner()} />}</Show>
@@ -2151,16 +2221,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       return store.description;
     }} frozen={frozen} viewKind={p.props.kind} agent={p.agent} presence={p.props.presence ?? null} />
   );
-  return (
-    <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
-      <div class="section-head">
-        <h3 id="item-activity-head">
-          Activity{" "}
-          <span class="muted">
-            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
-          </span>
-        </h3>
-      </div>
+  const feed = (
+    <>
       <Show when={entries().length > 0} fallback={<Show when={!historyFailed()}><p class="muted">{loaded() ? "No activity yet." : "Loading…"}</p></Show>}>
         <ol class="history feed" data-testid="feed">
           <For each={rows()}>
@@ -2199,41 +2261,57 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       <Show when={commentsFailed()}>
         <PageError what="comments" testid="comments-error" retry={() => void p.controller.loadMoreComments()} busy={commentsPaging() || frozen()} />
       </Show>
-      <form class="comment-form" data-testid="comment-form" onSubmit={post} ref={(el) => countEdits((form = el))}>
-        {/* The rich input: `@` picks a member as a chip, stored as `@handle`. */}
-        <LazyRichInput
-          value={body()}
-          onInput={setBody}
-          directory={p.directory}
-          waitingOn={waitingOn}
-          label="Comment (markdown)"
-          placeholder="Write a comment"
-          testid="comment-text"
-          size="comment"
-          // Read-only while posting: text typed then would be cleared with the posted draft.
-          readOnly={busy()}
-          // A file pasted or dropped in the box (an image on the clipboard) joins the comment's attachments.
-          onFiles={p.attach ? (chosen) => !(busy() || frozen()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
-          onKeyDown={(e) => {
-            // Ctrl or Cmd+Enter posts, as in the quick reply.
-            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-              e.preventDefault();
-              form?.requestSubmit();
-            }
-          }}
-        />
-        <div class="editor-actions">
-          <Show when={p.attach}>
-            <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
-          </Show>
-          <span class="spacer" />
-          <CommentSize text={body()} />
-          <Button variant="primary" size="sm" type="submit" testid="comment-post" disabled={busy() || frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
-            {busy() ? "Posting…" : "Post"}
-          </Button>
-        </div>
-        <MentionNotes notes={notes()} />
-      </form>
+    </>
+  );
+  const composer = (
+    <form class="comment-form" data-testid="comment-form" onSubmit={post} ref={(el) => countEdits((form = el))}>
+      {/* The rich input: `@` picks a member as a chip, stored as `@handle`. */}
+      <LazyRichInput
+        value={body()}
+        onInput={setBody}
+        directory={p.directory}
+        waitingOn={waitingOn}
+        label="Comment (markdown)"
+        placeholder="Write a comment"
+        testid="comment-text"
+        size="comment"
+        // Read-only while posting: text typed then would be cleared with the posted draft.
+        readOnly={busy()}
+        // A file pasted or dropped in the box (an image on the clipboard) joins the comment's attachments.
+        onFiles={p.attach ? (chosen) => !(busy() || frozen()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
+        onKeyDown={(e) => {
+          // Ctrl or Cmd+Enter posts, as in the quick reply.
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            form?.requestSubmit();
+          }
+        }}
+      />
+      <div class="editor-actions">
+        <Show when={p.attach}>
+          <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
+        </Show>
+        <span class="spacer" />
+        <CommentSize text={body()} />
+        <Button variant="primary" size="sm" type="submit" testid="comment-post" disabled={busy() || frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
+          {busy() ? "Posting…" : "Post"}
+        </Button>
+      </div>
+      <MentionNotes notes={notes()} />
+    </form>
+  );
+  const projectPage = (): boolean => p.props.layout === "page" && p.props.kind === "project";
+  return (
+    <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
+      <div class="section-head">
+        <h3 id="item-activity-head">
+          {projectPage() ? "Project activity" : "Activity"}{" "}
+          <span class="muted">
+            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
+          </span>
+        </h3>
+      </div>
+      {projectPage() ? [composer, feed] : [feed, composer]}
     </section>
   );
 }

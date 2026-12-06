@@ -52,7 +52,9 @@ The fleet spec's options:
   active turn. `wake=idle|parked` delivers only at turn boundaries. Add
   `stopped` only if restarting a stopped session is intended.
 - `quiet=N` holds the next batch until N seconds after its first message,
-  so a burst of hand-offs arrives as one prompt.
+  so a burst of hand-offs arrives as one prompt. It holds digest notices
+  too: a digest notice goes out at the first digest time at least N seconds
+  after it was queued.
 - `format=json` sends the legacy JSON envelope instead of the readable text
   prompt. Use it only for a relay that parses it.
 - `content=summary` adds the newest subject and a bounded body excerpt. The
@@ -493,6 +495,11 @@ holds it. History records `reopened` with the previous owner.
   (`board inbox watch --json`, event kind `delivery_failed`) when a batch
   exhausts its hour of retries. Its messages stay unread, so `board inbox`
   still shows them.
+- **`delivery_maybe_started`** arrives on the same stream when an attempt
+  failed after its process may have started (reason `maybe_started`). boardd
+  stopped that process before it retries, except after a restart or an
+  expired lease, when it did not observe the process; you may get the same
+  messages twice: deduplicate by message ID.
 - **`delivery_degraded`** goes to the channel's escalation target after
   three dead batches in a row, or at once when fleet refuses boardd as a
   caller (`unauthorized_caller`). The channel pauses, and **`delivery_recovered`**

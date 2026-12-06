@@ -1,6 +1,7 @@
-use std::{any::Any, fmt, pin::Pin, str::FromStr, time::Duration};
+use std::{any::Any, fmt, pin::Pin, str::FromStr, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use board_core::StoreId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -123,6 +124,12 @@ pub struct BlobStat {
     pub modified: Option<std::time::SystemTime>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlobPage {
+    pub keys: Vec<BlobKey>,
+    pub skipped: bool,
+}
+
 /// Available and total capacity reported by a blob backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlobSpace {
@@ -214,9 +221,65 @@ impl fmt::Debug for Staged {
     }
 }
 
+/// The state of a blob root's owner marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    Absent,
+    Present(StoreId),
+    Empty { fresh: bool },
+}
+
+/// Operations bound to one open blob root.
+#[async_trait]
+pub trait PinnedBlobRoot: Send + Sync + fmt::Debug + 'static {
+    /// Reads the marker and syncs it and its root if the ID matches.
+    async fn confirm_marker(&self, expected: StoreId) -> Result<Marker, BlobError>;
+
+    /// Creates the marker if absent, without checking its contents.
+    async fn install_marker(&self, id: StoreId) -> Result<(), BlobError>;
+
+    /// Reads the canonical store identity from this root.
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError>;
+
+    /// Records the identity if absent or confirms the same identity.
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError>;
+
+    /// Deletes a blob in this root. Deleting a missing key succeeds.
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
+
+    /// Deletes blobs in this root and returns the number removed.
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError>;
+
+    /// Returns a key-sorted page in this root after `after`.
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+        self.list_page(after, limit).await.map(|page| page.keys)
+    }
+
+    async fn list_page(&self, after: Option<&BlobKey>, limit: u32) -> Result<BlobPage, BlobError>;
+
+    /// Returns the keys of the next group after `after`.
+    /// A group is a shard where the backend has shards.
+    async fn list_group(&self, after: Option<&BlobKey>) -> Result<BlobPage, BlobError> {
+        self.list_page(after, 500).await
+    }
+
+    /// Returns blob metadata in this root without reading its contents.
+    async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError>;
+
+    /// Makes staged bytes readable in this root under their content key.
+    async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError>;
+}
+
 /// Backend-neutral interface for storing attachment blobs.
 #[async_trait]
 pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
+    /// Opens a root for operations that must use the same root.
+    async fn pin_root(&self) -> Result<Arc<dyn PinnedBlobRoot>, BlobError> {
+        Err(BlobError::Unavailable(
+            "blob storage does not support an open root".to_owned(),
+        ))
+    }
+
     /// Streams a body into a private staging area and computes its digest.
     ///
     /// The operation reads no more than one byte beyond `max_bytes`; when
@@ -269,25 +332,14 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
         Ok(None)
     }
 
-    /// Reads the backend's persistent store identity when supported.
-    async fn read_store_id(&self) -> Result<Option<String>, BlobError> {
+    /// Reads the backend's canonical store identity when supported.
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
         Ok(None)
     }
 
-    /// Writes the backend's persistent store identity when supported.
-    async fn write_store_id(&self, _id: &str) -> Result<(), BlobError> {
+    /// Records the identity if absent or confirms the same identity when supported.
+    async fn write_store_id(&self, _id: StoreId) -> Result<(), BlobError> {
         Ok(())
-    }
-
-    /// Deletes a blob only while the root records `store_id`; any other
-    /// recorded id (or none) is `Unavailable` and deletes nothing. A
-    /// backend overrides this to check and delete in one step, so a root
-    /// replaced after an earlier check (a restore) keeps its files.
-    async fn delete_if_store_id(&self, key: &BlobKey, store_id: &str) -> Result<(), BlobError> {
-        if self.read_store_id().await?.as_deref() != Some(store_id) {
-            return Err(not_this_store());
-        }
-        self.delete(key).await
     }
 
     /// Copies a blob to `dest_root/sha256/<shard>/<digest>` using streaming.
@@ -303,12 +355,6 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
 
     /// Returns a signed download URL when the backend supports one.
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<Option<Url>, BlobError>;
-}
-
-/// The error of [`BlobStore::delete_if_store_id`] when the root records
-/// another store's id, or none.
-pub(crate) fn not_this_store() -> BlobError {
-    BlobError::Unavailable("the blob root records another store id".to_owned())
 }
 
 pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(

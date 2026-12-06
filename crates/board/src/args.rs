@@ -891,20 +891,30 @@ pub(crate) enum Item {
     // clap lists a required group before the positionals, which read as
     // `<--clear|AGENT> <ITEM>`; state the parser's order instead.
     #[command(
-        group(ArgGroup::new("waiting-action").required(true).args(["clear", "question", "questions"])),
-        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear"
+        group(ArgGroup::new("waiting-action").required(true).args(["clear", "reactivate", "question", "questions"])),
+        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear\n       board task ask [OPTIONS] <ITEM> --reactivate [--wait WAIT_ID]"
     )]
     Ask {
         item: String,
         /// Clear the current wait instead of setting or replacing it.
-        #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
+        #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
+        /// Bring the latest cleared wait back as the active wait: the same
+        /// questions and asker, no repost. Nothing changes when that wait is
+        /// active already.
+        #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
+        reactivate: bool,
         /// With `--clear`: clear only this wait (the card's `wait_id`);
-        /// another wait or no wait is a conflict (`wait_cleared`).
-        #[arg(long, requires = "clear", value_name = "WAIT_ID")]
+        /// another wait or no wait is a conflict (`wait_cleared`). With
+        /// `--reactivate`: re-activate only this wait.
+        #[arg(
+            long,
+            value_name = "WAIT_ID",
+            conflicts_with_all = ["agent", "question", "questions"]
+        )]
         wait: Option<board_core::WaitId>,
         /// Active agent expected to respond.
-        #[arg(required_unless_present_any = ["clear", "questions"])]
+        #[arg(required_unless_present_any = ["clear", "reactivate", "questions"])]
         agent: Option<AgentLookup>,
         /// Question for the agent; '-' reads stdin.
         #[arg(requires = "agent", conflicts_with = "questions")]
@@ -1326,7 +1336,7 @@ const COMMENT_DELETE_HELP: &str = "Delete a comment and remove its text from the
 
 The comment's author, a board admin or the local administrator (`--admin`) can delete a comment. The comment stays as a tombstone (who deleted it, and when), so a thread keeps its replies. In one write, the delete removes the text from the comment, its saved revisions, its mentions and reactions, the stored events, the stored results of idempotency keys and the inbox notices, and it removes the comment's attachments.
 
-A delete cannot remove copies that already left boardd: events that clients already received, webhook, exec and fleet deliveries already sent, and message text already shown to an agent. An item or board delete clears its comments in the same way. A delete cannot remove the subject and body of a direct message that an agent sent, also when the message is about a deleted item: boardd has no message delete, so treat a secret in a direct message as leaked. It cannot remove a reply's quote of the comment, a file that another comment also uses, older backups (the board.db.pre-<version>.bak that an upgrade wrote, board backup output), the 7-day fingerprint of a keyed request or a keyed attachment upload (which can confirm a guess of the text, the file name or the file), or bytes that the file system keeps. A pasted secret is leaked once read: rotate it (board agent rotate-token for an agent token) even after the delete. A retryable unavailable answer means that the comment is not deleted yet (the daemon could not read its blob store's identity), or that it is deleted but a file that only it used could not be erased yet: run the same command again.";
+A delete cannot remove copies that already left boardd: events that clients already received, webhook, exec and fleet deliveries already sent, and message text already shown to an agent. An item or board delete clears its comments in the same way. A delete cannot remove the subject and body of a direct message that an agent sent, also when the message is about a deleted item: boardd has no message delete, so treat a secret in a direct message as leaked. It cannot remove a reply's quote of the comment, a file that another comment also uses, older backups (the board.db.pre-<version>.bak that an upgrade wrote, board backup output), the 7-day fingerprint of a keyed request or a keyed attachment upload (which can confirm a guess of the text, the file name or the file), or bytes that the file system keeps. A pasted secret is leaked once read: rotate it (board agent rotate-token for an agent token) even after the delete. A retryable unavailable answer can occur before or after the delete commits. After a retryable unavailable answer, run the same command again with the same --idempotency-key, if you gave one.";
 
 /// The long help of `board comment purge-revisions`.
 const COMMENT_PURGE_HELP: &str = "Remove a comment's saved earlier texts and keep its current text.
@@ -1472,6 +1482,15 @@ pub(crate) enum Agent {
         /// Remove all delivery channels (requires confirmation or --yes).
         #[arg(long, conflicts_with = "deliver")]
         clear_delivery: bool,
+        /// Digest period for routine notices, such as 30m (60s through 24h), or off.
+        #[arg(long, value_name = "DURATION|off", value_parser = parse_digest)]
+        digest: Option<u32>,
+        /// Topics delivered at once, comma-separated; an empty value clears the list.
+        #[arg(long, value_name = "TOPIC,...", value_parser = parse_topics)]
+        immediate: Option<Topics>,
+        /// Topics that may wait for the digest, comma-separated; an empty value clears the list.
+        #[arg(long, value_name = "TOPIC,...", value_parser = parse_topics)]
+        digest_topics: Option<Topics>,
     },
     /// Probe one or all of an agent's configured delivery channels.
     TestDelivery {
@@ -1633,6 +1652,38 @@ fn parse_topic(raw: &str) -> Result<board_core::Topic, String> {
     }
 }
 
+/// A comma-separated topic list (`board agent update --immediate`).
+#[derive(Debug, Clone)]
+pub(crate) struct Topics(pub(crate) Vec<board_core::Topic>);
+
+/// An empty value is an empty list (it clears the preference).
+fn parse_topics(raw: &str) -> Result<Topics, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+        .map(parse_topic)
+        .collect::<Result<_, _>>()
+        .map(Topics)
+}
+
+/// A digest period: `off` (0), or a whole-second duration from 60s through 24h.
+fn parse_digest(raw: &str) -> Result<u32, String> {
+    if raw == "off" {
+        return Ok(0);
+    }
+    let duration = parse_duration(raw)?;
+    u32::try_from(duration.as_secs())
+        .ok()
+        .filter(|secs| {
+            duration.subsec_nanos() == 0
+                && (board_core::urgency::DIGEST_SECS_MIN..=board_core::urgency::DIGEST_SECS_MAX)
+                    .contains(secs)
+        })
+        .ok_or_else(|| {
+            "digest must be off or a whole-second duration from 60s through 24h".to_owned()
+        })
+}
+
 pub(crate) fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {
     let boundary = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
     let (number, unit) = raw.split_at(boundary);
@@ -1728,5 +1779,43 @@ mod inbox_tests {
         }
         assert!(Cli::try_parse_from(["board", "inbox", "read", "--unread"]).is_ok());
         assert!(Cli::try_parse_from(["board", "inbox", "mark-read", "--all"]).is_ok());
+    }
+
+    #[test]
+    fn ask_wait_flag_conflicts_with_setting_a_new_wait() {
+        let wait = board_core::WaitId::new().to_string();
+        for args in [
+            vec![
+                "board", "task", "ask", "web#1", "alice", "q?", "--wait", &wait,
+            ],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "alice",
+                "--questions",
+                "q.json",
+                "--wait",
+                &wait,
+            ],
+            vec!["board", "task", "ask", "web#1", "--wait", &wait],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for args in [
+            vec!["board", "task", "ask", "web#1", "--clear", "--wait", &wait],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "--reactivate",
+                "--wait",
+                &wait,
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
     }
 }

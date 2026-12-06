@@ -262,12 +262,25 @@ impl InboxEventEnvelope {
 }
 
 /// An ordered batch of private inbox events.
+///
+/// `inbox_after` skips stored rows of a kind that the daemon does not know
+/// (a newer boardd wrote them), and counts only returned events toward the
+/// limit. One call reads at most a scan cap of stored rows (1,000).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxEventBatch {
     /// Recipient-only events in sequence order.
     pub events: Vec<InboxEventEnvelope>,
-    /// Last returned cursor, or the requested cursor when empty.
+    /// The cursor of the last stored row that the call read, returned or
+    /// skipped; the requested cursor when it read none. An empty batch can
+    /// so carry an advanced cursor (it skipped only unknown rows): resume
+    /// from it, and no row is read twice.
     pub cursor: Cursor,
+    /// More rows may follow at once: the call stopped at the limit or at the
+    /// scan cap, not at the end of the stream (feature `inbox.more`). Poll
+    /// again from `cursor` without a wait. Absent (`false`) when the call
+    /// read to the end, or from a daemon without the feature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
 }
 
 /// Empty parameters for `get_settings`.

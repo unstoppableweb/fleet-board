@@ -7,11 +7,12 @@ use board_core::{Agent, Cursor, EventKind, StoreId};
 use crate::rpc::METHOD_NAMES;
 
 /// Private inbox-stream event kinds announced in the manifest.
-pub const INBOX_EVENT_KINDS: [&str; 5] = [
+pub const INBOX_EVENT_KINDS: [&str; 6] = [
     "message_received",
     "messages_read",
     "messages_removed",
     "delivery_failed",
+    "delivery_maybe_started",
     "hook_acknowledged",
 ];
 
@@ -75,6 +76,7 @@ pub const TOPICS: &[&str] = &[
     "item_created",
     "member_removed",
     "reaction",
+    "role_changed",
 ];
 
 /// Optional protocol behavior advertised during the handshake.
@@ -84,6 +86,13 @@ pub mod feature {
     /// payload message also `event_id` and `seq`; `send_message` takes
     /// `urgent`; `delivery_report`. Delivery timing does not change.
     pub const DELIVERY_URGENCY: &str = "delivery.urgency";
+    /// Delivery lanes and digests: an agent's
+    /// `delivery_prefs` (`digest_secs`, `immediate_topics`, `digest_topics`)
+    /// set through `update_agent`; each outbox row is in the `immediate` or
+    /// the `digest` lane, a delivery payload carries `lane`; the
+    /// `role_changed` topic. With `digest_secs` 0 (the default) delivery
+    /// does not change.
+    pub const DELIVERY_LANES: &str = "delivery.lanes";
     /// Comment replies, thread paging, resolution and reopening.
     pub const COMMENT_THREADS: &str = "comment.threads";
     /// `edit_comment` (author only, with saved revisions) and
@@ -140,6 +149,16 @@ pub mod feature {
     /// finished batch) for the local administrator, the agent itself and an
     /// agent that shares a board with it.
     pub const DELIVERY_SUMMARY: &str = "delivery.summary";
+    /// The failure reason `maybe_started` (the process may have started and the
+    /// same messages may arrive again) and the private inbox event
+    /// `delivery_maybe_started` with the attempt.
+    pub const DELIVERY_MAYBE_STARTED: &str = "delivery.maybe_started";
+    /// Daemon status reports held delivery channels and unresolved reaps.
+    pub const DELIVERY_STATUS: &str = "delivery.status";
+    /// `inbox_after` counts only known events toward its limit, returns the
+    /// cursor of the last row it read (also on an empty batch) and sets
+    /// `more` when more rows may follow.
+    pub const INBOX_MORE: &str = "inbox.more";
     /// Item owners can report liveness through heartbeats and owner activity events.
     pub const ITEM_OWNER_ACTIVITY: &str = "item.owner_activity";
     /// Board membership roles and owner-only move policies.
@@ -196,6 +215,19 @@ pub mod feature {
     /// one of its orders, keyset-paged, optionally grouped; `facet_counts`
     /// counts them by the values of one property.
     pub const QUERY: &str = "query";
+    /// `stats` gives day series of item counts and activity over a date
+    /// range (at most 180 days), with board, project and owner filters.
+    pub const STATS: &str = "stats";
+    /// A cleared wait stays answerable and can be brought back. `get_wait`
+    /// reads the latest wait of an item and its state (`active`, `cleared`
+    /// or `answered`). `reactivate_wait` makes the latest cleared wait the
+    /// active wait again, with the same `wait_id`, questions and asker.
+    /// `answer_wait` also accepts a cleared wait. The `waiting_on` change of
+    /// the event of a re-activation has `reactivated: true`.
+    pub const WAIT_REACTIVATE: &str = "wait.reactivate";
+    /// `list_comments` and `item_history` take `newest_first`: the page
+    /// lists the newest items first, and its `next` token pages to older ones.
+    pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
     /// Events and comments record the client surface of their write
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
@@ -398,6 +430,9 @@ impl Manifest {
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
                 feature::DELIVERY_URGENCY,
+                feature::DELIVERY_MAYBE_STARTED,
+                feature::DELIVERY_STATUS,
+                feature::INBOX_MORE,
                 feature::ITEM_DUE,
                 feature::QUERY_DUE,
                 feature::ERROR_READ_FIRST,
@@ -405,6 +440,10 @@ impl Manifest {
                 feature::QUERY_WAITING_ORDER,
                 feature::WAIT_IDENTITY,
                 feature::TASK_WAIT_MISSED,
+                feature::STATS,
+                feature::WAIT_REACTIVATE,
+                feature::DELIVERY_LANES,
+                feature::LIST_NEWEST_FIRST,
             ]
             .into_iter()
             .map(str::to_owned)

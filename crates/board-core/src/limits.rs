@@ -88,6 +88,11 @@ pub const MAX_WAIT_OPTION_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_WAIT_CONTEXT_BYTES: usize = 2_048;
 /// Longest freeform answer to one structured wait question, in bytes.
 pub const MAX_WAIT_ANSWER_FREEFORM_BYTES: usize = 2 * 1024;
+/// Most of the newest events of one item that the lookup of its latest
+/// cleared wait reads (`get_wait`, `reactivate_wait`, `answer_wait` on a
+/// cleared wait). A cleared wait that is older than this many events of its
+/// item is not found.
+pub const WAIT_LOOKUP_EVENTS: i64 = 500;
 /// Largest inbox message body (markdown), in bytes.
 pub const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024;
 /// Longest inbox message subject, in Unicode characters.
@@ -166,6 +171,20 @@ pub const MAX_FILTER_TEXT_BYTES: usize = 2 * 1024;
 /// the store stops the page and the request fails as `unavailable`. The
 /// expected p95 at 10,000 tasks × 10 boards is less than 50 ms.
 pub const QUERY_PAGE_BUDGET_MS: u64 = 500;
+/// Most days in one `stats` range.
+pub const STATS_MAX_DAYS: i64 = 180;
+/// Most events one `stats` read walks. A range with more events gives a
+/// result with `truncated` (the same result each time).
+pub const STATS_MAX_EVENTS: u64 = 50_000;
+/// The time, in milliseconds, that one `stats` read can spend in the store.
+/// After it, the read fails as `unavailable`, as a `query_items` page does.
+pub const STATS_BUDGET_MS: u64 = 2_000;
+/// How far, in milliseconds, an event's `at` can be out of `seq` order and
+/// still count in the right day of a `stats` range. The daemon takes `at`
+/// when a request starts and the writer gives `seq` at the commit.
+pub const STATS_SLACK_MS: i64 = 10 * 60_000;
+/// Most projects, and most owners, that one `stats` read filters by.
+pub const STATS_MAX_FILTER_VALUES: usize = 50;
 /// Most groups one grouped `query_items` or one `facet_counts` returns.
 /// The groups after this many, in the group order, are left
 /// out and the result says it is truncated.

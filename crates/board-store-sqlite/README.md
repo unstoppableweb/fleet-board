@@ -1,7 +1,7 @@
 # SQLite store
 
 `SqliteStore::open` is synchronous initialization; callers opening it from an
-async service should use `spawn_blocking`. All Store queries use four read-only
+async service should use `spawn_blocking`. All Store queries use five read-only
 connections on Tokio's blocking pool. Commands use a bounded queue and a single
 OS writer thread. Dropping the store closes that queue; a shutdown helper joins
 the writer after accepted jobs drain, without blocking a Tokio worker. `close().await` explicitly waits for that drain.

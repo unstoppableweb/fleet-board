@@ -137,6 +137,48 @@ export function column(page: Page, name: string) {
   return page.locator(`section.column[data-status-name="${name}"]`);
 }
 
+export async function blockLiveUpdates(page: Page): Promise<void> {
+  await page.route(/\/api\/v1\/(?:inbox\/)?events(?:\?|$)/, (route) => route.abort());
+  await page.route("**/api/v1/rpc", (route) => {
+    const method = route.request().postDataJSON()?.method;
+    return method === "events_after" || method === "inbox_after" ? route.abort() : route.continue();
+  });
+}
+
+/** Holds the board event stream requests and blocks the short reads until end(). */
+export async function holdBoardStream(page: Page): Promise<{ end: () => void }> {
+  let ended = false;
+  let answered = false;
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(
+    (url) => url.pathname === "/api/v1/events",
+    async (route) => {
+      if (answered) return route.fallback();
+      await held;
+      // The next stream request gets the reset.
+      if (route.request().failure() !== null) return;
+      try {
+        await route.fulfill({ status: 410, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "snapshot_required", message: "cursor expired", retryable: true } }) });
+        answered = true;
+      } catch {
+        // The next stream request gets the reset.
+      }
+    },
+  );
+  await page.route("**/api/v1/rpc", (route) => {
+    if (ended) return route.fallback();
+    const method = route.request().postDataJSON()?.method;
+    return method === "events_after" || method === "inbox_after" ? route.abort() : route.fallback();
+  });
+  return {
+    end: () => {
+      ended = true;
+      release();
+    },
+  };
+}
+
 export async function dragCard(page: Page, reference: string, targetName: string): Promise<void> {
   const card = page.locator(`article.card[data-ref="${reference}"]`);
   const targetScroll = column(page, targetName).locator("[data-scroll]");
@@ -169,3 +211,53 @@ export async function openFeedGroups(page: Page): Promise<void> {
 
 // The token gate's inputs (G1 to G5), built at run time from neutral steps (test-only).
 export { gate2Form, gateForm, gateTitle, seededBody } from "../crates/board-ui/web/src/testForms";
+
+/** The project page's test data: what `seedProject` makes. */
+export const PROJECT_TASKS: ReadonlyArray<[status: string, count: number]> = [["Backlog", 6], ["Todo", 5], ["In Progress", 4], ["In Review", 2], ["Done", 7]];
+
+const PROJECT_TITLES = [
+  "Draft the store listing", "Plan the beta cohort", "Collect crash reports", "Write the release checklist", "Audit app permissions", "Prepare marketing screenshots",
+  "Update the onboarding flow", "Fix the login timeout", "Add offline mode banner", "Localize the settings screen", "Review push notification copy",
+  "Ship the new tab bar", "Migrate to the new API client", "Tune image caching", "Polish the dark theme",
+  "Review the payment sheet", "Review the accessibility pass",
+  "Set up the release branch", "Upgrade the build tools", "Fix the crash on launch", "Add analytics events", "Design the app icon", "Write the privacy notes", "Run the smoke tests",
+];
+
+/**
+ * A project for the project page: "Mobile release", due in three weeks, its
+ * lead the first owner, and 24 tasks over Backlog 6, Todo 5 (the board's
+ * Queued, renamed), In Progress 4, In Review 2 and Done 7 (moved there from
+ * In Review). Every eighth task has no owner (3); the others go round
+ * `owners` (7 each for three). A few labels, and 3 comments.
+ */
+export async function seedProject(state: E2EState, board: string, owners: Credential[]): Promise<{ project: any; tasks: any[] }> {
+  for (const owner of owners) await joinBoard(state, board, owner);
+  const info = await rpc(state, "get_board", { board });
+  const queued = (info.task_statuses as Array<{ id: string; name: string }>).find((status) => status.name === "Queued");
+  if (queued) await rpc(state, "update_status", { board, kind: "task", status: queued.id, name: "Todo" });
+  const at = new Date(Date.now() + 21 * 86_400_000);
+  const due = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+  const project = await rpc(state, "create_item", { board, kind: "project", title: "Mobile release", due, owner: owners[0]?.agent.name, description: "Ship the 2.0 mobile app to both stores." });
+  const ref = `${board}#${project.item.number}`;
+  const labels = [["ios"], ["android"], ["design"], [], ["ios", "design"]];
+  const tasks: any[] = [];
+  let n = 0;
+  for (const [status, count] of PROJECT_TASKS) {
+    for (let i = 0; i < count; i += 1, n += 1) {
+      const owner = n % 8 === 7 ? undefined : owners[n % owners.length];
+      const task = await createTask(state, board, PROJECT_TITLES[n] ?? `Task ${n + 1}`, {
+        status: status === "Done" ? "In Review" : status,
+        project: ref,
+        labels: labels[n % labels.length],
+        create_missing: true,
+        ...(owner ? { owner: owner.agent.name } : {}),
+      });
+      if (status === "Done") await moveItem(state, `${board}#${task.item.number}`, "Done");
+      tasks.push(task);
+    }
+  }
+  await rpc(state, "add_comment", { item: ref, body: "The release branch is cut; testing starts Monday." }, owners[0]);
+  await rpc(state, "add_comment", { item: `${board}#${tasks[0].item.number}`, body: "Waiting on the store review guidelines." }, owners[1]);
+  await rpc(state, "add_comment", { item: ref, body: "The beta date moves by two days." }, owners[2]);
+  return { project, tasks };
+}

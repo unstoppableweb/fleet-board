@@ -73,7 +73,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 96] = [
+pub const METHOD_NAMES: [&str; 99] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -118,6 +118,7 @@ pub const METHOD_NAMES: [&str; 96] = [
     "parse_filter",
     "query_items",
     "facet_counts",
+    "stats",
     "get_board_view",
     "update_item",
     "move_item",
@@ -129,6 +130,8 @@ pub const METHOD_NAMES: [&str; 96] = [
     "set_waiting",
     "clear_waiting",
     "answer_wait",
+    "reactivate_wait",
+    "get_wait",
     "add_subscribers",
     "set_subscription_level",
     "remove_subscribers",
@@ -309,6 +312,11 @@ pub struct UpdateAgentParams {
     /// Replace every channel; an empty array removes all channels. Local administrator only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_channels: Option<Vec<board_core::DeliveryChannelRegistration>>,
+    /// Change delivery lanes and digests (feature `delivery.lanes`): each
+    /// present field replaces that field. The agent itself or the local
+    /// administrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_prefs: Option<board_core::DeliveryPrefsPatch>,
 }
 
 /// Parameters for `rotate_agent_token`.
@@ -1160,6 +1168,40 @@ pub struct FacetCountsParams {
 /// hidden_by_filters, truncated?, cursor}`.
 pub type FacetCountsResult = board_core::filter::FacetCounts;
 
+/// Parameters for `stats` (feature `stats`): day series of item counts and
+/// activity over a date range, for the items that match the filters now.
+/// Every filter uses the item's CURRENT board, project and owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsParams {
+    /// Only these boards (ids or slugs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardRef>,
+    /// Every board. Exactly one of `boards` and `all_boards` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_boards: bool,
+    /// Only tasks in one of these projects (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ItemRef>,
+    /// Only items that one of these agents owns (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<AgentLookup>,
+    /// Tasks (the default) or projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    /// The first day of the range, in the caller's offset.
+    pub from: board_core::DueDate,
+    /// The last day of the range (at most 180 days in all).
+    pub to: board_core::DueDate,
+    /// The caller's offset from UTC in minutes, east positive (-840 to 840;
+    /// default 0). A day starts at midnight in this offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_offset_min: Option<i32>,
+}
+
+/// The result of `stats`: `{days: [{day, created, completed, scope, done,
+/// comments, status_changes}], waits_open_now, truncated?, cursor}`.
+pub type StatsResult = board_core::Stats;
+
 /// Parameters for `get_board_view`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1566,6 +1608,50 @@ pub struct ClearWaitingParams {
     pub if_owner: Option<Option<AgentRef>>,
 }
 
+/// Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the
+/// latest cleared wait of an item back as its active wait.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactivateWaitParams {
+    /// Item id, board-local number or key.
+    pub item: ItemRef,
+    /// Expected item kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    /// The wait to re-activate: the `wait_id` that the caller read (from
+    /// `get_wait`, a notice or an event). Another wait, an answered wait or
+    /// no wait is `conflict/wait_cleared` and writes nothing. When the wait
+    /// is active already, nothing changes. Omitted: the latest cleared wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitId>,
+    /// Apply only when the item still has this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_version: Option<u64>,
+    /// Apply only when the current owner matches; null requires an unowned item.
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<AgentRef>"))]
+    pub if_owner: Option<Option<AgentRef>>,
+}
+
+/// Parameters for `get_wait` (feature `wait.reactivate`).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWaitParams {
+    /// Item id, board-local number or key.
+    pub item: ItemRef,
+    /// Expected item kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+}
+
+/// The result of `get_wait`: `{wait?: {state, wait_id, agent, asker?,
+/// question, questions?, since?, ended_at?, comment?}, cursor}`.
+pub type GetWaitResult = board_core::WaitRead;
+
 /// Parameters for `remove_subscribers`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1759,6 +1845,13 @@ pub struct ItemHistoryParams {
     /// Opaque keyset page token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<PageToken>,
+    /// List the newest events first (feature `list.newest_first`). The
+    /// next token then pages to older events, and `since` is still the
+    /// lower bound. Send the same item and `since` with each `next` token:
+    /// a token of the other order, or one that another item or `since`
+    /// made, is `invalid_request`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_first: bool,
 }
 
 /// Parameters for `activity`.
@@ -1848,6 +1941,12 @@ pub struct ListCommentsParams {
     /// Opaque keyset page token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<PageToken>,
+    /// List the newest comments first (feature `list.newest_first`). The
+    /// next token then pages to older comments. Send the same item with
+    /// each `next` token: a token of the other order, or one that another
+    /// item made, is `invalid_request`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_first: bool,
 }
 
 /// Parameters for `list_thread`.
@@ -2030,6 +2129,12 @@ pub struct DaemonStatus {
     pub http_url: Option<String>,
     /// Active SSE subscriber count.
     pub subscribers: u64,
+    /// Delivery channels held until every reap is confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_held: Option<u64>,
+    /// Failed or cancelled delivery reaps since daemon startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_unresolved: Option<u64>,
     /// The `fleet` executable fleet delivery runs (`--fleet-bin` /
     /// `$BOARD_FLEET_BIN`, or `fleet` found on `PATH` at start); absent when
     /// none was configured or found.
@@ -2904,6 +3009,7 @@ method!(
     FacetCountsParams,
     FacetCountsResult
 );
+method!(StatsMethod, "stats", false, StatsParams, StatsResult);
 method!(
     GetBoardViewMethod,
     "get_board_view",
@@ -2973,6 +3079,20 @@ method!(
     true,
     ClearWaitingParams,
     ItemWritten
+);
+method!(
+    ReactivateWaitMethod,
+    "reactivate_wait",
+    true,
+    ReactivateWaitParams,
+    ItemWritten
+);
+method!(
+    GetWaitMethod,
+    "get_wait",
+    false,
+    GetWaitParams,
+    GetWaitResult
 );
 method!(
     AnswerWaitMethod,
@@ -3344,6 +3464,8 @@ pub enum RequestBody {
     QueryItems(QueryItemsParams),
     /// Count the cards for each value of one property, under the other filters.
     FacetCounts(FacetCountsParams),
+    /// Day series of item counts and activity over a date range.
+    Stats(StatsParams),
     /// Read a board's columns and label catalog.
     GetBoardView(GetBoardViewParams),
     /// Update item fields.
@@ -3366,6 +3488,10 @@ pub enum RequestBody {
     ClearWaiting(ClearWaitingParams),
     /// Submit structured answers and clear the current wait atomically.
     AnswerWait(AnswerWaitParams),
+    /// Bring the latest cleared wait of an item back as its active wait.
+    ReactivateWait(ReactivateWaitParams),
+    /// Read the latest wait of an item and its state.
+    GetWait(GetWaitParams),
     /// Add item subscribers.
     AddSubscribers(AddSubscribersParams),
     /// Changes a subscriber's notification level.
@@ -3498,6 +3624,7 @@ impl RequestBody {
             Self::ParseFilter(_) => "parse_filter",
             Self::QueryItems(_) => "query_items",
             Self::FacetCounts(_) => "facet_counts",
+            Self::Stats(_) => "stats",
             Self::GetBoardView(_) => "get_board_view",
             Self::UpdateItem(_) => "update_item",
             Self::MoveItem(_) => "move_item",
@@ -3509,6 +3636,8 @@ impl RequestBody {
             Self::SetWaiting(_) => "set_waiting",
             Self::ClearWaiting(_) => "clear_waiting",
             Self::AnswerWait(_) => "answer_wait",
+            Self::ReactivateWait(_) => "reactivate_wait",
+            Self::GetWait(_) => "get_wait",
             Self::AddSubscribers(_) => "add_subscribers",
             Self::SetSubscriptionLevel(_) => "set_subscription_level",
             Self::RemoveSubscribers(_) => "remove_subscribers",
@@ -3590,6 +3719,7 @@ impl RequestBody {
                 | Self::SetOwner(_)
                 | Self::SetWaiting(_)
                 | Self::ClearWaiting(_)
+                | Self::ReactivateWait(_)
                 | Self::AnswerWait(_)
                 | Self::AddSubscribers(_)
                 | Self::SetSubscriptionLevel(_)
