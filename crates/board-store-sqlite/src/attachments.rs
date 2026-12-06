@@ -265,6 +265,36 @@ pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTre
     Ok(referenced)
 }
 
+/// Records unused keys for the daemon to erase.
+/// The deletes in `sources` own the records.
+/// `blob_erasure_sources.comment_id` holds a comment, item, board or attachment id.
+pub(crate) fn record_unused_erasures(
+    mutation: &db::Mutation<'_>,
+    keys: &[String],
+    sources: &[&str],
+) -> Result<()> {
+    let used = keys_referenced(mutation.conn, keys)?;
+    for key in keys.iter().filter(|key| !used.contains(key.as_str())) {
+        mutation
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
+            .map_err(db::error)?
+            .execute(params![key, mutation.ctx.now.0])
+            .map_err(db::error)?;
+        for source in sources {
+            mutation
+                .conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
+                )
+                .map_err(db::error)?
+                .execute(params![key, source])
+                .map_err(db::error)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn admission(
     conn: &Connection,
     item: ItemId,
@@ -478,7 +508,7 @@ pub(crate) fn delete(
     id: AttachmentId,
     if_owner: Option<Option<AgentId>>,
 ) -> Result<Attachment> {
-    let (attachment, _) = row_by_id(mutation.conn, id)?;
+    let (attachment, key) = row_by_id(mutation.conn, id)?;
     let mut item: ItemDetail = db::one(mutation.conn, "items", attachment.item_id, "item")?;
     let actor = mutation.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     let uploader = attachment.uploader.id == actor;
@@ -503,6 +533,17 @@ pub(crate) fn delete(
         .conn
         .execute("DELETE FROM attachments WHERE id=?", [id.to_string()])
         .map_err(db::error)?;
+    // Record the file if this delete removes its last use.
+    // The attachment and its comment or item own the record.
+    let parent = attachment.comment_id.map_or_else(
+        || attachment.item_id.to_string(),
+        |comment| comment.to_string(),
+    );
+    record_unused_erasures(
+        mutation,
+        &[key],
+        &[id.to_string().as_str(), parent.as_str()],
+    )?;
     let changed = mutation
         .conn
         .execute(
@@ -607,23 +648,7 @@ pub(crate) fn remove_comment_attachments(
     }
     // A blob file that no attachment uses any more goes with the delete: the
     // daemon erases it after the commit, from this durable record.
-    let still_used = keys_referenced(mutation.conn, &keys)?;
-    for key in keys.iter().filter(|key| !still_used.contains(key.as_str())) {
-        mutation
-            .conn
-            .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
-            .map_err(db::error)?
-            .execute(params![key, mutation.ctx.now.0])
-            .map_err(db::error)?;
-        mutation
-            .conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
-            )
-            .map_err(db::error)?
-            .execute(params![key, comment.to_string()])
-            .map_err(db::error)?;
-    }
+    record_unused_erasures(mutation, &keys, &[comment.to_string().as_str()])?;
     // The removal events and the delete's own stored result keep only the
     // safe metadata: never the name, the declared type or the hash.
     removed.iter().map(redacted_attachment).collect()

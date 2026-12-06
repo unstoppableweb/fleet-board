@@ -22,6 +22,8 @@ use board_store::{StoreError, WriteCtx, Written};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -194,6 +196,8 @@ pub struct SqliteStore {
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
+    /// The WAL file that [`board_store::Store::checked_blob_erasures`] syncs.
+    pub(crate) wal: Arc<WalFile>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
@@ -289,6 +293,8 @@ impl SqliteStore {
             vacuum == db::PendingVacuum::Truncate,
             Arc::clone(&compaction),
         );
+        // Keep the WAL path as OS bytes.
+        let wal = Arc::new(WalFile::new(wal_path(&connection).map_err(db::error)?));
         let writer = thread::Builder::new()
             .name("board-sqlite-writer".into())
             .spawn(move || {
@@ -326,6 +332,7 @@ impl SqliteStore {
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
             redaction,
+            wal,
             #[cfg(feature = "test-support")]
             compaction,
         })
@@ -769,6 +776,68 @@ fn writer_loop(
             "elapsed_ms",
             start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         );
+    }
+}
+
+fn wal_path(connection: &Connection) -> rusqlite::Result<Option<PathBuf>> {
+    let mut statement = connection.prepare("PRAGMA database_list")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(1)? != rusqlite::types::ValueRef::Text(b"main") {
+            continue;
+        }
+        let file = row.get_ref(2)?.as_bytes().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        return Ok((!file.is_empty()).then(|| wal_path_of(file)));
+    }
+    Ok(None)
+}
+
+fn wal_path_of(file: &[u8]) -> PathBuf {
+    let mut path = OsString::from_vec(file.to_vec());
+    path.push(OsStr::from_bytes(b"-wal"));
+    PathBuf::from(path)
+}
+
+/// The WAL file of the store's database.
+#[derive(Debug)]
+pub(crate) struct WalFile {
+    path: Option<PathBuf>,
+    /// Makes each sync fail when a test sets the flag.
+    #[cfg(feature = "test-support")]
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl WalFile {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            #[cfg(feature = "test-support")]
+            fail: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Syncs the WAL to make each earlier commit durable.
+    /// It opens the WAL on each call. SQLite can truncate the file while
+    /// the store is open, but it does not remove it.
+    /// If the file is missing, return an error.
+    pub(crate) fn sync(&self) -> std::io::Result<()> {
+        #[cfg(feature = "test-support")]
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("the WAL sync fails (test)"));
+        }
+        let path = self.path.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the store has no WAL file name",
+            )
+        })?;
+        std::fs::File::open(path)?.sync_all()
     }
 }
 
@@ -1254,10 +1323,23 @@ pub mod test_support {
     }
     pub use rusqlite::Connection;
 
+    /// The WAL path of a database file name given as bytes.
+    pub fn wal_path_of(file: &[u8]) -> std::path::PathBuf {
+        crate::wal_path_of(file)
+    }
+
     use board_store::StoreError;
     use std::sync::Arc;
 
     pub use crate::CommitProbe;
+
+    /// Makes each WAL sync of `store` fail while `fail` is set.
+    pub fn fail_wal_sync(store: &crate::SqliteStore, fail: bool) {
+        store
+            .wal
+            .fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
 
     /// Sets (or clears) a callback that the writer thread calls after each
     /// committed batch, before it publishes the batch's events and returns

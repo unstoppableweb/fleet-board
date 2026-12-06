@@ -87,6 +87,8 @@ struct ControlledBlobStore {
     space: Option<Arc<SpaceScript>>,
     /// Stops each delete before it runs.
     delete_gate: Option<Arc<Gate>>,
+    /// Arms `delete_gate` for one delete only.
+    delete_once: Option<Arc<AtomicBool>>,
     /// The number of deletes that fail before they run.
     failing_deletes: Arc<AtomicU64>,
     fail_delete_many_once: Arc<AtomicBool>,
@@ -95,6 +97,8 @@ struct ControlledBlobStore {
     failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
     /// The number of publications.
     published: Arc<AtomicU64>,
+    /// Stops the next marker check once armed.
+    marker_gate: Option<(Arc<Gate>, Arc<AtomicBool>)>,
     marker_read: Arc<std::sync::Mutex<MarkerRead>>,
     fail_pin: Arc<AtomicBool>,
     fail_listing: Arc<AtomicBool>,
@@ -119,6 +123,7 @@ impl ControlledBlobStore {
             copy_gate: None,
             space: None,
             delete_gate: None,
+            delete_once: None,
             failing_deletes: Arc::new(AtomicU64::new(0)),
             fail_delete_many_once: Arc::default(),
             store_deletes: AtomicU64::new(0),
@@ -130,6 +135,7 @@ impl ControlledBlobStore {
             fail_write: Arc::new(AtomicBool::new(false)),
             pin_budget: Arc::new(AtomicU64::new(u64::MAX)),
             internal: Arc::new(AtomicBool::new(false)),
+            marker_gate: None,
         }
     }
 }
@@ -179,10 +185,12 @@ impl BlobStore for ControlledBlobStore {
             before_publish: Arc::clone(&self.before_publish),
             published: Arc::clone(&self.published),
             delete_gate: self.delete_gate.clone(),
+            delete_once: self.delete_once.clone(),
             failing_deletes: Arc::clone(&self.failing_deletes),
             fail_delete_many_once: Arc::clone(&self.fail_delete_many_once),
             failing_keys: Arc::clone(&self.failing_keys),
             marker_read: Arc::clone(&self.marker_read),
+            marker_gate: self.marker_gate.clone(),
             fail_listing: Arc::clone(&self.fail_listing),
             fail_write: Arc::clone(&self.fail_write),
             internal: Arc::clone(&self.internal),
@@ -277,10 +285,12 @@ struct ControlledBlobRoot {
     before_publish: Arc<BeforePublish>,
     published: Arc<AtomicU64>,
     delete_gate: Option<Arc<Gate>>,
+    delete_once: Option<Arc<AtomicBool>>,
     failing_deletes: Arc<AtomicU64>,
     fail_delete_many_once: Arc<AtomicBool>,
     failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
     marker_read: Arc<std::sync::Mutex<MarkerRead>>,
+    marker_gate: Option<(Arc<Gate>, Arc<AtomicBool>)>,
     fail_listing: Arc<AtomicBool>,
     fail_write: Arc<AtomicBool>,
     internal: Arc<AtomicBool>,
@@ -296,6 +306,11 @@ impl fmt::Debug for ControlledBlobRoot {
 #[async_trait]
 impl PinnedBlobRoot for ControlledBlobRoot {
     async fn confirm_marker(&self, expected: StoreId) -> Result<Marker, BlobError> {
+        if let Some((gate, armed)) = &self.marker_gate
+            && armed.swap(false, Ordering::AcqRel)
+        {
+            gate.stop().await;
+        }
         let mode = {
             let mut mode = self
                 .marker_read
@@ -355,7 +370,12 @@ impl PinnedBlobRoot for ControlledBlobRoot {
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        if let Some(gate) = &self.delete_gate {
+        if let Some(gate) = &self.delete_gate
+            && self
+                .delete_once
+                .as_ref()
+                .is_none_or(|armed| armed.swap(false, Ordering::AcqRel))
+        {
             gate.stop().await;
         }
         if self
@@ -449,18 +469,29 @@ fn assert_storage_refusal<T>(
 }
 
 async fn setup(blobs: Arc<dyn BlobStore>) -> TestResult<(TempDir, Arc<Board>, ActorRef, ItemId)> {
-    setup_with(blobs, None).await
+    setup_with(blobs, None, None).await
 }
 
-/// [`setup`], with a hook that each upload awaits after its admission.
+/// Sets optional hooks after upload admission and delete commit.
 async fn setup_with(
     blobs: Arc<dyn BlobStore>,
     admitted: Option<board_daemon::attachments::UploadHook>,
+    deleted: Option<board_daemon::attachments::UploadHook>,
 ) -> TestResult<(TempDir, Arc<Board>, ActorRef, ItemId)> {
+    let (temp, board, actor, item, _) = Box::pin(setup_parts(blobs, admitted, deleted)).await?;
+    Ok((temp, board, actor, item))
+}
+
+/// Returns the test setup and its SQLite store.
+async fn setup_parts(
+    blobs: Arc<dyn BlobStore>,
+    admitted: Option<board_daemon::attachments::UploadHook>,
+    deleted: Option<board_daemon::attachments::UploadHook>,
+) -> TestResult<(TempDir, Arc<Board>, ActorRef, ItemId, Arc<SqliteStore>)> {
     let temp = tempfile::tempdir()?;
     let database = temp.path().join("board.db");
     let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&database)).await??);
-    let store_trait: Arc<dyn Store> = store;
+    let store_trait: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
     let mut board = Board::new(store_trait, meta()).with_attachments(
         blobs,
         BlobLock::default(),
@@ -468,6 +499,9 @@ async fn setup_with(
     );
     if let Some(hook) = admitted {
         board = board.with_upload_admitted_hook(hook);
+    }
+    if let Some(hook) = deleted {
+        board = board.with_delete_committed_hook(hook);
     }
     let board = Arc::new(board);
 
@@ -494,7 +528,7 @@ async fn setup_with(
     )
     .await?;
     let item = serde_json::from_value::<ItemId>(created["item"]["id"].clone())?;
-    Ok((temp, board, actor, item))
+    Ok((temp, board, actor, item, store))
 }
 
 fn upload_request(item: ItemId, size: u64) -> UploadRequest {
@@ -612,12 +646,26 @@ async fn backup_keeps_snapshot_blobs_while_attachments_are_deleted() -> TestResu
             &mut retained_body,
         )
         .await?;
-    dispatch(
-        &board,
-        &actor,
-        json!({"method":"delete_attachment","params":{"attachment":uploaded.attachment.id}}),
-    )
-    .await?;
+    // The delete commits. Its erase waits while the backup copies the file.
+    let mut delete = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move {
+            dispatch(
+                &board,
+                &actor,
+                json!({"method":"delete_attachment","params":{"attachment":uploaded.attachment.id}}),
+            )
+            .await
+        }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while board.store().pending_blob_erasures().await?.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the delete did not commit"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
     let collector_service = Arc::clone(&service);
     let (started, has_started) = tokio::sync::oneshot::channel();
     let mut collector = tokio::spawn(async move {
@@ -630,6 +678,10 @@ async fn backup_keeps_snapshot_blobs_while_attachments_are_deleted() -> TestResu
         !collector.is_finished(),
         "collector passed the shared backup lock"
     );
+    assert!(
+        !delete.is_finished(),
+        "the delete's erase passed the shared backup lock"
+    );
 
     gate.release.notify_one();
     let result = timeout(Duration::from_secs(5), backup).await???;
@@ -638,10 +690,17 @@ async fn backup_keeps_snapshot_blobs_while_attachments_are_deleted() -> TestResu
     assert_eq!(result.bytes, size);
     let stats = timeout(Duration::from_secs(5), &mut collector).await???;
     assert_eq!(stats.deleted, 0);
+    timeout(Duration::from_secs(5), &mut delete)
+        .await??
+        .map_err(|error| format!("{error:?}"))?;
+    // The erase removes the file after the backup. The collector has no work.
     let uploaded_key = format!("sha256/{}", uploaded.attachment.sha256).parse()?;
-    assert_eq!(local.stat(&uploaded_key).await?.size, size);
+    assert!(matches!(
+        local.stat(&uploaded_key).await,
+        Err(BlobError::NotFound)
+    ));
     sleep(Duration::from_millis(25)).await;
-    assert_eq!(service.collect_garbage().await?.deleted, 1);
+    assert_eq!(service.collect_garbage().await?.deleted, 0);
 
     let backup_database = destination.join("board.db");
     let backup_store =
@@ -1575,7 +1634,8 @@ async fn erase_keeps_files_and_records_when_the_owner_is_unknown() -> TestResult
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("attachments");
     let local = Arc::new(LocalBlobStore::open(&root).await?);
-    let (_board_home, board, _, _) = Box::pin(setup(local.clone())).await?;
+    let (_board_home, board, _, _, sqlite) =
+        Box::pin(setup_parts(local.clone(), None, None)).await?;
     let service = board.attachments().ok_or("attachments were not enabled")?;
     let store = board.store();
     let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
@@ -1587,7 +1647,7 @@ async fn erase_keeps_files_and_records_when_the_owner_is_unknown() -> TestResult
         ("other", Some(StoreId::new().to_string()), false, ANOTHER),
         ("empty", Some(String::new()), true, OWNER_UNKNOWN),
         ("malformed", Some("invalid id".to_owned()), false, ANOTHER),
-        ("missing", None, true, OWNER_UNKNOWN),
+        ("missing", None, false, UNADOPTED),
     ] {
         if let Some(contents) = &contents {
             tokio::fs::write(&marker, contents).await?;
@@ -1618,6 +1678,21 @@ async fn erase_keeps_files_and_records_when_the_owner_is_unknown() -> TestResult
             "marker: {label}"
         );
     }
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, true);
+    for (owner, retryable, message) in [
+        (StoreId::new(), false, ANOTHER),
+        (
+            store.store_id(),
+            true,
+            "the erasure records are not on disk yet",
+        ),
+    ] {
+        tokio::fs::write(&marker, owner.to_string()).await?;
+        assert_storage_refusal(service.erase_pending_blobs().await, retryable, message)?;
+        assert_eq!(local.stat(&blob.key).await?.size, 12);
+        assert_eq!(store.pending_blob_erasures().await?, pending);
+    }
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, false);
     Ok(())
 }
 
@@ -1665,6 +1740,20 @@ async fn deletes_keep_rows_when_the_owner_differs() -> TestResult {
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     assert!(holds_file(&local, b"retained blob").await?);
     assert_eq!(fs::read_to_string(&marker)?, other_id);
+    fs::remove_file(&marker)?;
+    let attachment = store.get_attachment(attachment).await?.value;
+    assert_deletes_refused(
+        &board,
+        &actor,
+        item,
+        &comment,
+        &attachment,
+        false,
+        UNADOPTED,
+    )
+    .await?;
+    assert!(!marker.exists());
+    assert!(holds_file(&local, b"retained blob").await?);
     Ok(())
 }
 
@@ -1772,6 +1861,8 @@ async fn marker_errors_refuse_by_class() -> TestResult {
     assert_storage_refusal(service.erase_pending_blobs().await, false, ANOTHER)?;
     assert_deletes_refused(&board, &actor, item, &comment, &attachment, false, ANOTHER).await?;
     assert_eq!(tokio::fs::read(&marker).await?, [b'a'; 129]);
+    tokio::fs::write(&marker, b"invalid id").await?;
+    assert_deletes_refused(&board, &actor, item, &comment, &attachment, false, ANOTHER).await?;
     assert_eq!(local.stat(&blob.key).await?.size, 12);
     assert_eq!(store.pending_blob_erasures().await?, pending);
     Ok(())
@@ -1785,10 +1876,14 @@ async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
     let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
     let service = board.attachments().ok_or("attachments were not enabled")?;
     let store = board.store();
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = erase_case_upload(&board, &actor, item, &comment, b"retained blob").await?;
+    let attachment = upload.attachment;
     let staged = local.stage(&mut Cursor::new(b"pending blob"), 1024).await?;
     let blob = local.publish(staged).await?;
     let pending = vec![blob.key.to_string()];
     store.record_blob_erasure(blob.key.to_string()).await?;
+    let files = local.list(None, 100).await?;
     let marker = root.join("store_id");
     fs::write(&marker, b"")?;
 
@@ -1799,6 +1894,16 @@ async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
                 .open(&marker)?
                 .set_modified(SystemTime::now() - Duration::from_secs(60))?;
         }
+        assert_deletes_refused(
+            &board,
+            &actor,
+            item,
+            &comment,
+            &attachment,
+            retryable,
+            message,
+        )
+        .await?;
         let mut body = Cursor::new(b"new upload");
         let upload = service
             .upload(upload_request(item, 10), &actor, None, &mut body)
@@ -1811,8 +1916,11 @@ async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
         let attachments = store
             .list_attachments(item, None, PageRequest::first())
             .await?;
-        assert_eq!(attachments.items, Vec::<Attachment>::new());
-        assert_eq!(local.list(None, 100).await?, vec![blob.key.clone()]);
+        assert_eq!(
+            attachments.items.as_slice(),
+            std::slice::from_ref(&attachment)
+        );
+        assert_eq!(local.list(None, 100).await?, files);
         assert_eq!(local.stat(&blob.key).await?.size, 12);
         assert_eq!(fs::read(&marker)?, Vec::<u8>::new());
     }
@@ -1990,7 +2098,7 @@ async fn an_upload_does_not_recreate_a_vanished_marker() -> TestResult {
         Box::pin(std::future::ready(()))
     });
     let (_board_home, board, actor, item) =
-        Box::pin(setup_with(Arc::new(controlled), Some(admitted))).await?;
+        Box::pin(setup_with(Arc::new(controlled), Some(admitted), None)).await?;
     local.write_store_id(board.store().store_id()).await?;
     let marker = root.join("store_id");
     let marker_to_remove = marker.clone();
@@ -2281,7 +2389,7 @@ async fn an_upload_admitted_before_a_delete_cannot_publish_the_erased_file_again
         })
     };
     let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
-    let (_board_home, board, actor, item) = Box::pin(setup_with(blobs, Some(hook))).await?;
+    let (_board_home, board, actor, item) = Box::pin(setup_with(blobs, Some(hook), None)).await?;
     let comment = erase_case_comment(&board, &actor, item).await?;
     erase_case_upload(&board, &actor, item, &comment, SECRET).await?;
     assert_eq!(published.load(Ordering::Acquire), 1);
@@ -2810,6 +2918,425 @@ async fn a_file_that_keeps_failing_never_blocks_another_comments_delete() -> Tes
         board.store().pending_blob_erasures().await?,
         Vec::<String>::new()
     );
+    Ok(())
+}
+
+/// A failed WAL sync keeps the file and its erasure record.
+/// The next sweep erases both after the sync succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_unlinks_a_freed_file_only_after_its_record_is_on_disk() -> TestResult {
+    const FILE: &[u8] = b"a file whose erasure record goes to disk first";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_board_home, board, actor, item, sqlite) =
+        Box::pin(setup_parts(blobs, None, None)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let uploaded = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, true);
+    let deleted = dispatch(
+        &board,
+        &actor,
+        json!({
+            "method":"delete_attachment",
+            "params":{"attachment":uploaded.attachment.id},
+            "meta":{"idempotency_key":"durable-sweep-1"}
+        }),
+    )
+    .await;
+    assert!(deleted.is_err(), "the delete answered success: {deleted:?}");
+    assert!(holds_file(&local, FILE).await?, "the delete kept the file");
+    let swept = service.erase_pending_blobs().await;
+    assert!(
+        holds_file(&local, FILE).await?,
+        "a sweep kept the file while its erasure record is not on disk: {swept:?}"
+    );
+
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, false);
+    service.erase_pending_blobs().await?;
+    assert!(
+        !holds_file(&local, FILE).await?,
+        "the next sweep erased the file"
+    );
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// The sweep syncs the reference check before it unlinks the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_unlinks_only_keys_whose_check_a_sync_covers() -> TestResult {
+    const FILE: &[u8] = b"a file whose key is used again before the sweep";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (gate, armed) = (Arc::new(Gate::default()), Arc::new(AtomicBool::new(false)));
+    let controlled = ControlledBlobStore {
+        marker_gate: Some((Arc::clone(&gate), Arc::clone(&armed))),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    };
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (_board_home, board, actor, item, sqlite) =
+        Box::pin(setup_parts(blobs, None, None)).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let delete = |id: board_core::AttachmentId, key: &str| {
+        json!({
+            "method":"delete_attachment",
+            "params":{"attachment":id},
+            "meta":{"idempotency_key":key}
+        })
+    };
+
+    // Record the key for erasure and add a new reference to it.
+    let first_comment = erase_case_comment(&board, &actor, item).await?;
+    let first = erase_case_upload(&board, &actor, item, &first_comment, FILE).await?;
+    failing.store(1, Ordering::Release);
+    let failed = dispatch(&board, &actor, delete(first.attachment.id, "reuse-1")).await;
+    assert!(failed.is_err(), "the first erase fails: {failed:?}");
+    let key = board.store().pending_blob_erasures().await?;
+    assert_eq!(key.len(), 1, "one pending record");
+    let second_comment = erase_case_comment(&board, &actor, item).await?;
+    let second = erase_case_upload(&board, &actor, item, &second_comment, FILE).await?;
+
+    // Keep the file until a sync covers the reference check.
+    armed.store(true, Ordering::Release);
+    let sweep = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.erase_pending_blobs().await }
+    });
+    timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, true);
+    let removal = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        let request = delete(second.attachment.id, "reuse-2");
+        async move { dispatch(&board, &actor, request).await }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !board
+        .store()
+        .attachment_keys_referenced(&key)
+        .await?
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second delete did not commit"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    gate.release.notify_one();
+    let swept = timeout(Duration::from_secs(10), sweep).await?;
+    let removed = timeout(Duration::from_secs(10), removal).await??;
+    assert!(
+        holds_file(&local, FILE).await?,
+        "the file stays until a sync covers the removal: {swept:?} {removed:?}"
+    );
+
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, false);
+    service.erase_pending_blobs().await?;
+    assert!(
+        !holds_file(&local, FILE).await?,
+        "a later sweep erases the file"
+    );
+    Ok(())
+}
+
+/// The collector leaves recorded files to the sweep. It also keeps orphan
+/// files if the sweep cannot sync the WAL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collector_pass_keeps_a_recorded_file_when_its_sweep_fails() -> TestResult {
+    const FILE: &[u8] = b"a recorded file that the collector also sees";
+    const ORPHAN: &[u8] = b"an orphan without an erasure record";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (_board_home, board, actor, item, sqlite) =
+        Box::pin(setup_parts(blobs, None, None)).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let file = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    failing.store(1, Ordering::Release);
+    let failed = dispatch(
+        &board,
+        &actor,
+        json!({
+            "method":"delete_attachment",
+            "params":{"attachment":file.attachment.id},
+            "meta":{"idempotency_key":"collector-1"}
+        }),
+    )
+    .await;
+    assert!(failed.is_err(), "the erase fails: {failed:?}");
+    assert!(
+        holds_file(&local, FILE).await?,
+        "the failed erase kept the file"
+    );
+
+    let staged = local.stage(&mut Cursor::new(ORPHAN), 1024).await?;
+    local.publish(staged).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, true);
+    let pass = service.collect_garbage().await;
+    assert!(
+        holds_file(&local, FILE).await?,
+        "a pass whose sweep fails keeps the recorded file: {pass:?}"
+    );
+    assert!(
+        holds_file(&local, ORPHAN).await?,
+        "a pass whose sweep fails keeps the orphan: {pass:?}"
+    );
+
+    board_store_sqlite::test_support::fail_wal_sync(&sqlite, false);
+    service.collect_garbage().await?;
+    assert!(
+        !holds_file(&local, FILE).await?,
+        "the next pass erases the file"
+    );
+    assert!(
+        !holds_file(&local, ORPHAN).await?,
+        "the next pass collects the orphan"
+    );
+    Ok(())
+}
+
+/// Pauses the next call at `gate` when `armed` is set.
+fn armed_hook(gate: &Arc<Gate>, armed: &Arc<AtomicBool>) -> board_daemon::attachments::UploadHook {
+    let (gate, armed) = (Arc::clone(gate), Arc::clone(armed));
+    Arc::new(move || {
+        let (gate, armed) = (Arc::clone(&gate), Arc::clone(&armed));
+        Box::pin(async move {
+            if armed.swap(false, Ordering::AcqRel) {
+                gate.stop().await;
+            }
+        })
+    })
+}
+
+/// A standalone delete erases an unused file before it answers.
+/// It keeps files that other attachments use. If the erase fails, a keyed
+/// retry can finish it. Startup erases files for records left by a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_attachment_delete_erases_its_exclusive_file() -> TestResult {
+    const SECRET: &[u8] = b"exclusive attachment bytes";
+    const SHARED: &[u8] = b"a file that two comments share";
+    const ON_ITEM: &[u8] = b"attachment bytes on the item";
+    const LATER: &[u8] = b"attachment bytes to erase at startup";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let other = erase_case_comment(&board, &actor, item).await?;
+    let secret = erase_case_upload(&board, &actor, item, &comment, SECRET).await?;
+    let shared = erase_case_upload(&board, &actor, item, &comment, SHARED).await?;
+    erase_case_upload(&board, &actor, item, &other, SHARED).await?;
+    let delete = |id: board_core::AttachmentId, key: &str| {
+        json!({
+            "method":"delete_attachment",
+            "params":{"attachment":id},
+            "meta":{"idempotency_key":key}
+        })
+    };
+
+    // A failed erase keeps its record and returns a retryable error.
+    failing.store(1, Ordering::Release);
+    let first = dispatch(&board, &actor, delete(secret.attachment.id, "attach-rm-1")).await;
+    assert!(
+        matches!(
+            &first,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "a failed erase is a retryable failure: {first:?}"
+    );
+    assert!(holds_file(&local, SECRET).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+    // A keyed retry erases the file and replays the result.
+    let retried = dispatch(&board, &actor, delete(secret.attachment.id, "attach-rm-1")).await?;
+    assert_eq!(retried["replayed"], true, "{retried}");
+    assert!(
+        !holds_file(&local, SECRET).await?,
+        "the retry erased the file"
+    );
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+
+    // The delete keeps the shared file and creates no record.
+    dispatch(&board, &actor, delete(shared.attachment.id, "attach-rm-2")).await?;
+    assert!(holds_file(&local, SHARED).await?, "the shared file stays");
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+
+    // A delete also erases an attachment on an item with no comment.
+    let mut request = upload_request(item, u64::try_from(ON_ITEM.len())?);
+    request.name = "on-item.bin".to_owned();
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let on_item = service
+        .upload(request, &actor, None, &mut Cursor::new(ON_ITEM.to_vec()))
+        .await?;
+    dispatch(&board, &actor, delete(on_item.attachment.id, "attach-rm-3")).await?;
+    assert!(
+        !holds_file(&local, ON_ITEM).await?,
+        "the delete erased the item's file"
+    );
+
+    // Commit the delete without running the erase.
+    let later = erase_case_upload(&board, &actor, item, &comment, LATER).await?;
+    board
+        .store()
+        .delete_attachment(
+            &board_store::WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+            },
+            later.attachment.id,
+            None,
+        )
+        .await?;
+    assert!(
+        holds_file(&local, LATER).await?,
+        "the store does no file I/O"
+    );
+    // Start the collector. Only its startup pass can run before the deadline.
+    let restarted = Board::new(Arc::clone(board.store()), meta()).with_attachments(
+        Arc::clone(&local) as Arc<dyn BlobStore>,
+        BlobLock::default(),
+        AttachmentLimits::new(1024 * 1024, 4 * 1024 * 1024)?,
+    );
+    let collector = restarted.start_attachment_collector();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while holds_file(&local, LATER).await?
+        || !board.store().pending_blob_erasures().await?.is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the next daemon's start did not erase the interrupted delete's file"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    restarted.request_shutdown();
+    timeout(Duration::from_secs(10), collector).await??;
+
+    // The later comment delete succeeds and leaves no record.
+    dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_comment","params":{"comment":comment}}),
+    )
+    .await?;
+    assert!(
+        holds_file(&local, SHARED).await?,
+        "the other comment's file"
+    );
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// A dropped request does not stop the erase after the delete commits.
+/// The hook pauses each kind of delete between commit and erase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_dropped_after_its_commit_still_erases_the_file() -> TestResult {
+    const COMMENT_FILE: &[u8] = b"file for a dropped comment delete";
+    const ITEM_FILE: &[u8] = b"file for a dropped item delete";
+    const BOARD_FILE: &[u8] = b"file for a dropped board delete";
+    const ATTACHMENT_FILE: &[u8] = b"file for a dropped attachment delete";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore::plain(Arc::clone(&local)));
+    let (gate, armed) = (Arc::new(Gate::default()), Arc::new(AtomicBool::new(false)));
+    let (_board_home, board, actor, item) =
+        Box::pin(setup_with(blobs, None, Some(armed_hook(&gate, &armed)))).await?;
+
+    // Give each delete target a file that only it uses.
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, COMMENT_FILE).await?;
+    let created = dispatch(
+        &board,
+        &actor,
+        json!({"method":"create_item","params":{"board":"attachments-race","kind":"task","title":"Dropped"}}),
+    )
+    .await?;
+    let doomed = serde_json::from_value::<ItemId>(created["item"]["id"].clone())?;
+    let on_doomed = erase_case_comment(&board, &actor, doomed).await?;
+    erase_case_upload(&board, &actor, doomed, &on_doomed, ITEM_FILE).await?;
+    dispatch(
+        &board,
+        &actor,
+        json!({"method":"create_board","params":{"slug":"dropped-board"}}),
+    )
+    .await?;
+    let created = dispatch(
+        &board,
+        &actor,
+        json!({"method":"create_item","params":{"board":"dropped-board","kind":"task","title":"On it"}}),
+    )
+    .await?;
+    let on_board = serde_json::from_value::<ItemId>(created["item"]["id"].clone())?;
+    let board_comment = erase_case_comment(&board, &actor, on_board).await?;
+    erase_case_upload(&board, &actor, on_board, &board_comment, BOARD_FILE).await?;
+    let holder = erase_case_comment(&board, &actor, item).await?;
+    let attachment = erase_case_upload(&board, &actor, item, &holder, ATTACHMENT_FILE).await?;
+
+    for (request, file) in [
+        (
+            json!({"method":"delete_comment","params":{"comment":comment}}),
+            COMMENT_FILE,
+        ),
+        (
+            json!({"method":"delete_item","params":{"item":doomed}}),
+            ITEM_FILE,
+        ),
+        (
+            json!({"method":"delete_board","params":{"board":"dropped-board"}}),
+            BOARD_FILE,
+        ),
+        (
+            json!({"method":"delete_attachment","params":{"attachment":attachment.attachment.id}}),
+            ATTACHMENT_FILE,
+        ),
+    ] {
+        let method = request["method"].clone();
+        armed.store(true, Ordering::Release);
+        let pending = tokio::spawn({
+            let (board, actor) = (Arc::clone(&board), actor.clone());
+            async move { dispatch(&board, &actor, request).await }
+        });
+        timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+        // Drop the request after the commit and before the erase.
+        pending.abort();
+        let _ = pending.await;
+        gate.release.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while holds_file(&local, file).await?
+            || !board.store().pending_blob_erasures().await?.is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{method}: the dropped request skipped the erase"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
     Ok(())
 }
 

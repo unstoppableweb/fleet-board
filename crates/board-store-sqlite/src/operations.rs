@@ -6996,7 +6996,8 @@ reactivated: false,
             .await
     }
     async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
-        self.read(move |conn, _| {
+        self.read(|conn, _| {
+            // The collector skips these keys. It does not erase them.
             let mut statement = conn
                 .prepare("SELECT key FROM blob_erasures ORDER BY at,key")
                 .map_err(db::error)?;
@@ -7005,6 +7006,34 @@ reactivated: false,
                 .map_err(db::error)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(db::error)
+        })
+        .await
+    }
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> {
+        let wal = Arc::clone(&self.wal);
+        self.read(move |conn, _| {
+            // Read the records and check their use in one snapshot.
+            let mut statement = conn
+                .prepare(
+                    "SELECT e.key, EXISTS(SELECT 1 FROM attachments a WHERE a.blob_key=e.key) \
+                     FROM blob_erasures e ORDER BY e.at,e.key",
+                )
+                .map_err(db::error)?;
+            let records = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })
+                .map_err(db::error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db::error)?;
+            // Sync after the read to cover each removal in the snapshot.
+            if !records.is_empty() {
+                wal.sync().map_err(|error| {
+                    tracing::error!(error_kind = ?error.kind(), "sqlite.wal_sync.failed");
+                    StoreError::Unavailable("the erasure records are not on disk yet".into())
+                })?;
+            }
+            Ok(records)
         })
         .await
     }
@@ -7061,12 +7090,12 @@ reactivated: false,
         &self,
         source: board_store::ErasureSource,
     ) -> Result<Vec<String>> {
-        // `blob_erasure_sources.comment_id` holds the id of the delete that
-        // recorded the key: a comment, or a deleted item or board (#112).
+        // `blob_erasure_sources.comment_id` holds the id of the deleted object.
         let id = match source {
             board_store::ErasureSource::Comment(comment) => comment.to_string(),
             board_store::ErasureSource::Item(item) => item.to_string(),
             board_store::ErasureSource::Board(board) => board.to_string(),
+            board_store::ErasureSource::Attachment(attachment) => attachment.to_string(),
         };
         self.read(move |conn, _| {
             let mut statement = conn
