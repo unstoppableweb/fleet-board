@@ -641,7 +641,7 @@ pub(crate) enum Task {
     /// Submit one structured answer set and clear the active wait.
     Answer {
         item: String,
-        /// Expected wait id; omitted uses the current wait from the item snapshot.
+        /// Expected wait id. Omitted: the wait of the task card, or, when the task has no active wait, its latest cleared wait.
         #[arg(long)]
         wait: Option<WaitId>,
         /// Read JSON answers from a file or '-' for stdin; omit for a TTY prompt.
