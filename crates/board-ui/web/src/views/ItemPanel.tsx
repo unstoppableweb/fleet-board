@@ -44,6 +44,7 @@ import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
 import { addForm } from "./addForm";
+import { panelItemRefs } from "../relations";
 import { PageHeader, pageSiblings } from "./TaskPage";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
@@ -409,7 +410,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     if (hasSubTasks() || addingSubTask()) setSubTasksOn(true);
   });
   const addressBoard = (): string => props.addressBoard ?? props.slug();
-  const itemRef = (): string => `${addressBoard()}#${props.number}`;
+  const itemRef = createMemo(() => panelItemRefs(props.slug(), props.number).label);
   // This panel receives its item's picker notices (`itemNotice`), and hands on the one it shows when it follows the task.
   const itemId = createMemo(() => card()?.id);
   createEffect(() => {
@@ -733,7 +734,6 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           addressBoard={props.addressBoard}
           boardHref={boardHash(addressBoard(), props.kind)}
           middle={crumb()}
-          itemRef={itemRef()}
           title={card()?.title ?? ""}
           kind={props.kind}
           number={props.number}

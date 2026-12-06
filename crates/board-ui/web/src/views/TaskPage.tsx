@@ -6,6 +6,7 @@ import { createMemo, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import type { ItemKind } from "../api/types";
 import type { Openable, PageWalk } from "./itemOpener";
 import { itemHash, parseRoute } from "../route";
+import { panelItemRefs } from "../relations";
 import { redactText } from "../safeLinks";
 import { registerShortcut } from "../ui/shortcuts";
 import { IconButton } from "../ui/Button";
@@ -88,7 +89,6 @@ export interface PageHeaderProps {
   boardHref: string;
   /** The task's project or parent, as a crumb: its text and address. */
   middle?: { text: string; href: string } | undefined;
-  itemRef: string;
   title: string;
   kind: ItemKind;
   number: number;
@@ -111,7 +111,8 @@ async function copy(text: string): Promise<boolean> {
 }
 
 export function PageHeader(props: PageHeaderProps): JSX.Element {
-  const copyRef = (): void => void copy(props.itemRef).then((ok) => props.notify(ok ? `Copied ${props.itemRef}` : "Could not copy the ID", ok));
+  const refs = createMemo(() => panelItemRefs(props.slug, props.number, props.addressBoard));
+  const copyRef = (): void => void copy(refs().address).then((ok) => props.notify(ok ? `Copied ${refs().label}` : "Could not copy the ID", ok));
   const copyBranch = (): void => {
     // The title is agent-written: a token in it never reaches the clipboard, even in part.
     const name = branchName(props.slug, props.number, redactText(props.title));
@@ -155,7 +156,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
           ›
         </span>
         <span class="item-ref" data-testid="item-ref" aria-current="page">
-          {props.addressBoard === undefined ? props.itemRef : `${props.slug}#${props.number}`}
+          {refs().label}
         </span>
       </nav>
       <span class="spacer" />

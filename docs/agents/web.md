@@ -2114,16 +2114,14 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Quick reply** (`waiting-reply`, `WaitingSection.tsx`): directly below
   the highlight when the wait is on the signed-in agent, a markdown box
   (`waiting-reply-text`) whose Reply (`waiting-reply-post`) or Ctrl/Cmd+Enter
-  posts a normal comment through `ItemController.replyToWait`. It re-reads
-  the item to confirm the wait and sends the version it read with an
-  idempotency key per draft (`draftKey.ts`, unit-tested). A retry after a
-  lost response resends the same parameters and key without re-reading the
-  wait. A confirmed version conflict, edited text, or a replaced question
-  gets a fresh key on the next send. A question replaced under a draft is
-  said (`waiting-reply-status`, `data-changed`) and the text kept. The
-  box is read-only while posting and once posted, so nothing typed then is
-  lost; it says "Posted" and clears. If the wait ends while files are
-  selected, the draft stays visible and read-only while the files remain.
+  posts a comment through the lazy `store/quickReply.ts`. It re-reads the
+  item to verify the draft's original wait and sends the version it read
+  with a draft key. A sent attempt stays with the panel until it succeeds,
+  is removed, or receives a version conflict. After a lost response,
+  "Send again" replays the same key and parameters even if the wait has
+  closed, then uploads that attempt's files. A confirmed conflict settles
+  the key before refreshing the item. Files picked for an earlier wait
+  remain visible and removable.
 - **History** (`history.ts`): a wait asked or asked again is the row
   `waiting on @x` with the question as `Described.question`; the item
   feed shows it like a comment (`wait-entry`: the asker as `@name` like a

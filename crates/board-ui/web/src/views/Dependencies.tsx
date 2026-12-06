@@ -118,7 +118,7 @@ export function DependenciesSection(p: {
     // What the field showed: cleared on success only if nothing was typed since (it stays editable).
     const shown = input();
     const board = p.addressBoard ?? p.slug();
-    const typed = dependencyRef(text, board);
+    const typed = dependencyRef(text, p.slug(), board);
     if (typed === null) {
       setInvalid(p.crossBoard ? "Enter a task number, like #12, or a task of another board, like ops#12." : "Enter a task number, like #12.");
       return;

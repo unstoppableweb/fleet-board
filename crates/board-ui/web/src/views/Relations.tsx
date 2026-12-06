@@ -186,7 +186,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     const shown = relateInput();
     const submitted = text ?? shown;
     if (busy() || submitted.trim() === "") return;
-    const typed = parseTask(submitted, p.addressBoard ?? p.slug());
+    const typed = parseTask(submitted, p.slug(), p.addressBoard);
     if (typed === null) return void setRelateError("Enter a task, like #12 or board#12.");
     if (typed.board === null && typed.number === p.number) return void setRelateError("A task cannot be related to itself.");
     if (relations().related.length >= MAX_RELATIONS) return void setRelateError(`A task can have at most ${MAX_RELATIONS} related tasks.`);
@@ -246,7 +246,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const mark = (e?: SubmitEvent, override?: TypedTask): void => {
     e?.preventDefault();
     if (busy()) return;
-    const typed = override ?? parseTask(markPicked ?? markInput(), p.addressBoard ?? p.slug());
+    const typed = override ?? parseTask(markPicked ?? markInput(), p.slug(), p.addressBoard);
     if (typed === null) return void setMarkError({ text: "Enter the task this one duplicates, like #12 or board#12." });
     if (override === undefined && typed.board === null && typed.number === p.number) return void setMarkError({ text: "A task cannot duplicate itself." });
     const local = repointRefusal(typed, repoint(), p.crossBoard === true);

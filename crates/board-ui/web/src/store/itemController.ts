@@ -7,7 +7,7 @@ import { errorCode, errorReason } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
 import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
-import { registerDraft } from "../navGuard";
+import { notifyDraftsChanged, registerDraft } from "../navGuard";
 
 export const COMMENT_PAGE = 50;
 /**
@@ -194,12 +194,12 @@ export interface TypedDependency {
  * `slug`) or `ops#12` (a task of the board `ops`), as the item ref
  * `update_item` takes, `<board-slug>#12`; null when it is not one.
  */
-export function dependencyRef(input: string, slug: string): TypedDependency | null {
+export function dependencyRef(input: string, slug: string, addressBoard = slug): TypedDependency | null {
   const match = /^(?:([^\s#]+)#|#)?(\d{1,15})$/.exec(input.trim());
   if (match === null) return null;
   const number = Number(match[2]);
   if (!Number.isSafeInteger(number) || number <= 0) return null;
-  const board = match[1] ?? slug;
+  const board = match[1] === undefined || match[1] === slug ? addressBoard : match[1];
   return { ref: `${board}#${number}`, slug: board, number };
 }
 
@@ -301,9 +301,6 @@ export interface Related {
   title: string;
 }
 
-export const waitIdentity = (card: ItemCard | null | undefined): string =>
-  [card?.wait_id, card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].map((part) => part ?? "").join("\n");
-
 export function registerUploadGuard(controller: ItemController): () => void {
   return registerDraft("files uploading", () => controller.uploadCount > 0);
 }
@@ -360,7 +357,6 @@ export class ItemController {
   private attachmentsError: unknown = null;
   private readonly transport: AttachmentTransport | undefined;
   private uploading = 0;
-  private readonly sentReplies = new Map<string, ParamsOf<"add_comment">>();
   private failedLoad: unknown = null;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
   private depsRefresh: "idle" | "running" | "again" = "idle";
@@ -841,6 +837,7 @@ export class ItemController {
         outcome.failed.push({ name: file.name, error });
       } finally {
         this.uploading -= 1;
+        if (this.uploading === 0) notifyDraftsChanged();
       }
     }
     return outcome;
@@ -1171,43 +1168,11 @@ export class ItemController {
    * answer) posts one comment and replays the first answer.
    */
   async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
-    return this.writeComment({ item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) }, key);
-  }
-
-  private async writeComment(params: ParamsOf<"add_comment">, key?: string): Promise<CommentWritten> {
+    const params = { item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
     const timeline = this.timelineCount;
     const result = await (key === undefined ? this.call("add_comment", params) : this.callKeyed("add_comment", params, key));
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
-  }
-
-  async replyToWait(body: string, key: string, same: (card: ItemCard) => boolean): Promise<CommentWritten> {
-    const id = this.requireId();
-    const timeline = this.timelineCount;
-    let params = this.sentReplies.get(key);
-    if (params === undefined) {
-      const { item } = await this.call("get_item", { item: id });
-      if (!this.current(timeline) || this.requireId() !== id) throw new ReloadPendingError();
-      params = this.sentReplies.get(key);
-      if (params === undefined) {
-        if (!same(item)) {
-          this.written(item, timeline);
-          throw new Error("The question changed. Read the new question first.");
-        }
-        params = { item: id, body, kind: "comment", if_version: item.version };
-        this.sentReplies.set(key, params);
-      }
-    }
-    try {
-      const result = await this.writeComment(params, key);
-      this.sentReplies.delete(key);
-      return result;
-    } catch (error) {
-      if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;
-      const { item: fresh } = await this.call("get_item", { item: id });
-      this.written(fresh, timeline);
-      throw new Error(same(fresh) ? "The item changed. Check it, then send again." : "The question changed. Read the new question first.", { cause: error });
-    }
   }
 
   /**

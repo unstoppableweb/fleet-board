@@ -67,6 +67,10 @@ export function relatedRef(item: { board_id: string; number: number }, board: st
   return other === undefined ? `#${item.number} (another board)` : `${other}#${item.number}`;
 }
 
+export function panelItemRefs(slug: string, number: number, addressBoard?: string): { label: string; address: string } {
+  return { label: `${slug}#${number}`, address: `${addressBoard ?? slug}#${number}` };
+}
+
 export function pickedTaskRef(ref: string, card: Pick<ItemCard, "board_id" | "number"> | undefined, boardId: string, addressBoard?: string): string {
   if (addressBoard === undefined || card === undefined) return ref;
   return card.board_id === boardId ? `#${card.number}` : `${card.board_id}#${card.number}`;
@@ -81,13 +85,13 @@ export interface TypedTask {
   number: number;
 }
 
-export function parseTask(input: string, slug: string): TypedTask | null {
+export function parseTask(input: string, slug: string, addressBoard = slug): TypedTask | null {
   const match = /^(?:([^\s#]+)#)?#?(\d{1,15})$/.exec(input.trim());
   if (match === null) return null;
   const number = Number(match[2]);
   if (!Number.isSafeInteger(number) || number <= 0) return null;
-  const board = match[1] === undefined || match[1] === slug ? null : match[1];
-  return { ref: `${board ?? slug}#${number}`, board, number };
+  const board = match[1] === undefined || match[1] === slug || match[1] === addressBoard ? null : match[1];
+  return { ref: `${board ?? addressBoard}#${number}`, board, number };
 }
 
 /**
