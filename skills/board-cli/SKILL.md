@@ -440,6 +440,11 @@ For a compound retry, pass one `--idempotency-key K`: the comment uses `K/c` and
 `admin delivery-report` (local administrator only, read-only, feature `delivery.urgency`) prints, per notification topic (`direct` for direct messages) and urgency, how many notices were sent, how many name an item, and how many the recipient acted on: a write by that agent on the same item after the notice's source event and within 10 minutes. It prints counts only, never message text. `--board` counts only that board's notices; `--since` takes Unix milliseconds. It covers the retained messages only (read messages expire after the read retention).
 
 `admin backup` is local-administrator only and accepts a destination that does not exist or is empty; it verifies every blob's SHA-256 and writes `board.db` 0600. To restore: stop every agent, hook and session that might run `board` (commands can auto-start the daemon unless a launchd marker blocks start), run `board daemon stop`, delete `board.db-wal` and `board.db-shm`, replace `board.db` and `attachments/` with the backup's copies (on a new host also copy `secrets/` from the old data root), then start boardd. If the wrong database starts first, the daemon refuses to collect blobs and logs an error instead of deleting them.
+If the daemon refuses uploads with `attachment storage has files but no owner record`,
+`attachments/` holds files and no `store_id`: copy `attachments/store_id` from the backup.
+If you have no backup, read this database's id with `board --json daemon status` (field `store_id`),
+stop the daemon, write the id into `attachments/store_id` with no trailing newline and mode 0600,
+and start the daemon. If the files belong to another database, move them out of `attachments/`.
 
 ## Show a phase
 

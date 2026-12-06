@@ -4289,9 +4289,7 @@ under the lock.
   refuses to delete anything, logging an error on every pass, when the
   recorded id differs from the database's (a new `board.db` gets a new
   id), and it won't adopt a blob store that records no id yet unless it holds
-  no blob, or every blob in it is referenced by an attachment or waits for
-  erasure and at least one is referenced by an attachment; an upload into
-  such a root is refused too. So a daemon
+  no blob; an upload into such a root is refused too. So a daemon
   started on the wrong or an empty `board.db` (for example by a CLI
   command's auto-start in the middle of a restore) leaves the restored blobs
   alone, while a live store whose last attachment was deleted still
@@ -4307,9 +4305,13 @@ under the lock.
   it checked. An upload to a root that another database owns is refused with a
   non-retryable `unavailable`. A delete request gives a retryable refusal when
   the attachments directory does not open. A root with no marker is adopted by
-  this database when it holds no blob, or when every blob in it is referenced
-  by an attachment or waits for erasure and at least one is referenced by an
-  attachment.
+  this database only when it holds no blob. A root that holds files and no
+  marker is refused with a non-retryable `unavailable`, and nothing in it is
+  deleted. If the files belong to this database, stop the daemon, write this
+  database's `store_id` into `attachments/store_id` with no trailing newline
+  and mode 0600, and start the daemon. A backup holds this file. Read the id
+  before you stop the daemon with `board --json daemon status` (field `store_id`).
+  If the files do not belong to this database, move them out of `attachments/`.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,
