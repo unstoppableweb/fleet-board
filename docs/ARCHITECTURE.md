@@ -5134,7 +5134,9 @@ pending | retrying → cancelled
   Each pass joins all ready reaps, recovery probes, manual probes and
   deliveries, in that order, before claiming. It joins them again before it
   starts recovery and manual probes; when that join ends a job, the pass
-  starts again, so claims still precede manual probes.
+  starts again, so claims still precede manual probes. The pass starts again
+  at most four times in a row; after that it starts its probes at once, so a
+  stream of short jobs cannot hold the probes back.
 - **Exclusion snapshot.** `claim_delivery` and `next_delivery_due` take a
   set of channel ids that the worker cannot admit now. The store skips
   those channels, in every delivery lane, for fresh, retrying and

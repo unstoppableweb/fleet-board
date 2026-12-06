@@ -5709,6 +5709,54 @@ async fn a_channel_freed_during_a_pass_runs_its_due_batch_before_a_probe() -> Te
     probe_after_job_ended(true).await
 }
 
+/// Starts a delivery job of a new channel and waits until it has ended.
+async fn ended_short_job(reservations: &mut Reservations, deliveries: &mut Jobs, channel: String) {
+    let job = deliveries.spawn(async { None });
+    reservations
+        .channels
+        .insert(channel.clone(), Reservation::Running);
+    reservations.tasks.insert(job.id(), channel);
+    while !job.is_finished() {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A pass whose second join ends a job starts again at most `MAX_JOIN_RESTARTS`
+/// times in a row; a pass that does not start again resets the count.
+#[tokio::test]
+async fn a_pass_starts_again_at_most_four_times_in_a_row() {
+    let mut reservations = Reservations::new(Arc::default());
+    let mut recoveries = Jobs::new();
+    let mut probes = Jobs::new();
+    let mut deliveries = Jobs::new();
+    let mut restarts = 0;
+    let mut again = Vec::new();
+    for round in 0..MAX_JOIN_RESTARTS + 2 {
+        let channel = format!("short-{round}");
+        ended_short_job(&mut reservations, &mut deliveries, channel).await;
+        again.push(second_join(
+            &mut reservations,
+            &mut recoveries,
+            &mut probes,
+            &mut deliveries,
+            &mut restarts,
+        ));
+    }
+    assert_eq!(again, [true, true, true, true, false, true]);
+    assert!(
+        reservations.channels.is_empty(),
+        "every ended job is joined, also by the pass that does not start again"
+    );
+    assert!(!second_join(
+        &mut reservations,
+        &mut recoveries,
+        &mut probes,
+        &mut deliveries,
+        &mut restarts
+    ));
+    assert_eq!(restarts, 0, "a pass that joins nothing resets the count");
+}
+
 #[tokio::test]
 async fn a_waiting_probe_whose_caller_left_holds_no_place_and_reserves_no_channel() -> TestResult {
     let dir = tempfile::tempdir()?;

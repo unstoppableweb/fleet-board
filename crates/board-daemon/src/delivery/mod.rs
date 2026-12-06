@@ -1680,13 +1680,35 @@ fn join_ended(
     joined
 }
 
+/// The most passes in a row that start again because the second join of the
+/// pass ended a job.
+const MAX_JOIN_RESTARTS: usize = 4;
+
+/// The second join of a pass. Returns whether the pass starts again: it does
+/// when the join ended a job, at most [`MAX_JOIN_RESTARTS`] times in a row.
+fn second_join(
+    reservations: &mut Reservations,
+    recovery_tasks: &mut Jobs,
+    probe_tasks: &mut Jobs,
+    tasks: &mut Jobs,
+    restarts: &mut usize,
+) -> bool {
+    let joined = join_ended(reservations, recovery_tasks, probe_tasks, tasks);
+    if joined && *restarts < MAX_JOIN_RESTARTS {
+        *restarts += 1;
+        return true;
+    }
+    *restarts = 0;
+    false
+}
+
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
 /// Each pass joins ready completions, runs maintenance (when due), claims
 /// deliveries, serves recovery nudges, joins ready completions again (a pass
-/// that finds one starts again), starts recovery and manual probes, then
-/// queries due work and waits. A channel freed with a due batch runs that
-/// batch before another probe.
+/// that finds one starts again, at most four times in a row), starts
+/// recovery and manual probes, then queries due work and waits. A channel
+/// freed with a due batch runs that batch before another probe.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
@@ -1730,6 +1752,7 @@ pub(crate) async fn run(
     let mut carried: Option<Probe> = None;
     let mut carried_nudge: Option<AgentId> = None;
     let mut maintenance = Timestamp(0);
+    let mut restarts = 0;
     while !*shutdown.borrow() {
         join_ended(
             &mut reservations,
@@ -1807,11 +1830,12 @@ pub(crate) async fn run(
             &shutdown,
         )
         .await;
-        if join_ended(
+        if second_join(
             &mut reservations,
             &mut recovery_tasks,
             &mut probe_tasks,
             &mut tasks,
+            &mut restarts,
         ) {
             continue;
         }
