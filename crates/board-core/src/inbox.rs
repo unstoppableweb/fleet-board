@@ -1271,7 +1271,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
             }
         }
         EventBody::ItemUpdated { item, changes, .. } if item.board_id == change.board.id => {
-            if let Some((from, to, comment, reactivated)) = changes
+            if let Some((from, to, comment, reactivated, target_expired)) = changes
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
@@ -1281,11 +1281,42 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         to,
                         comment,
                         reactivated,
+                        target_expired,
                         ..
-                    } => Some((from.as_ref(), to.as_ref(), comment, *reactivated)),
+                    } => Some((
+                        from.as_ref(),
+                        to.as_ref(),
+                        comment,
+                        *reactivated,
+                        *target_expired,
+                    )),
                     _ => None,
                 })
             {
+                if target_expired {
+                    if let Some(snapshot) = to.or(from)
+                        && let Some(asker) = snapshot.asker.as_ref()
+                    {
+                        let recipients = filter_recipients(&change, [asker.id]);
+                        push_notifications(
+                            &mut out,
+                            targets(
+                                &change,
+                                Topic::WaitingOn,
+                                recipients,
+                                Roles::All(RecipientRole::Asker),
+                            ),
+                            Topic::WaitingOn,
+                            &item_subject(&change.board.slug, item, "Wait target expired"),
+                            &format!(
+                                "@{} cannot answer: its credential expired. Ask another agent or clear the wait.",
+                                snapshot.agent.name
+                            ),
+                            &item_reference(change.board.id, item.id, None, change.seq),
+                        );
+                    }
+                    return out;
+                }
                 if let Some(target) = to {
                     let previous_target =
                         from.filter(|previous| previous.agent.id != target.agent.id);
@@ -2526,6 +2557,7 @@ mod tests {
                 comment: None,
                 answers: None,
                 reactivated: false,
+                target_expired: false,
             }]),
         };
         let mut active = [owner.id, waited.id, subscriber.id];
@@ -2581,6 +2613,7 @@ mod tests {
                 comment: None,
                 answers: None,
                 reactivated: true,
+                target_expired: false,
             }]),
         };
         let mut active = [asker.id, target.id, subscriber.id];
@@ -2658,6 +2691,96 @@ mod tests {
             expected_others.sort_unstable();
             assert_eq!(other_recipients, expected_others, "{row}: other recipients");
         }
+    }
+
+    #[test]
+    fn expired_wait_target_notifies_only_the_asker_without_question_text() {
+        let board = board();
+        let asker = agent("asker");
+        let owner = agent("owner");
+        let target = agent("target");
+        let subscriber = agent("subscriber");
+        let mut before = state(Some(owner.clone()), vec![subscriber.id], "Queued");
+        before.item.board_id = board.id;
+        let after = before.clone();
+        let secret_question = "Unique question text that must never appear in the notice";
+        let snapshot = crate::event::WaitingSnapshot {
+            agent: target.clone(),
+            asker: Some(Box::new(asker.clone())),
+            question: secret_question.to_owned(),
+            questions: None,
+            wait_id: None,
+        };
+        let event = EventBody::ItemUpdated {
+            item: after.item.clone(),
+            fields: vec!["waiting_on".to_owned()],
+            changes: Some(vec![ItemChange::WaitingOn {
+                from: Some(snapshot.clone()),
+                to: Some(snapshot),
+                comment: None,
+                answers: None,
+                reactivated: false,
+                target_expired: true,
+            }]),
+        };
+        let mut active = [asker.id, owner.id, target.id, subscriber.id];
+        active.sort_unstable();
+        for notify_self in [false, true] {
+            let notices = notifications(change(
+                &event,
+                &board,
+                Some(&before),
+                Some(&after),
+                (&[], &active),
+                None,
+                notify_self,
+            ));
+            assert_eq!(notices.len(), 1, "notify_self={notify_self}");
+            assert_eq!(notices[0].recipient, asker.id);
+            assert_eq!(notices[0].role, RecipientRole::Asker);
+            assert_eq!(notices[0].topic, Topic::WaitingOn);
+            assert!(
+                notices[0].subject.as_str().ends_with("Wait target expired"),
+                "unexpected subject: {}",
+                notices[0].subject.as_str()
+            );
+            assert_eq!(
+                notices[0].body.as_str(),
+                "@target cannot answer: its credential expired. Ask another agent or clear the wait."
+            );
+            assert!(!notices[0].subject.as_str().contains(secret_question));
+            assert!(!notices[0].body.as_str().contains(secret_question));
+        }
+
+        let without_asker = crate::event::WaitingSnapshot {
+            agent: target,
+            asker: None,
+            question: secret_question.to_owned(),
+            questions: None,
+            wait_id: None,
+        };
+        let no_asker_event = EventBody::ItemUpdated {
+            item: after.item.clone(),
+            fields: vec!["waiting_on".to_owned()],
+            changes: Some(vec![ItemChange::WaitingOn {
+                from: Some(without_asker.clone()),
+                to: Some(without_asker),
+                comment: None,
+                answers: None,
+                reactivated: false,
+                target_expired: true,
+            }]),
+        };
+        let notices = notifications(change(
+            &no_asker_event,
+            &board,
+            Some(&before),
+            Some(&after),
+            (&[], &active),
+            None,
+            true,
+        ));
+        assert!(matches!(notices.as_slice(), []));
     }
 
     #[test]

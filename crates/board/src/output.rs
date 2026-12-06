@@ -276,6 +276,11 @@ fn marks(
         .get("waiting_on")
         .filter(|agent| agent.is_object())
         .map_or_else(String::new, |agent| {
+            let expired = if agent["presence"]["state"].as_str() == Some("expired") {
+                " (expired)"
+            } else {
+                ""
+            };
             let asker = item
                 .get("waiting_by")
                 .filter(|agent| agent.is_object())
@@ -290,7 +295,10 @@ fn marks(
                     || text(item, "waiting_question"),
                     |questions| format!("{} structured question(s)", questions.len()),
                 );
-            format!(" waiting on @{}{asker}: {question}", text(agent, "name"))
+            format!(
+                " waiting on @{}{expired}{asker}: {question}",
+                text(agent, "name")
+            )
         });
     let estimate = estimate_label(item, board.map(|b| &b["board"]));
     let due = due_label(item, today);
@@ -1463,7 +1471,20 @@ fn item_change_detail(change: &Value) -> Option<String> {
             }
         }
         "waiting_on" => {
-            if to.is_object() {
+            if change.get("target_expired").and_then(Value::as_bool) == Some(true) {
+                let snapshot = if to.is_object() { to } else { from };
+                snapshot.is_object().then(|| {
+                    let question = snapshot
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .and_then(|question| question.lines().next())
+                        .map_or_else(String::new, safe_text);
+                    format!(
+                        "wait target @{} expired: {question}",
+                        text(&snapshot["agent"], "name"),
+                    )
+                })
+            } else if to.is_object() {
                 Some(format!(
                     "waiting on @{}: {}",
                     text(&change["to"]["agent"], "name"),
@@ -1702,7 +1723,7 @@ mod inbox_tests {
     use board_protocol::EventEnvelope;
     use serde_json::json;
 
-    use super::{duplicate_subscriber_update, event_line, safe_text};
+    use super::{duplicate_subscriber_update, event_line, marks, safe_text};
 
     fn event(kind: &str, data: serde_json::Value) -> EventEnvelope {
         let store = StoreId::new();
@@ -1854,5 +1875,27 @@ mod inbox_tests {
 
         let legacy = event("item_updated", json!({"fields":["labels","priority"]}));
         assert!(event_line(&legacy).contains("fields: labels, priority"));
+
+        let expired_wait = event(
+            "item_updated",
+            json!({
+                "fields":["waiting_on"],
+                "changes":[{
+                    "field":"waiting_on",
+                    "from":{"agent":{"name":"worker"},"question":"Ship it?\nDetails"},
+                    "to":{"agent":{"name":"worker"},"question":"Ship it?\nDetails"},
+                    "target_expired":true
+                }]
+            }),
+        );
+        assert!(event_line(&expired_wait).contains("wait target @worker expired: Ship it?"));
+        let expired_card = json!({
+            "waiting_on":{"name":"worker","presence":{"state":"expired"}},
+            "waiting_question":"Ship it?"
+        });
+        assert_eq!(
+            marks(&expired_card, None, "", None),
+            " waiting on @worker (expired): Ship it?"
+        );
     }
 }

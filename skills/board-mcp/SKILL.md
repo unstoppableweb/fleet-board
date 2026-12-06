@@ -86,6 +86,7 @@ An item can wait on you with structured questions (`board_item_set_waiting` with
 - Give one answer per question id: `selected` option indexes (zero-based), `freeform` text, or both.
 - A changed or replaced wait, or an answered wait, returns `conflict` with `details.reason: wait_cleared`. Read the item again before you answer. A wait that a comment cleared is still answerable.
 - `board_item_get_wait` reads the latest wait and its `state` (`active`, `cleared`, `answered`). `board_item_reactivate_wait` brings a cleared wait back as the active wait (feature `wait.reactivate`): the same `wait_id` and questions, no repost.
+- When a non-human wait target expires, the wait stays active on the card, the expiry sweep records an `item_updated` event whose `waiting_on` change has `target_expired: true` (`from` and `to` hold the same snapshot), and only the wait's asker gets one `waiting_on` notice naming the expired target without the question text (feature `wait.target_expired`). `board_item_set_waiting` and `board_item_reactivate_wait` refuse a target whose credential has already expired.
 
 A comment from the waited-on agent also clears a wait, as a quick reply.
 

@@ -2048,6 +2048,7 @@ fn mark_duplicate(
             comment: None,
             answers: None,
             reactivated: false,
+            target_expired: false,
         });
     }
 
@@ -4132,6 +4133,9 @@ impl Store for SqliteStore {
             for id in &ids {
                 let agent = disable_agent(m, *id, Some(ReleaseDetail::Expired))?;
                 remove_agent_memberships(m, &board_core::AgentRef::from(&agent))?;
+                if agent.kind != board_core::AgentKind::Human {
+                    mark_expired_waits(m, *id)?;
+                }
             }
             Ok(ids)
         })
@@ -6709,7 +6713,8 @@ impl Store for SqliteStore {
                     to: None,
                     comment: Some(comment.id),
                     answers: None,
-reactivated: false,
+                    reactivated: false,
+                    target_expired: false,
                 })
             } else if subscriber_changes.is_empty() {
                 db::save_item(m.conn, &t, None)?;
@@ -7709,6 +7714,45 @@ fn remove_agent_memberships(m: &mut Mutation<'_>, agent: &board_core::AgentRef) 
     Ok(())
 }
 
+/// Emits one `target_expired` event for each item with an active wait on an
+/// expired non-human agent without modifying the item card or its version.
+fn mark_expired_waits(m: &mut Mutation<'_>, agent: AgentId) -> Result<()> {
+    let waiting: Vec<ItemDetail> = db::rows(
+        m.conn,
+        "SELECT i.data FROM items i INDEXED BY items_waiting_on WHERE i.waiting_on=? ORDER BY i.board_id,i.number",
+        vec![Value::Text(agent.to_string())],
+    )?;
+    for item in waiting {
+        let Some(snapshot) = waiting_snapshot(&item.card) else {
+            continue;
+        };
+        if wait_text_is_refused(m, Some(&snapshot), &item.card)? {
+            continue;
+        }
+        let board_id = item.card.board_id;
+        let item_id = item.card.id;
+        let card = item.card.clone();
+        m.emit_with_before(
+            board_id,
+            Some(item_id),
+            EventBody::ItemUpdated {
+                item: card,
+                fields: vec!["waiting_on".into()],
+                changes: Some(vec![ItemChange::WaitingOn {
+                    from: Some(snapshot.clone()),
+                    to: Some(snapshot),
+                    comment: None,
+                    answers: None,
+                    reactivated: false,
+                    target_expired: true,
+                }]),
+            },
+            item,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn waiting_snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
     Some(WaitingSnapshot {
         agent: card.waiting_on.clone()?,
@@ -7858,7 +7902,7 @@ fn set_waiting(
     if m.ctx.actor.id() == Some(waiting.agent) {
         return Err(StoreError::Invalid("cannot wait on yourself".into()));
     }
-    let agent = db::active_agent(m.conn, waiting.agent)?;
+    let agent = db::active_agent_at(m.conn, waiting.agent, m.ctx.now)?;
     let question = waiting.question.into_string();
     let before = item.clone();
     join(m, item.card.board_id, agent.id, true)?;
@@ -7885,6 +7929,7 @@ fn set_waiting(
                 comment: None,
                 answers: None,
                 reactivated: false,
+                target_expired: false,
             }]),
         },
         before,
@@ -8091,6 +8136,7 @@ fn answer_wait(
                 comment: Some(comment.id),
                 answers: Some(resolved_answers.clone().into_boxed_slice()),
                 reactivated: false,
+                target_expired: false,
             }]),
         },
         before,
@@ -8144,7 +8190,7 @@ fn reactivate_wait(
         check_wait_question_contexts(m.conn, item.card.board_id, questions)?;
     }
     precondition(&item.card, pre)?;
-    let agent = db::active_agent(m.conn, ended.snapshot.agent.id)?;
+    let agent = db::active_agent_at(m.conn, ended.snapshot.agent.id, m.ctx.now)?;
     let before = item.clone();
     join(m, item.card.board_id, agent.id, true)?;
     item.card.waiting_on = Some(agent);
@@ -8167,6 +8213,7 @@ fn reactivate_wait(
                 comment: None,
                 answers: None,
                 reactivated: true,
+                target_expired: false,
             }]),
         },
         before,
@@ -8218,6 +8265,7 @@ fn clear_waiting(
                 comment: None,
                 answers: None,
                 reactivated: false,
+                target_expired: false,
             }]),
         },
         before,

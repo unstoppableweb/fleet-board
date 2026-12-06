@@ -3,7 +3,7 @@ use board_core::{
     Agent, AgentId, AgentRef, Board, BoardId, BoardSlug, Color, ConflictReason, Cursor, Event,
     EventBody, EventTag, Fingerprint, ItemCard, ItemDetail, ItemId, ItemKey, ItemKind, ItemMention,
     Label, MentionOccurrence, MentionSource, ProjectId, Seq, Status, StoreId, SubscriptionLevel,
-    SubscriptionRef, TaskId,
+    SubscriptionRef, TaskId, Timestamp,
 };
 use board_store::{StoreError, WriteCtx};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
@@ -1551,6 +1551,20 @@ pub(crate) fn subscriber_levels(
 pub(crate) fn active_agent(conn: &Connection, id: AgentId) -> Result<AgentRef> {
     let agent: Agent = one(conn, "agents", id, "agent")?;
     if agent.state != board_core::AgentState::Active {
+        return Err(StoreError::Invalid(
+            "owners, subscribers and waited-on agents must be active".into(),
+        ));
+    }
+    Ok(AgentRef::from(&agent))
+}
+
+/// Like [`active_agent`], but also refuses an agent whose `expires_at` has
+/// passed at `now` before the expiry sweep has disabled it.
+pub(crate) fn active_agent_at(conn: &Connection, id: AgentId, now: Timestamp) -> Result<AgentRef> {
+    let agent: Agent = one(conn, "agents", id, "agent")?;
+    if agent.state != board_core::AgentState::Active
+        || agent.expires_at.is_some_and(|expires| expires <= now)
+    {
         return Err(StoreError::Invalid(
             "owners, subscribers and waited-on agents must be active".into(),
         ));

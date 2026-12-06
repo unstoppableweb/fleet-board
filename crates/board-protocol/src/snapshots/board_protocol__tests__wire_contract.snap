@@ -1802,6 +1802,64 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             }
           },
           {
+            "field": "waiting_on",
+            "from": {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question": "Which response API should we use?",
+              "questions": [
+                {
+                  "context": "https://example.invalid/decision",
+                  "header": "API shape",
+                  "id": "api-shape",
+                  "options": [
+                    {
+                      "description": "Use the existing endpoints",
+                      "label": "REST"
+                    }
+                  ],
+                  "question": "Which response API should we use?",
+                  "recommended": 0
+                }
+              ],
+              "wait_id": "wqt_00000000000000000000000000"
+            },
+            "target_expired": true,
+            "to": {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question": "Which response API should we use?",
+              "questions": [
+                {
+                  "context": "https://example.invalid/decision",
+                  "header": "API shape",
+                  "id": "api-shape",
+                  "options": [
+                    {
+                      "description": "Use the existing endpoints",
+                      "label": "REST"
+                    }
+                  ],
+                  "question": "Which response API should we use?",
+                  "recommended": 0
+                }
+              ],
+              "wait_id": "wqt_00000000000000000000000000"
+            }
+          },
+          {
             "added": [
               {
                 "board": {
@@ -7803,7 +7861,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "stats",
         "wait.reactivate",
         "delivery.lanes",
-        "list.newest_first"
+        "list.newest_first",
+        "wait.target_expired"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,

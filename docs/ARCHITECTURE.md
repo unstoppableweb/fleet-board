@@ -479,6 +479,19 @@ that duplicate's board.
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. No new event kind and no new
     conflict reason: protocol 4 stays, and `reactivated` is an optional field.
+  - **Expired wait targets** (feature `wait.target_expired`): when the expiry
+    sweep disables a non-human agent, it finds every item with an active wait on
+    that agent through the `items_waiting_on` index. In the same transaction, it
+    writes one `item_updated` event per item whose `waiting_on` change has
+    `from` and `to` equal to the unchanged wait snapshot and
+    `target_expired: true`. The card does not change: no save, no version bump,
+    and `waiting_on`, `wait_id` and the question stay. The notice rules send one
+    `waiting_on` notice to the wait's asker only (subject "Wait target
+    expired"); the notice carries names only and never includes the question
+    text. A wait with no recorded asker creates no notice. Human wait targets
+    and manual disables by an administrator are not covered. `set_waiting` and
+    `reactivate_wait` also refuse a target whose `expires_at` has passed even
+    before the sweep runs.
   - Owners and subscribers must be registered, active agents.
 - **Projects** have their own status set and their own board view
   (`get_board_view { kind: project }`), and are moved, claimed (for projects
@@ -1097,7 +1110,10 @@ Every agent has an **inbox** of **messages** (`msg_…`):
     notice says who cleared it and whether by comment. `answer_wait` also
     notifies the active asker, unless they are the actor or `notify_self` is
     disabled for an actor match, and includes resolved `answers[]` in the
-    durable inbox message and private stream summary;
+    durable inbox message and private stream summary. When the expiry sweep
+    disables a non-human wait target, only the wait's asker gets one
+    `waiting_on` notice ("Wait target expired") naming the expired target
+    without the question text (feature `wait.target_expired`);
   - an agent's delivery channel degrades or recovers →
     `delivery_degraded` / `delivery_recovered`, to the channel's escalation
     agent (§8.5, "Escalation");
@@ -1534,6 +1550,10 @@ not add a migration: new fields are persisted in the existing JSON item,
 event, comment and message payloads. The feature `wait.reactivate` announces
 the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of a
 cleared wait and the optional `reactivated` field of the `waiting_on` change.
+The feature `wait.target_expired` announces the optional `target_expired` field
+of the `waiting_on` change, the expiry-sweep event and asker notice for active
+waits on an expired non-human agent, and the expiry check in `set_waiting` and
+`reactivate_wait`.
 The feature `admin.on_behalf_of` announces request metadata `on_behalf_of`
 and the optional event-envelope field `via`; it is accepted only on the
 local-administrator Unix socket and does not change authorization.
