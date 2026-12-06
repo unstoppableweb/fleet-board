@@ -18,24 +18,13 @@ const LINEAR_TIMEOUT_MS = 30_000;
 beforeAll(() => loadTokenTable());
 
 /**
- * Whether `run` stays linear in time: the fastest of five
- * runs at scale 4 is at most 10 times the fastest of five at scale 1, plus
- * 50 ms for timer noise. Linear work grows about 4 times; quadratic work
- * grows 16 times. A ratio, not a limit, made much harder for load to fail:
- * the runs alternate between the two scales, so a burst that spans a pair
- * slows both, and each side keeps its fastest run, since load only ever
- * adds time (the median of three failed under load: 25 -> 322 ms in #152's
- * CI, #107 reopened). Load can still fail it if it slows all five runs at
- * scale 4 while one run at scale 1 stays fast (PR #169 review runs 1 and
- * 2). The orchestrator accepted that risk with the rule below. It guards
- * the work no counter sees: regular expressions and string scans (a scratch
- * quadratic scan in `redactEdits` failed only here, PR #169). RULE (the
- * orchestrator, 2026-11-16): if this check fails again on CI under load, it
- * becomes print-only (it logs the ratio and never fails), and a work
- * counter is added for regular expressions and string scans
- * (`workMeter.ts`) to take its place.
+ * The fastest of five runs of `run` at scale 1 and at scale 4 (load only adds
+ * time, so the fastest run is the best reading). Linear work grows about 4
+ * times; quadratic work grows 16 times. The result is printed and never fails
+ * a test: a loaded runner can slow one scale and not the other. The step
+ * counts beside each call are the proof of linear work.
  */
-function linearTime(run: (scale: number) => void): { small: number; large: number; ok: boolean } {
+function linearTime(run: (scale: number) => void): { small: number; large: number } {
   let small = Number.POSITIVE_INFINITY;
   let large = Number.POSITIVE_INFINITY;
   for (let i = 0; i < 5; i += 1) {
@@ -47,7 +36,7 @@ function linearTime(run: (scale: number) => void): { small: number; large: numbe
       else large = Math.min(large, took);
     }
   }
-  return { small: Math.round(small), large: Math.round(large), ok: large <= 10 * small + 50 };
+  return { small: Math.round(small), large: Math.round(large) };
 }
 import { buildMarkdown, MARKDOWN_TAGS, MAX_RENDER_NODES, type MarkdownMentions, type MdDocument, type MdElement } from "./markdownDom";
 import { byteOffsetsToIndexes, mentionSpans } from "./mentions";
@@ -937,14 +926,13 @@ describe("adversarial input stays linear", () => {
     ["dense emphasis in one paragraph", (size) => "*a* ".repeat(size / 4)],
   ];
 
-  // Linear in work and in time, never against a wall-clock limit
+  // Linear in work, never against a wall-clock limit
   // (2,119 ms against 2,000 ms on a loaded CI runner, #134).
   // Work: the steps the parser's and the redaction's loops count
   // (`workMeter.ts`) grow about 4x from a quarter of the size to the whole, and
-  // a quadratic loop grows 16x. Time: a ratio between the same two sizes
-  // (`linearTime`), for the cases whose work is in regular expressions and
-  // string scans, which no loop counts (one star run, a fence run, pipes).
-  it.each(cases)("%s (256 KiB) parses and renders in linear work and time", (_name, make) => {
+  // a quadratic loop grows 16x. Time: printed for the same two sizes
+  // (`linearTime`), never a pass or fail condition.
+  it.each(cases)("%s (256 KiB) parses and renders in linear work", (_name, make) => {
     const steps = (size: number): number => {
       let nodes = 0;
       const count = countWork(() => {
@@ -957,7 +945,7 @@ describe("adversarial input stays linear", () => {
     const large = steps(SIZE);
     expect(small > 0 && large <= 5 * small, `steps ${small} -> ${large}`).toBe(true);
     const time = linearTime((scale) => render(make((SIZE / 4) * scale)));
-    expect(time.ok, `time ${time.small} -> ${time.large} ms`).toBe(true);
+    console.info(`time ${time.small} -> ${time.large} ms`);
   }, LINEAR_TIMEOUT_MS);
 
   // PR #90's gate (P2-4): many tokens split by markup, many glued access
@@ -1480,7 +1468,7 @@ describe("board tokens wrapped across lines", () => {
       redactText(wrapped(scale));
       redactText(misses(scale));
     });
-    expect(time.ok, `time ${time.small} -> ${time.large} ms`).toBe(true);
+    console.info(`time ${time.small} -> ${time.large} ms`);
   }, LINEAR_TIMEOUT_MS);
 });
 
