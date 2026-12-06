@@ -203,9 +203,12 @@ async fn main() -> ExitCode {
             error.exit()
         }
         Err(error) => {
+            // Escape terminal controls in both modes (the same JSON value).
             eprintln!(
                 "{}",
-                json!({"error": ApiError::invalid_request(error.to_string())})
+                output::safe_json(
+                    &json!({"error": ApiError::invalid_request(error.to_string())}).to_string()
+                )
             );
             return ErrorExitCode::Usage.process_code();
         }

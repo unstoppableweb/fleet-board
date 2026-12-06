@@ -4,7 +4,7 @@ Commands are noun then verb. Global options may appear before or after subcomman
 
 ## Globals and identity
 
-- `--json`: complete RPC result on stdout, or event JSON lines for watch. Errors are JSON on stderr in both output modes. Without `--json`, a terminal control or a Unicode direction control in an error is a JSON `\uXXXX` escape (the same JSON value).
+- `--json`: complete RPC result on stdout, or event JSON lines for watch. Errors are JSON on stderr in both output modes. Without `--json`, a terminal control or a Unicode direction control in an error is a JSON `\uXXXX` escape (the same JSON value). A usage error of the argument parser is escaped the same way, with or without `--json`.
 - `--home DIR` / `BOARD_HOME`: data root. Defaults to `~/.fleet-board`.
 - `--as NAME` / `BOARD_AGENT`: registered identity. Otherwise the sole local credential is selected. `BOARD_AGENT_TOKEN` takes precedence over the selected credential file.
 - `-b B` / `--board B` / `BOARD_SLUG`: board ID or slug. Repeat to select several boards for watch; other commands use the last board.
