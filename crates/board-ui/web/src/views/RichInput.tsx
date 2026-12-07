@@ -22,7 +22,7 @@
 // pure operation and rebuild it. Agent-written names are text nodes only.
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import type { Agent, BoardRole } from "../api/types";
-import { listMemberRoles, suggestAgents } from "../mentionSuggest";
+import { highlightedIndex, listMemberRoles, MODIFIER_KEYS, suggestAgents } from "../mentionSuggest";
 import { chipStatus, deleteBackward, deleteForward, demoteChips, normalize, parseText, pick, queryAt, replaceRange, serialize, sliceSegments, type ChipAgent, type Pos, type RichQuery, type Segment } from "../richText";
 import { noteEdit } from "../navGuard";
 import { minuteNow } from "./clock";
@@ -79,21 +79,32 @@ function loadMark(): Promise<MarkModule> {
   return markPending;
 }
 
-/** Each directory's member roles (one panel's board), read once when first needed. */
-const memberRoles = new WeakMap<MentionDirectory, { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; want: () => void }>();
+type MemberRead = "pending" | "ranked" | "failed";
+type Roles = { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; state: Accessor<MemberRead>; want: () => void };
 
-function rolesOf(directory: MentionDirectory): { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; want: () => void } {
+/** Each directory's member roles (one panel's board), read once when first needed; `state` says where that read stands. */
+const memberRoles = new WeakMap<MentionDirectory, Roles>();
+
+function rolesOf(directory: MentionDirectory): Roles {
   let entry = memberRoles.get(directory);
   if (entry === undefined) {
     const [roles, setRoles] = createSignal<ReadonlyMap<string, BoardRole | undefined>>(new Map());
+    const [state, setState] = createSignal<MemberRead>("pending");
     let asked = false;
     entry = {
       roles,
+      state,
       want: () => {
         if (asked) return;
         asked = true;
-        // Without the list, suggestions are not ranked by membership and chips show no role.
-        listMemberRoles(directory.rpc, directory.boardId).then(setRoles, () => undefined);
+        // A rejected read leaves the suggestions as they are, unranked, and chips show no role.
+        listMemberRoles(directory.rpc, directory.boardId).then(
+          (read) => {
+            setRoles(read);
+            setState("ranked");
+          },
+          () => setState("failed"),
+        );
       },
     };
     memberRoles.set(directory, entry);
@@ -256,9 +267,16 @@ export function RichInput(props: RichInputProps): JSX.Element {
   let root!: HTMLDivElement;
   const listId = `rich-mention-list-${(inputs += 1)}`;
   const directory = (): MentionDirectory | undefined => props.directory;
-  const members = (): { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; want: () => void } | undefined => {
+  const members = (): ReturnType<typeof rolesOf> | undefined => {
     const d = directory();
     return d === undefined ? undefined : rolesOf(d);
+  };
+  /** An editing session: from the first `@` until the editor loses focus or a pick ends it. */
+  const [session, setSession] = createSignal(false);
+  /** Where the member read stands, for the editing session. */
+  const membersState = (): MemberRead | undefined => {
+    const m = members();
+    return m !== undefined && session() ? m.state() : undefined;
   };
   const agentsByName = createMemo(() => new Map((directory()?.agents() ?? []).map((a) => [a.name.toLowerCase(), a])));
   const agentsById = createMemo(() => new Map((directory()?.agents() ?? []).map((a) => [a.id, a])));
@@ -303,7 +321,16 @@ export function RichInput(props: RichInputProps): JSX.Element {
   const model = (): Segment[] => readModel(root, chipName);
 
   const [query, setQuery] = createSignal<RichQuery | null>(null);
-  const [active, setActive] = createSignal(0);
+  /** The agent the user moved to (arrow keys, the pointer); null: the first row. */
+  const [activeId, setActiveId] = createSignal<string | null>(null);
+  /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended. */
+  let waiting = false;
+  /** Goes up on every user event in the editor: a key, an input, a click, a change of the selection, a pointer move over a row. */
+  let touched = 0;
+  /** The touch counter when the waiting key was queued. */
+  let queuedAt = 0;
+  /** Typing was the last thing to move the caret: the next selection event is its own, not a change of the user's. */
+  let typed = false;
   const [empty, setEmpty] = createSignal(true);
   /** Bumped whenever chips may have been added or removed: their statuses are refreshed. */
   const [chips, bumpChips] = createSignal(0, { equals: false });
@@ -322,7 +349,17 @@ export function RichInput(props: RichInputProps): JSX.Element {
     return suggestAgents((d.agents() ?? []).filter(mentionable), ids, q.prefix);
   });
   const open = (): boolean => suggestions().length > 0;
-  const selected = (): number => Math.min(active(), Math.max(0, suggestions().length - 1));
+  const selected = (): number => highlightedIndex(suggestions(), activeId());
+  /** The agent the user moved to, while it is still listed: one that left the list is no choice. */
+  const chosen = (): string | null => {
+    const id = activeId();
+    return id !== null && suggestions().some((agent) => agent.id === id) ? id : null;
+  };
+  // The choice ends when its row leaves the list: a wider prefix later does not bring it back.
+  createEffect(() => {
+    const id = activeId();
+    if (id !== null && !suggestions().some((agent) => agent.id === id)) setActiveId(null);
+  });
   const optionId = (index: number): string => `${listId}-${index}`;
 
   // ---- Rendering the model --------------------------------------------------------
@@ -403,6 +440,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
   const restore = (from: Snapshot[], to: Snapshot[]): void => {
     const target = from.pop();
     if (target === undefined || props.readOnly) return;
+    touched += 1;
     to.push(snapshot());
     burst = null;
     render(target.segments, target.pos);
@@ -432,6 +470,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
    * each is one step of the undo history.
    */
   const apply = (edit: { segments: Segment[]; pos: Pos }): void => {
+    touched += 1;
     record();
     burst = null;
     const result = demoteChips(edit.segments, edit.pos);
@@ -447,27 +486,50 @@ export function RichInput(props: RichInputProps): JSX.Element {
     // A read-only box (posting, posted) offers no picks.
     if (directory() === undefined || props.readOnly) {
       setQuery(null);
+      setSession(false);
       return;
     }
-    const range = selectionRange(root);
+    // An editor without focus starts no session and asks for no read.
+    const range = document.activeElement === root ? selectionRange(root) : null;
     const q = range !== null && range.from === range.to ? queryAt(model(), range.to) : null;
     if (q !== null) {
       members()?.want();
       wantMark();
+      setSession(true);
     }
     const before = query();
     setQuery(q);
-    if (q === null || before === null || before.start !== q.start) setActive(0);
+    if (q === null || before === null || before.start !== q.start) setActiveId(null);
   };
 
+  /** Reads the text and the selection again before a pick: false when the query the list was opened for is gone or changed (start or prefix). */
+  const unchanged = (): boolean => {
+    const before = query();
+    update();
+    const now = query();
+    return before !== null && now !== null && now.start === before.start && now.prefix === before.prefix;
+  };
   const choose = (agent: Agent | undefined): void => {
     const q = query();
     if (agent === undefined || q === null) return;
     setQuery(null);
+    setSession(false);
     if (props.readOnly) return;
     apply(pick(model(), q, { id: agent.id, name: agent.name }));
     root.focus();
   };
+  // The waiting key takes the first row of the ranked list once the member read has ended, if the user did nothing in the editor since and the read did not fail.
+  createEffect(
+    on(
+      () => members()?.state() ?? "ranked",
+      (read) => {
+        if (read === "pending" || !waiting) return;
+        waiting = false;
+        if (read === "failed" || touched !== queuedAt || !unchanged()) return;
+        choose(suggestions()[0]);
+      },
+    ),
+  );
 
   // ---- Events ------------------------------------------------------------------------
 
@@ -484,6 +546,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
    * both boxes runs after this guard).
    */
   const onKeyDown = (e: KeyboardEvent): void => {
+    if (!MODIFIER_KEYS.has(e.key)) touched += 1;
     // The input method's own keys: left to it (its default commits the conversion).
     if (e.isComposing || e.keyCode === 229) return;
     // Safari's commit Enter after `compositionend`: swallowed, so neither the browser nor the editor adds a newline.
@@ -496,10 +559,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
       let taken = true;
       switch (e.key) {
         case "ArrowDown":
-          setActive((selected() + 1) % count);
+          setActiveId(suggestions()[(selected() + 1) % count]?.id ?? null);
           break;
         case "ArrowUp":
-          setActive((selected() + count - 1) % count);
+          setActiveId(suggestions()[(selected() + count - 1) % count]?.id ?? null);
           break;
         case "Enter":
         case "Tab": {
@@ -510,14 +573,15 @@ export function RichInput(props: RichInputProps): JSX.Element {
           }
           // Re-read the query first: a selection made since (Ctrl/Cmd+A; its `selectionchange`
           // may not have arrived yet) leaves no query, and the key then does its normal job.
-          const before = query();
-          update();
-          const now = query();
-          if (now === null || before === null || now.start !== before.start) {
+          if (!unchanged()) {
             taken = false;
             break;
           }
-          choose(suggestions()[selected()]);
+          // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
+          if ((members()?.state() ?? "ranked") === "pending" && chosen() === null) {
+            waiting = true;
+            queuedAt = touched;
+          } else choose(suggestions()[selected()]);
           break;
         }
         case "Escape":
@@ -669,6 +733,8 @@ export function RichInput(props: RichInputProps): JSX.Element {
   };
 
   const onInput = (): void => {
+    typed = true;
+    touched += 1;
     // A chip an edit put after a backslash, in code or in a URL is no longer a mention: it turns back into text.
     const range = selectionRange(root);
     const demoted = demoteChips(model(), range?.to ?? 0);
@@ -791,7 +857,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
   // following Enter or Tab never picks at a stale `@prefix`.
   // (`document`, not `root.ownerDocument`: this runs before the editor element exists.)
   const onSelection = (): void => {
-    if (root !== undefined && document.activeElement === root && query() !== null) update();
+    if (root === undefined || document.activeElement !== root) return;
+    if (typed) typed = false;
+    else touched += 1;
+    if (query() !== null) update();
   };
   document.addEventListener("selectionchange", onSelection);
   onCleanup(() => document.removeEventListener("selectionchange", onSelection));
@@ -815,6 +884,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
         data-placeholder={props.placeholder === undefined ? undefined : redactText(props.placeholder)}
         aria-placeholder={props.placeholder === undefined ? undefined : redactText(props.placeholder)}
         data-empty={empty() ? "true" : "false"}
+        data-members={membersState()}
         spellcheck={true}
         onKeyDown={onKeyDown}
         onKeyUp={onKeyUp}
@@ -828,8 +898,15 @@ export function RichInput(props: RichInputProps): JSX.Element {
         onCompositionEnd={() => (compositionEnded = performance.now())}
         onCopy={(e) => onCopy(e, false)}
         onCut={(e) => onCopy(e, true)}
-        onClick={update}
-        onBlur={() => setQuery(null)}
+        onClick={() => {
+          touched += 1;
+          update();
+        }}
+        onBlur={() => {
+          waiting = false;
+          setQuery(null);
+          setSession(false);
+        }}
       />
       <Show when={open()}>
         <ul class="mention-list" id={listId} role="listbox" aria-label="Mention a member" data-testid="mention-list">
@@ -847,9 +924,14 @@ export function RichInput(props: RichInputProps): JSX.Element {
                 // Before the editor's blur: picking keeps the focus in the editor.
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  choose(agent);
+                  // The text and the selection are read again, and the pressed row must still be in the list.
+                  if (unchanged() && suggestions().some((row) => row.id === agent.id)) choose(agent);
                 }}
-                onMouseEnter={() => setActive(index())}
+                // A real pointer move chooses a row; a pointer that rests where the list opens does not.
+                onMouseMove={() => {
+                  touched += 1;
+                  setActiveId(agent.id);
+                }}
               >
                 <strong class="mention-option-name">{redactText(`@${agent.name}`)}</strong>
                 <Show when={agent.display_name && agent.display_name !== agent.name}>
