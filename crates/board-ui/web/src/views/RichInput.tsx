@@ -268,6 +268,11 @@ export function RichInput(props: RichInputProps): JSX.Element {
     const d = directory();
     return d === undefined ? undefined : rolesOf(d);
   };
+  /** The state of the member read, as the editor has applied it. */
+  const membersState = (): "pending" | "ranked" | undefined => {
+    const m = members();
+    return m === undefined ? undefined : m.settled() ? "ranked" : "pending";
+  };
   const agentsByName = createMemo(() => new Map((directory()?.agents() ?? []).map((a) => [a.name.toLowerCase(), a])));
   const agentsById = createMemo(() => new Map((directory()?.agents() ?? []).map((a) => [a.id, a])));
   /** A pasted or stored name as a chip: only active agents the directory knows. */
@@ -315,6 +320,12 @@ export function RichInput(props: RichInputProps): JSX.Element {
   const [activeId, setActiveId] = createSignal<string | null>(null);
   /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended. */
   let waiting = false;
+  /** Goes up on every change of the selection in the editor, even one that puts the caret back where it was. */
+  let selection = 0;
+  /** The selection counter when the waiting key was queued. */
+  let queuedAt = 0;
+  /** Typing was the last thing to move the caret: the next selection event is its own, not a change of the user's. */
+  let typed = false;
   const [empty, setEmpty] = createSignal(true);
   /** Bumped whenever chips may have been added or removed: their statuses are refreshed. */
   const [chips, bumpChips] = createSignal(0, { equals: false });
@@ -479,7 +490,14 @@ export function RichInput(props: RichInputProps): JSX.Element {
     if (q === null || before === null || before.start !== q.start || before.prefix !== q.prefix) waiting = false;
   };
 
-  const choose =(agent: Agent | undefined): void => {
+  /** Reads the text and the selection again before a pick: false when the query the list was opened for is gone. */
+  const unchanged = (): boolean => {
+    const before = query();
+    update();
+    const now = query();
+    return before !== null && now !== null && now.start === before.start;
+  };
+  const choose = (agent: Agent | undefined): void => {
     const q = query();
     if (agent === undefined || q === null) return;
     setQuery(null);
@@ -493,8 +511,9 @@ export function RichInput(props: RichInputProps): JSX.Element {
       () => members()?.settled() ?? true,
       (ended) => {
         if (!ended || !waiting) return;
-        // The selection may have moved since the key (Select All): read it again; a changed query drops the key.
-        update();
+        // The selection changed since the key (even back to the same place): the key is dropped; else the text is read again.
+        if (selection !== queuedAt) waiting = false;
+        else update();
         if (!waiting) return;
         waiting = false;
         choose(suggestions()[0]);
@@ -545,16 +564,15 @@ export function RichInput(props: RichInputProps): JSX.Element {
           }
           // Re-read the query first: a selection made since (Ctrl/Cmd+A; its `selectionchange`
           // may not have arrived yet) leaves no query, and the key then does its normal job.
-          const before = query();
-          update();
-          const now = query();
-          if (now === null || before === null || now.start !== before.start) {
+          if (!unchanged()) {
             taken = false;
             break;
           }
           // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
-          if (!(members()?.settled() ?? true) && chosen() === null) waiting = true;
-          else choose(suggestions()[selected()]);
+          if (!(members()?.settled() ?? true) && chosen() === null) {
+            waiting = true;
+            queuedAt = selection;
+          } else choose(suggestions()[selected()]);
           break;
         }
         case "Escape":
@@ -707,6 +725,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
   };
 
   const onInput = (): void => {
+    typed = true;
     // A chip an edit put after a backslash, in code or in a URL is no longer a mention: it turns back into text.
     const range = selectionRange(root);
     const demoted = demoteChips(model(), range?.to ?? 0);
@@ -829,7 +848,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
   // following Enter or Tab never picks at a stale `@prefix`.
   // (`document`, not `root.ownerDocument`: this runs before the editor element exists.)
   const onSelection = (): void => {
-    if (root !== undefined && document.activeElement === root && query() !== null) update();
+    if (root === undefined || document.activeElement !== root) return;
+    if (typed) typed = false;
+    else selection += 1;
+    if (query() !== null) update();
   };
   document.addEventListener("selectionchange", onSelection);
   onCleanup(() => document.removeEventListener("selectionchange", onSelection));
@@ -852,6 +874,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
         data-placeholder={props.placeholder === undefined ? undefined : redactText(props.placeholder)}
         aria-placeholder={props.placeholder === undefined ? undefined : redactText(props.placeholder)}
         data-empty={empty() ? "true" : "false"}
+        data-members={membersState()}
         spellcheck={true}
         onKeyDown={onKeyDown}
         onKeyUp={onKeyUp}
@@ -865,7 +888,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
         onCompositionEnd={() => (compositionEnded = performance.now())}
         onCopy={(e) => onCopy(e, false)}
         onCut={(e) => onCopy(e, true)}
-        onClick={update}
+        onClick={() => {
+          selection += 1;
+          update();
+        }}
         onBlur={() => {
           waiting = false;
           setQuery(null);
@@ -887,9 +913,11 @@ export function RichInput(props: RichInputProps): JSX.Element {
                 // Before the editor's blur: picking keeps the focus in the editor.
                 onMouseDown={(e) => {
                   e.preventDefault();
-                  choose(agent);
+                  // The text and the selection are read again before the pick.
+                  if (unchanged()) choose(agent);
                 }}
-                onMouseEnter={() => {
+                // A real pointer move chooses a row; a pointer that rests where the list opens does not.
+                onMouseMove={() => {
                   waiting = false;
                   setActiveId(agent.id);
                 }}

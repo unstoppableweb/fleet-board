@@ -46,7 +46,7 @@ function membersOf(directory: MentionDirectory): { ids: Accessor<ReadonlySet<str
   return entry;
 }
 
-const ARIA = ["role", "aria-autocomplete", "aria-controls", "aria-expanded", "aria-activedescendant"] as const;
+const ARIA = ["role", "aria-autocomplete", "aria-controls", "aria-expanded", "aria-activedescendant", "data-members"] as const;
 const CARET_KEYS: ReadonlySet<string> = new Set(["ArrowLeft", "ArrowRight", "Home", "End"]);
 
 export function MentionMenu(host: MentionMenuHost): JSX.Element {
@@ -58,6 +58,12 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   const [activeId, setActiveId] = createSignal<string | null>(null);
   /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended. */
   let waiting = false;
+  /** Goes up on every change of the selection in the field, even one that puts the caret back where it was. */
+  let selection = 0;
+  /** The selection counter when the waiting key was queued. */
+  let queuedAt = 0;
+  /** Typing was the last thing to move the caret: the next selection event is its own, not a change of the user's. */
+  let typed = false;
   const suggestions = createMemo((): Agent[] => {
     const q = query();
     if (q === null) return [];
@@ -78,6 +84,8 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   field.setAttribute("role", "combobox");
   field.setAttribute("aria-autocomplete", "list");
   field.setAttribute("aria-controls", listId);
+  // The state of the member read, as the editor has applied it: "ranked" once the read has ended.
+  createEffect(() => field.setAttribute("data-members", members.settled() ? "ranked" : "pending"));
   createEffect(() => {
     field.setAttribute("aria-expanded", open() ? "true" : "false");
     if (open()) field.setAttribute("aria-activedescendant", optionId(selected()));
@@ -121,7 +129,9 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   createEffect(
     on(members.settled, (ended) => {
       if (!ended || !waiting) return;
-      update();
+      // The selection changed since the key (even back to the same place): the key is dropped; else the text is read again.
+      if (selection !== queuedAt) waiting = false;
+      else update();
       if (!waiting) return;
       waiting = false;
       pick(suggestions()[0]);
@@ -147,8 +157,10 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
         // A selection made since (Select All) leaves no query: the key then does its normal job.
         if (!unchanged()) return;
         // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
-        if (!members.settled() && chosen() === null) waiting = true;
-        else pick(suggestions()[selected()]);
+        if (!members.settled() && chosen() === null) {
+          waiting = true;
+          queuedAt = selection;
+        } else pick(suggestions()[selected()]);
         break;
       case "Escape":
         // Closes the list only: not the editor, not the panel.
@@ -161,20 +173,38 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     e.preventDefault();
     e.stopPropagation();
   };
-  const onKeyUp = (e: Event): void => {
-    if (CARET_KEYS.has((e as KeyboardEvent).key)) update();
+  /** A change of the selection or a click: a key waiting for the member read is dropped, and the text is read again. */
+  const touch = (): void => {
+    selection += 1;
+    update();
   };
-  field.addEventListener("input", update);
+  const onKeyUp = (e: Event): void => {
+    if (CARET_KEYS.has((e as KeyboardEvent).key)) touch();
+  };
+  const onSelection = (): void => {
+    if (document.activeElement !== field) return;
+    if (typed) typed = false;
+    else selection += 1;
+  };
+  const onInput = (): void => {
+    typed = true;
+    update();
+  };
+  field.addEventListener("input", onInput);
   field.addEventListener("keydown", onKeyDown);
   field.addEventListener("keyup", onKeyUp);
-  field.addEventListener("click", update);
+  field.addEventListener("click", touch);
+  field.addEventListener("select", onSelection);
   field.addEventListener("blur", close);
+  document.addEventListener("selectionchange", onSelection);
   onCleanup(() => {
-    field.removeEventListener("input", update);
+    field.removeEventListener("input", onInput);
     field.removeEventListener("keydown", onKeyDown);
     field.removeEventListener("keyup", onKeyUp);
-    field.removeEventListener("click", update);
+    field.removeEventListener("click", touch);
+    field.removeEventListener("select", onSelection);
     field.removeEventListener("blur", close);
+    document.removeEventListener("selectionchange", onSelection);
     for (const name of ARIA) field.removeAttribute(name);
   });
   // The `@` that loaded this module was typed before it arrived.
@@ -197,9 +227,11 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
               // Before the field's blur: picking keeps the focus in the field.
               onMouseDown={(e) => {
                 e.preventDefault();
-                pick(agent);
+                // The text and the selection are read again: a press after Select All inserts nothing.
+                if (unchanged()) pick(agent);
               }}
-              onMouseEnter={() => {
+              // A real pointer move chooses a row; a pointer that rests where the list opens does not.
+              onMouseMove={() => {
                 waiting = false;
                 setActiveId(agent.id);
               }}

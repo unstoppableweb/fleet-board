@@ -60,8 +60,12 @@ matches") and loading states. The `@` mention list is one: members first,
 then other agents and humans. Until the member read has ended, the list is
 ranked by handle only: Enter or Tab pressed then waits for the read and picks
 the first row of the settled ranking, unless the user changes something
-meanwhile (a pointer move, an arrow key, a new selection, more typing). A row
-the user moved to keeps the highlight when the list is ranked again.
+meanwhile (a pointer move, an arrow key, a click, a change of the selection
+that the user makes, more typing). Before it inserts, by key or by mouse, the
+list reads the text and the selection again. A row the user moved to keeps the highlight when the
+list is ranked again; a pointer that rests where the list opens does not
+choose a row. The field says where the member read stands: `data-members` is
+`pending` until it has ended and `ranked` after.
 
 ## Popovers
 
