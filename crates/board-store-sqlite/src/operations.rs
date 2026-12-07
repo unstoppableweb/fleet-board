@@ -7763,16 +7763,23 @@ enum Skip {
 /// own savepoint, and a wait that cannot be marked is rolled back, counted in
 /// `skips` and left as it is, so the disable of the agent still commits.
 fn mark_expired_waits(m: &mut Mutation<'_>, agent: AgentId, skips: &mut MarkSkips) -> Result<()> {
+    stop_outside_a_transaction(m)?;
     let Ok(ids) = active_wait_ids(m, agent) else {
+        stop_outside_a_transaction(m)?;
         skips.unreadable_card += 1;
         return Ok(());
     };
-    for item_id in ids {
+    for id in ids {
+        stop_outside_a_transaction(m)?;
         let inbox_events = m.inbox_events.len();
         m.conn
             .execute_batch("SAVEPOINT marker")
             .map_err(db::error)?;
-        match mark_wait(m, item_id) {
+        match id
+            .parse::<ItemId>()
+            .map_err(|_| Skip::UnreadableCard)
+            .and_then(|item_id| mark_wait(m, agent, item_id))
+        {
             Ok(()) => m.conn.execute_batch("RELEASE marker").map_err(db::error)?,
             Err(skip) => {
                 // The inbox event of the notice goes back with the rolled-back
@@ -7793,8 +7800,19 @@ fn mark_expired_waits(m: &mut Mutation<'_>, agent: AgentId, skips: &mut MarkSkip
     Ok(())
 }
 
+/// A marker needs the transaction of the write. When the connection is in
+/// autocommit, the pass stops with an error.
+fn stop_outside_a_transaction(m: &Mutation<'_>) -> Result<()> {
+    if m.conn.is_autocommit() {
+        return Err(StoreError::Internal(
+            "the expiry marker pass has no transaction".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The ids of the items that wait on `agent`, in the order the waits began.
-fn active_wait_ids(m: &Mutation<'_>, agent: AgentId) -> Result<Vec<ItemId>> {
+fn active_wait_ids(m: &Mutation<'_>, agent: AgentId) -> Result<Vec<String>> {
     let mut statement = m
         .conn
         .prepare(
@@ -7805,24 +7823,33 @@ fn active_wait_ids(m: &Mutation<'_>, agent: AgentId) -> Result<Vec<ItemId>> {
     let rows = statement
         .query_map([agent.to_string()], |row| row.get::<_, String>(0))
         .map_err(db::error)?;
-    rows.map(|row| row.map_err(db::error)?.parse().map_err(db::invalid))
-        .collect()
+    rows.map(|row| row.map_err(db::error)).collect()
 }
 
 /// Marks one wait from its stored card alone: no status, no subscriber and no
 /// stored item data is read.
-fn mark_wait(m: &mut Mutation<'_>, item_id: ItemId) -> std::result::Result<(), Skip> {
-    let card_json: String = m
+fn mark_wait(
+    m: &mut Mutation<'_>,
+    agent: AgentId,
+    item_id: ItemId,
+) -> std::result::Result<(), Skip> {
+    let (card_json, board_column): (String, String) = m
         .conn
         .query_row(
-            "SELECT card FROM items WHERE id=?1",
+            "SELECT card,board_id FROM items WHERE id=?1",
             [item_id.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| Skip::UnreadableCard)?;
     let card: ItemCard = db::decode(&card_json).map_err(|_| Skip::UnreadableCard)?;
+    // The card must be the one of the indexed row: its item, its board and
+    // the agent that expired.
+    let target = card.waiting_on.as_ref().map(|target| target.id);
+    if card.id != item_id || card.board_id.to_string() != board_column || target != Some(agent) {
+        return Err(Skip::UnreadableCard);
+    }
     let Some(snapshot) = waiting_snapshot(&card) else {
-        return Ok(());
+        return Err(Skip::UnreadableCard);
     };
     if wait_text_is_refused(m, Some(&snapshot), &card).map_err(|_| Skip::UnreadableCard)?
         || card_holds_token(&card)

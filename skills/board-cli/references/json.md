@@ -206,6 +206,9 @@ When a non-human wait target expires, the wait stays on the card, the expiry
 sweep records a `waiting_on` change with `target_expired: true` (`from` and
 `to` hold the same snapshot), and only the asker gets one `waiting_on` notice
 naming the target without the question text (feature `wait.target_expired`).
+A wait whose card cannot be read or does not match its row, or whose text the
+guard refuses, gets no marker: the sweep counts it in the log and still
+disables the target.
 
 JSON input is read through `--questions FILE|-` on `task ask` and
 `--answers FILE|-` on `task answer`. The global `--json` flag continues to

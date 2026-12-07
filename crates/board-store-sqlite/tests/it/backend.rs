@@ -17559,6 +17559,46 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
     Ok(())
 }
 
+/// The marker events stored for an item.
+fn stored_markers(connection: &Connection, item: &str) -> Result<i64, rusqlite::Error> {
+    connection.query_row(
+        "SELECT count(*) FROM events e WHERE e.item_id=?1 AND e.kind='item_updated' \
+         AND EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
+                     WHERE json_extract(c.value,'$.target_expired')=1)",
+        [item],
+        |row| row.get(0),
+    )
+}
+
+/// The messages stored for an item and one recipient.
+fn stored_messages(
+    connection: &Connection,
+    item: &str,
+    recipient: board_core::AgentId,
+) -> Result<i64, rusqlite::Error> {
+    connection.query_row(
+        "SELECT count(*) FROM messages WHERE item=?1 AND recipient=?2",
+        [item, &recipient.to_string()],
+        |row| row.get(0),
+    )
+}
+
+/// The unread count, the inbox sequence, the messages and the inbox events of
+/// an agent.
+fn inbox_state(
+    connection: &Connection,
+    agent: board_core::AgentId,
+) -> Result<(i64, i64, i64, i64), rusqlite::Error> {
+    connection.query_row(
+        "SELECT unread_count,inbox_seq,\
+         (SELECT count(*) FROM messages WHERE recipient=agents.id),\
+         (SELECT count(*) FROM inbox_events WHERE recipient=agents.id) \
+         FROM agents WHERE id=?1",
+        [agent.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+}
+
 /// No step of a marker stops the expiry sweep. One expiring agent has a wait
 /// on each of five boards. On four of them one thing is damaged: the status
 /// rows are missing, the card is unreadable, the slug is invalid, or the board
@@ -17692,6 +17732,7 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
         "UPDATE agents SET data='damaged' WHERE id=?",
         [damaged_asker.id.to_string()],
     )?;
+    let damaged_before = inbox_state(&Connection::open(&path)?, damaged_asker.id)?;
     let mut inbox_feed = store.inbox_feed();
     let sweep = WriteCtx {
         actor: ActorRef::LocalAdmin,
@@ -17729,6 +17770,34 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!((state.as_str(), memberships), ("disabled", 0));
+    // The rollback is durable: a skipped wait leaves no stored event, no
+    // message, no inbox event and no change of the counters of its asker.
+    assert_eq!(
+        inbox_state(&connection, damaged_asker.id)?,
+        damaged_before,
+        "a skipped wait changes nothing for its asker"
+    );
+    for (name, _, item) in &cases {
+        let shown = i64::from(!matches!(*name, "card" | "slug"));
+        assert_eq!(
+            stored_markers(&connection, &item.to_string())?,
+            shown,
+            "stored markers of the {name} wait"
+        );
+        assert_eq!(
+            stored_messages(&connection, &item.to_string(), asker.id)?,
+            shown,
+            "stored messages of the {name} wait"
+        );
+    }
+    assert_eq!(
+        (
+            stored_markers(&connection, &damaged_item.id.to_string())?,
+            stored_messages(&connection, &damaged_item.id.to_string(), damaged_asker.id)?
+        ),
+        (0, 0),
+        "a skipped wait has no stored marker and no message"
+    );
     let marked: Vec<board_core::ItemId> = swept
         .events
         .iter()
@@ -17788,6 +17857,179 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
             .any(|event| event.item == Some(damaged_item.id)),
         "the skipped wait has no event"
     );
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}
+
+/// The marker pass reads each wait row on its own and checks it against its
+/// card. One expiring agent has eight waits: each wait whose row or card does
+/// not match is skipped and leaves nothing stored; the three valid waits,
+/// around the others, each get one marker and one message, in the order the
+/// waits began.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_checks_each_wait_row() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-rows.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let asker = marker_agent(&store, "rows-asker", None, 101, base_now).await?;
+    let target = marker_agent(&store, "rows-target", Some(60), 102, base_now).await?;
+    let other = marker_agent(&store, "rows-other", None, 103, base_now).await?;
+    let ctx = marker_context(&asker, 101, base_now + 1);
+    let target_ctx = marker_context(&target, 102, base_now + 1);
+    let new_board = |slug: &str| -> Result<NewBoard, Box<dyn std::error::Error>> {
+        Ok(NewBoard {
+            instructions: board_core::Instructions::empty(),
+            project_statuses: None,
+            slug: BoardSlug::parse(slug)?,
+            name: slug.into(),
+            description: String::new(),
+            task_statuses: None,
+        })
+    };
+    let board = store
+        .create_board(&ctx, new_board("rows-board")?)
+        .await?
+        .value
+        .board;
+    let elsewhere = store
+        .create_board(&ctx, new_board("rows-elsewhere")?)
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let names = [
+        "first",
+        "bad-id",
+        "second",
+        "other-target",
+        "no-wait",
+        "other-board",
+        "other-item",
+        "third",
+    ];
+    let mut items = Vec::new();
+    for (index, name) in names.into_iter().enumerate() {
+        let item = store
+            .create_item(&ctx, marker_new_item(board.id, name)?, None)
+            .await?
+            .value
+            .item;
+        let at = marker_context(&asker, 101, base_now + 10 + i64::try_from(index)?);
+        store
+            .set_waiting(
+                &at,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target.id,
+                    question: board_core::WaitingQuestion::parse(&format!("Question {name}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        items.push((name, item.id));
+    }
+    let id_of = |name: &str| {
+        items
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, id)| *id)
+    };
+    {
+        let connection = Connection::open(&path)?;
+        connection.pragma_update(None, "foreign_keys", false)?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.waiting_on.id',?,'$.waiting_on.name','rows-other') \
+             WHERE id=?",
+            [other.id.to_string(), id_of("other-target").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_remove(card,'$.waiting_on') WHERE id=?",
+            [id_of("no-wait").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.board_id',?) WHERE id=?",
+            [
+                elsewhere.id.to_string(),
+                id_of("other-board").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.id',?) WHERE id=?",
+            [
+                id_of("first").ok_or("item")?.to_string(),
+                id_of("other-item").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET id='not an id' WHERE id=?",
+            [id_of("bad-id").ok_or("item")?.to_string()],
+        )?;
+    }
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 61_000),
+        idempotency: None,
+        surface: None,
+    };
+    let swept = store
+        .expire_agents(&sweep, 10)
+        .await
+        .map_err(|error| format!("a damaged wait row stopped the sweep: {error}"))?;
+    assert_eq!(swept.value, vec![target.id]);
+    let marked: Vec<board_core::ItemId> = swept
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::EventBody::ItemUpdated {
+                changes: Some(changes),
+                item,
+                ..
+            } if changes.iter().any(|change| {
+                matches!(
+                    change,
+                    board_core::ItemChange::WaitingOn {
+                        target_expired: true,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                Some(item.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let valid: Vec<board_core::ItemId> = ["first", "second", "third"]
+        .into_iter()
+        .filter_map(id_of)
+        .collect();
+    assert_eq!(
+        marked, valid,
+        "the valid waits get a marker, in the order the waits began"
+    );
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for (name, id) in &items {
+        let shown = i64::from(matches!(*name, "first" | "second" | "third"));
+        let stored = if *name == "bad-id" {
+            "not an id".to_owned()
+        } else {
+            id.to_string()
+        };
+        assert_eq!(
+            stored_markers(&connection, &stored)?,
+            shown,
+            "stored markers of the {name} wait"
+        );
+        assert_eq!(
+            stored_messages(&connection, &stored, asker.id)?,
+            shown,
+            "stored messages of the {name} wait"
+        );
+    }
     drop(connection);
     store.close().await?;
     Ok(())

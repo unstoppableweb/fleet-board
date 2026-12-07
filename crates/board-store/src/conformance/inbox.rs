@@ -5411,7 +5411,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
     }
 
     let base_now = Timestamp::now().0;
-    let expires_at = Timestamp(base_now + 60_000);
+    let expires_at = Timestamp(base_now + 3_600_000);
     let asker = context_as(store.as_ref(), "exp-race-asker", base_now).await?;
     let asker_id = actor_id(&asker)?;
     let board = make_board(&store, "wait-expired-race", base_now)
@@ -5431,7 +5431,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         "exp-race-comment-first",
         AgentKind::Agent,
         base_now,
-        60,
+        3600,
         11,
     )
     .await?;
@@ -5505,7 +5505,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         "exp-race-sweep-first",
         AgentKind::Agent,
         base_now,
-        60,
+        3600,
         12,
     )
     .await?;
@@ -5576,15 +5576,15 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
 
     // Thirty concurrent rounds racing clear against the expiry sweep.
     for round in 0_u8..30 {
-        // A fresh time for each round: the target expires 60 s after it, so a
-        // slow round never sets a wait on an agent that has expired.
+        // A fresh time for each round: the target expires an hour after it, so
+        // a slow round never sets a wait on an agent that has expired.
         let round_now = Timestamp::now().0;
         let target = expiring_context(
             store.as_ref(),
             &format!("exp-race-t-{round}"),
             AgentKind::Agent,
             round_now,
-            60,
+            3600,
             20 + round,
         )
         .await?;
@@ -5632,7 +5632,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
             let barrier = Arc::clone(&barrier);
             let store = Arc::clone(&store);
             let admin_sweep = WriteCtx {
-                now: Timestamp(round_now + 60_000),
+                now: Timestamp(round_now + 3_600_000),
                 ..admin_sweep.clone()
             };
             tokio::spawn(async move {
