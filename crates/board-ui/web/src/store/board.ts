@@ -373,6 +373,8 @@ export class BoardStore {
   private changedCards = new Set<ItemId>();
   private forceNotify = false;
   private overflow = false;
+  /** Cards the store does not hold whose `item_updated` came without a status category: read, not stored. */
+  private incomplete = new Set<ItemId>();
   /** The item kind this view shows; events about the other kind's items are skipped. */
   readonly kind: ItemKind;
   /** The signed-in agent, whose membership events the view follows. */
@@ -578,6 +580,7 @@ export class BoardStore {
       this.projectTombstones.clear();
       this.projectOrder = null;
       this.overflow = false;
+      this.incomplete.clear();
 
       const ordered = [...snapshot.columns].sort((a, b) => a.status.position - b.status.position);
       for (const column of ordered) {
@@ -846,6 +849,9 @@ export class BoardStore {
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
             this.applyCategory(item, event.seq);
+          } else if (item !== undefined && event.kind === "item_updated" && item.status_category === undefined && !this.cards.has(item.id)) {
+            // A card without a status category is incomplete: a card that is not held is read, not stored from this event.
+            if (this.mayHold(item)) this.incomplete.add(item.id);
           } else if (item !== undefined) this.mergeCard(item, event.seq);
           break;
         }
@@ -1065,6 +1071,13 @@ export class BoardStore {
     const result = this.overflow;
     this.overflow = false;
     return result;
+  }
+
+  /** @internal The cards an incomplete event named, to be read once. */
+  takeIncomplete(): ItemId[] {
+    const ids = [...this.incomplete];
+    this.incomplete.clear();
+    return ids;
   }
 
   /**

@@ -627,6 +627,7 @@ export class BoardController {
     if (effect.refreshBoard) void this.refreshBoard(this.epoch);
     if (effect.rerank !== undefined) void this.reloadRerankedColumn(effect.rerank.status, effect.rerank.generation, this.epoch);
     if (effect.reload || this.store.takeReloadRequest()) void this.startLoad().catch(() => undefined);
+    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch);
   }
 
   /**

@@ -1626,6 +1626,42 @@ describe("BoardController items of both kinds", () => {
     expect(controller.store.columnIds(todo)).toEqual([one, two]);
   });
 
+  it("reads a card it does not hold when an item_updated brings it without its status category, and stores nothing from that event", async () => {
+    const fake = deferredRpc();
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [card("tsk_1", todo, "a0", 1, { status_category: "active" })], total: 2 },
+      { status: status(doing, 1), total: 0 },
+    ]));
+    const reads = (): number => fake.calls.filter((call) => call.method === "get_item").length;
+    const two = "tsk_2" as ItemId;
+    // A card the store does not hold, in an event without a status category: the event is incomplete, so it is read, not stored.
+    controller.applyEvent(event(boardA, 2, "item_updated", { item: card("tsk_2", todo, "a1", 2), fields: ["waiting_on"] }));
+    expect(controller.store.card(two)).toBeUndefined();
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_1"]);
+    expect(fake.calls.filter((call) => call.method === "get_item").map((call) => call.params)).toEqual([{ item: two }]);
+    fake.resolve("get_item", { item: card("tsk_2", todo, "a1", 2, { status_category: "active" }), cursor: cursor(boardA, 2) });
+    await flush();
+    expect(controller.store.card(two)).toMatchObject({ version: 2, status_category: "active" });
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_1", "tsk_2"]);
+
+    // A failed read leaves nothing stored and asks again for nothing.
+    controller.applyEvent(event(boardA, 3, "item_updated", { item: card("tsk_3", todo, "a2", 1), fields: ["waiting_on"] }));
+    expect(reads()).toBe(1);
+    fake.reject("get_item", { code: "internal" });
+    await flush();
+    expect(controller.store.card("tsk_3" as ItemId)).toBeUndefined();
+    expect(reads()).toBe(0);
+
+    // A card the store holds takes the same event as before, by version, with no read.
+    controller.applyEvent(event(boardA, 4, "item_updated", { item: card("tsk_1", todo, "a0", 2, { title: "Renamed" }), fields: ["title"] }));
+    expect(controller.store.card("tsk_1" as ItemId)).toMatchObject({ version: 2, title: "Renamed" });
+    // A deleted card's incomplete event is dropped without a read.
+    controller.applyEvent(event(boardA, 5, "item_deleted", { item_id: "tsk_4", status_id: todo, version: 1 }));
+    controller.applyEvent(event(boardA, 6, "item_updated", { item: card("tsk_4", todo, "a3", 2), fields: ["waiting_on"] }));
+    expect(controller.store.card("tsk_4" as ItemId)).toBeUndefined();
+    expect(reads()).toBe(0);
+  });
+
   it("keeps the board's projects for the task view's filter, by version and with tombstones", async () => {
     const fake = deferredRpc();
     const controller = new BoardController(fake.rpc, "demo", { projectList: true });
