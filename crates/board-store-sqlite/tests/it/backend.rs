@@ -481,15 +481,14 @@ struct DeliveryRow {
     claimed: board_store::DeliveryBatch,
 }
 
-/// A registered agent with an exec channel, one message and a claimed batch.
-async fn delivery_row(
+/// A registered agent with an exec channel and one queued message.
+async fn queued_agent(
     store: &SqliteStore,
     name: &str,
     digest: u8,
-    claimed_at: i64,
-) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+) -> Result<board_core::AgentId, Box<dyn std::error::Error>> {
     use board_core::{DeliveryChannelRegistration, DeliveryContent, MessageBody};
-    use board_store::{ChannelExclusion, SendMessage};
+    use board_store::SendMessage;
 
     let actor = named_actor(store, name, digest).await?;
     let agent = actor.id().ok_or("a registered agent has an id")?;
@@ -532,6 +531,19 @@ async fn delivery_row(
             },
         )
         .await?;
+    Ok(agent)
+}
+
+/// A registered agent with an exec channel, one message and a claimed batch.
+async fn delivery_row(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    claimed_at: i64,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    use board_store::ChannelExclusion;
+
+    let agent = queued_agent(store, name, digest).await?;
     let batch = store
         .claim_delivery(Timestamp(claimed_at), &ChannelExclusion::new())
         .await?
@@ -821,6 +833,36 @@ async fn a_channel_record_of_another_channel_is_skipped() -> TestResult {
         Ok(())
     })
     .await
+}
+
+/// The claim path reads a channel record as it always did: a due head row whose
+/// channel record names another channel does not stop the claims of the healthy
+/// channels behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_head_row_does_not_stop_the_claim_loop() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-claim-loop.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = queued_agent(&store, "claim-damaged", 63).await?;
+    let sound = queued_agent(&store, "claim-sound", 64).await?;
+    Connection::open(&path)?.execute(
+        "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+        params![sound.to_string(), damaged.to_string()],
+    )?;
+    let mut claimed = Vec::new();
+    for _ in 0..3 {
+        if let Ok(Some(batch)) = store
+            .claim_delivery(Timestamp(10), &ChannelExclusion::new())
+            .await
+        {
+            claimed.push(batch.agent.id);
+        }
+    }
+    assert!(claimed.contains(&sound), "the healthy channel is claimed");
+    store.close().await?;
+    Ok(())
 }
 
 /// A finish whose agent record names another agent is an error and writes

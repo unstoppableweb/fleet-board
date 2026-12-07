@@ -414,11 +414,6 @@ fn channel(conn: &Connection, id: &str) -> Result<DeliveryChannel> {
             what: "delivery channel",
         })?;
     let mut channel: DeliveryChannel = db::decode(&data)?;
-    if channel.id != id {
-        return Err(StoreError::Internal(
-            "a delivery channel record names another channel".into(),
-        ));
-    }
     channel.next_probe_at = next_probe_at.map(Timestamp);
     channel.pending_session = pending_session;
     channel.repoint_refused = repoint_refused.as_deref().map(db::decode).transpose()?;
@@ -440,6 +435,33 @@ pub(crate) fn validate_escalate_to(conn: &Connection, name: &AgentName, field: &
     }
     Ok(())
 }
+/// The channel record and the owner's agent record that a health change
+/// rewrites, each checked to name the row that holds it. The claim path does
+/// not use this check.
+fn health_records(conn: &Connection, id: &str) -> Result<(DeliveryChannel, Agent)> {
+    let channel = channel(conn, id)?;
+    if channel.id != id {
+        return Err(StoreError::Internal(
+            "a delivery channel record names another channel".into(),
+        ));
+    }
+    let agent: String = conn
+        .query_row(
+            "SELECT agent FROM delivery_channels WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(db::error)?;
+    let owner = agent.parse::<AgentId>()?;
+    let agent: Agent = db::one(conn, "agents", owner, "agent")?;
+    if agent.id != owner {
+        return Err(StoreError::Internal(
+            "an agent record names another agent".into(),
+        ));
+    }
+    Ok((channel, agent))
+}
+
 /// What a health change does to the channel's `last_error`.
 enum LastError {
     Keep,
@@ -459,24 +481,9 @@ fn set_health(
     error: LastError,
     last: Option<DeliveryResult>,
 ) -> Result<()> {
-    let mut channel = channel(m.conn, id)?;
+    let (mut channel, mut agent) = health_records(m.conn, id)?;
     let old = channel.state;
     channel.state = state;
-    let agent: String = m
-        .conn
-        .query_row(
-            "SELECT agent FROM delivery_channels WHERE id=?",
-            [id],
-            |r| r.get(0),
-        )
-        .map_err(db::error)?;
-    let owner = agent.parse::<AgentId>()?;
-    let mut agent: Agent = db::one(m.conn, "agents", owner, "agent")?;
-    if agent.id != owner {
-        return Err(StoreError::Internal(
-            "an agent record names another agent".into(),
-        ));
-    }
     if let Some(result) = last {
         // The completion order: one more than the highest order on the
         // agent's channels (this channel included). This transaction is on
@@ -535,7 +542,7 @@ fn set_health(
     m.conn
         .execute(
             "UPDATE agents SET data=? WHERE id=?",
-            params![db::encode(&agent)?, owner.to_string()],
+            params![db::encode(&agent)?, agent.id.to_string()],
         )
         .map_err(db::error)?;
     if old != state || error_changed {
@@ -1506,17 +1513,18 @@ fn reclaim_in_savepoint(
         .query_row(
             "SELECT c.data,c.consecutive_dead FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.id=? AND c.active=1 AND a.state='active'",
             [&expired.channel],
-            |row| Ok((row.get::<_, String>(0).ok(), row.get(1)?)),
+            |row| Ok((row.get::<_, String>(0).ok(), row.get::<_, u32>(1).ok())),
         )
         .optional()
         .map_err(db::error)?;
-    let Some((Some(record), dead)) = found else {
+    let Some((Some(record), Some(dead))) = found else {
         return Err(RowFailure::Decode);
     };
     let channel: DeliveryChannel = db::decode(&record).map_err(|_| RowFailure::Decode)?;
     if !names_the_row(expired, &batch, &channel) {
         return Err(RowFailure::Decode);
     }
+    health_records(m.conn, &expired.channel).map_err(|_| RowFailure::Decode)?;
     let changed = m
         .conn
         .execute(
