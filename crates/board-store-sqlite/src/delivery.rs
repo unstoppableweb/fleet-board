@@ -414,6 +414,11 @@ fn channel(conn: &Connection, id: &str) -> Result<DeliveryChannel> {
             what: "delivery channel",
         })?;
     let mut channel: DeliveryChannel = db::decode(&data)?;
+    if channel.id != id {
+        return Err(StoreError::Internal(
+            "a delivery channel record names another channel".into(),
+        ));
+    }
     channel.next_probe_at = next_probe_at.map(Timestamp);
     channel.pending_session = pending_session;
     channel.repoint_refused = repoint_refused.as_deref().map(db::decode).transpose()?;
@@ -465,7 +470,13 @@ fn set_health(
             |r| r.get(0),
         )
         .map_err(db::error)?;
-    let mut agent: Agent = db::one(m.conn, "agents", agent.parse::<AgentId>()?, "agent")?;
+    let owner = agent.parse::<AgentId>()?;
+    let mut agent: Agent = db::one(m.conn, "agents", owner, "agent")?;
+    if agent.id != owner {
+        return Err(StoreError::Internal(
+            "an agent record names another agent".into(),
+        ));
+    }
     if let Some(result) = last {
         // The completion order: one more than the highest order on the
         // agent's channels (this channel included). This transaction is on
@@ -524,7 +535,7 @@ fn set_health(
     m.conn
         .execute(
             "UPDATE agents SET data=? WHERE id=?",
-            params![db::encode(&agent)?, agent.id.to_string()],
+            params![db::encode(&agent)?, owner.to_string()],
         )
         .map_err(db::error)?;
     if old != state || error_changed {
@@ -1351,7 +1362,7 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
         let mut statement = m
             .conn
             .prepare(
-                "SELECT d.batch_data,d.attempt,d.channel_id,d.batch_key FROM deliveries d
+                "SELECT d.batch_data,d.attempt,d.channel_id,d.batch_key,c.agent FROM deliveries d
                  JOIN delivery_channels c ON c.id=d.channel_id
                  WHERE d.state='in_flight' AND d.batch_data IS NOT NULL
                    AND (d.started_at IS NULL OR d.started_at + (COALESCE(CASE WHEN json_valid(c.data) THEN json_extract(c.data,'$.timeout_secs') END,60)+60)*1000 < ?)
@@ -1384,12 +1395,15 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
     m.conn.execute("DELETE FROM delivery_channels WHERE active=0 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=delivery_channels.id)",[]).map_err(db::error)?;
     Ok(())
 }
-/// The columns of one expired row, as stored.
+/// One expired row as its relational columns say it is: its channel, its
+/// batch key and the owner of its channel. The stored batch record gives the
+/// payload and nothing else.
 struct Expired {
-    data: String,
-    attempt: u32,
     channel: String,
     key: String,
+    agent: String,
+    attempt: u32,
+    data: String,
 }
 
 /// Reads one expired row. `None`: a column has another type than the schema
@@ -1400,21 +1414,38 @@ fn expired_row(row: &rusqlite::Row<'_>) -> Option<Expired> {
         ValueRef::Integer(attempt),
         ValueRef::Text(channel),
         ValueRef::Text(key),
+        ValueRef::Text(agent),
     ) = (
         row.get_ref(0).ok()?,
         row.get_ref(1).ok()?,
         row.get_ref(2).ok()?,
         row.get_ref(3).ok()?,
+        row.get_ref(4).ok()?,
     )
     else {
         return None;
     };
+    let attempt = u32::try_from(attempt).ok()?;
+    let data = std::str::from_utf8(data).ok()?;
+    let channel = std::str::from_utf8(channel).ok()?;
+    let key = std::str::from_utf8(key).ok()?;
+    let agent = std::str::from_utf8(agent).ok()?;
     Some(Expired {
-        data: std::str::from_utf8(data).ok()?.to_owned(),
-        attempt: u32::try_from(attempt).ok()?,
-        channel: std::str::from_utf8(channel).ok()?.to_owned(),
-        key: std::str::from_utf8(key).ok()?.to_owned(),
+        channel: channel.to_owned(),
+        key: key.to_owned(),
+        agent: agent.to_owned(),
+        attempt,
+        data: data.to_owned(),
     })
+}
+
+/// Whether the stored records name the row's own channel, batch and owner:
+/// the one place where every identity field is compared.
+fn names_the_row(expired: &Expired, batch: &DeliveryBatch, channel: &DeliveryChannel) -> bool {
+    batch.channel.id == expired.channel
+        && batch.key == expired.key
+        && batch.agent.id.to_string() == expired.agent
+        && channel.id == expired.channel
 }
 
 /// Why one expired row was skipped; the row's text is never logged.
@@ -1438,9 +1469,6 @@ fn reclaim_row(m: &mut Mutation<'_>, expired: &Expired) -> Result<Option<RowFail
     let Ok(batch) = db::decode::<DeliveryBatch>(&expired.data) else {
         return Ok(Some(RowFailure::Decode));
     };
-    if batch.channel.id != expired.channel || batch.key != expired.key {
-        return Ok(Some(RowFailure::Decode));
-    }
     let lengths = (
         m.events.len(),
         m.inbox_events.len(),
@@ -1449,7 +1477,7 @@ fn reclaim_row(m: &mut Mutation<'_>, expired: &Expired) -> Result<Option<RowFail
     m.conn
         .execute_batch("SAVEPOINT maint_row")
         .map_err(db::error)?;
-    match reclaim_in_savepoint(m, batch, expired.attempt) {
+    match reclaim_in_savepoint(m, expired, batch) {
         Ok(()) => {
             m.conn
                 .execute_batch("RELEASE maint_row")
@@ -1470,45 +1498,48 @@ fn reclaim_row(m: &mut Mutation<'_>, expired: &Expired) -> Result<Option<RowFail
 
 fn reclaim_in_savepoint(
     m: &mut Mutation<'_>,
+    expired: &Expired,
     batch: DeliveryBatch,
-    attempt: u32,
 ) -> std::result::Result<(), RowFailure> {
+    let found = m
+        .conn
+        .query_row(
+            "SELECT c.data,c.consecutive_dead FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.id=? AND c.active=1 AND a.state='active'",
+            [&expired.channel],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some((record, dead)) = found else {
+        return Err(RowFailure::Decode);
+    };
+    let channel: DeliveryChannel = db::decode(&record).map_err(|_| RowFailure::Decode)?;
+    if !names_the_row(expired, &batch, &channel) {
+        return Err(RowFailure::Decode);
+    }
     let changed = m
         .conn
         .execute(
-            "UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key=? AND state='in_flight'",
-            params![m.ctx.now.0, batch.key],
+            "UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key=? AND channel_id=? AND state='in_flight'",
+            params![m.ctx.now.0, expired.key, expired.channel],
         )
         .map_err(db::error)?;
     if changed == 0 {
         return Err(RowFailure::Decode);
     }
-    let found = m
-        .conn
-        .query_row(
-            "SELECT c.data,c.consecutive_dead FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.id=? AND c.active=1 AND a.state='active'",
-            [&batch.channel.id],
-            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(db::error)?;
-    let Some((channel, dead)) = found else {
-        return Err(RowFailure::Decode);
-    };
-    let channel: DeliveryChannel = db::decode(&channel).map_err(|_| RowFailure::Decode)?;
     crate::inbox::emit(
         m,
         batch.agent.id,
         InboxEventBody::DeliveryMaybeStarted {
-            channel: batch.channel.id,
-            batch: batch.key,
-            attempt,
+            channel: expired.channel.clone(),
+            batch: expired.key.clone(),
+            attempt: expired.attempt,
             message_ids: batch.payload.message_ids,
         },
     )?;
     set_health(
         m,
-        &channel.id,
+        &expired.channel,
         channel.state,
         dead,
         LastError::Set(DeliveryFailure::new(

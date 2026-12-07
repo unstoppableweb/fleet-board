@@ -478,6 +478,7 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
 struct DeliveryRow {
     agent: board_core::AgentId,
     batch: String,
+    claimed: board_store::DeliveryBatch,
 }
 
 /// A registered agent with an exec channel, one message and a claimed batch.
@@ -537,7 +538,8 @@ async fn delivery_row(
         .ok_or("a queued batch is claimable")?;
     Ok(DeliveryRow {
         agent,
-        batch: batch.key,
+        batch: batch.key.clone(),
+        claimed: batch,
     })
 }
 
@@ -749,6 +751,152 @@ async fn a_batch_record_with_invalid_text_does_not_block_the_other_reclaims() ->
         Ok(())
     })
     .await
+}
+
+/// Two batches of two channels that carry one batch key are reclaimed by
+/// their own channels, each with its own notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_channels_with_one_batch_key_are_reclaimed_each_by_its_own_channel() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-shared-key.db");
+    let (store, first, second) = two_rows_after(&path, |_, _| Ok(())).await?;
+    let conn = Connection::open(&path)?;
+    let data: String = conn.query_row(
+        "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+        params![second.batch],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE deliveries SET batch_key=?, batch_data=? WHERE batch_key=?",
+        params![
+            first.batch,
+            data.replace(&second.batch, &first.batch),
+            second.batch
+        ],
+    )?;
+    store.maintain_deliveries(Timestamp(10)).await?;
+    for row in [&first, &second] {
+        let state: String = conn.query_row(
+            "SELECT state FROM deliveries WHERE batch_key=? AND channel_id=(SELECT id FROM delivery_channels WHERE agent=?)",
+            params![first.batch, row.agent.to_string()],
+            |found| found.get(0),
+        )?;
+        assert_eq!(state, "retrying");
+        assert_eq!(maybe_started_notices(&store, row.agent).await?, 1);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch record that names another agent as its owner is skipped: no notice
+/// goes to that agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_that_names_another_owner_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-owner", |conn, damaged, sound| {
+        let data: String = conn.query_row(
+            "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![damaged.batch],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![
+                data.replace(&damaged.agent.to_string(), &sound.agent.to_string()),
+                damaged.batch
+            ],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A channel record that names another channel than its row is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_record_of_another_channel_is_skipped() -> TestResult {
+    pass_over_damage("channel-other-record", |conn, damaged, sound| {
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![sound.agent.to_string(), damaged.agent.to_string()],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A finish whose agent record names another agent is an error and writes
+/// nothing: the other agent's record and the batch stay as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_with_an_agent_record_of_another_agent_writes_nothing() -> TestResult {
+    use board_store::DeliveryOutcome;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-agent-record.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = delivery_row(&store, "row-damaged", 61, 3).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    let conn = Connection::open(&path)?;
+    let before: String = conn.query_row(
+        "SELECT data FROM agents WHERE id=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE agents SET data=replace(data,?,?) WHERE id=?",
+        params![
+            damaged.agent.to_string(),
+            sound.agent.to_string(),
+            damaged.agent.to_string()
+        ],
+    )?;
+    let finished = store
+        .finish_delivery(&damaged.claimed, DeliveryOutcome::Delivered, Timestamp(10))
+        .await;
+    assert!(finished.is_err());
+    let after: String = conn.query_row(
+        "SELECT data FROM agents WHERE id=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(after, before);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    store.close().await?;
+    Ok(())
+}
+
+/// A finish whose channel record names another channel is an error and writes
+/// nothing: the other channel's record and the batch stay as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_with_a_channel_record_of_another_channel_writes_nothing() -> TestResult {
+    use board_store::DeliveryOutcome;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-channel-record.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = delivery_row(&store, "row-damaged", 61, 3).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    let conn = Connection::open(&path)?;
+    let before: String = conn.query_row(
+        "SELECT data FROM delivery_channels WHERE agent=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE delivery_channels SET data=? WHERE agent=?",
+        params![before, damaged.agent.to_string()],
+    )?;
+    let finished = store
+        .finish_delivery(&damaged.claimed, DeliveryOutcome::Delivered, Timestamp(10))
+        .await;
+    assert!(finished.is_err());
+    let after: String = conn.query_row(
+        "SELECT data FROM delivery_channels WHERE agent=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(after, before);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    store.close().await?;
+    Ok(())
 }
 
 /// A batch record that names the key of another batch than its own row's is
