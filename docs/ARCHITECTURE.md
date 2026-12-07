@@ -5366,10 +5366,13 @@ pending | retrying → cancelled
   at once, the agent gets the `delivery_maybe_started` event, and the
   channel's `last_error` is `maybe_started`. While running, a delivery whose
   attempt outlives its timeout plus one minute is reclaimed the same way. A
-  batch that became stale first is cancelled and gets no notice. The lease
-  clock restarts when the worker actually starts the attempt (after any wait
-  for its channel), and only for the attempt number it holds, so a batch
-  reclaimed while its worker waited is never sent by both.
+  batch that became stale first is cancelled and gets no notice. A batch
+  that the pass cannot read, or whose records it cannot write, is skipped
+  with no change of its own and logged by class and count; the pass
+  reclaims the others. The lease clock restarts when the worker actually
+  starts the attempt (after any wait for its channel), and only for the
+  attempt number it holds, so a batch reclaimed while its worker waited is
+  never sent by both.
 - **Clean-up.** `delivered` and `cancelled` rows are deleted after a day,
   `dead` ones after seven.
 - **Delivery summary.** `get_agent`, `list_agents` and

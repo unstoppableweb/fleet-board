@@ -1,4 +1,8 @@
 //! Delivery contract cases: no subprocesses or network.
+//!
+//! A batch that a backend cannot read, or whose records it cannot write, is
+//! specific to the backend, so the shared maintenance cases cover sound
+//! batches only; each backend tests that rule with its own damage.
 use super::{CaseResult, context_as};
 use crate::{DeliveryOutcome, SendMessage, Store, WriteCtx};
 use board_core::{
@@ -1489,6 +1493,62 @@ async fn reclaim_notices(
             )
         })
         .collect())
+}
+
+/// One maintenance pass reclaims the expired batches of two agents: each gets
+/// its own notice and its own channel error, and each batch is claimable again.
+pub async fn delivery_one_pass_reclaims_two_expired_batches(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{DeliveryFailureReason, InboxEventBody};
+
+    let store = store.as_ref();
+    let excluded = crate::ChannelExclusion::new();
+    let mut owners = Vec::new();
+    for (name, now) in [("reclaim-pass-first", 1), ("reclaim-pass-second", 2)] {
+        let owner = context_as(store, name, now).await?;
+        let id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+        store
+            .update_agent(
+                &admin(now),
+                id,
+                AgentPatch {
+                    delivery_channels: Some(vec![channel()]),
+                    ..AgentPatch::default()
+                },
+            )
+            .await?;
+        let ids = send_ids(store, &at(&owner, 3)).await?;
+        let batch = store
+            .claim_delivery(Timestamp(3), &excluded)
+            .await?
+            .ok_or_else(|| crate::StoreError::Internal("a queued batch is claimable".into()))?;
+        assert_eq!(batch.payload.message_ids, ids);
+        owners.push((id, batch));
+    }
+    store.maintain_deliveries(Timestamp(90_007)).await?;
+    for (id, batch) in &owners {
+        assert_eq!(
+            reclaim_notices(store, *id).await?,
+            [InboxEventBody::DeliveryMaybeStarted {
+                channel: batch.channel.id.clone(),
+                batch: batch.key.clone(),
+                attempt: batch.attempt,
+                message_ids: batch.payload.message_ids.clone(),
+            }]
+        );
+        let error = channel_for(store, batch.agent.id).await?.last_error;
+        assert_eq!(
+            error.map(|failure| failure.reason),
+            Some(DeliveryFailureReason::MaybeStarted)
+        );
+    }
+    for _ in &owners {
+        let retry = store
+            .claim_delivery(Timestamp(90_007), &excluded)
+            .await?
+            .ok_or_else(|| crate::StoreError::Internal("a reclaimed batch is claimable".into()))?;
+        assert_eq!(retry.attempt, 2);
+    }
+    Ok(())
 }
 
 /// Each reclaimed attempt writes one private notice and updates only a changed

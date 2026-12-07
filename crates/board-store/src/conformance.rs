@@ -43,7 +43,8 @@ pub use delivery::{
     delivery_exclusion_lift_contract, delivery_hook_ack_race_contract, delivery_hook_contract,
     delivery_last_delivery_contract, delivery_last_error_contract,
     delivery_lease_reclaim_notice_contract, delivery_lease_renewal_contract,
-    delivery_outbox_contract, delivery_probe_claim_race_contract, delivery_probe_schedule_contract,
+    delivery_one_pass_reclaims_two_expired_batches, delivery_outbox_contract,
+    delivery_probe_claim_race_contract, delivery_probe_schedule_contract,
     delivery_quiet_window_contract, delivery_reclaim_disable_contract,
     delivery_recovery_drain_contract, delivery_recovery_rearm_contract, delivery_repoint_contract,
     delivery_wait_accounting_contract,
@@ -2723,6 +2724,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::delivery_lease_reclaim_notice_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_one_pass_reclaims_two_expired_batches() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_one_pass_reclaims_two_expired_batches($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
