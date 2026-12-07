@@ -16867,6 +16867,17 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
     Ok(())
 }
 
+/// Polls a future once. A write puts its job in the writer queue on that
+/// first poll; `unconstrained` keeps the task budget from ending the poll
+/// early.
+async fn poll_once<F: std::future::Future + ?Sized>(mut future: std::pin::Pin<&mut F>) {
+    tokio::task::unconstrained(std::future::poll_fn(move |cx| {
+        let _ = future.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    }))
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wait_pick_check_uses_writer_clock() -> TestResult {
     const EXPIRED_TARGET_REFUSAL: &str = "owners, subscribers and waited-on agents must be active";
@@ -17020,17 +17031,21 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
     // The writes are queued while the clock reads BEFORE the expiry; the clock
     // moves AFTER the expiry while they wait; the writer starts them later and
     // refuses both. A check that read the clock when the write was submitted
-    // would accept them.
+    // would accept them. The steps follow each other without a pause: the
+    // commit probe says the writer is held, and the first poll of a write
+    // puts its job in the queue.
     clock_now.store(50_000, std::sync::atomic::Ordering::SeqCst);
     let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let (paused, armed) = (Arc::clone(&paused), Arc::clone(&armed));
+        let (paused, held) = (Arc::clone(&paused), Arc::clone(&held));
+        let armed = std::sync::atomic::AtomicBool::new(true);
         test_support::set_commit_probe(
             &store,
             Some(Arc::new(move |_, _| {
                 // The first commit holds the writer until the test releases it.
                 if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    held.store(true, std::sync::atomic::Ordering::SeqCst);
                     while paused.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -17042,38 +17057,43 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         now: Timestamp(40_000),
         ..asker_ctx.clone()
     };
-    let hold = store.add_comment(
-        &asker_ctx,
-        task.id,
-        CommentBody::parse("Holds the writer")?,
-        CommentKind::Comment,
-        None,
-        Precondition::default(),
-    );
-    let question = board_core::WaitingQuestion::parse("After writer clock?")?;
-    let queued = async {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        tokio::join!(
-            store.set_waiting(
-                &asker_before,
-                task.id,
-                board_core::SetWaiting {
-                    agent: target_id,
-                    question,
-                    questions: None,
-                },
-                Precondition::default(),
-            ),
-            store.reactivate_wait(&asker_before, task.id, wait_id, Precondition::default()),
-        )
-    };
-    let release = async {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (held_write, set_refused, reactivate_refused) = {
+        let hold = store.add_comment(
+            &asker_ctx,
+            task.id,
+            CommentBody::parse("Holds the writer")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        );
+        let set = store.set_waiting(
+            &asker_before,
+            task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("After writer clock?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        );
+        let reactivate =
+            store.reactivate_wait(&asker_before, task.id, wait_id, Precondition::default());
+        tokio::pin!(hold, set, reactivate);
+        poll_once(hold.as_mut()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !held.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the writer did not reach the commit probe")?;
+        poll_once(set.as_mut()).await;
+        poll_once(reactivate.as_mut()).await;
         clock_now.store(75_000, std::sync::atomic::Ordering::SeqCst);
         paused.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::join!(hold, set, reactivate)
     };
-    let (held, (set_refused, reactivate_refused), ()) = tokio::join!(hold, queued, release);
-    held?;
+    held_write?;
     assert!(
         matches!(
             &set_refused,
@@ -17267,6 +17287,274 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         Some(board_core::Topic::Status),
         marker_seq
     )?);
+    store.close().await?;
+    Ok(())
+}
+
+fn marker_context(agent: &board_core::Agent, byte: u8, now: i64) -> WriteCtx {
+    WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(agent),
+            token_digest: TokenDigest::new([byte; 32]),
+        },
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    }
+}
+
+async fn marker_agent(
+    store: &SqliteStore,
+    name: &str,
+    ttl_secs: Option<u64>,
+    byte: u8,
+    now: i64,
+) -> Result<board_core::Agent, Box<dyn std::error::Error>> {
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    };
+    Ok(store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse(name)?,
+                parent: None,
+                ttl_secs,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([byte; 32]),
+        )
+        .await?
+        .value)
+}
+
+fn marker_new_item(
+    board: board_core::BoardId,
+    title: &str,
+) -> Result<NewItem, Box<dyn std::error::Error>> {
+    Ok(NewItem {
+        estimate: None,
+        due: None,
+        creator_level: None,
+        board,
+        kind: ItemKind::Task,
+        title: ItemTitle::parse(title)?,
+        description: Description::empty(),
+        status: None,
+        position: Position::Bottom,
+        owner: None,
+        subscribers: Vec::new(),
+        priority: Priority::None,
+        labels: Vec::new(),
+        create_missing: false,
+        links: Vec::new(),
+        fields: board_core::ItemFields::new(),
+        pull_requests: Vec::new(),
+        key: None,
+        project: None,
+        parent: None,
+        dependencies: Vec::new(),
+    })
+}
+
+/// The write of an expiry marker reads the card of the item and the asker
+/// only. The marker of an item whose subscriber record is damaged still
+/// commits, and the marker of an item whose stored data is damaged still
+/// commits when the inbox of the asker is full. An ordinary event of an item
+/// with a subscriber still notifies that subscriber.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_reads_only_card_and_asker() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-reads.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let subscriber = marker_agent(&store, "reads-subscriber", None, 91, base_now).await?;
+    let asker_a = marker_agent(&store, "reads-asker-a", None, 92, base_now).await?;
+    let asker_b = marker_agent(&store, "reads-asker-b", None, 93, base_now).await?;
+    let target_a = marker_agent(&store, "reads-target-a", Some(60), 94, base_now).await?;
+    let target_b = marker_agent(&store, "reads-target-b", Some(120), 95, base_now).await?;
+    let ctx_a = marker_context(&asker_a, 92, base_now + 1);
+    let ctx_b = marker_context(&asker_b, 93, base_now + 1);
+    let board = store
+        .create_board(
+            &ctx_a,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("marker-reads")?,
+                name: "Marker reads".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    for (agent, byte) in [
+        (&subscriber, 91),
+        (&asker_b, 93),
+        (&target_a, 94),
+        (&target_b, 95),
+    ] {
+        store
+            .join_board(&marker_context(agent, byte, base_now + 2), board.id)
+            .await?;
+    }
+    let inbox_of = |agent: board_core::AgentId, topic: Option<board_core::Topic>| {
+        let store = &store;
+        async move {
+            store
+                .list_inbox(
+                    agent,
+                    board_store::InboxFilter {
+                        topic,
+                        ..board_store::InboxFilter::default()
+                    },
+                    PageRequest::first(),
+                )
+                .await
+                .map(|page| page.items)
+        }
+    };
+
+    // An ordinary event of an item with a subscriber notifies the subscriber.
+    let plain = store
+        .create_item(&ctx_a, marker_new_item(board.id, "Ordinary event")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &ctx_a,
+            plain.id,
+            vec![subscriber.id],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    let notices_before = inbox_of(subscriber.id, None).await?.len();
+    store
+        .add_comment(
+            &ctx_b,
+            plain.id,
+            CommentBody::parse("An ordinary comment")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        inbox_of(subscriber.id, None).await?.len(),
+        notices_before + 1,
+        "an ordinary event still notifies the subscriber of the item"
+    );
+
+    // The subscriber record of the first item is damaged: the marker must not
+    // read it.
+    let item_a = store
+        .create_item(&ctx_a, marker_new_item(board.id, "Subscribed wait")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &ctx_a,
+            item_a.id,
+            vec![subscriber.id],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .set_waiting(
+            &ctx_a,
+            item_a.id,
+            board_core::SetWaiting {
+                agent: target_a.id,
+                question: board_core::WaitingQuestion::parse("Can you answer before expiry?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    // The inbox of the second asker is full and the stored data of the second
+    // item is damaged: the overflow count needs no more than the board slug
+    // and the item number.
+    let item_b = store
+        .create_item(&ctx_b, marker_new_item(board.id, "Full inbox wait")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &ctx_b,
+            item_b.id,
+            board_core::SetWaiting {
+                agent: target_b.id,
+                question: board_core::WaitingQuestion::parse("Can you answer this too?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    {
+        let connection = Connection::open(&path)?;
+        connection.execute(
+            "UPDATE agents SET data='damaged' WHERE id=?",
+            [subscriber.id.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE agents SET unread_count=10000 WHERE id=?",
+            [asker_b.id.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET data='damaged' WHERE id=?",
+            [item_b.id.to_string()],
+        )?;
+    }
+
+    let sweep_at = |offset: i64| WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + offset),
+        idempotency: None,
+        surface: None,
+    };
+    let first = store
+        .expire_agents(&sweep_at(61_000), 10)
+        .await
+        .map_err(|error| format!("sweep with a damaged subscriber record: {error}"))?;
+    assert_eq!(first.value, vec![target_a.id]);
+    let notices = inbox_of(asker_a.id, Some(board_core::Topic::WaitingOn)).await?;
+    assert_eq!(notices.len(), 1, "the asker is notified once");
+    assert_eq!(
+        notices[0].reference.as_ref().and_then(|r| r.item),
+        Some(item_a.id)
+    );
+
+    let second = store
+        .expire_agents(&sweep_at(121_000), 10)
+        .await
+        .map_err(|error| format!("sweep with a full inbox and damaged item data: {error}"))?;
+    assert_eq!(second.value, vec![target_b.id]);
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let counted: (String, i64, i64) = connection.query_row(
+        "SELECT board_slug,number,count FROM inbox_overflow_items WHERE recipient=? AND item=?",
+        [asker_b.id.to_string(), item_b.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(
+        counted,
+        ("marker-reads".to_owned(), i64::try_from(item_b.number)?, 1)
+    );
+    drop(connection);
     store.close().await?;
     Ok(())
 }

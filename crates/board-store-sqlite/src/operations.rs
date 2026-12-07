@@ -7758,8 +7758,12 @@ fn mark_expired_waits(m: &mut Mutation<'_>, agent: AgentId) -> Result<()> {
             continue;
         }
         let board_id = card.board_id;
+        // The notice of a marker goes to the asker only. The before-state has
+        // no subscriber ids, so the emit reads no subscriber record.
+        let mut before_card = card.clone();
+        before_card.subscriber_ids.clear();
         let before = ItemDetail {
-            card: card.clone(),
+            card: before_card,
             description: Description::default(),
             mentions: Vec::new(),
             links: Vec::new(),

@@ -542,9 +542,18 @@ pub(crate) fn admit_notification(m: &mut Mutation<'_>, mut message: Message) -> 
         .unwrap_or_else(|| "unknown".into());
     m.conn.execute("INSERT INTO inbox_overflow_topics(recipient,topic,count) VALUES(?,?,1) ON CONFLICT(recipient,topic) DO UPDATE SET count=count+1",params![agent.to_string(),topic]).map_err(db::error)?;
     if let Some(item) = message.reference.as_ref().and_then(|r| r.item) {
-        let detail: board_core::ItemDetail = db::one(m.conn, "items", item, "item")?;
-        let board: board_core::Board = db::one(m.conn, "boards", detail.card.board_id, "board")?;
-        let added=m.conn.execute("INSERT OR IGNORE INTO inbox_overflow_items(recipient,item,board_slug,number,count) VALUES(?,?,?,?,0)",params![agent.to_string(),item.to_string(),board.slug.as_str(),db::integer(detail.card.number)?]).map_err(db::error)?;
+        // The digest needs the board slug and the item number only.
+        let (board_slug, number): (String, i64) = m
+            .conn
+            .query_row(
+                "SELECT b.slug,i.number FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+                [item.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db::error)?
+            .ok_or(StoreError::NotFound { what: "item" })?;
+        let added=m.conn.execute("INSERT OR IGNORE INTO inbox_overflow_items(recipient,item,board_slug,number,count) VALUES(?,?,?,?,0)",params![agent.to_string(),item.to_string(),board_slug,number]).map_err(db::error)?;
         m.conn
             .execute(
                 "UPDATE inbox_overflow_items SET count=count+1 WHERE recipient=? AND item=?",

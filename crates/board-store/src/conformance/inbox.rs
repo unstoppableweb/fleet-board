@@ -6599,3 +6599,118 @@ pub async fn inbox_keyed_replay_and_settings_patch_contract(store: Arc<dyn Store
     assert_eq!(ids, sent);
     Ok(())
 }
+
+/// Claims every due delivery batch and returns, for each waiting-on notice in
+/// them, its item reference, its item title and whether the frozen payload
+/// holds `title` anywhere.
+async fn claimed_waiting_notices(
+    store: &dyn Store,
+    now: i64,
+    title: &str,
+) -> CaseResult<Vec<(Option<String>, Option<String>, bool)>> {
+    let mut found = Vec::new();
+    while let Some(batch) = store
+        .claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
+        .await?
+    {
+        let payload = serde_json::to_string(&batch.payload)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        for message in &batch.payload.messages {
+            if message.topic == Some(Topic::WaitingOn) {
+                found.push((
+                    message.item_ref.clone(),
+                    message.item_title.clone(),
+                    payload.contains(title),
+                ));
+            }
+        }
+        store
+            .finish_delivery(&batch, crate::DeliveryOutcome::Delivered, Timestamp(now))
+            .await?;
+    }
+    Ok(found)
+}
+
+/// The frozen delivery of the notice of an expired wait target keeps the item
+/// reference and has no item title; the frozen delivery of the notice of an
+/// ordinary wait keeps both.
+pub async fn wait_target_expired_delivery_contract(store: Arc<dyn Store>) -> CaseResult {
+    let base_now = Timestamp::now().0;
+    let asker = context_as(store.as_ref(), "exp-title-asker", base_now).await?;
+    let asker_id = actor_id(&asker)?;
+    let target = expiring_context(
+        store.as_ref(),
+        "exp-title-target",
+        AgentKind::Agent,
+        base_now,
+        60,
+        3,
+    )
+    .await?;
+    let target_id = actor_id(&target)?;
+    let board = make_board(&store, "wait-expired-title", base_now)
+        .await?
+        .board;
+    for member in [&asker, &target] {
+        store.join_board(member, board.id).await?;
+    }
+    let admin = |now: i64| WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    };
+    for agent in [asker_id, target_id] {
+        store
+            .update_agent(
+                &admin(base_now + 1),
+                agent,
+                board_core::AgentPatch {
+                    delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
+                        argv: vec!["/unused/test-relay".to_owned()],
+                        cwd: None,
+                        timeout_secs: 30,
+                        env: vec![],
+                        content: board_core::DeliveryContent::Notice,
+                        escalate_to: None,
+                    }]),
+                    ..board_core::AgentPatch::default()
+                },
+            )
+            .await?;
+    }
+    let title = "Quarterly roadmap with a private title";
+    let item = make_item(&store, board.id, None, title, base_now + 2)
+        .await?
+        .item;
+    let reference = format!("wait-expired-title#{}", item.number);
+    store
+        .set_waiting(
+            &asker,
+            item.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: WaitingQuestion::parse("Which option should we use?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+
+    let ordinary = claimed_waiting_notices(store.as_ref(), base_now + 3, title).await?;
+    assert_eq!(
+        ordinary,
+        vec![(Some(reference.clone()), Some(title.to_owned()), true)],
+        "the notice of an ordinary wait keeps its item title"
+    );
+
+    let swept = store.expire_agents(&admin(base_now + 60_000), 10).await?;
+    assert_eq!(swept.value, vec![target_id]);
+    let expired = claimed_waiting_notices(store.as_ref(), base_now + 60_001, title).await?;
+    assert_eq!(
+        expired,
+        vec![(Some(reference), None, false)],
+        "the notice of an expired wait target keeps the item reference and has no title"
+    );
+    Ok(())
+}
