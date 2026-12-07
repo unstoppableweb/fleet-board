@@ -9,35 +9,38 @@
 // panel) never see it. Until it loads the field is a plain input.
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import type { Agent } from "../api/types";
-import { highlightedIndex, insertMention, listMemberIds, mentionQuery, suggestAgents, type MentionQuery } from "../mentionSuggest";
+import { highlightedIndex, insertMention, listMemberIds, MODIFIER_KEYS, mentionQuery, suggestAgents, type MentionQuery } from "../mentionSuggest";
 import type { MentionDirectory, MentionMenuHost } from "./MentionField";
 import { redactText } from "../safeLinks";
 import { DeliveryMark } from "./DeliveryMark";
 
 let lists = 0;
 
-/** Each directory's member ids (one panel's board), read once when its list is first used; `settled` once that read has ended. */
-const memberLists = new WeakMap<MentionDirectory, { ids: Accessor<ReadonlySet<string>>; settled: Accessor<boolean>; want: () => void }>();
+type MemberRead = "pending" | "ranked" | "failed";
+type Members = { ids: Accessor<ReadonlySet<string>>; state: Accessor<MemberRead>; want: () => void };
 
-function membersOf(directory: MentionDirectory): { ids: Accessor<ReadonlySet<string>>; settled: Accessor<boolean>; want: () => void } {
+/** Each directory's member ids (one panel's board), read once when its list is first used; `state` says where that read stands. */
+const memberLists = new WeakMap<MentionDirectory, Members>();
+
+function membersOf(directory: MentionDirectory): Members {
   let entry = memberLists.get(directory);
   if (entry === undefined) {
     const [ids, setIds] = createSignal<ReadonlySet<string>>(new Set());
-    const [settled, setSettled] = createSignal(false);
+    const [state, setState] = createSignal<MemberRead>("pending");
     let asked = false;
     entry = {
       ids,
-      settled,
+      state,
       want: () => {
         if (asked) return;
         asked = true;
-        // Without the list, suggestions are just not ranked by membership.
+        // A rejected read leaves the suggestions as they are, unranked.
         listMemberIds(directory.rpc, directory.boardId).then(
           (read) => {
             setIds(read);
-            setSettled(true);
+            setState("ranked");
           },
-          () => setSettled(true),
+          () => setState("failed"),
         );
       },
     };
@@ -56,14 +59,16 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   const [query, setQuery] = createSignal<MentionQuery | null>(null);
   /** The agent the user moved to (arrow keys, the pointer); null: the first row. */
   const [activeId, setActiveId] = createSignal<string | null>(null);
-  /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended. */
+  /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended, if the user did nothing else meanwhile. */
   let waiting = false;
-  /** Goes up on every change of the selection in the field, even one that puts the caret back where it was. */
-  let selection = 0;
-  /** The selection counter when the waiting key was queued. */
+  /** Goes up on every user event in the field: a key, an input, a click, a change of the selection, a pointer move over a row. */
+  let touched = 0;
+  /** The touch counter when the waiting key was queued. */
   let queuedAt = 0;
   /** Typing was the last thing to move the caret: the next selection event is its own, not a change of the user's. */
   let typed = false;
+  /** An editing session: from the first `@` until the field loses focus or a pick ends it. */
+  const [session, setSession] = createSignal(false);
   const suggestions = createMemo((): Agent[] => {
     const q = query();
     if (q === null) return [];
@@ -84,8 +89,11 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   field.setAttribute("role", "combobox");
   field.setAttribute("aria-autocomplete", "list");
   field.setAttribute("aria-controls", listId);
-  // The state of the member read, as the editor has applied it: "ranked" once the read has ended.
-  createEffect(() => field.setAttribute("data-members", members.settled() ? "ranked" : "pending"));
+  // Where the member read stands, for the editing session (from the first `@` until the field loses focus or a pick ends it).
+  createEffect(() => {
+    if (session()) field.setAttribute("data-members", members.state());
+    else field.removeAttribute("data-members");
+  });
   createEffect(() => {
     field.setAttribute("aria-expanded", open() ? "true" : "false");
     if (open()) field.setAttribute("aria-activedescendant", optionId(selected()));
@@ -96,16 +104,17 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   const update = (): void => {
     const caret = field.selectionStart ?? field.value.length;
     const q = field.selectionEnd === caret ? mentionQuery(field.value, caret) : null;
-    if (q !== null) members.want();
+    if (q !== null) {
+      members.want();
+      setSession(true);
+    }
     const before = query();
     setQuery(q);
     if (q === null || before === null || before.start !== q.start) setActiveId(null);
-    // A waiting key belongs to the text it was pressed on; a re-read that finds the same text keeps it.
-    if (q === null || before === null || before.start !== q.start || before.prefix !== q.prefix) waiting = false;
   };
   const close = (): void => {
-    waiting = false;
     setQuery(null);
+    setSession(false);
   };
   const pick = (agent: Agent | undefined): void => {
     const q = query();
@@ -114,26 +123,24 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     field.value = next.value;
     field.setSelectionRange(next.caret, next.caret);
     setQuery(null);
+    setSession(false);
     // The caller's `onInput` takes the new value, as after typing.
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.focus();
   };
-  /** Reads the text and the selection again before a pick: false when the query the list was opened for is gone (Select All, a caret move the list did not see). */
+  /** Reads the text and the selection again before a pick: false when the query the list was opened for is gone or changed (start or prefix). */
   const unchanged = (): boolean => {
     const before = query();
     update();
     const now = query();
-    return before !== null && now !== null && now.start === before.start;
+    return before !== null && now !== null && now.start === before.start && now.prefix === before.prefix;
   };
-  // The waiting key takes the first row of the settled ranking once the member read has ended, if nothing changed since.
+  // The waiting key takes the first row of the ranked list once the member read has ended, if the user did nothing in the field since and the read did not fail.
   createEffect(
-    on(members.settled, (ended) => {
-      if (!ended || !waiting) return;
-      // The selection changed since the key (even back to the same place): the key is dropped; else the text is read again.
-      if (selection !== queuedAt) waiting = false;
-      else update();
-      if (!waiting) return;
+    on(members.state, (read) => {
+      if (read === "pending" || !waiting) return;
       waiting = false;
+      if (read === "failed" || touched !== queuedAt || !unchanged()) return;
       pick(suggestions()[0]);
     }),
   );
@@ -141,15 +148,14 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   // (`Event`: the field is a textarea or an input, whose listener types differ.)
   const onKeyDown = (event: Event): void => {
     const e = event as KeyboardEvent;
+    if (!MODIFIER_KEYS.has(e.key)) touched += 1;
     if (!open() || e.isComposing) return;
     const count = suggestions().length;
     switch (e.key) {
       case "ArrowDown":
-        waiting = false;
         setActiveId(suggestions()[(selected() + 1) % count]?.id ?? null);
         break;
       case "ArrowUp":
-        waiting = false;
         setActiveId(suggestions()[(selected() + count - 1) % count]?.id ?? null);
         break;
       case "Enter":
@@ -157,14 +163,13 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
         // A selection made since (Select All) leaves no query: the key then does its normal job.
         if (!unchanged()) return;
         // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
-        if (!members.settled() && chosen() === null) {
+        if (members.state() === "pending" && chosen() === null) {
           waiting = true;
-          queuedAt = selection;
+          queuedAt = touched;
         } else pick(suggestions()[selected()]);
         break;
       case "Escape":
         // Closes the list only: not the editor, not the panel.
-        waiting = false;
         setQuery(null);
         break;
       default:
@@ -173,21 +178,22 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     e.preventDefault();
     e.stopPropagation();
   };
-  /** A change of the selection or a click: a key waiting for the member read is dropped, and the text is read again. */
+  /** A click: it counts as an action of the user's, and the text is read again. */
   const touch = (): void => {
-    selection += 1;
+    touched += 1;
     update();
   };
   const onKeyUp = (e: Event): void => {
-    if (CARET_KEYS.has((e as KeyboardEvent).key)) touch();
+    if (CARET_KEYS.has((e as KeyboardEvent).key)) update();
   };
   const onSelection = (): void => {
     if (document.activeElement !== field) return;
     if (typed) typed = false;
-    else selection += 1;
+    else touched += 1;
   };
   const onInput = (): void => {
     typed = true;
+    touched += 1;
     update();
   };
   field.addEventListener("input", onInput);
@@ -227,12 +233,12 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
               // Before the field's blur: picking keeps the focus in the field.
               onMouseDown={(e) => {
                 e.preventDefault();
-                // The text and the selection are read again: a press after Select All inserts nothing.
-                if (unchanged()) pick(agent);
+                // The text and the selection are read again, and the pressed row must still be in the list.
+                if (unchanged() && suggestions().some((row) => row.id === agent.id)) pick(agent);
               }}
               // A real pointer move chooses a row; a pointer that rests where the list opens does not.
               onMouseMove={() => {
-                waiting = false;
+                touched += 1;
                 setActiveId(agent.id);
               }}
             >

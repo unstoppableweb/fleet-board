@@ -45,6 +45,9 @@ export function suggestAgents(agents: readonly Agent[], members: ReadonlySet<str
   return matches.slice(0, limit);
 }
 
+/** A modifier key alone is no action of the user's. */
+export const MODIFIER_KEYS: ReadonlySet<string> = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
+
 /** The row to highlight: the agent the user moved to (arrow keys, the pointer) while it is listed, else the first. */
 export function highlightedIndex(rows: readonly { id: string }[], activeId: string | null): number {
   const at = activeId === null ? -1 : rows.findIndex((row) => row.id === activeId);

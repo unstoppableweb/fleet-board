@@ -310,17 +310,23 @@ test("a question waiting on the viewer: the feed shows it like a comment, the qu
 });
 
 /** The board's members read, held on demand: the mention lists rank by handle only until it ends. */
-async function holdMemberRead(page: Page): Promise<{ hold: () => void; release: () => void }> {
+async function holdMemberRead(page: Page): Promise<{ hold: (fail?: boolean) => void; release: () => void }> {
   let holding = false;
+  let failing = false;
   let gate: Promise<void> = Promise.resolve();
   let end: () => void = () => undefined;
-  await routeRpc(page, async (method) => {
-    if (holding && method === "list_members") await gate;
-    return false;
+  await routeRpc(page, async (method, _params, route) => {
+    if (!holding || method !== "list_members") return false;
+    const fail = failing;
+    await gate;
+    if (!fail) return false;
+    await route.abort();
+    return true;
   });
   return {
-    hold: () => {
+    hold: (fail = false) => {
       holding = true;
+      failing = fail;
       gate = new Promise<void>((done) => (end = done));
     },
     release: () => {
@@ -564,7 +570,8 @@ test("the mention lists: a waiting key is cancelled by the user's own change, an
     await list.field.press(list.key);
     await frames(page);
     await list.nothing(`@${tag}`);
-    await ranked(list.field);
+    // The key picks when the read ends, and the pick ends the editing session: wait for the pick itself.
+    reads.release();
     await list.picked(target);
 
     // The row the user moved to is filtered out by more typing: that is no choice any more, so the key waits again.
@@ -579,8 +586,62 @@ test("the mention lists: a waiting key is cancelled by the user's own change, an
     await list.field.press(list.key);
     await frames(page);
     await list.nothing(`@${tag}-a`);
-    await ranked(list.field);
+    // The key picks when the read ends, and the pick ends the editing session: wait for the pick itself.
+    reads.release();
     await list.picked(other);
+
+    // Forward delete after the caret while the key waits: the text before the caret is the same, but the user pressed a key: dropped.
+    await fresh();
+    await list.open();
+    reads.hold();
+    await list.field.pressSequentially(`@${tag} x`);
+    await list.field.press("ArrowLeft");
+    await list.field.press("ArrowLeft");
+    await expect(optionOf(target)).toBeVisible();
+    await expect(rows.first()).toHaveAttribute("data-agent", other.agent.id);
+    await list.field.press(list.key);
+    await frames(page);
+    await list.field.press("Delete");
+    await ranked(list.field);
+    await list.nothing(`@${tag}x`);
+
+    // End at the end of the text changes no selection, and it is still a key the user pressed: the waiting key is dropped.
+    await waiting(list);
+    await list.field.press("End");
+    await ranked(list.field);
+    await list.nothing(`@${tag}`);
+
+    // A click in the field while the key waits: the click is at the end of the text, so the caret does not move, but it is a user event: dropped.
+    await waiting(list);
+    const edge = (await list.field.boundingBox())!;
+    await page.mouse.click(edge.x + edge.width - 3, edge.y + edge.height / 2);
+    await ranked(list.field);
+    await list.nothing(`@${tag}`);
+
+    // The member read is rejected: a waiting key does nothing, the list stays, and the field says the read failed.
+    await fresh();
+    await list.open();
+    reads.hold(true);
+    await list.field.pressSequentially(`@${tag}`);
+    await expect(optionOf(target)).toBeVisible();
+    await list.field.press(list.key);
+    await frames(page);
+    reads.release();
+    await expect(list.field, "the editor applied the failed read").toHaveAttribute("data-members", "failed");
+    await frames(page);
+    await list.nothing(`@${tag}`);
+    await expect(rows).toHaveCount(2);
+
+    // The state of the member read belongs to the editing session: not before the first "@", ranked after the read, and gone when the field loses focus.
+    await fresh();
+    await list.open();
+    await expect(list.field).not.toHaveAttribute("data-members");
+    await list.field.pressSequentially(`@${tag}`);
+    await expect(list.field).toHaveAttribute("data-members", "ranked");
+    await list.field.press("Escape");
+    await expect(list.field).toHaveAttribute("data-members", "ranked");
+    await list.field.blur();
+    await expect.poll(async () => ((await list.field.count()) === 0 ? null : await list.field.getAttribute("data-members")), { message: "the state is gone with the session" }).toBeNull();
   }
 
   // A mouse press on a row after Select All inserts nothing (the list reads the text and the selection again).
@@ -595,6 +656,20 @@ test("the mention lists: a waiting key is cancelled by the user's own change, an
   await optionOf(target).click();
   await frames(page);
   expect(await pressed.inputValue(), "nothing was inserted").toBe(`Ask @${tag}`);
+
+  // A key is held down (the caret moved, no key-up yet): the list has not read the text again. A press on a row now inserts nothing.
+  await fresh();
+  await panel.locator('[data-testid="title-edit"]').click();
+  const held = panel.locator('[data-testid="title-input"]');
+  await expect(held).toBeFocused();
+  await held.fill("Ask ");
+  await held.pressSequentially(`@${tag}-b`);
+  await expect(optionOf(target)).toHaveAttribute("data-member", "true");
+  await page.keyboard.down("ArrowLeft");
+  await optionOf(target).click();
+  await page.keyboard.up("ArrowLeft");
+  await frames(page);
+  expect(await held.inputValue(), "nothing was inserted").toBe(`Ask @${tag}-b`);
 
   // A ranked list: Select All, then Enter, does not insert at the old position; the key does its normal job (the title is saved).
   await fresh();
