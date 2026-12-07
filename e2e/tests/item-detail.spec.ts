@@ -1086,10 +1086,12 @@ test("labels: added, swapped within a group and removed in the panel, live in an
 // each write bound to its board with `if_version`. `holdNext` holds the next
 // matching RPC (and fails it with `fail`); `answered` counts the answers.
 type Hold = { match: (method: string, params: Record<string, any>) => boolean; fail: boolean; gate: Promise<void> };
-async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match"], fail?: boolean) => () => void; answered: (method: string) => number; requested: (method: string) => number }> {
+async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match"], fail?: boolean) => () => void; answered: (method: string) => number; requested: (method: string) => number; idle: (method: string) => boolean }> {
   let held: Hold | null = null;
   const answers = new Map<string, number>();
   const requests = new Map<string, number>();
+  // An aborted request has no response: count it, so the queue is idle when every request was answered or failed.
+  const failures = new Map<string, number>();
   page.on("request", (request) => {
     if (!request.url().endsWith("/api/v1/rpc")) return;
     const method = (request.postDataJSON() as { method?: string } | null)?.method ?? "";
@@ -1099,6 +1101,11 @@ async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match
     if (!response.url().endsWith("/api/v1/rpc")) return;
     const method = (response.request().postDataJSON() as { method?: string } | null)?.method ?? "";
     answers.set(method, (answers.get(method) ?? 0) + 1);
+  });
+  page.on("requestfailed", (request) => {
+    if (!request.url().endsWith("/api/v1/rpc")) return;
+    const method = (request.postDataJSON() as { method?: string } | null)?.method ?? "";
+    failures.set(method, (failures.get(method) ?? 0) + 1);
   });
   await routeRpc(page, async (method, params, route) => {
     const hold = held;
@@ -1117,6 +1124,7 @@ async function pickerRoutes(page: Page): Promise<{ holdNext: (match: Hold["match
     },
     answered: (method) => answers.get(method) ?? 0,
     requested: (method) => requests.get(method) ?? 0,
+    idle: (method) => (requests.get(method) ?? 0) === (answers.get(method) ?? 0) + (failures.get(method) ?? 0),
   };
 }
 
@@ -1153,7 +1161,7 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   const created = await createTask(state, board, "Order me");
   const ref = `${board}#${created.item.number}`;
   await openItem(page, state, board, created.item.number);
-  const { holdNext, answered, requested } = await pickerRoutes(page);
+  const { holdNext, answered, requested, idle } = await pickerRoutes(page);
   const names = async (): Promise<string[]> => {
     const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as Array<{ id: string; name: string }>;
     return (((await rpc(state, "get_item", { item: ref })).item.labels ?? []) as string[]).map((id) => catalog.find((c) => c.id === id)?.name ?? "?").sort();
@@ -1206,6 +1214,8 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
     await page.getByTestId("project-option").filter({ hasText: title }).click();
     await expect(page.getByTestId("project-menu")).toHaveCount(0);
   };
+  // The earlier writes (the swap's second pick too) are answered: the count starts from an idle queue.
+  await expect.poll(() => idle("update_item")).toBe(true);
   const sent = answered("update_item");
   const projectBase = requested("update_item");
   await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
@@ -1231,6 +1241,7 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   };
   const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
   release = holdNext((method, params) => method === "update_item" && params.parent === first.item.id);
+  await expect.poll(() => idle("update_item")).toBe(true);
   const parents = answered("update_item");
   const parentBase = requested("update_item");
   await itemShowsLatest(state, ref, itemPanel(page).getByTestId("item-fields"));
