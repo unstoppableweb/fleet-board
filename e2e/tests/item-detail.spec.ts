@@ -2,7 +2,7 @@ import { type Locator, type Page, type Request } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { gzipSync } from "node:zlib";
 import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, frames, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
-import { adminRpc, SEED, type Credential } from "../rpc";
+import { adminRpc, registerAgent, SEED, type Credential } from "../rpc";
 
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
 const SEED_REF = { board: SEED.board, queued: `${SEED.board}#4`, builder: SEED.builder, reviewer: SEED.reviewer };
@@ -693,6 +693,10 @@ test("the mention lists: no editing session starts after the field loses focus, 
   const target = await newAgent(state, `${tag}-b`, "agent", "Mention Target");
   await joinBoard(state, board, target);
   const other = await newAgent(state, `${tag}-a`, "agent", "Other Agent");
+  // A non-member with exactly the handle that is typed, and a member whose handle only starts with it.
+  const exact = await newAgent(state, "mx", "agent", "Exact Handle");
+  const longer = await registerAgent(state.socket, `${exact.agent.name}x`, "agent", "Longer Handle");
+  await joinBoard(state, board, longer);
   const created = await createTask(state, board, "Focus me");
   await openItem(page, state, board, created.item.number);
   const reads = await holdMemberRead(page);
@@ -718,6 +722,7 @@ test("the mention lists: no editing session starts after the field loses focus, 
   const description = panel.locator('[data-testid="description-editor"]');
   const box = panel.locator('[data-testid="comment-text"]');
   const chips = box.locator('[data-testid="mention-chip"]');
+  const optionOf = (agent: Credential): Locator => panel.locator(`[data-testid="mention-option"][data-agent="${agent.agent.id}"]`);
   const lists = [
     {
       field: description,
@@ -727,12 +732,17 @@ test("the mention lists: no editing session starts after the field loses focus, 
         await description.fill("Ask ");
       },
       nothing: async (): Promise<void> => expect(await description.inputValue(), "nothing was picked").toBe(`Ask @${tag}`),
+      picked: async (name: string): Promise<void> => expect(description).toHaveValue(`Ask @${name} `),
     },
     {
       field: box,
       key: "Enter",
       open: async (): Promise<void> => box.click(),
       nothing: async (): Promise<void> => expect(chips, "nothing was picked").toHaveCount(0),
+      picked: async (name: string): Promise<void> => {
+        await expect(chips).toHaveCount(1);
+        await expect(chips).toHaveAttribute("aria-label", `@${name}`);
+      },
     },
   ];
   /** The key is pressed while the member read is held: it waits. */
@@ -784,15 +794,59 @@ test("the mention lists: no editing session starts after the field loses focus, 
     await noSession(list.field);
     await list.nothing();
 
-    // A key of the input method is a key the user pressed: the waiting key is dropped.
-    await waiting(list);
-    await list.field.evaluate((el) => {
-      el.dispatchEvent(new KeyboardEvent("keydown", { key: "a", isComposing: true, bubbles: true, cancelable: true }));
-      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Process", keyCode: 229, bubbles: true, cancelable: true }));
-    });
-    await ranked(list.field);
+    // A key of the input method is a key the user pressed: the waiting key is dropped. Each kind of key has its own held read.
+    for (const ime of [{ key: "a", isComposing: true }, { key: "Enter", keyCode: 229 }]) {
+      await waiting(list);
+      await list.field.evaluate((el, init) => el.dispatchEvent(new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true })), ime);
+      await ranked(list.field);
+      await list.nothing();
+    }
+
+    // The row the user moved to is filtered out by more typing and listed again by deleting it: the choice does not come back, so the key waits.
+    await fresh();
+    await list.open();
+    reads.hold();
+    await list.field.pressSequentially(`@${tag}`);
+    await expect(optionOf(target)).toBeVisible();
+    await optionOf(target).hover();
+    await list.field.pressSequentially("-a");
+    await expect(rows).toHaveCount(1);
+    await list.field.press("Backspace");
+    await list.field.press("Backspace");
+    await expect(rows).toHaveCount(2);
+    await list.field.press(list.key);
+    await frames(page);
     await list.nothing();
+    reads.release();
+    await list.picked(target.agent.name);
+
+    // An exact handle comes first in the ranked list, above a member whose handle only starts with it.
+    await fresh();
+    await list.open();
+    reads.hold();
+    await list.field.pressSequentially(`@${exact.agent.name}`);
+    await expect(optionOf(longer)).toBeVisible();
+    await list.field.press(list.key);
+    await frames(page);
+    reads.release();
+    await list.picked(exact.agent.name);
   }
+
+  // An Enter that the input method handles (key code 229) saves nothing: the title editor stays open.
+  const titleWrites: string[] = [];
+  page.on("request", (request) => {
+    const body = request.method() === "POST" && request.url().endsWith("/api/v1/rpc") ? (request.postDataJSON() as { method?: string } | null) : null;
+    if (body?.method === "update_item") titleWrites.push(body.method);
+  });
+  await fresh();
+  await panel.locator('[data-testid="title-edit"]').click();
+  const titleField = panel.locator('[data-testid="title-input"]');
+  await expect(titleField).toBeFocused();
+  await titleField.fill("Kept open");
+  await titleField.evaluate((el) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true })));
+  await frames(page);
+  expect(titleWrites, "no title write").toEqual([]);
+  await expect(panel.locator('[data-testid="title-editor"]')).toHaveCount(1);
 
   // A paste that leaves the query as it is (an empty clipboard) is an edit the user made: the waiting key is dropped.
   await waiting(lists[1]!);

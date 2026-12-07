@@ -33,14 +33,15 @@ export const MAX_SUGGESTIONS = 8;
 
 /**
  * The agents to suggest for `prefix`: active ones whose handle or display
- * name starts with it, board members first, then other agents and humans;
- * within each, an exact handle first, then handles starting with it, then
- * display names starting with it, each by handle.
+ * name starts with it. An exact handle comes first (a board member's before
+ * another agent's or human's); then board members, then other agents and
+ * humans; within each, handles starting with it, then display names starting
+ * with it, each by handle.
  */
 export function suggestAgents(agents: readonly Agent[], members: ReadonlySet<string>, prefix: string, limit = MAX_SUGGESTIONS): Agent[] {
   const p = prefix.toLowerCase();
   const matches = agents.filter((a) => a.state === "active" && isAgentName(a.name) && (a.name.startsWith(p) || (a.display_name ?? "").toLowerCase().startsWith(p)));
-  const rank = (a: Agent): number => (members.has(a.id) ? 0 : 3) + (a.name === p ? 0 : a.name.startsWith(p) ? 1 : 2);
+  const rank = (a: Agent): number => (a.name === p ? (members.has(a.id) ? 0 : 1) : (members.has(a.id) ? 0 : 2) + (a.name.startsWith(p) ? 2 : 3));
   matches.sort((a, b) => rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return matches.slice(0, limit);
 }

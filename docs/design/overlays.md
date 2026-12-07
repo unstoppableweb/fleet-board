@@ -56,15 +56,15 @@ menu rows. Typing filters (or asks the daemon, for agents); arrows, Home
 and End move the current row while focus stays in the field; Enter or a
 click picks. The current row takes the hover wash, never the accent. It
 owns the `combobox`, `listbox` and `option` roles and its empty ("No
-matches") and loading states. The `@` mention list is one: members first,
-then other agents and humans. Until the member read has ended, the list is
+matches") and loading states. The `@` mention list is one: an exact handle first,
+then members, then other agents and humans. Until the member read has ended, the list is
 ranked by handle only: Enter or Tab pressed then waits for the read and picks
 the first row of the ranked list, unless the user does anything in the field
 meanwhile (any key except a modifier alone, a click, a change of the selection
 that the user makes, a pointer move over a row, more typing) or the read fails.
 Before it inserts, by key or by mouse, the list reads the text and the
 selection again, and the row must still be in the list. A row the user moved to
-keeps the highlight when the list is ranked again; a pointer that rests where
+keeps the highlight when the list is ranked again, until it leaves the list; a pointer that rests where
 the list opens does not choose a row. From the first `@` of an editing session
 until the field loses focus or a pick ends it, the field says where the member
 read stands: `data-members` is `pending`, `ranked` or `failed`.

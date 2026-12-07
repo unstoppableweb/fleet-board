@@ -84,6 +84,11 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     const id = activeId();
     return id !== null && suggestions().some((agent) => agent.id === id) ? id : null;
   };
+  // The choice ends when its row leaves the list: a wider prefix later does not bring it back.
+  createEffect(() => {
+    const id = activeId();
+    if (id !== null && !suggestions().some((agent) => agent.id === id)) setActiveId(null);
+  });
   const optionId = (index: number): string => `${listId}-${index}`;
 
   field.setAttribute("role", "combobox");
@@ -151,7 +156,8 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   const onKeyDown = (event: Event): void => {
     const e = event as KeyboardEvent;
     if (!MODIFIER_KEYS.has(e.key)) touched += 1;
-    if (!open() || e.isComposing) return;
+    // A key the input method handles (key code 229) is counted above and goes no further.
+    if (!open() || e.isComposing || e.keyCode === 229) return;
     const count = suggestions().length;
     switch (e.key) {
       case "ArrowDown":

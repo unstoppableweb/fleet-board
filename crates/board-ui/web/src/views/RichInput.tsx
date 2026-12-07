@@ -355,6 +355,11 @@ export function RichInput(props: RichInputProps): JSX.Element {
     const id = activeId();
     return id !== null && suggestions().some((agent) => agent.id === id) ? id : null;
   };
+  // The choice ends when its row leaves the list: a wider prefix later does not bring it back.
+  createEffect(() => {
+    const id = activeId();
+    if (id !== null && !suggestions().some((agent) => agent.id === id)) setActiveId(null);
+  });
   const optionId = (index: number): string => `${listId}-${index}`;
 
   // ---- Rendering the model --------------------------------------------------------
