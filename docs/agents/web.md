@@ -2102,8 +2102,11 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
   kinds): who is waited on, who asked (`waiting_by`), when, the question;
   Clear
-  (`clear_waiting`); "Ask…" (an agent picker without the signed-in human,
-  a question, `set_waiting`; asking again replaces the wait). A question
+  (`clear_waiting` with the shown wait's id under `wait.identity` and the item
+  version at the press; the button belongs to the shown question, so a press
+  begun before a replacement clears nothing); "Ask…" (an agent picker
+  without the signed-in human, a question, `set_waiting`; asking again
+  replaces the wait). A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
@@ -2112,15 +2115,20 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Quick reply** (`waiting-reply`, `WaitingSection.tsx`): directly below
   the highlight when the wait is on the signed-in agent, a markdown box
   (`waiting-reply-text`) whose Reply (`waiting-reply-post`) or Ctrl/Cmd+Enter
-  posts a normal comment through `ItemController.addComment` with an
-  idempotency key per draft (`draftKey.ts`, unit-tested; the draft is the
-  text and the question it answers: a retry of the same draft after a
-  failure replays rather than posting twice, while edited text or a
-  replaced question gets a fresh key). A question replaced under a draft
-  is said (`waiting-reply-status`, `data-changed`) and the text kept. The
-  box is read-only while posting and once posted, so nothing typed then is
-  lost; it says "Posted" and clears, and the highlight and the box go when
-  the clearing event updates the card.
+  posts a text-only comment through the lazy `store/quickReply.ts`. Use
+  the normal comment box to reply with files. Quick reply requires the
+  daemon's `comment.if_version` feature and sends the exact version of
+  the item read that verified the draft's wait. If the panel already
+  holds a newer version, it reads the item again first. A changed question
+  or confirmed version conflict keeps the draft and settles its key;
+  the panel applies the full item read and returns focus to the editor.
+  The editor stays mounted and read-only during the write and clears on
+  success. It is also read-only while a reload is pending. If the answer
+  is lost, sending the same draft while its wait still passes preflight
+  resends the first attempt's exact params (its text and version) with
+  the same key, never a version ahead of the read that verified it. Once the wait closes, the panel does not resend;
+  the draft stays read-only and removable. A replacement wait gets an
+  empty editor with its own undo history.
 - **History** (`history.ts`): a wait asked or asked again is the row
   `waiting on @x` with the question as `Described.question`; the item
   feed shows it like a comment (`wait-entry`: the asker as `@name` like a
@@ -2566,10 +2574,9 @@ panel's chunk carries it; the model and its rules are `richText.ts`.
   `aria-expanded`, `aria-activedescendant` and the box's label (no
   `aria-multiline`, which ARIA does not allow on a combobox); Enter is a
   newline, Ctrl/Cmd+Enter posts (both boxes). The comment box posts with
-  one idempotency key per draft (`DraftKey`), as the quick reply does, so
-  a retry after a lost answer replays rather than duplicating. While the
-  panel is frozen for a reload, Ctrl/Cmd+Enter does nothing, as the
-  disabled Post button.
+  one idempotency key per draft (`DraftKey`), so a retry after a lost
+  answer replays rather than duplicating. While the panel is frozen for a
+  reload, Ctrl/Cmd+Enter does nothing, as the disabled Post button.
 - Input methods: a key with `isComposing` or keyCode 229 is the input
   method's, and an Enter within 500 ms of `compositionend` (Safari's
   commit Enter for a CJK conversion) is swallowed, so a confirmed

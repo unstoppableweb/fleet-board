@@ -16,7 +16,7 @@ import type { EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../
 import { replaceAddress, setHash } from "../egress";
 import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
-import { hashQuery, itemHash, parseRoute, parseUnifiedRoute, withQuery } from "../route";
+import { hashQuery, panelItemHash, parseRoute, parseUnifiedRoute, withQuery } from "../route";
 import { redactText } from "../safeLinks";
 import { ActivityFeed, actorLabel, eventItemId, itemLink } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
@@ -68,7 +68,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const route = parseRoute(location.hash);
   const unified = route === null ? parseUnifiedRoute(location.hash)?.item : undefined;
   if (route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
-    createEffect(() => relocate(withQuery(itemHash(props.slug(), "project", props.number, route?.tab, route?.attachment ?? unified?.attachment), hashQuery(location.hash))));
+    createEffect(() => relocate(withQuery(panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment), hashQuery(location.hash))));
     return null;
   }
   const tabOf = (): string => parseRoute(location.hash)?.tab ?? "overview";
@@ -78,7 +78,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   onCleanup(() => window.removeEventListener("hashchange", onHash));
   const choose = (id: string, replace = false): void => {
     const next = id === "activity" || id === "tasks" ? id : undefined;
-    const path = itemHash(props.slug(), "project", props.number, next, parseRoute(location.hash)?.attachment);
+    const path = panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
     const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);
     else {
@@ -280,7 +280,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         }
       >
         <ol class="history activity-list">
-          <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} />}</For>
+          <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} addressBoard={props.addressBoard} />}</For>
         </ol>
       </Show>
       <Show
@@ -343,7 +343,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           <Show when={!failed()} fallback={<LoadError retry={() => void read()} />}>
             <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
               <Show when={groups().length > 0} fallback={<p class="muted">No tasks.</p>}>
-                <GroupedRows groups={groups()} card={(card) => card} href={(card) => itemHash(props.slug(), "task", card.number)} label={label} now={minuteNow} testid="project-task-list" />
+                <GroupedRows groups={groups()} card={(card) => card} href={(card) => panelItemHash(props, "task", card.number)} label={label} now={minuteNow} testid="project-task-list" />
               </Show>
             </Show>
           </Show>
@@ -392,7 +392,7 @@ function activityVerb(kind: string): string {
   }
 }
 
-function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: () => void; boardId: string; slug: () => string }): JSX.Element {
+function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: () => void; boardId: string; slug: () => string; addressBoard?: string }): JSX.Element {
   const id = eventItemId(p.event);
   const item = createMemo(() => {
     p.track();
@@ -408,7 +408,7 @@ function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: (
       <span>{activityVerb(p.event.kind)}</span>
       <Show when={item()?.gone ? undefined : item()} fallback={<span class="muted">{item()?.gone ? "a deleted task" : "a task"}</span>}>
         {(task) => {
-          const link = createMemo(() => itemLink(task(), p.boardId, p.slug()));
+          const link = createMemo(() => itemLink(task(), p.boardId, p.slug(), p.addressBoard));
           const name = createMemo(() => redactText(link().label));
           return <a href={link().href} aria-label={name()} title={name()}>#{task().number}</a>;
         }}

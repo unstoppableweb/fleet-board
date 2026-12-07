@@ -21,6 +21,7 @@ import { Button } from "../ui/Button";
 import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
+import { pickedTaskRef } from "../relations";
 import { allBoards } from "./BoardPicker";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./ItemPicker";
@@ -51,6 +52,7 @@ export function DependenciesSection(p: {
   track: () => void;
   write: Write;
   slug: () => string;
+  addressBoard?: string;
   boardId: string;
   number: number;
   /** The daemon has `task.cross_board_dependencies`: other boards' tasks in the picker, and "Blocks". */
@@ -103,7 +105,7 @@ export function DependenciesSection(p: {
     p.track();
     return dep.board === undefined ? p.controller.status(dep.status_id) : undefined;
   };
-  const href = (dep: DependencyRef): string => itemHash(dep.board?.slug ?? p.slug(), "task", dep.number);
+  const href = (dep: DependencyRef): string => itemHash(p.addressBoard === undefined ? (dep.board?.slug ?? p.slug()) : (dep.board?.id ?? p.addressBoard), "task", dep.number);
   /** Another board's slug by id (the boards read for the picker), this board's own. */
   const slugOf = (id: string): string | undefined => (id === p.boardId ? p.slug() : boards()?.find((b) => b.id === id)?.slug);
   const add = (e: SubmitEvent): void => {
@@ -111,21 +113,22 @@ export function DependenciesSection(p: {
     addRef(input());
   };
   /** Adds a dependency named by a reference: typed (`#12`, `ops#12`) or picked by title (`board#12`). */
-  const addRef = (text: string): void => {
+  const addRef = (text: string, displayed?: string): void => {
     if (busy() || text.trim() === "") return;
     // What the field showed: cleared on success only if nothing was typed since (it stays editable).
     const shown = input();
-    const typed = dependencyRef(text, p.slug());
+    const board = p.addressBoard ?? p.slug();
+    const typed = dependencyRef(text, p.slug(), board);
     if (typed === null) {
       setInvalid(p.crossBoard ? "Enter a task number, like #12, or a task of another board, like ops#12." : "Enter a task number, like #12.");
       return;
     }
-    const here = typed.slug === p.slug();
+    const here = typed.slug === board;
     if (!here && !p.crossBoard) {
       setInvalid("Dependencies must be tasks on this board.");
       return;
     }
-    const name = here ? `#${typed.number}` : `${typed.slug}#${typed.number}`;
+    const name = here ? `#${typed.number}` : (displayed ?? `${typed.slug}#${typed.number}`);
     setInvalid(null);
     let refused: string | null = null;
     void p
@@ -231,7 +234,7 @@ export function DependenciesSection(p: {
             onPick={(ref, card) => {
               if (busy()) return;
               if (card) setInput("");
-              addRef(ref);
+              addRef(pickedTaskRef(ref, card, p.boardId, p.addressBoard), p.addressBoard === undefined || card === undefined ? undefined : ref);
             }}
             invalid={invalid() !== null}
             // Never while saving: a disabled field would drop the focus of a keyboard pick.

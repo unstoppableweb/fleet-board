@@ -2,11 +2,12 @@
 // history pages, the board's statuses (for names), and the writes the panel
 // offers. Events come from the board view's stream (`applyEvent`).
 // Framework-agnostic and unit-tested.
-import { type AgentRef, type Attachment, type AttachmentWritten, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
+import { type AgentRef, type Attachment, type AttachmentWritten, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
 import { errorCode, errorReason } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
 import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
+import { notifyDraftsChanged } from "../navGuard";
 
 export const COMMENT_PAGE = 50;
 /**
@@ -193,12 +194,12 @@ export interface TypedDependency {
  * `slug`) or `ops#12` (a task of the board `ops`), as the item ref
  * `update_item` takes, `<board-slug>#12`; null when it is not one.
  */
-export function dependencyRef(input: string, slug: string): TypedDependency | null {
+export function dependencyRef(input: string, slug: string, addressBoard = slug): TypedDependency | null {
   const match = /^(?:([^\s#]+)#|#)?(\d{1,15})$/.exec(input.trim());
   if (match === null) return null;
   const number = Number(match[2]);
   if (!Number.isSafeInteger(number) || number <= 0) return null;
-  const board = match[1] ?? slug;
+  const board = match[1] === undefined || match[1] === slug ? addressBoard : match[1];
   return { ref: `${board}#${number}`, slug: board, number };
 }
 
@@ -351,6 +352,7 @@ export class ItemController {
   private historyError: unknown = null;
   private attachmentsError: unknown = null;
   private readonly transport: AttachmentTransport | undefined;
+  private uploading = 0;
   private failedLoad: unknown = null;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
   private depsRefresh: "idle" | "running" | "again" = "idle";
@@ -390,6 +392,8 @@ export class ItemController {
 
   /** Whether the daemon offers attachments (the panel shows their section and controls). */
   get attachmentsEnabled(): boolean { return this.transport !== undefined; }
+  /** Files of this controller still uploading; draft watchers hear when it is back to 0. */
+  get uploadCount(): number { return this.uploading; }
   get attachmentsLoading(): boolean { return this.attachmentsEpoch === this.epoch; }
   /** The last attachment page request's failure, until a retry succeeds. */
   get attachmentsFailed(): unknown { return this.attachmentsError; }
@@ -817,19 +821,20 @@ export class ItemController {
     if (transport === undefined) throw new Error("this daemon does not take attachments");
     const id = this.requireId();
     const outcome: UploadOutcome = { attached: [], failed: [] };
+    this.uploading += files.length;
     for (const file of files) {
-      if (this.disposed) {
-        outcome.failed.push({ name: file.name, error: new Error("the item is closed") });
-        continue;
-      }
       const timeline = this.timelineCount;
       try {
+        if (this.disposed) throw new Error("the item is closed");
         const result = await transport.upload({ item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) }, file.blob, this.abort.signal);
         if (result.replayed) void this.fetchAttachment(result.attachment.id);
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
         outcome.attached.push(result.attachment);
       } catch (error) {
         outcome.failed.push({ name: file.name, error });
+      } finally {
+        this.uploading -= 1;
+        if (this.uploading === 0) notifyDraftsChanged();
       }
     }
     return outcome;
@@ -1159,10 +1164,9 @@ export class ItemController {
    * carries it as its idempotency key, so a retry of the same draft (a lost
    * answer) posts one comment and replays the first answer.
    */
-  async addComment(body: string, kind: "comment" | "progress", key?: string): Promise<CommentWritten> {
-    const id = this.requireId();
+  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
+    const params = { item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
     const timeline = this.timelineCount;
-    const params = { item: id, body, kind };
     const result = await (key === undefined ? this.call("add_comment", params) : this.callKeyed("add_comment", params, key));
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
@@ -1277,10 +1281,12 @@ export class ItemController {
   }
 
   /** Clears the wait (`clear_waiting`); nothing changes when the item is not waiting. */
-  async clearWaiting(): Promise<void> {
+  /** Clears the wait: the given wait (`wait.identity`) and version, else the held version. */
+  async clearWaiting(target?: { wait?: string; version?: number }): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    this.written((await this.call("clear_waiting", { item: id })).item, timeline);
+    const version = target === undefined ? this.store.card?.version : target.version;
+    this.written((await this.call("clear_waiting", { item: id, ...(target?.wait === undefined ? {} : { wait: target.wait }), ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */
@@ -1440,11 +1446,11 @@ export class ItemController {
   }
 
   /**
-   * Re-pulls the item for its newer description and links. Resolves true
-   * when the read answered and applies (the card is then at least as new as
-   * the read).
+   * Applies a full item read and returns the exact detail it read, or false if
+   * it could not apply it. The held card may already be newer than the read.
+   * With `rethrow`, a failed read rejects with its error instead of false.
    */
-  async repull(): Promise<boolean> {
+  async repull(rethrow = false): Promise<ItemDetail | false> {
     const id = this.store.id;
     // A pending reload reads the item anyway (and replays what it missed).
     if (this.disposed || this.reloadPending || id === null) return false;
@@ -1457,13 +1463,14 @@ export class ItemController {
       if (epoch !== this.epoch || !this.sameStore(result.cursor)) return false;
       this.store.applyDetail(result.item, result.cursor);
       adopted = true;
-      return true;
+      return result.item;
     } catch (error) {
       if (epoch === this.epoch && errorCode(error) === "not_found") {
         // Deleted meanwhile (ids are never reused): final, as its event would be.
         this.store.markDeleted();
         this.dispose();
       }
+      if (rethrow) throw error;
       return false;
     } finally {
       this.settleDetailRead(start, adopted);

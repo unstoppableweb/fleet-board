@@ -1413,7 +1413,7 @@ export interface Methods {
    */
   answer_wait: { params: { item: string; wait?: WaitId; answers: WaitAnswer[]; if_version?: number }; result: AnswerWaitWritten };
   /** Clears the wait; no change when the item is not waiting. */
-  clear_waiting: { params: { item: string; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
+  clear_waiting: { params: { item: string; wait?: string; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   set_subscription_level: { params: { item: string; agent?: string; level: SubscriptionLevel; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   remove_subscribers: { params: { item: string; agents: string[]; if_version?: number }; result: ItemWritten };
   /** The item's events in sequence order (oldest first), paged forward. */
@@ -1426,7 +1426,7 @@ export interface Methods {
   /** Comments in creation order (oldest first), paged forward. */
   list_comments: { params: { item: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
   /** `reply_to` (manifest feature `comment.threads`) names a root comment of the same item; a reply to a reply is `invalid_request`. */
-  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string }; result: CommentWritten };
+  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string; if_version?: number }; result: CommentWritten };
   /** One thread's replies in creation order, paged forward (`comment.threads`). */
   list_thread: { params: { root: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
   /** Resolves a thread, optionally with a reply of it as the answer; a resolved thread stays as it is (`comment.threads`). */

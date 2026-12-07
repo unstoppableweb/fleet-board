@@ -8,7 +8,7 @@
 // hex only, set through the CSSOM.
 import { For, Show, type Accessor, type JSX } from "solid-js";
 import { type Described, type Part } from "../history";
-import { itemHash } from "../route";
+import { itemHash, panelItemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { formatBytes } from "../store/attachments";
 import { HEX } from "./context";
@@ -30,6 +30,7 @@ function Sign(props: { sign: "+" | "-" | undefined }): JSX.Element {
 
 export interface PartContext {
   slug: () => string;
+  addressBoard?: string | undefined;
   /** This board's id: an item part naming another board links there (phase 16 relations). */
   boardId?: () => string;
   /** Another board's slug, when known (else its id is the link's board). */
@@ -87,7 +88,7 @@ function PartView(props: { part: Part; ctx: PartContext }): JSX.Element {
       // there by id and is named by its recorded slug, else that board's current one.
       const other = (): string | undefined => (board !== undefined && board !== props.ctx.boardId?.() ? (part.slug ?? props.ctx.boardSlug?.(board) ?? board) : undefined);
       return (
-        <a class="act-item" href={itemHash(board !== undefined && other() !== undefined ? board : props.ctx.slug(), part.kind, part.number)} data-testid="act-item">
+        <a class="act-item" href={board !== undefined && other() !== undefined ? itemHash(board, part.kind, part.number) : panelItemHash(props.ctx, part.kind, part.number)} data-testid="act-item">
           {redactText(`${other() ?? ""}#${part.number} ${part.title}`)}
         </a>
       );

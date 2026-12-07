@@ -3,6 +3,9 @@ import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, 
 import { ApiError } from "../api/client";
 import { ItemStore, MAX_EARLY } from "./item";
 import { COMMENT_PAGE, ItemController, MAX_PENDING, ReloadPendingError, type AttachmentTransport } from "./itemController";
+import { DraftKey } from "../draftKey";
+import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
+import { replyDrafts } from "../views/waitingState";
 import { BoardController } from "./controller";
 import { mergeFeed } from "./feed";
 
@@ -700,6 +703,356 @@ describe("ItemController: replies and resolutions", () => {
 // ---- The controller ----------------------------------------------------------
 
 describe("ItemController", () => {
+  const asked = { waiting_on: { id: "agt_me", name: "me" }, waiting_by: { id: "agt_h", name: "human" }, waiting_since: 100, waiting_question: "Ship it?" };
+  const features = ["comment.if_version"];
+  const waitReads = {
+    get_board: () => boardInfo,
+    list_comments: () => page([], 5),
+    item_history: () => page([], 5),
+  };
+
+  it("guards Clear with the loaded version", async () => {
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }),
+      clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    await controller.clearWaiting();
+    expect(fake.calls.find((call) => call.method === "clear_waiting")?.params).toEqual({ item: itemId, if_version: 7 });
+    // Bound to the rendered wait: its id and the version taken at the press, not what the panel holds at send.
+    controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_replacement" }));
+    await controller.clearWaiting({ wait: "wqt_rendered", version: 7 });
+    expect(fake.calls.filter((call) => call.method === "clear_waiting").at(-1)?.params).toEqual({ item: itemId, wait: "wqt_rendered", if_version: 7 });
+  });
+
+  it("keeps Clear for a plain wait without a wait id, with the version only", async () => {
+    // A plain wait without a wait id keeps its Clear.
+    expect(asked).not.toHaveProperty("wait_id");
+    expect(waitIdentity(card(7, asked))).not.toBe("");
+    expect(waitIdentity(card(7, asked))).not.toBe(waitIdentity(card(7, { ...asked, waiting_question: "Ship it now?" })));
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }),
+      clear_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    // Without a wait id the press sends the version only.
+    await controller.clearWaiting({ version: 7 });
+    expect(fake.calls.find((call) => call.method === "clear_waiting")?.params).toEqual({ item: itemId, if_version: 7 });
+  });
+
+  it.each(["current", "caught up", "still behind"] as const)("checks the exact preflight version (%s)", async (readState) => {
+    let controller: ItemController;
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: (_params, read) => {
+        if (read === 2 && readState !== "current") controller.store.applyWritten(card(9, asked));
+        const version = read === 1 ? 7 : read === 3 && readState === "caught up" ? 11 : 8;
+        return { item: detail(version, "", asked), cursor: cursor(4 + read) };
+      },
+      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(9), replayed: false }),
+    });
+    controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => "reply-key") };
+    const sending = sendQuickReply(controller, draft, "agt_me", features);
+    if (readState === "still behind") await expect(sending).rejects.toThrow("The item changed");
+    else await sending;
+    expect(fake.calls.filter((call) => call.method === "get_item" || call.method === "add_comment").map((call) => call.method)).toEqual([
+      "get_item", "get_item", ...(readState === "current" ? [] : ["get_item"]), ...(readState === "still behind" ? [] : ["add_comment"]),
+    ]);
+    expect(fake.calls.find((call) => call.method === "add_comment")?.params.if_version).toBe(readState === "current" ? 8 : readState === "caught up" ? 11 : undefined);
+  });
+
+  it("keeps an earlier text draft when only the wait id changed", async () => {
+    const first = { ...asked, wait_id: "wqt_first" };
+    // The replacement has the same asker, question and time: only the wait id differs.
+    const second = { ...asked, wait_id: "wqt_second" };
+    let current = first;
+    let version = 7;
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(version, "", current), cursor: cursor(version) }),
+      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(9), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const form = "replaced-question";
+    let keyCount = 0;
+    // The draft is typed, and saved in the page's drafts, before the replacement arrives.
+    const earlier = { text: "First answer.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => `key-${++keyCount}`) };
+    saveReplyDraft(replyDrafts, form, earlier.wait, earlier);
+    current = second;
+    version = 8;
+    await expect(sendQuickReply(controller, earlier, "agt_me", features)).rejects.toThrow("The question changed");
+    expect(fake.calls.some((call) => call.method === "add_comment")).toBe(false);
+    const replacement = waitIdentity(controller.store.card);
+    expect(replacement).not.toBe(earlier.wait);
+    // The earlier draft stays; the replacement starts empty, with its own key.
+    expect(replyDrafts.get(form)).toEqual([earlier]);
+    const fresh = editReplyDraft(replyDrafts.get(form) ?? [], replacement, "");
+    expect(fresh.text).toBe("");
+    expect(fresh.key).not.toBe(earlier.key);
+    const typed = editReplyDraft(replyDrafts.get(form) ?? [], replacement, "Second answer.");
+    saveReplyDraft(replyDrafts, form, replacement, typed);
+    expect(replyDrafts.get(form)?.map((kept) => [kept.wait, kept.text])).toEqual([[earlier.wait, "First answer."], [replacement, "Second answer."]]);
+    // Remove: the earlier draft goes, the replacement's stays and sends at its own version.
+    saveReplyDraft(replyDrafts, form, earlier.wait);
+    expect(replyDrafts.get(form)).toEqual([typed]);
+    await sendQuickReply(controller, typed, "agt_me", features);
+    expect(fake.calls.find((call) => call.method === "add_comment")?.params).toMatchObject({ body: "Second answer.", if_version: 8 });
+    replyDrafts.delete(form);
+  });
+
+  it.each(["same wait", "replacement", "failed read"] as const)("keeps the draft and settles the reply key before the conflict refresh (%s)", async (refresh) => {
+    const keys: Array<string | undefined> = [];
+    let keyCount = 0;
+    const key = new DraftKey(() => `key-${++keyCount}`);
+    const text = "Yes.";
+    let keyAtRefresh: string | undefined;
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: (_params, read) => {
+        if (read === 3) {
+          keyAtRefresh = key.for(text);
+          if (refresh === "failed read") throw new Error("refresh failed");
+        }
+        const wait = read >= 3 && refresh === "replacement" ? { ...asked, waiting_question: "Ship it now?" } : asked;
+        return { item: detail(6 + read, read >= 3 ? "Updated" : "Before", wait), cursor: cursor(4 + read) };
+      },
+      add_comment: (_params, write) => {
+        if (write === 1) throw conflict("version_mismatch");
+        return { comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(10), replayed: false };
+      },
+    });
+    const rpc: Rpc = (method, params, signal, meta) => {
+      if (method === "add_comment") keys.push(meta?.idempotency_key);
+      return fake.rpc(method, params, signal, meta);
+    };
+    const controller = new ItemController(rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const wait = waitIdentity(controller.store.card);
+    const draft = { wait, text, key };
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow(refresh === "replacement" ? "The question changed" : "The item changed");
+    expect(keyAtRefresh).toBe("key-2");
+    expect(keys).toEqual(["key-1"]);
+    expect(draft).toMatchObject({ wait, text });
+    expect(controller.store.commentCount).toBe(0);
+    expect(controller.store.description).toBe(refresh === "failed read" ? "Before" : "Updated");
+    if (refresh !== "replacement") {
+      await sendQuickReply(controller, draft, "agt_me", features);
+      expect(keys).toEqual(["key-1", "key-2"]);
+      expect(fake.calls.filter((call) => call.method === "add_comment").at(-1)?.params.if_version).toBe(10);
+    }
+  });
+
+  it("refuses a quick reply without the daemon's comment.if_version: no add_comment, the draft kept", async () => {
+    const fake = fakeRpc({ ...waitReads, get_item: () => ({ item: detail(7, "", asked), cursor: cursor(5) }) });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => "reply-key") };
+    for (const missing of [undefined, [], ["comment.threads"]]) {
+      await expect(sendQuickReply(controller, draft, "agt_me", missing)).rejects.toThrow("This reply needs a daemon that checks the item version. Use the comment box.");
+    }
+    expect(fake.calls.some((call) => call.method === "add_comment")).toBe(false);
+    expect(draft).toMatchObject({ text: "Yes.", wait: waitIdentity(controller.store.card) });
+  });
+
+  it("keeps the editor's blank text when the draft of another wait is removed", () => {
+    const blank = blankAfterSave(null, "wait-new", { wait: "wait-new", text: " ", key: new DraftKey() });
+    expect(blank).toEqual({ wait: "wait-new", text: " " });
+    expect(blankAfterSave(blank, "wait-old")).toBe(blank);
+    expect(blankAfterSave(blank, "wait-new")).toBeNull();
+    expect(blankAfterSave(blank, "wait-new", { wait: "wait-new", text: "Yes.", key: new DraftKey() })).toBeNull();
+  });
+
+  it("keeps the key and its first version after an inconclusive preflight", async () => {
+    let version = 8;
+    let readVersion = 8;
+    const sent: Array<[string | undefined, number | undefined]> = [];
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(readVersion, "", asked), cursor: cursor(readVersion) }),
+      add_comment: (params) => {
+        if (sent.length === 1) throw new Error("response lost");
+        if ((params as { if_version?: number }).if_version !== version) throw conflict("version_mismatch");
+        return { comment: comment("cmt_r", 8, "Yes."), comment_count: 1, cursor: cursor(11), replayed: false };
+      },
+    });
+    const rpc: Rpc = (method, params, signal, meta) => {
+      if (method === "add_comment") sent.push([meta?.idempotency_key, (params as { if_version?: number }).if_version]);
+      return fake.rpc(method, params, signal, meta);
+    };
+    const controller = new ItemController(rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    let keys = 0;
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => `key-${++keys}`) };
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("response lost");
+    // The panel holds a newer version and both reads stay behind: nothing is sent, the key stays.
+    version = 10;
+    controller.store.applyWritten(card(10, asked));
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The item changed");
+    expect(sent).toHaveLength(1);
+    // The reads catch up: the retry carries the first key and its first version, and the item changed since.
+    readVersion = 10;
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The item changed");
+    expect(sent).toEqual([["key-1", 8], ["key-1", 8]]);
+  });
+
+  it("never sends a bound version ahead of its verified read", async () => {
+    let version = 8;
+    const sent: Array<[string | undefined, number | undefined]> = [];
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(version, "", asked), cursor: cursor(version) }),
+      add_comment: (params) => {
+        if (sent.length === 1) throw new Error("response lost");
+        if ((params as { if_version?: number }).if_version !== version) throw conflict("version_mismatch");
+        return { comment: comment("cmt_r", 8, "Yes."), comment_count: 1, cursor: cursor(12), replayed: false };
+      },
+    });
+    const rpc: Rpc = (method, params, signal, meta) => {
+      if (method === "add_comment") sent.push([meta?.idempotency_key, (params as { if_version?: number }).if_version]);
+      return fake.rpc(method, params, signal, meta);
+    };
+    const controller = new ItemController(rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    let keys = 0;
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => `key-${++keys}`) };
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("response lost");
+    // A reload brings the item back at a lower version, with the same wait.
+    version = 7;
+    controller.store.adoptReload(detail(7, "", asked), cursor(7));
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The item changed");
+    expect(sent).toEqual([["key-1", 8]]);
+    // The next send is a new attempt at the version it read.
+    await sendQuickReply(controller, draft, "agt_me", features);
+    expect(sent).toEqual([["key-1", 8], ["key-2", 7]]);
+  });
+
+  it("settles nothing on a stale read that shows another wait", async () => {
+    let version = 8;
+    let stale = false;
+    const sent: Array<[string | undefined, number | undefined]> = [];
+    const fake = fakeRpc({
+      ...waitReads,
+      // A stale read: behind the panel and showing no wait.
+      get_item: () => (stale ? { item: detail(8, ""), cursor: cursor(8) } : { item: detail(version, "", asked), cursor: cursor(version) }),
+      add_comment: (params) => {
+        if (sent.length === 1) throw new Error("response lost");
+        if ((params as { if_version?: number }).if_version !== version) throw conflict("version_mismatch");
+        return { comment: comment("cmt_r", 8, "Yes."), comment_count: 1, cursor: cursor(12), replayed: false };
+      },
+    });
+    const rpc: Rpc = (method, params, signal, meta) => {
+      if (method === "add_comment") sent.push([meta?.idempotency_key, (params as { if_version?: number }).if_version]);
+      return fake.rpc(method, params, signal, meta);
+    };
+    const controller = new ItemController(rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    let keys = 0;
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => `key-${++keys}`) };
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("response lost");
+    version = 10;
+    controller.store.applyWritten(card(10, asked));
+    stale = true;
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The item changed");
+    expect(sent).toHaveLength(1);
+    // The reads catch up with the same wait: the retry carries the first key and its first version.
+    stale = false;
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The item changed");
+    expect(sent).toEqual([["key-1", 8], ["key-1", 8]]);
+  });
+
+  it("reports a failed preflight read as that failure, not as a reload", async () => {
+    let reads = 0;
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => {
+        reads += 1;
+        if (reads > 1) throw new Error("network down");
+        return { item: detail(7, "", asked), cursor: cursor(5) };
+      },
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => "reply-key") };
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("network down");
+    expect(fake.calls.some((call) => call.method === "add_comment")).toBe(false);
+  });
+
+  // A lost answer: one key always carries the params it was first sent with, its version too.
+  it.each(["committed", "commits during the retry", "never written"] as const)("handles a lost reply answer (%s)", async (first) => {
+    const saved = { comment: comment("cmt_r", 8, "Yes."), comment_count: 1, cursor: cursor(8) };
+    let version = 8;
+    let open = true;
+    let commitFirst = (): void => undefined;
+    const committed = new Map<string | undefined, unknown>();
+    const sent: Array<{ key: string | undefined; params: unknown }> = [];
+    const commit = (key: string | undefined, params: unknown): void => {
+      committed.set(key, params);
+      open = false;
+      version += 1;
+    };
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => {
+        const read = { item: detail(version, "", open ? asked : { comment_count: 1 }), cursor: cursor(version) };
+        // The first write lands during the retry.
+        commitFirst();
+        commitFirst = () => undefined;
+        return read;
+      },
+      add_comment: (params) => {
+        const { key } = sent.at(-1) as { key: string | undefined };
+        if (committed.has(key)) {
+          expect(params).toEqual(committed.get(key));
+          return { ...saved, replayed: true };
+        }
+        if ((params as { if_version?: number }).if_version !== version) throw conflict("version_mismatch");
+        if (sent.length === 1) {
+          if (first === "committed") commit(key, params);
+          if (first === "commits during the retry") commitFirst = () => commit(key, params);
+          throw new Error("response lost");
+        }
+        commit(key, params);
+        return { ...saved, replayed: false };
+      },
+    });
+    const rpc: Rpc = (method, params, signal, meta) => {
+      if (method === "add_comment") sent.push({ key: meta?.idempotency_key, params });
+      return fake.rpc(method, params, signal, meta);
+    };
+    const controller = new ItemController(rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    let keys = 0;
+    const draft = { text: "Yes.", wait: waitIdentity(controller.store.card), key: new DraftKey(() => `key-${++keys}`) };
+    await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("response lost");
+    if (first === "committed") {
+      // The reply ended the wait: the next send reads it closed and sends nothing.
+      await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The question changed");
+      expect(sent.map((s) => s.key)).toEqual(["key-1"]);
+      expect(draft.text).toBe("Yes.");
+    } else if (first === "commits during the retry") {
+      // The retry read the open wait, the first write landed, and the retry replays it with the same params.
+      await expect(sendQuickReply(controller, draft, "agt_me", features)).resolves.toEqual({ ...saved, replayed: true });
+      expect(sent.map((s) => s.key)).toEqual(["key-1", "key-1"]);
+      expect(sent[1]?.params).toEqual(sent[0]?.params);
+    } else {
+      // Never written; an edit moves the item on while the wait stays open. The same key resends its first
+      // version (refused), and only a new attempt, with a new key, sends the current version.
+      version = 9;
+      controller.store.applyWritten(card(9, asked));
+      await expect(sendQuickReply(controller, draft, "agt_me", features)).rejects.toThrow("The item changed");
+      await expect(sendQuickReply(controller, draft, "agt_me", features)).resolves.toEqual({ ...saved, replayed: false });
+      expect(sent.map((s) => [s.key, (s.params as { if_version?: number }).if_version])).toEqual([["key-1", 8], ["key-1", 8], ["key-2", 9]]);
+    }
+    expect(committed.size).toBe(1);
+  });
+
   it("loads the item, comments and history, and replays events received while loading", async () => {
     let answer: (value: unknown) => void = () => undefined;
     const fake = fakeRpc({

@@ -6,6 +6,7 @@ import { createMemo, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import type { ItemKind } from "../api/types";
 import type { Openable, PageWalk } from "./itemOpener";
 import { itemHash, parseRoute } from "../route";
+import { panelItemRefs } from "../relations";
 import { redactText } from "../safeLinks";
 import { registerShortcut } from "../ui/shortcuts";
 import { IconButton } from "../ui/Button";
@@ -83,11 +84,11 @@ export function pageLink(hash: string): string {
 export interface PageHeaderProps {
   /** The board's slug (the first crumb). */
   slug: string;
+  addressBoard?: string;
   /** The board view's address (the first crumb's link). */
   boardHref: string;
   /** The task's project or parent, as a crumb: its text and address. */
   middle?: { text: string; href: string } | undefined;
-  itemRef: string;
   title: string;
   kind: ItemKind;
   number: number;
@@ -110,14 +111,15 @@ async function copy(text: string): Promise<boolean> {
 }
 
 export function PageHeader(props: PageHeaderProps): JSX.Element {
-  const copyRef = (): void => void copy(props.itemRef).then((ok) => props.notify(ok ? `Copied ${props.itemRef}` : "Could not copy the ID", ok));
+  const refs = createMemo(() => panelItemRefs(props.slug, props.number, props.addressBoard));
+  const copyRef = (): void => void copy(refs().address).then((ok) => props.notify(ok ? `Copied ${refs().label}` : "Could not copy the ID", ok));
   const copyBranch = (): void => {
     // The title is agent-written: a token in it never reaches the clipboard, even in part.
     const name = branchName(props.slug, props.number, redactText(props.title));
     void copy(name).then((ok) => props.notify(ok ? `Copied branch ${name}` : "Could not copy the branch name", ok));
   };
   const copyLink = (): void => {
-    const hash = itemHash(props.slug, props.kind, props.number, parseRoute(location.hash)?.tab);
+    const hash = itemHash(props.addressBoard ?? props.slug, props.kind, props.number, parseRoute(location.hash)?.tab);
     void copy(pageLink(hash)).then((ok) => props.notify(ok ? "Copied the link" : "Could not copy the link", ok));
   };
   const step = (to: (() => void) | null | undefined): void => to?.();
@@ -154,7 +156,7 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
           ›
         </span>
         <span class="item-ref" data-testid="item-ref" aria-current="page">
-          {props.itemRef}
+          {refs().label}
         </span>
       </nav>
       <span class="spacer" />

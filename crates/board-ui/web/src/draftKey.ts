@@ -6,7 +6,7 @@
 import { newIdempotencyKey } from "./api/client";
 
 export class DraftKey {
-  private current: { draft: string; key: string } | null = null;
+  private current: { draft: string; key: string; params?: unknown } | null = null;
 
   constructor(private readonly fresh: () => string = newIdempotencyKey) {}
 
@@ -14,6 +14,19 @@ export class DraftKey {
   for(draft: string): string {
     if (this.current?.draft !== draft) this.current = { draft, key: this.fresh() };
     return this.current.key;
+  }
+
+  /**
+   * The key for this draft and the params it was first sent with: a retry
+   * with that key resends those params (a version precondition too), never
+   * newer ones, so one key always names one request.
+   */
+  sent<T>(draft: string, params: T): { key: string; params: T } {
+    const key = this.for(draft);
+    const current = this.current;
+    if (current === null || current.key !== key) return { key, params };
+    if (!("params" in current)) current.params = params;
+    return { key, params: current.params as T };
   }
 
   /**

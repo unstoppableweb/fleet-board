@@ -90,7 +90,7 @@ export function WaitingShell(p: Props): JSX.Element {
         now={p.now}
         directory={p.directory}
         openAttachment={p.openAttachment}
-        attach={p.attach}
+        features={p.features}
         startAsking={asked()}
       />
     </Show>

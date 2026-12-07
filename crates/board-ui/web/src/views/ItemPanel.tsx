@@ -44,6 +44,7 @@ import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
 import { addForm } from "./addForm";
+import { panelItemRefs } from "../relations";
 import { PageHeader, pageSiblings } from "./TaskPage";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
@@ -68,6 +69,7 @@ export interface ItemPanelProps {
   mount?: number;
   /** The board's `brd_…` id. */
   boardId: string;
+  addressBoard?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
@@ -406,7 +408,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   createEffect(() => {
     if (hasSubTasks() || addingSubTask()) setSubTasksOn(true);
   });
-  const itemRef = (): string => `${props.slug()}#${props.number}`;
+  const addressBoard = (): string => props.addressBoard ?? props.slug();
+  const itemRef = createMemo(() => panelItemRefs(props.slug(), props.number).label);
   // This panel receives its item's picker notices (`itemNotice`), and hands on the one it shows when it follows the task.
   const itemId = createMemo(() => card()?.id);
   createEffect(() => {
@@ -457,7 +460,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   });
   const crumb = (): { text: string; href: string } | undefined => {
     const found = crumbKey() === null ? null : crumbItem();
-    return found ? { text: `#${found.number} ${found.title}`, href: itemHash(props.slug(), found.kind, found.number) } : undefined;
+    return found ? { text: `#${found.number} ${found.title}`, href: itemHash(addressBoard(), found.kind, found.number) } : undefined;
   };
   const timeline = (): number => {
     track();
@@ -727,9 +730,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       >
         <PageHeader
           slug={props.slug()}
-          boardHref={boardHash(props.slug(), props.kind)}
+          addressBoard={props.addressBoard}
+          boardHref={boardHash(addressBoard(), props.kind)}
           middle={crumb()}
-          itemRef={itemRef()}
           title={card()?.title ?? ""}
           kind={props.kind}
           number={props.number}
@@ -799,7 +802,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     account={props.account ?? "signed-in"}
                     now={now}
                     directory={directory}
-                    attach={controller.attachmentsEnabled ? attachEnv : undefined}
+                    features={props.features}
                     openAttachment={(id) => {
                       const file = controller.store.attachments.all.find((a) => a.id === id);
                       if (file === undefined || !controller.attachmentsEnabled) return false;
@@ -822,6 +825,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     track={track}
                     write={write}
                     slug={props.slug}
+                    addressBoard={props.addressBoard}
                     boardId={props.boardId}
                     number={props.number}
                     crossBoard={props.crossBoardDependencies ?? false}
@@ -834,7 +838,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const relateAdder = addForm();
               const relations = (
                 <Show when={props.relations && c().kind === "task"}>
-                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
+                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} />;
@@ -872,7 +876,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       agents={props.agents}
                       tap={props.tap}
                       onReload={props.onReload}
-                      href={(number) => itemHash(props.slug(), "task", number)}
+                      href={(number) => itemHash(addressBoard(), "task", number)}
                       frozen={reloading}
                       notify={setNotice}
                     />
@@ -1718,7 +1722,7 @@ function RelatedLink(p: { id: string; controller: ItemController; props: ItemPan
   return (
     <Show when={found()} fallback={<span class="muted">…</span>}>
       {(item) => (
-        <a href={itemHash(p.props.slug(), p.props.kind, item().number)} data-testid={p.testid}>
+        <a href={itemHash(p.props.addressBoard ?? p.props.slug(), p.props.kind, item().number)} data-testid={p.testid}>
           {redactText(`#${item().number} ${item().title}`)}
         </a>
       )}
@@ -2145,6 +2149,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const parts: PartContext = {
     slug: p.props.slug,
+    addressBoard: p.props.addressBoard,
     boardId: () => p.props.boardId,
     boardSlug: (board) => p.props.boardSlug?.(board),
     revision: (revision) => setOpenRevision(openRevision() === revision ? null : revision),
