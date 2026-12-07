@@ -1,4 +1,8 @@
 //! Delivery contract cases: no subprocesses or network.
+//!
+//! A batch that a backend cannot read, or whose records it cannot write, is
+//! specific to the backend, so the shared maintenance cases cover sound
+//! batches only; each backend tests that rule with its own damage.
 use super::{CaseResult, context_as};
 use crate::{DeliveryOutcome, SendMessage, Store, WriteCtx};
 use board_core::{

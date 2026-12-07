@@ -13,7 +13,7 @@ use board_store::{
     BATCH_FAILING_LIMIT_MS, CHANNEL_PROBE_INTERVAL_MS, DeliveryBatch, DeliveryOutcome,
     HookMessages, StoreError, WAIT_BACKOFF_CAP_MS,
 };
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
 const ACTIVE: &str = "('pending','retrying','in_flight')";
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1351,28 +1351,27 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
         let mut statement = m
             .conn
             .prepare(
-                "SELECT d.batch_data,d.attempt,d.channel_id FROM deliveries d
+                "SELECT d.batch_data,d.attempt,d.channel_id,d.batch_key FROM deliveries d
                  JOIN delivery_channels c ON c.id=d.channel_id
                  WHERE d.state='in_flight' AND d.batch_data IS NOT NULL
                    AND (d.started_at IS NULL OR d.started_at + (COALESCE(CASE WHEN json_valid(c.data) THEN json_extract(c.data,'$.timeout_secs') END,60)+60)*1000 < ?)
                  ORDER BY d.seq",
             )
             .map_err(db::error)?;
-        statement
-            .query_map([m.ctx.now.0], |row| {
-                Ok((
-                    row.get::<_, Value>(0)?,
-                    row.get::<_, Value>(1)?,
-                    row.get::<_, Value>(2)?,
-                ))
-            })
-            .map_err(db::error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(db::error)?
+        let mut rows = statement.query([m.ctx.now.0]).map_err(db::error)?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next().map_err(db::error)? {
+            found.push(expired_row(row));
+        }
+        found
     };
     let (mut unreadable, mut unwritable) = (0_u32, 0_u32);
-    for (data, attempt, channel) in expired {
-        match reclaim_row(m, data, attempt, channel)? {
+    for row in expired {
+        let failure = match row {
+            Some(row) => reclaim_row(m, &row)?,
+            None => Some(RowFailure::Decode),
+        };
+        match failure {
             None => {}
             Some(RowFailure::Decode) => unreadable += 1,
             Some(RowFailure::Store) => unwritable += 1,
@@ -1385,6 +1384,39 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
     m.conn.execute("DELETE FROM delivery_channels WHERE active=0 AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel_id=delivery_channels.id)",[]).map_err(db::error)?;
     Ok(())
 }
+/// The columns of one expired row, as stored.
+struct Expired {
+    data: String,
+    attempt: u32,
+    channel: String,
+    key: String,
+}
+
+/// Reads one expired row. `None`: a column has another type than the schema
+/// says, a number is out of range, or a text is not valid UTF-8.
+fn expired_row(row: &rusqlite::Row<'_>) -> Option<Expired> {
+    let (
+        ValueRef::Text(data),
+        ValueRef::Integer(attempt),
+        ValueRef::Text(channel),
+        ValueRef::Text(key),
+    ) = (
+        row.get_ref(0).ok()?,
+        row.get_ref(1).ok()?,
+        row.get_ref(2).ok()?,
+        row.get_ref(3).ok()?,
+    )
+    else {
+        return None;
+    };
+    Some(Expired {
+        data: std::str::from_utf8(data).ok()?.to_owned(),
+        attempt: u32::try_from(attempt).ok()?,
+        channel: std::str::from_utf8(channel).ok()?.to_owned(),
+        key: std::str::from_utf8(key).ok()?.to_owned(),
+    })
+}
+
 /// Why one expired row was skipped; the row's text is never logged.
 enum RowFailure {
     /// A record of the row cannot be read.
@@ -1402,24 +1434,11 @@ impl From<StoreError> for RowFailure {
 /// Reclaims one expired in-flight row in a savepoint of its own. `Ok(Some)`:
 /// the row is skipped and nothing of it stays (no state change, no event, no
 /// channel error). `Err`: the savepoint itself failed, so the pass fails.
-fn reclaim_row(
-    m: &mut Mutation<'_>,
-    data: Value,
-    attempt: Value,
-    channel: Value,
-) -> Result<Option<RowFailure>> {
-    let (Value::Text(data), Value::Integer(attempt), Value::Text(channel)) =
-        (data, attempt, channel)
-    else {
+fn reclaim_row(m: &mut Mutation<'_>, expired: &Expired) -> Result<Option<RowFailure>> {
+    let Ok(batch) = db::decode::<DeliveryBatch>(&expired.data) else {
         return Ok(Some(RowFailure::Decode));
     };
-    let Ok(attempt) = u32::try_from(attempt) else {
-        return Ok(Some(RowFailure::Decode));
-    };
-    let Ok(batch) = db::decode::<DeliveryBatch>(&data) else {
-        return Ok(Some(RowFailure::Decode));
-    };
-    if batch.channel.id != channel {
+    if batch.channel.id != expired.channel || batch.key != expired.key {
         return Ok(Some(RowFailure::Decode));
     }
     let lengths = (
@@ -1430,7 +1449,7 @@ fn reclaim_row(
     m.conn
         .execute_batch("SAVEPOINT maint_row")
         .map_err(db::error)?;
-    match reclaim_in_savepoint(m, batch, attempt) {
+    match reclaim_in_savepoint(m, batch, expired.attempt) {
         Ok(()) => {
             m.conn
                 .execute_batch("RELEASE maint_row")
@@ -1454,12 +1473,16 @@ fn reclaim_in_savepoint(
     batch: DeliveryBatch,
     attempt: u32,
 ) -> std::result::Result<(), RowFailure> {
-    m.conn
+    let changed = m
+        .conn
         .execute(
             "UPDATE deliveries SET state='retrying',next_at=?,started_at=NULL WHERE batch_key=? AND state='in_flight'",
             params![m.ctx.now.0, batch.key],
         )
         .map_err(db::error)?;
+    if changed == 0 {
+        return Err(RowFailure::Decode);
+    }
     let found = m
         .conn
         .query_row(

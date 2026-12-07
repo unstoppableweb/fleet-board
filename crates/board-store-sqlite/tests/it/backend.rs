@@ -739,6 +739,37 @@ async fn an_attempt_out_of_range_does_not_block_the_other_reclaims() -> TestResu
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_with_invalid_text_does_not_block_the_other_reclaims() -> TestResult {
+    pass_over_damage("batch-invalid-text", |conn, damaged, _| {
+        conn.execute(
+            "UPDATE deliveries SET batch_data=CAST(x'ff7b7d' AS TEXT) WHERE batch_key=?",
+            params![damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A batch record that names the key of another batch than its own row's is
+/// skipped, and the other batch is not touched by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_that_names_another_batch_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-key", |conn, damaged, sound| {
+        let data: String = conn.query_row(
+            "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![damaged.batch],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![data.replace(&damaged.batch, &sound.batch), damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
 /// A batch record that names the channel of another batch than its own row's
 /// is skipped.
 #[tokio::test(flavor = "multi_thread")]
