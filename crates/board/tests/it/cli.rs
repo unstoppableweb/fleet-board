@@ -7265,6 +7265,21 @@ fn reset_proxy_resumes() -> Result<Vec<String>> {
         .clone())
 }
 
+/// Waits until a connect to `socket` is refused: the listener is closed
+/// everywhere, also in a child process that held a copy of it.
+fn wait_until_refused(socket: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if matches!(
+            std::os::unix::net::UnixStream::connect(socket),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        ) {
+            return;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 /// Whether an error object names a refused connect (the OS text).
 fn is_refused(error: &Value) -> bool {
     error["message"]
@@ -7330,6 +7345,17 @@ impl TestProxy {
         let _ = fs::remove_file(&socket);
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;
+        // The listener's socket can outlive its close: a child process that
+        // another test forks at that moment holds a copy of it until it execs.
+        // A copy held for a while stands for that here, so the row proves that
+        // the proxy waits for the refusal.
+        if matches!(mode, ProxyMode::EndAfterHello) {
+            let held = listener.try_clone()?;
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(250));
+                drop(held);
+            });
+        }
         let upload = match &mode {
             ProxyMode::LoseUpload => {
                 let upload = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -7355,6 +7381,7 @@ impl TestProxy {
         let accept = thread::spawn({
             let stop = Arc::clone(&stop);
             let uploaded = Arc::clone(&uploaded);
+            let socket = socket.clone();
             move || {
                 while !stop.load(Ordering::Relaxed) {
                     if let Some((stream, _)) = upload.as_ref().and_then(|tcp| tcp.accept().ok()) {
@@ -7369,6 +7396,7 @@ impl TestProxy {
                                 // Close the listener first: the client gets the
                                 // welcome only after a new connect is refused.
                                 drop(listener);
+                                wait_until_refused(&socket);
                                 let _ = proxy(client, &upstream, &mode);
                                 return;
                             }
