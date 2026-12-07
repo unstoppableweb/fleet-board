@@ -1506,11 +1506,11 @@ fn reclaim_in_savepoint(
         .query_row(
             "SELECT c.data,c.consecutive_dead FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.id=? AND c.active=1 AND a.state='active'",
             [&expired.channel],
-            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+            |row| Ok((row.get::<_, String>(0).ok(), row.get(1)?)),
         )
         .optional()
         .map_err(db::error)?;
-    let Some((record, dead)) = found else {
+    let Some((Some(record), dead)) = found else {
         return Err(RowFailure::Decode);
     };
     let channel: DeliveryChannel = db::decode(&record).map_err(|_| RowFailure::Decode)?;
@@ -1527,9 +1527,13 @@ fn reclaim_in_savepoint(
     if changed == 0 {
         return Err(RowFailure::Decode);
     }
+    let owner = expired
+        .agent
+        .parse::<AgentId>()
+        .map_err(|_| RowFailure::Decode)?;
     crate::inbox::emit(
         m,
-        batch.agent.id,
+        owner,
         InboxEventBody::DeliveryMaybeStarted {
             channel: expired.channel.clone(),
             batch: expired.key.clone(),
