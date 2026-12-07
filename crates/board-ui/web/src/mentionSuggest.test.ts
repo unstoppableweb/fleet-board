@@ -4,14 +4,9 @@ import { highlightedIndex, suggestAgents } from "./mentionSuggest";
 
 const agent = (id: string, name: string): Agent => ({ id, name, state: "active", kind: "agent" }) as unknown as Agent;
 
-describe("the mention list: ranking and the highlighted row", () => {
+describe("the mention list: the highlighted row", () => {
   const old = agent("a1", "mention-a");
   const target = agent("b1", "mention-b");
-
-  it("lists board members first and then by handle; without the member read the list is by handle only", () => {
-    expect(suggestAgents([old, target], new Set(["b1"]), "mention-").map((a) => a.id)).toEqual(["b1", "a1"]);
-    expect(suggestAgents([old, target], new Set(), "mention-").map((a) => a.id)).toEqual(["a1", "b1"]);
-  });
 
   it("keeps the highlight on the agent the user moved to when the rows are ranked again", () => {
     const before = suggestAgents([old, target], new Set(), "mention-");

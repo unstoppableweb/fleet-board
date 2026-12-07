@@ -309,6 +309,34 @@ test("a question waiting on the viewer: the feed shows it like a comment, the qu
   expect(errors).toEqual([]);
 });
 
+/** The board's members read, held on demand: the mention lists rank by handle only until it ends. */
+async function holdMemberRead(page: Page): Promise<{ hold: () => void; release: () => void; ended: () => boolean }> {
+  let holding = false;
+  let gate: Promise<void> = Promise.resolve();
+  let end: () => void = () => undefined;
+  let answered = 0;
+  let mark = 0;
+  page.on("response", (response) => {
+    if (response.url().endsWith("/api/v1/rpc") && (response.request().postDataJSON() as { method?: string } | null)?.method === "list_members") answered += 1;
+  });
+  await routeRpc(page, async (method) => {
+    if (holding && method === "list_members") await gate;
+    return false;
+  });
+  return {
+    hold: () => {
+      holding = true;
+      mark = answered;
+      gate = new Promise<void>((done) => (end = done));
+    },
+    release: () => {
+      holding = false;
+      end();
+    },
+    ended: () => answered > mark,
+  };
+}
+
 test("@mentions: the autocomplete inserts @name, a comment and a renamed title render it with the current name and the handle", async ({ page }) => {
   const state = readState();
   const errors = watchErrors(page);
@@ -323,40 +351,37 @@ test("@mentions: the autocomplete inserts @name, a comment and a renamed title r
   const ref = `${board}#${created.item.number}`;
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
-  // The board's members read, held on demand: each list ranks by handle only until it ends.
-  let holding = false;
-  let gate: Promise<void> = Promise.resolve();
-  let endRead: () => void = () => undefined;
-  await routeRpc(page, async (method) => {
-    if (holding && method === "list_members") await gate;
-    return false;
-  });
-  const holdMembers = (): void => {
-    holding = true;
-    gate = new Promise<void>((done) => (endRead = done));
-  };
-  const releaseMembers = (): void => {
-    holding = false;
-    endRead();
-  };
+  const reads = await holdMemberRead(page);
 
   // Comment (the rich input): `@` and a prefix open the list (board members first); Enter picks a chip.
   // Pressed before the member read ends, Enter waits for it and then takes the member, not the first row of the list by handle.
   const box = panel.locator('[data-testid="comment-text"]');
   await box.click();
   await expect(box).toHaveAttribute("role", "combobox");
-  holdMembers();
+  reads.hold();
   await box.pressSequentially(`@${tag}`);
   // An option names its agent by id, never by handle.
   const option = panel.locator(`[data-testid="mention-option"][data-agent="${target.agent.id}"]`);
   await expect(option).toBeVisible();
   await expect(panel.locator('[data-testid="mention-option"]').first()).toHaveAttribute("data-agent", other.agent.id);
   await expect(option).toHaveAttribute("data-member", "false");
+  await expect(box).toHaveAttribute("aria-activedescendant", (await panel.locator('[data-testid="mention-option"]').first().getAttribute("id")) ?? "");
   const chip = box.locator('[data-testid="mention-chip"]');
   await box.press("Enter");
   await frames(page);
   await expect(chip, "the key waits for the member read").toHaveCount(0);
-  releaseMembers();
+  reads.release();
+  await expect(chip).toHaveCount(1);
+  await expect(chip).toHaveAttribute("aria-label", `@${target.agent.name}`);
+  // The read has ended: the list is ranked, the member leads it and is highlighted.
+  await box.press("ControlOrMeta+a");
+  await box.press("Backspace");
+  await expect(chip).toHaveCount(0);
+  await box.pressSequentially(`@${tag}`);
+  await expect(option).toBeVisible();
+  await expect(option).toHaveAttribute("data-member", "true");
+  await expect(box).toHaveAttribute("aria-activedescendant", (await option.getAttribute("id")) ?? "");
+  await box.press("Enter");
   await expect(chip).toHaveCount(1);
   await expect(chip).toHaveAttribute("aria-label", `@${target.agent.name}`);
   await expect(chip).toHaveAttribute("data-kind", "agent");
@@ -384,15 +409,24 @@ test("@mentions: the autocomplete inserts @name, a comment and a renamed title r
   await expect(title).toBeFocused();
   await title.fill("Ask ");
   // The title list reads the members on its own: held again, Tab waits for the member as well.
-  holdMembers();
+  reads.hold();
   await title.pressSequentially(`@${tag}`);
   await expect(option).toBeVisible();
   await expect(panel.locator('[data-testid="mention-option"]').first()).toHaveAttribute("data-agent", other.agent.id);
   await expect(option).toHaveAttribute("data-member", "false");
+  await expect(title).toHaveAttribute("aria-activedescendant", (await panel.locator('[data-testid="mention-option"]').first().getAttribute("id")) ?? "");
   await title.press("Tab");
   await frames(page);
   expect(await title.inputValue(), "the key waits for the member read").toBe(`Ask @${tag}`);
-  releaseMembers();
+  reads.release();
+  await expect(title).toHaveValue(`Ask @${target.agent.name} `);
+  // The read has ended: the member leads the list and is highlighted.
+  await title.fill("Ask ");
+  await title.pressSequentially(`@${tag}`);
+  await expect(option).toBeVisible();
+  await expect(option).toHaveAttribute("data-member", "true");
+  await expect(title).toHaveAttribute("aria-activedescendant", (await option.getAttribute("id")) ?? "");
+  await title.press("Tab");
   await expect(title).toHaveValue(`Ask @${target.agent.name} `);
   await title.pressSequentially("now");
   await title.press("Enter");
@@ -409,6 +443,128 @@ test("@mentions: the autocomplete inserts @name, a comment and a renamed title r
   await expect(itemPanel(page).locator('[data-testid="comment-body"] .mention')).toHaveText(`Renamed Target (@${target.agent.name})`);
   await expect(itemPanel(page).locator('[data-testid="item-title"]')).toHaveText(`Ask Renamed Target (@${target.agent.name}) now`);
   expect(errors).toEqual([]);
+});
+
+// A key waiting for the member read is cancelled by the user's own change; a list that is ranked never inserts at a stale position (Select All).
+test("the mention lists: a waiting key is cancelled by the user's own change, and Select All never moves a pick", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "mention-cancel");
+  const tag = uniqueSlug("mc");
+  const target = await newAgent(state, `${tag}-b`, "agent", "Mention Target");
+  await joinBoard(state, board, target);
+  const other = await newAgent(state, `${tag}-a`, "agent", "Other Agent");
+  const created = await createTask(state, board, "Cancel me");
+  const ref = `${board}#${created.item.number}`;
+  await openItem(page, state, board, created.item.number);
+  const reads = await holdMemberRead(page);
+  const panel = itemPanel(page);
+  const rows = panel.locator('[data-testid="mention-option"]');
+  const optionOf = (agent: Credential): Locator => panel.locator(`[data-testid="mention-option"][data-agent="${agent.agent.id}"]`);
+  // A fresh panel for each case: a list reads the members once per panel.
+  const fresh = async (): Promise<void> => {
+    await page.reload();
+    await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+    // The pointer rests away from the list: a list that opens under it would take it as a move.
+    await page.mouse.move(0, 0);
+  };
+  const chipsOf = (field: Locator): Locator => field.locator('[data-testid="mention-chip"]');
+  const lists = [
+    {
+      name: "title",
+      key: "Tab",
+      field: panel.locator('[data-testid="title-input"]'),
+      open: async (): Promise<void> => {
+        await panel.locator('[data-testid="title-edit"]').click();
+        await expect(panel.locator('[data-testid="title-input"]')).toBeFocused();
+        await panel.locator('[data-testid="title-input"]').fill("Ask ");
+      },
+      nothing: async (typed: string): Promise<void> => expect(await panel.locator('[data-testid="title-input"]').inputValue(), "nothing was picked").toBe(`Ask ${typed}`),
+      picked: async (agent: Credential): Promise<void> => expect(panel.locator('[data-testid="title-input"]')).toHaveValue(`Ask @${agent.agent.name} `),
+    },
+    {
+      name: "comment box",
+      key: "Enter",
+      field: panel.locator('[data-testid="comment-text"]'),
+      open: async (): Promise<void> => panel.locator('[data-testid="comment-text"]').click(),
+      nothing: async (_typed: string): Promise<void> => expect(chipsOf(panel.locator('[data-testid="comment-text"]')), "nothing was picked").toHaveCount(0),
+      picked: async (agent: Credential): Promise<void> => {
+        const chip = chipsOf(panel.locator('[data-testid="comment-text"]'));
+        await expect(chip).toHaveCount(1);
+        await expect(chip).toHaveAttribute("aria-label", `@${agent.agent.name}`);
+      },
+    },
+  ];
+  /** Opens the list with the member read held and the key pressed: it waits. */
+  const waiting = async (list: (typeof lists)[number]): Promise<void> => {
+    await fresh();
+    await list.open();
+    reads.hold();
+    await list.field.pressSequentially(`@${tag}`);
+    await expect(optionOf(target)).toBeVisible();
+    await expect(rows.first()).toHaveAttribute("data-agent", other.agent.id);
+    await list.field.press(list.key);
+  };
+  /** The member read ends and the list has had its turn: nothing the key was waiting for may happen any more. */
+  const ended = async (): Promise<void> => {
+    reads.release();
+    await expect.poll(() => reads.ended(), { message: "the member read ended" }).toBe(true);
+    await frames(page);
+  };
+
+  for (const list of lists) {
+    // The pointer moves to another row while the key waits: the key is cancelled; the row the user chose is picked at the next key.
+    await waiting(list);
+    await optionOf(other).hover();
+    await ended();
+    await list.nothing(`@${tag}`);
+    // The list is ranked now: the pointer moves to the row again, and the next key takes it.
+    await optionOf(other).hover();
+    await list.field.press(list.key);
+    await list.picked(other);
+
+    // An arrow key moves the highlight while the key waits: cancelled as well.
+    await waiting(list);
+    await list.field.press("ArrowDown");
+    await list.field.press("ArrowUp");
+    await ended();
+    await list.nothing(`@${tag}`);
+    await list.field.press(list.key);
+    await list.picked(other);
+
+    // Select All while the key waits: no pick, and the text is left as it was.
+    await waiting(list);
+    await list.field.press("ControlOrMeta+a");
+    await ended();
+    await list.nothing(`@${tag}`);
+
+    // The row the user moved to is filtered out by more typing: that is no choice any more, so the key waits again.
+    await fresh();
+    await list.open();
+    reads.hold();
+    await list.field.pressSequentially(`@${tag}`);
+    await expect(optionOf(target)).toBeVisible();
+    await optionOf(target).hover();
+    await list.field.pressSequentially("-a");
+    await expect(rows).toHaveCount(1);
+    await list.field.press(list.key);
+    await frames(page);
+    await list.nothing(`@${tag}-a`);
+    await ended();
+    await list.picked(other);
+  }
+
+  // A ranked list: Select All, then Enter, does not insert at the old position; the key does its normal job (the title is saved).
+  await fresh();
+  await panel.locator('[data-testid="title-edit"]').click();
+  const title = panel.locator('[data-testid="title-input"]');
+  await expect(title).toBeFocused();
+  await title.fill("Ask ");
+  await title.pressSequentially(`@${tag}`);
+  await expect(optionOf(target)).toHaveAttribute("data-member", "true");
+  await title.press("ControlOrMeta+a");
+  await title.press("Enter");
+  await expect(panel.locator('[data-testid="title-editor"]')).toHaveCount(0);
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.title).toBe(`Ask @${tag}`);
 });
 
 test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-in human", async ({ page }) => {

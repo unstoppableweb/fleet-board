@@ -334,6 +334,11 @@ export function RichInput(props: RichInputProps): JSX.Element {
   });
   const open = (): boolean => suggestions().length > 0;
   const selected = (): number => highlightedIndex(suggestions(), activeId());
+  /** The agent the user moved to, while it is still listed: one that left the list is no choice. */
+  const chosen = (): string | null => {
+    const id = activeId();
+    return id !== null && suggestions().some((agent) => agent.id === id) ? id : null;
+  };
   const optionId = (index: number): string => `${listId}-${index}`;
 
   // ---- Rendering the model --------------------------------------------------------
@@ -482,14 +487,17 @@ export function RichInput(props: RichInputProps): JSX.Element {
     apply(pick(model(), q, { id: agent.id, name: agent.name }));
     root.focus();
   };
-  // The waiting key takes the first row of the final ranking once the member read has ended.
+  // The waiting key takes the first row of the settled ranking once the member read has ended, if nothing changed since.
   createEffect(
     on(
       () => members()?.settled() ?? true,
       (ended) => {
         if (!ended || !waiting) return;
+        // The selection may have moved since the key (Select All): read it again; a changed query drops the key.
+        update();
+        if (!waiting) return;
         waiting = false;
-        choose(suggestions()[selected()]);
+        choose(suggestions()[0]);
       },
     ),
   );
@@ -521,9 +529,11 @@ export function RichInput(props: RichInputProps): JSX.Element {
       let taken = true;
       switch (e.key) {
         case "ArrowDown":
+          waiting = false;
           setActiveId(suggestions()[(selected() + 1) % count]?.id ?? null);
           break;
         case "ArrowUp":
+          waiting = false;
           setActiveId(suggestions()[(selected() + count - 1) % count]?.id ?? null);
           break;
         case "Enter":
@@ -543,7 +553,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
             break;
           }
           // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
-          if (!(members()?.settled() ?? true) && activeId() === null) waiting = true;
+          if (!(members()?.settled() ?? true) && chosen() === null) waiting = true;
           else choose(suggestions()[selected()]);
           break;
         }
@@ -856,7 +866,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
         onCopy={(e) => onCopy(e, false)}
         onCut={(e) => onCopy(e, true)}
         onClick={update}
-        onBlur={() => setQuery(null)}
+        onBlur={() => {
+          waiting = false;
+          setQuery(null);
+        }}
       />
       <Show when={open()}>
         <ul class="mention-list" id={listId} role="listbox" aria-label="Mention a member" data-testid="mention-list">
@@ -876,7 +889,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
                   e.preventDefault();
                   choose(agent);
                 }}
-                onMouseEnter={() => setActiveId(agent.id)}
+                onMouseEnter={() => {
+                  waiting = false;
+                  setActiveId(agent.id);
+                }}
               >
                 <strong class="mention-option-name">{redactText(`@${agent.name}`)}</strong>
                 <Show when={agent.display_name && agent.display_name !== agent.name}>

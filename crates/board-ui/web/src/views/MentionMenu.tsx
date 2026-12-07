@@ -68,6 +68,11 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   });
   const open = (): boolean => suggestions().length > 0;
   const selected = (): number => highlightedIndex(suggestions(), activeId());
+  /** The agent the user moved to, while it is still listed: one that left the list is no choice. */
+  const chosen = (): string | null => {
+    const id = activeId();
+    return id !== null && suggestions().some((agent) => agent.id === id) ? id : null;
+  };
   const optionId = (index: number): string => `${listId}-${index}`;
 
   field.setAttribute("role", "combobox");
@@ -105,12 +110,21 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.focus();
   };
-  // The waiting key takes the first row of the final ranking once the member read has ended.
+  /** Reads the text and the selection again before a pick: false when the query the list was opened for is gone (Select All, a caret move the list did not see). */
+  const unchanged = (): boolean => {
+    const before = query();
+    update();
+    const now = query();
+    return before !== null && now !== null && now.start === before.start;
+  };
+  // The waiting key takes the first row of the settled ranking once the member read has ended, if nothing changed since.
   createEffect(
     on(members.settled, (ended) => {
       if (!ended || !waiting) return;
+      update();
+      if (!waiting) return;
       waiting = false;
-      pick(suggestions()[selected()]);
+      pick(suggestions()[0]);
     }),
   );
   /** Takes the keys an open list handles; any other key is left to the field. */
@@ -121,15 +135,19 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     const count = suggestions().length;
     switch (e.key) {
       case "ArrowDown":
+        waiting = false;
         setActiveId(suggestions()[(selected() + 1) % count]?.id ?? null);
         break;
       case "ArrowUp":
+        waiting = false;
         setActiveId(suggestions()[(selected() + count - 1) % count]?.id ?? null);
         break;
       case "Enter":
       case "Tab":
+        // A selection made since (Select All) leaves no query: the key then does its normal job.
+        if (!unchanged()) return;
         // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
-        if (!members.settled() && activeId() === null) waiting = true;
+        if (!members.settled() && chosen() === null) waiting = true;
         else pick(suggestions()[selected()]);
         break;
       case "Escape":
@@ -181,7 +199,10 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
                 e.preventDefault();
                 pick(agent);
               }}
-              onMouseEnter={() => setActiveId(agent.id)}
+              onMouseEnter={() => {
+                waiting = false;
+                setActiveId(agent.id);
+              }}
             >
               <strong class="mention-option-name">{redactText(`@${agent.name}`)}</strong>
               <Show when={agent.display_name && agent.display_name !== agent.name}>
