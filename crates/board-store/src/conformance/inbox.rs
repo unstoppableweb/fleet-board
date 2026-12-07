@@ -5576,11 +5576,14 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
 
     // Thirty concurrent rounds racing clear against the expiry sweep.
     for round in 0_u8..30 {
+        // A fresh time for each round: the target expires 60 s after it, so a
+        // slow round never sets a wait on an agent that has expired.
+        let round_now = Timestamp::now().0;
         let target = expiring_context(
             store.as_ref(),
             &format!("exp-race-t-{round}"),
             AgentKind::Agent,
-            base_now,
+            round_now,
             60,
             20 + round,
         )
@@ -5592,7 +5595,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
             board.id,
             None,
             &format!("Race wait {round}"),
-            base_now + 10 + i64::from(round),
+            round_now + 10,
         )
         .await?
         .item;
@@ -5628,7 +5631,10 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         let sweep_task = {
             let barrier = Arc::clone(&barrier);
             let store = Arc::clone(&store);
-            let admin_sweep = admin_sweep.clone();
+            let admin_sweep = WriteCtx {
+                now: Timestamp(round_now + 60_000),
+                ..admin_sweep.clone()
+            };
             tokio::spawn(async move {
                 barrier.wait().await;
                 store.expire_agents(&admin_sweep, 10).await

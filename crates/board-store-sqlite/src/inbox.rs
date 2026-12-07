@@ -741,6 +741,9 @@ pub(crate) fn notify_event(
     let Some(board_id) = event.board else {
         return Ok(());
     };
+    if is_expiry_marker(&event.body) {
+        return notify_expiry_marker(m, event, board_id);
+    }
     let relevant = matches!(
         &event.body,
         EventBody::BoardCreated { .. }
@@ -901,18 +904,7 @@ pub(crate) fn notify_event(
             subscriber_levels,
         })
     };
-    // The notice of an expiry marker goes to the asker of the wait only, so
-    // the states of the item (its status and its subscribers) are not read.
-    let expiry_marker = matches!(
-        &event.body,
-        EventBody::ItemUpdated { changes: Some(changes), .. }
-            if changes.iter().any(|change| matches!(
-                change,
-                board_core::ItemChange::WaitingOn { target_expired: true, .. }
-            ))
-    );
     let before = before_card
-        .filter(|_| !expiry_marker)
         .map(|item| {
             state(
                 item,
@@ -920,10 +912,7 @@ pub(crate) fn notify_event(
             )
         })
         .transpose()?;
-    let after = after_card
-        .filter(|_| !expiry_marker)
-        .map(|item| state(item, None))
-        .transpose()?;
+    let after = after_card.map(|item| state(item, None)).transpose()?;
     let board_watch_notifications = board_watch_notifications(m, event, &board)?;
     let MentionContext {
         item: mention_item,
@@ -1078,27 +1067,7 @@ pub(crate) fn notify_event(
         })
     });
     for notification in notifications {
-        admit_notification(
-            m,
-            Message {
-                id: MessageId::new(),
-                recipient: notification.recipient,
-                thread: None,
-                sender: None,
-                kind: MessageKind::Notification,
-                topic: Some(notification.topic),
-                subject: Some(notification.subject),
-                body: notification.body,
-                reference: Some(notification.reference),
-                created_at: m.ctx.now,
-                read_at: None,
-                instructions: None,
-                answers: notification.answers,
-                role: Some(notification.role),
-                urgency: None,
-                urgent: false,
-            },
-        )?;
+        admit_notification(m, notification_message(m, notification))?;
     }
     if let Some(item) = mention_item {
         let mut notice_agents = Vec::new();
@@ -1170,6 +1139,123 @@ pub(crate) fn notify_event(
                 )
                 .map_err(db::error)?;
         }
+    }
+    Ok(())
+}
+
+/// The inbox message of one notification.
+fn notification_message(m: &Mutation<'_>, notification: board_core::Notification) -> Message {
+    Message {
+        id: MessageId::new(),
+        recipient: notification.recipient,
+        thread: None,
+        sender: None,
+        kind: MessageKind::Notification,
+        topic: Some(notification.topic),
+        subject: Some(notification.subject),
+        body: notification.body,
+        reference: Some(notification.reference),
+        created_at: m.ctx.now,
+        read_at: None,
+        instructions: None,
+        answers: notification.answers,
+        role: Some(notification.role),
+        urgency: None,
+        urgent: false,
+    }
+}
+
+/// Whether `body` is the marker of a wait whose target expired.
+fn is_expiry_marker(body: &board_core::EventBody) -> bool {
+    matches!(
+        body,
+        board_core::EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(
+                change,
+                board_core::ItemChange::WaitingOn { target_expired: true, .. }
+            ))
+    )
+}
+
+/// The notice of an expiry marker. It goes to the asker of the wait only, so
+/// it reads the board id and slug, the asker and the settings: not the board
+/// data (its instructions), not the states or the subscribers of the item.
+fn notify_expiry_marker(
+    m: &mut Mutation<'_>,
+    event: &board_core::Event,
+    board_id: board_core::BoardId,
+) -> Result<()> {
+    let board_core::EventBody::ItemUpdated {
+        changes: Some(changes),
+        ..
+    } = &event.body
+    else {
+        return Ok(());
+    };
+    let Some(asker) = changes.iter().find_map(|change| match change {
+        board_core::ItemChange::WaitingOn { from, to, .. } => to
+            .as_ref()
+            .or(from.as_ref())
+            .and_then(|snapshot| snapshot.asker.as_deref()),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let slug: String = m
+        .conn
+        .query_row(
+            "SELECT slug FROM boards WHERE id=?",
+            [board_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db::error)?
+        .ok_or(StoreError::NotFound { what: "board" })?;
+    let active: bool = m
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state='active' \
+             AND (expires_at IS NULL OR expires_at>?))",
+            params![asker.id.to_string(), m.ctx.now.0],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    let active_agents = if active { vec![asker.id] } else { Vec::new() };
+    // The notice reads the id and the slug of the board only; the other
+    // fields of the summary are not read for a marker.
+    let summary = board_core::BoardSummary {
+        id: board_id,
+        slug: board_core::BoardSlug::parse(&slug).map_err(db::invalid)?,
+        name: String::new(),
+        description: String::new(),
+        move_policy: board_core::MovePolicy::default(),
+        estimate_scale: board_core::EstimateScale::default(),
+        instructions_version: 0,
+        version: 0,
+        created_by: asker.clone(),
+        created_at: event.at,
+        updated_at: event.at,
+    };
+    let notify_self = settings(m.conn)?.inbox.notify_self;
+    let notifications = board_core::notifications(board_core::NotificationChange {
+        event: &event.body,
+        board: &summary,
+        related_board_slug: None,
+        duplicate_canonical: None,
+        duplicate_canonical_owner: None,
+        before: None,
+        after: None,
+        members: &[],
+        active_agents: &active_agents,
+        thread_participants: &[],
+        reaction_recipient: None,
+        actor: m.ctx.actor.id(),
+        actor_name: &event.actor_name,
+        notify_self,
+        seq: event.seq,
+    });
+    for notification in notifications {
+        admit_notification(m, notification_message(m, notification))?;
     }
     Ok(())
 }

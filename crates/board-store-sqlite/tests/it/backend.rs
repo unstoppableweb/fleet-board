@@ -17558,3 +17558,237 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
     store.close().await?;
     Ok(())
 }
+
+/// No step of a marker stops the expiry sweep. One expiring agent has a wait
+/// on each of five boards. On four of them one thing is damaged: the status
+/// rows are missing, the card is unreadable, the slug is invalid, or the board
+/// data is unreadable. The sweep still commits: the agent is disabled, it has
+/// no membership, and each wait that can be shown gets its marker and one
+/// notice. A wait whose card or board slug cannot be read is skipped and
+/// leaves no event and no notice. The status rows and the board data are not
+/// read for a marker, so those two waits are marked. A sixth wait has an asker
+/// whose agent row is damaged: it is skipped, and no inbox event is published
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_never_fails_the_sweep() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-never-fails.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let asker = marker_agent(&store, "never-asker", None, 96, base_now).await?;
+    let target = marker_agent(&store, "never-target", Some(60), 97, base_now).await?;
+    let ctx = marker_context(&asker, 96, base_now + 1);
+    let target_ctx = marker_context(&target, 97, base_now + 1);
+    let mut cases = Vec::new();
+    for (index, name) in ["control", "status", "card", "slug", "data"]
+        .into_iter()
+        .enumerate()
+    {
+        let board = store
+            .create_board(
+                &ctx,
+                NewBoard {
+                    instructions: board_core::Instructions::empty(),
+                    project_statuses: None,
+                    slug: BoardSlug::parse(&format!("never-{name}"))?,
+                    name: format!("Never {name}"),
+                    description: String::new(),
+                    task_statuses: None,
+                },
+            )
+            .await?
+            .value
+            .board;
+        store.join_board(&target_ctx, board.id).await?;
+        let item = store
+            .create_item(
+                &ctx,
+                marker_new_item(board.id, &format!("Never {name}"))?,
+                None,
+            )
+            .await?
+            .value
+            .item;
+        store
+            .set_waiting(
+                &ctx,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target.id,
+                    question: board_core::WaitingQuestion::parse(&format!("Question {index}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        cases.push((name, board.id, item.id));
+    }
+    {
+        let connection = Connection::open(&path)?;
+        for (name, board, item) in &cases {
+            match *name {
+                "status" => {
+                    connection.pragma_update(None, "foreign_keys", false)?;
+                    connection
+                        .execute("DELETE FROM statuses WHERE board_id=?", [board.to_string()])?
+                }
+                "card" => connection.execute(
+                    "UPDATE items SET card='damaged' WHERE id=?",
+                    [item.to_string()],
+                )?,
+                "slug" => connection.execute(
+                    "UPDATE boards SET slug='not a slug!' WHERE id=?",
+                    [board.to_string()],
+                )?,
+                "data" => connection.execute(
+                    "UPDATE boards SET data='damaged' WHERE id=?",
+                    [board.to_string()],
+                )?,
+                _ => 0,
+            };
+        }
+    }
+    // A wait whose asker row is damaged is skipped and has no inbox event.
+    let damaged_asker = marker_agent(&store, "never-asker-b", None, 98, base_now).await?;
+    let damaged_ctx = marker_context(&damaged_asker, 98, base_now + 1);
+    let damaged_board = store
+        .create_board(
+            &damaged_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("never-asker")?,
+                name: "Never asker".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, damaged_board.id).await?;
+    let damaged_item = store
+        .create_item(
+            &damaged_ctx,
+            marker_new_item(damaged_board.id, "Never asker")?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &damaged_ctx,
+            damaged_item.id,
+            board_core::SetWaiting {
+                agent: target.id,
+                question: board_core::WaitingQuestion::parse("Question asker?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    Connection::open(&path)?.execute(
+        "UPDATE agents SET data='damaged' WHERE id=?",
+        [damaged_asker.id.to_string()],
+    )?;
+    let mut inbox_feed = store.inbox_feed();
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 61_000),
+        idempotency: None,
+        surface: None,
+    };
+    let swept = store
+        .expire_agents(&sweep, 10)
+        .await
+        .map_err(|error| format!("a damaged row stopped the sweep: {error}"))?;
+    assert_eq!(swept.value, vec![target.id]);
+    // The feed holds every event of the commit before the call returns.
+    let mut published = Vec::new();
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::ZERO, inbox_feed.recv()).await
+    {
+        published.push(event.recipient);
+    }
+    assert!(
+        !published.contains(&damaged_asker.id),
+        "a skipped wait has no inbox event"
+    );
+    assert!(
+        published.contains(&asker.id),
+        "the notices of the other waits are published"
+    );
+
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (state, memberships): (String, i64) = connection.query_row(
+        "SELECT state,(SELECT count(*) FROM board_members WHERE agent_id=agents.id) \
+         FROM agents WHERE id=?",
+        [target.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((state.as_str(), memberships), ("disabled", 0));
+    let marked: Vec<board_core::ItemId> = swept
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::EventBody::ItemUpdated {
+                changes: Some(changes),
+                item,
+                ..
+            } if changes.iter().any(|change| {
+                matches!(
+                    change,
+                    board_core::ItemChange::WaitingOn {
+                        target_expired: true,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                Some(item.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let notified: Vec<board_core::ItemId> = store
+        .list_inbox(
+            asker.id,
+            board_store::InboxFilter {
+                topic: Some(board_core::Topic::WaitingOn),
+                ..board_store::InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .iter()
+        .filter_map(|notice| notice.reference.as_ref().and_then(|r| r.item))
+        .collect();
+    for (name, _, item) in &cases {
+        let shown = !matches!(*name, "card" | "slug");
+        assert_eq!(
+            marked.contains(item),
+            shown,
+            "the marker of the {name} wait: expected {shown}"
+        );
+        assert_eq!(
+            notified.contains(item),
+            shown,
+            "the notice of the {name} wait: expected {shown}"
+        );
+    }
+    assert_eq!(marked.len(), 3);
+    assert_eq!(notified.len(), 3);
+    assert!(
+        !swept
+            .events
+            .iter()
+            .any(|event| event.item == Some(damaged_item.id)),
+        "the skipped wait has no event"
+    );
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}

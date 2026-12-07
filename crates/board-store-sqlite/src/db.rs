@@ -1788,7 +1788,26 @@ impl Mutation<'_> {
         item: Option<ItemId>,
         body: EventBody,
     ) -> Result<()> {
-        self.emit_inner(board, item, body, EventProject::FromItem, None, &[])
+        self.emit_inner(board, item, body, EventProject::FromItem, None, &[], true)
+    }
+
+    /// Emits an expiry marker: the card as stored, so no status lookup and no
+    /// before-state (the notice of a marker goes to the asker only).
+    pub(crate) fn emit_marker(
+        &mut self,
+        board: BoardId,
+        item: ItemId,
+        body: EventBody,
+    ) -> Result<()> {
+        self.emit_inner(
+            board,
+            Some(item),
+            body,
+            EventProject::FromItem,
+            None,
+            &[],
+            false,
+        )
     }
 
     pub(crate) fn emit_suppressing_recipients(
@@ -1805,6 +1824,7 @@ impl Mutation<'_> {
             EventProject::FromItem,
             None,
             suppressed_recipients,
+            true,
         )
     }
 
@@ -1825,6 +1845,7 @@ impl Mutation<'_> {
             EventProject::FromItem,
             Some(&before),
             &[],
+            true,
         )
     }
 
@@ -1842,9 +1863,14 @@ impl Mutation<'_> {
             EventProject::Explicit(project),
             None,
             &[],
+            true,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The four wrappers above pass their own parts; a struct would only rename them."
+    )]
     fn emit_inner(
         &mut self,
         board: impl Into<Option<BoardId>>,
@@ -1853,6 +1879,7 @@ impl Mutation<'_> {
         project_override: EventProject,
         before: Option<&ItemDetail>,
         suppressed_recipients: &[AgentId],
+        project_status: bool,
     ) -> Result<()> {
         let board = board.into();
         let tag = EventTag(rand::random());
@@ -1869,7 +1896,9 @@ impl Mutation<'_> {
             | EventBody::ItemReleased { item, .. }
             | EventBody::OwnerChanged { item, .. }
             | EventBody::SubscribersChanged { item, .. }
-            | EventBody::DescriptionRevisionsPurged { item } => {
+            | EventBody::DescriptionRevisionsPurged { item }
+                if project_status =>
+            {
                 project_status_category(self.conn, item)?;
             }
             _ => {}
