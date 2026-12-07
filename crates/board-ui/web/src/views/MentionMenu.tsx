@@ -103,7 +103,8 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   /** Re-reads the `@prefix` before the caret (after typing, a click or a caret move). */
   const update = (): void => {
     const caret = field.selectionStart ?? field.value.length;
-    const q = field.selectionEnd === caret ? mentionQuery(field.value, caret) : null;
+    // A field without focus starts no session and asks for no read.
+    const q = document.activeElement === field && field.selectionEnd === caret ? mentionQuery(field.value, caret) : null;
     if (q !== null) {
       members.want();
       setSession(true);
@@ -113,6 +114,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     if (q === null || before === null || before.start !== q.start) setActiveId(null);
   };
   const close = (): void => {
+    waiting = false;
     setQuery(null);
     setSession(false);
   };

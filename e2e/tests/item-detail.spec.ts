@@ -685,6 +685,126 @@ test("the mention lists: a waiting key is cancelled by the user's own change, an
   await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.title).toBe(`Ask @${tag}`);
 });
 
+// A list never starts, or comes back, in a field that has lost focus; a paste and a key of the input method cancel a waiting key.
+test("the mention lists: no editing session starts after the field loses focus, and a paste or an input-method key cancels a waiting key", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "mention-focus");
+  const tag = uniqueSlug("mf");
+  const target = await newAgent(state, `${tag}-b`, "agent", "Mention Target");
+  await joinBoard(state, board, target);
+  const other = await newAgent(state, `${tag}-a`, "agent", "Other Agent");
+  const created = await createTask(state, board, "Focus me");
+  await openItem(page, state, board, created.item.number);
+  const reads = await holdMemberRead(page);
+  // The lazy list's script, held on demand.
+  let chunkHeld = false;
+  let chunkRequested: () => void = () => undefined;
+  let chunkGate: Promise<void> = Promise.resolve();
+  let chunkRelease: () => void = () => undefined;
+  await page.route(/\/assets\/MentionMenu-[^/]+\.js$/, async (route) => {
+    if (chunkHeld) {
+      chunkRequested();
+      await chunkGate;
+    }
+    await route.fallback();
+  });
+  const panel = itemPanel(page);
+  const rows = panel.locator('[data-testid="mention-option"]');
+  const fresh = async (): Promise<void> => {
+    await page.reload();
+    await expect(itemPanel(page)).toHaveAttribute("data-loaded", "true", { timeout: 10_000 });
+    await page.mouse.move(0, 0);
+  };
+  const description = panel.locator('[data-testid="description-editor"]');
+  const box = panel.locator('[data-testid="comment-text"]');
+  const chips = box.locator('[data-testid="mention-chip"]');
+  const lists = [
+    {
+      field: description,
+      key: "Tab",
+      open: async (): Promise<void> => {
+        await panel.locator('[data-testid="description-edit"]').click();
+        await description.fill("Ask ");
+      },
+      nothing: async (): Promise<void> => expect(await description.inputValue(), "nothing was picked").toBe(`Ask @${tag}`),
+    },
+    {
+      field: box,
+      key: "Enter",
+      open: async (): Promise<void> => box.click(),
+      nothing: async (): Promise<void> => expect(chips, "nothing was picked").toHaveCount(0),
+    },
+  ];
+  /** The key is pressed while the member read is held: it waits. */
+  const waiting = async (list: (typeof lists)[number]): Promise<void> => {
+    await fresh();
+    await list.open();
+    reads.hold();
+    await list.field.pressSequentially(`@${tag}`);
+    await expect(rows.first()).toHaveAttribute("data-agent", other.agent.id);
+    await list.field.press(list.key);
+    await frames(page);
+  };
+  /** The member read ends and the editor has applied it. */
+  const ranked = async (field: Locator): Promise<void> => {
+    reads.release();
+    await expect(field, "the editor applied the member read").toHaveAttribute("data-members", "ranked");
+    await frames(page);
+  };
+  const noSession = async (field: Locator): Promise<void> => {
+    await expect(field).not.toHaveAttribute("data-members");
+    await expect(field).toHaveAttribute("aria-expanded", "false");
+    await expect(rows).toHaveCount(0);
+  };
+
+  // The script of the list arrives after the field lost focus: the list starts nothing.
+  await fresh();
+  await panel.locator('[data-testid="description-edit"]').click();
+  await description.fill("Ask ");
+  chunkHeld = true;
+  const requested = new Promise<void>((done) => (chunkRequested = done));
+  chunkGate = new Promise<void>((done) => (chunkRelease = done));
+  await description.pressSequentially(`@${tag}`);
+  await requested;
+  await description.blur();
+  chunkHeld = false;
+  chunkRelease();
+  await expect(description, "the list mounted").toHaveAttribute("role", "combobox");
+  await frames(page);
+  await noSession(description);
+
+  for (const list of lists) {
+    // The member read ends after the field lost focus: no list and no state come back.
+    await waiting(list);
+    await list.field.blur();
+    const ended = page.waitForResponse((response) => (response.request().postData() ?? "").includes('"list_members"'));
+    reads.release();
+    await ended;
+    await frames(page);
+    await noSession(list.field);
+    await list.nothing();
+
+    // A key of the input method is a key the user pressed: the waiting key is dropped.
+    await waiting(list);
+    await list.field.evaluate((el) => {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "a", isComposing: true, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Process", keyCode: 229, bubbles: true, cancelable: true }));
+    });
+    await ranked(list.field);
+    await list.nothing();
+  }
+
+  // A paste that leaves the query as it is (an empty clipboard) is an edit the user made: the waiting key is dropped.
+  await waiting(lists[1]!);
+  await box.evaluate((el) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", "");
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  await ranked(box);
+  await lists[1]!.nothing();
+});
+
 test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-in human", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "pickers");

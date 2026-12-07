@@ -435,6 +435,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
   const restore = (from: Snapshot[], to: Snapshot[]): void => {
     const target = from.pop();
     if (target === undefined || props.readOnly) return;
+    touched += 1;
     to.push(snapshot());
     burst = null;
     render(target.segments, target.pos);
@@ -464,6 +465,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
    * each is one step of the undo history.
    */
   const apply = (edit: { segments: Segment[]; pos: Pos }): void => {
+    touched += 1;
     record();
     burst = null;
     const result = demoteChips(edit.segments, edit.pos);
@@ -482,7 +484,8 @@ export function RichInput(props: RichInputProps): JSX.Element {
       setSession(false);
       return;
     }
-    const range = selectionRange(root);
+    // An editor without focus starts no session and asks for no read.
+    const range = document.activeElement === root ? selectionRange(root) : null;
     const q = range !== null && range.from === range.to ? queryAt(model(), range.to) : null;
     if (q !== null) {
       members()?.want();
@@ -538,9 +541,9 @@ export function RichInput(props: RichInputProps): JSX.Element {
    * both boxes runs after this guard).
    */
   const onKeyDown = (e: KeyboardEvent): void => {
+    if (!MODIFIER_KEYS.has(e.key)) touched += 1;
     // The input method's own keys: left to it (its default commits the conversion).
     if (e.isComposing || e.keyCode === 229) return;
-    if (!MODIFIER_KEYS.has(e.key)) touched += 1;
     // Safari's commit Enter after `compositionend`: swallowed, so neither the browser nor the editor adds a newline.
     if (e.key === "Enter" && performance.now() - compositionEnded < 500) {
       e.preventDefault();
@@ -894,6 +897,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
           update();
         }}
         onBlur={() => {
+          waiting = false;
           setQuery(null);
           setSession(false);
         }}
