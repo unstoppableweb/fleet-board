@@ -375,6 +375,8 @@ export class BoardStore {
   private overflow = false;
   /** Cards the store does not hold whose `item_updated` came without a status category: read, not stored. */
   private incomplete = new Set<ItemId>();
+  /** The newest version seen in an incomplete event for a card the store does not hold: an older card is not stored. */
+  private floor = new Map<ItemId, number>();
   /** The item kind this view shows; events about the other kind's items are skipped. */
   readonly kind: ItemKind;
   /** The signed-in agent, whose membership events the view follows. */
@@ -581,6 +583,7 @@ export class BoardStore {
       this.projectOrder = null;
       this.overflow = false;
       this.incomplete.clear();
+      this.floor.clear();
 
       const ordered = [...snapshot.columns].sort((a, b) => a.status.position - b.status.position);
       for (const column of ordered) {
@@ -851,7 +854,11 @@ export class BoardStore {
             this.applyCategory(item, event.seq);
           } else if (item !== undefined && event.kind === "item_updated" && item.status_category === undefined && !this.cards.has(item.id)) {
             // A card without a status category is incomplete: a card that is not held is read, not stored from this event.
-            if (this.mayHold(item)) this.incomplete.add(item.id);
+            if (this.mayHold(item)) {
+              this.incomplete.add(item.id);
+              this.floor.set(item.id, Math.max(this.floor.get(item.id) ?? 0, item.version));
+              if (this.floor.size > this.mapLimit) this.overflow = true;
+            }
           } else if (item !== undefined) this.mergeCard(item, event.seq);
           break;
         }
@@ -1464,6 +1471,7 @@ export class BoardStore {
       this.cardCounterSeq.delete(id);
       this.changedCards.add(id);
     }
+    this.floor.delete(id);
     this.activitySeq.delete(id);
     this.pendingActivity.delete(id);
     this.removeUnplaced(id);
@@ -1507,6 +1515,13 @@ export class BoardStore {
     if (this.currentBoard !== null && card.board_id !== undefined && card.board_id !== this.currentBoard.id) return false;
     this.departed.delete(card.id);
     const previous = this.cards.get(card.id);
+    if (previous === undefined) {
+      const seen = this.floor.get(card.id);
+      if (seen !== undefined) {
+        if (card.version < seen) return false;
+        this.floor.delete(card.id);
+      }
+    }
     if (previous !== undefined && (allowEqual ? card.version < previous.version : card.version <= previous.version)) {
       this.mergeIncomingCounters(previous, card, sourceSeq);
       return false;

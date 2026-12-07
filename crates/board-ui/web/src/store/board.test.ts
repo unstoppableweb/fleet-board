@@ -1660,6 +1660,41 @@ describe("BoardController items of both kinds", () => {
     controller.applyEvent(event(boardA, 6, "item_updated", { item: card("tsk_4", todo, "a3", 2), fields: ["waiting_on"] }));
     expect(controller.store.card("tsk_4" as ItemId)).toBeUndefined();
     expect(reads()).toBe(0);
+
+  });
+
+  it("keeps the newest version it has seen for a card it does not hold, and a read that finishes late does not replace a newer version", async () => {
+    const fake = deferredRpc();
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [card("tsk_1", todo, "a0", 1, { status_category: "active" })], total: 3, next: "more" },
+      { status: status(doing, 1), total: 0 },
+    ]));
+    const five = "tsk_5" as ItemId;
+    controller.applyEvent(event(boardA, 2, "item_updated", { item: card("tsk_5", todo, "a4", 3), fields: ["waiting_on"] }));
+    fake.reject("get_item", { code: "internal" });
+    await flush();
+    // A later incomplete event at a lower version leaves the newest version at 3.
+    controller.applyEvent(event(boardA, 3, "item_updated", { item: card("tsk_5", todo, "a4", 2), fields: ["waiting_on"] }));
+    fake.reject("get_item", { code: "internal" });
+    await flush();
+    // Also when the read fails: a page read at a lower version does not store the card.
+    let loading = controller.loadMore(todo);
+    fake.resolve("list_items", page(boardA, 3, [card("tsk_5", todo, "a4", 2, { status_category: "active" })], "more"));
+    await loading;
+    expect(controller.store.card(five)).toBeUndefined();
+    loading = controller.loadMore(todo);
+    fake.resolve("list_items", page(boardA, 3, [card("tsk_5", todo, "a4", 3, { status_category: "active" })]));
+    await loading;
+    expect(controller.store.card(five)).toMatchObject({ version: 3 });
+
+    // A read that finishes late does not replace a newer version.
+    const six = "tsk_6" as ItemId;
+    controller.applyEvent(event(boardA, 4, "item_updated", { item: card("tsk_6", todo, "a5", 3), fields: ["waiting_on"] }));
+    controller.applyEvent(event(boardA, 5, "item_updated", { item: card("tsk_6", todo, "a5", 4, { status_category: "active", title: "Newer" }), fields: ["title"] }));
+    expect(controller.store.card(six)).toMatchObject({ version: 4, title: "Newer" });
+    fake.resolve("get_item", { item: card("tsk_6", todo, "a5", 3, { status_category: "active" }), cursor: cursor(boardA, 5) });
+    await flush();
+    expect(controller.store.card(six)).toMatchObject({ version: 4, title: "Newer" });
   });
 
   it("keeps the board's projects for the task view's filter, by version and with tombstones", async () => {
