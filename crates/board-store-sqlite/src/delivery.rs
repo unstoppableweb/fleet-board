@@ -1446,8 +1446,9 @@ fn expired_row(row: &rusqlite::Row<'_>) -> Option<Expired> {
     })
 }
 
-/// Whether the stored records name the row's own channel, batch and owner:
-/// the one place where every identity field is compared.
+/// Whether the batch record and the channel record name the row's own
+/// channel, batch and owner. The check of the agent record is in
+/// `health_records`.
 fn names_the_row(expired: &Expired, batch: &DeliveryBatch, channel: &DeliveryChannel) -> bool {
     batch.channel.id == expired.channel
         && batch.key == expired.key
