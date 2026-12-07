@@ -57,7 +57,10 @@ and End move the current row while focus stays in the field; Enter or a
 click picks. The current row takes the hover wash, never the accent. It
 owns the `combobox`, `listbox` and `option` roles and its empty ("No
 matches") and loading states. The `@` mention list is one: members first,
-then other agents and humans.
+then other agents and humans. Until the member read has ended, the list is
+ranked by handle only: Enter or Tab pressed then waits for the read and picks
+the first row of the final ranking, and a row the user moved to keeps the
+highlight when the list is ranked again.
 
 ## Popovers
 

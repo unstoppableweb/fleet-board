@@ -313,25 +313,50 @@ test("@mentions: the autocomplete inserts @name, a comment and a renamed title r
   const state = readState();
   const errors = watchErrors(page);
   const board = await createBoard(state, "mentions");
-  const target = await newAgent(state, "mention-target", "agent", "Mention Target");
+  // Handles of this run only (earlier runs on the same daemon leave agents too): the list holds just these two.
+  const tag = uniqueSlug("mn");
+  const target = await newAgent(state, `${tag}-b`, "agent", "Mention Target");
   await joinBoard(state, board, target);
+  // Not a member: its handle sorts before the target's.
+  const other = await newAgent(state, `${tag}-a`, "agent", "Other Agent");
   const created = await createTask(state, board, "Mention me");
   const ref = `${board}#${created.item.number}`;
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
+  // The board's members read, held on demand: each list ranks by handle only until it ends.
+  let holding = false;
+  let gate: Promise<void> = Promise.resolve();
+  let endRead: () => void = () => undefined;
+  await routeRpc(page, async (method) => {
+    if (holding && method === "list_members") await gate;
+    return false;
+  });
+  const holdMembers = (): void => {
+    holding = true;
+    gate = new Promise<void>((done) => (endRead = done));
+  };
+  const releaseMembers = (): void => {
+    holding = false;
+    endRead();
+  };
 
   // Comment (the rich input): `@` and a prefix open the list (board members first); Enter picks a chip.
+  // Pressed before the member read ends, Enter waits for it and then takes the member, not the first row of the list by handle.
   const box = panel.locator('[data-testid="comment-text"]');
   await box.click();
   await expect(box).toHaveAttribute("role", "combobox");
-  await box.pressSequentially("@mention-tar");
+  holdMembers();
+  await box.pressSequentially(`@${tag}`);
   // An option names its agent by id, never by handle.
   const option = panel.locator(`[data-testid="mention-option"][data-agent="${target.agent.id}"]`);
   await expect(option).toBeVisible();
-  await expect(option).toHaveAttribute("data-member", "true");
-  await expect(box).toHaveAttribute("aria-activedescendant", (await option.getAttribute("id")) ?? "");
-  await box.press("Enter");
+  await expect(panel.locator('[data-testid="mention-option"]').first()).toHaveAttribute("data-agent", other.agent.id);
+  await expect(option).toHaveAttribute("data-member", "false");
   const chip = box.locator('[data-testid="mention-chip"]');
+  await box.press("Enter");
+  await frames(page);
+  await expect(chip, "the key waits for the member read").toHaveCount(0);
+  releaseMembers();
   await expect(chip).toHaveCount(1);
   await expect(chip).toHaveAttribute("aria-label", `@${target.agent.name}`);
   await expect(chip).toHaveAttribute("data-kind", "agent");
@@ -358,9 +383,17 @@ test("@mentions: the autocomplete inserts @name, a comment and a renamed title r
   const title = panel.locator('[data-testid="title-input"]');
   await expect(title).toBeFocused();
   await title.fill("Ask ");
-  await title.pressSequentially("@mention-tar");
+  // The title list reads the members on its own: held again, Tab waits for the member as well.
+  holdMembers();
+  await title.pressSequentially(`@${tag}`);
   await expect(option).toBeVisible();
+  await expect(panel.locator('[data-testid="mention-option"]').first()).toHaveAttribute("data-agent", other.agent.id);
+  await expect(option).toHaveAttribute("data-member", "false");
   await title.press("Tab");
+  await frames(page);
+  expect(await title.inputValue(), "the key waits for the member read").toBe(`Ask @${tag}`);
+  releaseMembers();
+  await expect(title).toHaveValue(`Ask @${target.agent.name} `);
   await title.pressSequentially("now");
   await title.press("Enter");
   await expect(panel.locator('[data-testid="title-editor"]')).toHaveCount(0);

@@ -22,7 +22,7 @@
 // pure operation and rebuild it. Agent-written names are text nodes only.
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import type { Agent, BoardRole } from "../api/types";
-import { listMemberRoles, suggestAgents } from "../mentionSuggest";
+import { highlightedIndex, listMemberRoles, suggestAgents } from "../mentionSuggest";
 import { chipStatus, deleteBackward, deleteForward, demoteChips, normalize, parseText, pick, queryAt, replaceRange, serialize, sliceSegments, type ChipAgent, type Pos, type RichQuery, type Segment } from "../richText";
 import { noteEdit } from "../navGuard";
 import { minuteNow } from "./clock";
@@ -79,21 +79,29 @@ function loadMark(): Promise<MarkModule> {
   return markPending;
 }
 
-/** Each directory's member roles (one panel's board), read once when first needed. */
-const memberRoles = new WeakMap<MentionDirectory, { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; want: () => void }>();
+/** Each directory's member roles (one panel's board), read once when first needed; `settled` once that read has ended. */
+const memberRoles = new WeakMap<MentionDirectory, { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; settled: Accessor<boolean>; want: () => void }>();
 
-function rolesOf(directory: MentionDirectory): { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; want: () => void } {
+function rolesOf(directory: MentionDirectory): { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; settled: Accessor<boolean>; want: () => void } {
   let entry = memberRoles.get(directory);
   if (entry === undefined) {
     const [roles, setRoles] = createSignal<ReadonlyMap<string, BoardRole | undefined>>(new Map());
+    const [settled, setSettled] = createSignal(false);
     let asked = false;
     entry = {
       roles,
+      settled,
       want: () => {
         if (asked) return;
         asked = true;
         // Without the list, suggestions are not ranked by membership and chips show no role.
-        listMemberRoles(directory.rpc, directory.boardId).then(setRoles, () => undefined);
+        listMemberRoles(directory.rpc, directory.boardId).then(
+          (read) => {
+            setRoles(read);
+            setSettled(true);
+          },
+          () => setSettled(true),
+        );
       },
     };
     memberRoles.set(directory, entry);
@@ -256,7 +264,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
   let root!: HTMLDivElement;
   const listId = `rich-mention-list-${(inputs += 1)}`;
   const directory = (): MentionDirectory | undefined => props.directory;
-  const members = (): { roles: Accessor<ReadonlyMap<string, BoardRole | undefined>>; want: () => void } | undefined => {
+  const members = (): ReturnType<typeof rolesOf> | undefined => {
     const d = directory();
     return d === undefined ? undefined : rolesOf(d);
   };
@@ -303,7 +311,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
   const model = (): Segment[] => readModel(root, chipName);
 
   const [query, setQuery] = createSignal<RichQuery | null>(null);
-  const [active, setActive] = createSignal(0);
+  /** The agent the user moved to (arrow keys, the pointer); null: the first row. */
+  const [activeId, setActiveId] = createSignal<string | null>(null);
+  /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended. */
+  let waiting = false;
   const [empty, setEmpty] = createSignal(true);
   /** Bumped whenever chips may have been added or removed: their statuses are refreshed. */
   const [chips, bumpChips] = createSignal(0, { equals: false });
@@ -322,7 +333,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
     return suggestAgents((d.agents() ?? []).filter(mentionable), ids, q.prefix);
   });
   const open = (): boolean => suggestions().length > 0;
-  const selected = (): number => Math.min(active(), Math.max(0, suggestions().length - 1));
+  const selected = (): number => highlightedIndex(suggestions(), activeId());
   const optionId = (index: number): string => `${listId}-${index}`;
 
   // ---- Rendering the model --------------------------------------------------------
@@ -446,6 +457,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
   const update = (): void => {
     // A read-only box (posting, posted) offers no picks.
     if (directory() === undefined || props.readOnly) {
+      waiting = false;
       setQuery(null);
       return;
     }
@@ -457,10 +469,12 @@ export function RichInput(props: RichInputProps): JSX.Element {
     }
     const before = query();
     setQuery(q);
-    if (q === null || before === null || before.start !== q.start) setActive(0);
+    if (q === null || before === null || before.start !== q.start) setActiveId(null);
+    // A waiting key belongs to the text it was pressed on; a re-read that finds the same text keeps it.
+    if (q === null || before === null || before.start !== q.start || before.prefix !== q.prefix) waiting = false;
   };
 
-  const choose = (agent: Agent | undefined): void => {
+  const choose =(agent: Agent | undefined): void => {
     const q = query();
     if (agent === undefined || q === null) return;
     setQuery(null);
@@ -468,6 +482,17 @@ export function RichInput(props: RichInputProps): JSX.Element {
     apply(pick(model(), q, { id: agent.id, name: agent.name }));
     root.focus();
   };
+  // The waiting key takes the first row of the final ranking once the member read has ended.
+  createEffect(
+    on(
+      () => members()?.settled() ?? true,
+      (ended) => {
+        if (!ended || !waiting) return;
+        waiting = false;
+        choose(suggestions()[selected()]);
+      },
+    ),
+  );
 
   // ---- Events ------------------------------------------------------------------------
 
@@ -496,10 +521,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
       let taken = true;
       switch (e.key) {
         case "ArrowDown":
-          setActive((selected() + 1) % count);
+          setActiveId(suggestions()[(selected() + 1) % count]?.id ?? null);
           break;
         case "ArrowUp":
-          setActive((selected() + count - 1) % count);
+          setActiveId(suggestions()[(selected() + count - 1) % count]?.id ?? null);
           break;
         case "Enter":
         case "Tab": {
@@ -517,11 +542,14 @@ export function RichInput(props: RichInputProps): JSX.Element {
             taken = false;
             break;
           }
-          choose(suggestions()[selected()]);
+          // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
+          if (!(members()?.settled() ?? true) && activeId() === null) waiting = true;
+          else choose(suggestions()[selected()]);
           break;
         }
         case "Escape":
           // Closes the list only: not the editor, not the panel.
+          waiting = false;
           setQuery(null);
           break;
         default:
@@ -848,7 +876,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
                   e.preventDefault();
                   choose(agent);
                 }}
-                onMouseEnter={() => setActive(index())}
+                onMouseEnter={() => setActiveId(agent.id)}
               >
                 <strong class="mention-option-name">{redactText(`@${agent.name}`)}</strong>
                 <Show when={agent.display_name && agent.display_name !== agent.name}>

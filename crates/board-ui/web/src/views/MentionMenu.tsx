@@ -7,30 +7,38 @@
 // a combobox (`aria-expanded`, `aria-activedescendant`); a key it takes stops
 // there, so the field's own handlers (Enter saves a title, Escape closes the
 // panel) never see it. Until it loads the field is a plain input.
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import type { Agent } from "../api/types";
-import { insertMention, listMemberIds, mentionQuery, suggestAgents, type MentionQuery } from "../mentionSuggest";
+import { highlightedIndex, insertMention, listMemberIds, mentionQuery, suggestAgents, type MentionQuery } from "../mentionSuggest";
 import type { MentionDirectory, MentionMenuHost } from "./MentionField";
 import { redactText } from "../safeLinks";
 import { DeliveryMark } from "./DeliveryMark";
 
 let lists = 0;
 
-/** Each directory's member ids (one panel's board), read once when its list is first used. */
-const memberLists = new WeakMap<MentionDirectory, { ids: Accessor<ReadonlySet<string>>; want: () => void }>();
+/** Each directory's member ids (one panel's board), read once when its list is first used; `settled` once that read has ended. */
+const memberLists = new WeakMap<MentionDirectory, { ids: Accessor<ReadonlySet<string>>; settled: Accessor<boolean>; want: () => void }>();
 
-function membersOf(directory: MentionDirectory): { ids: Accessor<ReadonlySet<string>>; want: () => void } {
+function membersOf(directory: MentionDirectory): { ids: Accessor<ReadonlySet<string>>; settled: Accessor<boolean>; want: () => void } {
   let entry = memberLists.get(directory);
   if (entry === undefined) {
     const [ids, setIds] = createSignal<ReadonlySet<string>>(new Set());
+    const [settled, setSettled] = createSignal(false);
     let asked = false;
     entry = {
       ids,
+      settled,
       want: () => {
         if (asked) return;
         asked = true;
         // Without the list, suggestions are just not ranked by membership.
-        listMemberIds(directory.rpc, directory.boardId).then(setIds, () => undefined);
+        listMemberIds(directory.rpc, directory.boardId).then(
+          (read) => {
+            setIds(read);
+            setSettled(true);
+          },
+          () => setSettled(true),
+        );
       },
     };
     memberLists.set(directory, entry);
@@ -46,7 +54,10 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
   const listId = `mention-list-${(lists += 1)}`;
   const members = membersOf(host.directory);
   const [query, setQuery] = createSignal<MentionQuery | null>(null);
-  const [active, setActive] = createSignal(0);
+  /** The agent the user moved to (arrow keys, the pointer); null: the first row. */
+  const [activeId, setActiveId] = createSignal<string | null>(null);
+  /** An Enter or Tab pressed before the member ranking was final: it picks once the read has ended. */
+  let waiting = false;
   const suggestions = createMemo((): Agent[] => {
     const q = query();
     if (q === null) return [];
@@ -56,7 +67,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     return suggestAgents(host.directory.agents() ?? [], members.ids(), q.prefix).filter((agent) => redactText(`@${agent.name}`) === `@${agent.name}`);
   });
   const open = (): boolean => suggestions().length > 0;
-  const selected = (): number => Math.min(active(), Math.max(0, suggestions().length - 1));
+  const selected = (): number => highlightedIndex(suggestions(), activeId());
   const optionId = (index: number): string => `${listId}-${index}`;
 
   field.setAttribute("role", "combobox");
@@ -75,9 +86,12 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     if (q !== null) members.want();
     const before = query();
     setQuery(q);
-    if (q === null || before === null || before.start !== q.start) setActive(0);
+    if (q === null || before === null || before.start !== q.start) setActiveId(null);
+    // A waiting key belongs to the text it was pressed on; a re-read that finds the same text keeps it.
+    if (q === null || before === null || before.start !== q.start || before.prefix !== q.prefix) waiting = false;
   };
   const close = (): void => {
+    waiting = false;
     setQuery(null);
   };
   const pick = (agent: Agent | undefined): void => {
@@ -91,6 +105,14 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     field.dispatchEvent(new Event("input", { bubbles: true }));
     field.focus();
   };
+  // The waiting key takes the first row of the final ranking once the member read has ended.
+  createEffect(
+    on(members.settled, (ended) => {
+      if (!ended || !waiting) return;
+      waiting = false;
+      pick(suggestions()[selected()]);
+    }),
+  );
   /** Takes the keys an open list handles; any other key is left to the field. */
   // (`Event`: the field is a textarea or an input, whose listener types differ.)
   const onKeyDown = (event: Event): void => {
@@ -99,17 +121,20 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
     const count = suggestions().length;
     switch (e.key) {
       case "ArrowDown":
-        setActive((selected() + 1) % count);
+        setActiveId(suggestions()[(selected() + 1) % count]?.id ?? null);
         break;
       case "ArrowUp":
-        setActive((selected() + count - 1) % count);
+        setActiveId(suggestions()[(selected() + count - 1) % count]?.id ?? null);
         break;
       case "Enter":
       case "Tab":
-        pick(suggestions()[selected()]);
+        // Before the member ranking is final the first row is not settled: the key waits for it, unless the user moved to a row.
+        if (!members.settled() && activeId() === null) waiting = true;
+        else pick(suggestions()[selected()]);
         break;
       case "Escape":
         // Closes the list only: not the editor, not the panel.
+        waiting = false;
         setQuery(null);
         break;
       default:
@@ -156,7 +181,7 @@ export function MentionMenu(host: MentionMenuHost): JSX.Element {
                 e.preventDefault();
                 pick(agent);
               }}
-              onMouseEnter={() => setActive(index())}
+              onMouseEnter={() => setActiveId(agent.id)}
             >
               <strong class="mention-option-name">{redactText(`@${agent.name}`)}</strong>
               <Show when={agent.display_name && agent.display_name !== agent.name}>

@@ -45,6 +45,12 @@ export function suggestAgents(agents: readonly Agent[], members: ReadonlySet<str
   return matches.slice(0, limit);
 }
 
+/** The row to highlight: the agent the user moved to (arrow keys, the pointer) while it is listed, else the first. */
+export function highlightedIndex(rows: readonly { id: string }[], activeId: string | null): number {
+  const at = activeId === null ? -1 : rows.findIndex((row) => row.id === activeId);
+  return at < 0 ? 0 : at;
+}
+
 /** The value and caret after picking `name` for `query` (typed up to `caret`): `@name ` replaces `@prefix`. */
 export function insertMention(value: string, query: MentionQuery, caret: number, name: string): { value: string; caret: number } {
   const inserted = `@${name} `;
