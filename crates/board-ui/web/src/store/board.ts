@@ -115,10 +115,16 @@ interface ColumnState {
   retryAt: number;
   /** Automatic paging gave up; only a manual retry requests again. */
   failed: boolean;
+  /**
+   * The highest (rank, id) the pages of this generation covered, whether or not
+   * the store kept each row (the column's start is the low end). A card at or
+   * below it belongs in `ids`; one above it waits for a page.
+   */
+  bound: Pick<ItemCard, "rank" | "id"> | undefined;
 }
 
 function newColumn(generation: number, total = 0, next?: PageToken): ColumnState {
-  return { ids: [], total, next, loading: false, generation, stale: false, failures: 0, retryAt: 0, failed: false };
+  return { ids: [], total, next, loading: false, generation, stale: false, failures: 0, retryAt: 0, failed: false, bound: undefined };
 }
 
 /** The counter map's entry for one item: each counter's value and the seq of its event. */
@@ -603,6 +609,7 @@ export class BoardStore {
           this.activitySeq.set(card.id, this.currentLastSeq);
           state.ids.push(card.id);
           this.changedCards.add(card.id);
+          if (state.bound === undefined || compareCards(card, state.bound) > 0) state.bound = { rank: card.rank, id: card.id };
         }
         this.changedColumns.add(column.status.id);
       }
@@ -986,9 +993,11 @@ export class BoardStore {
         for (const id of column.ids) this.addUnplaced(id, status);
         column.ids = [];
         column.stale = false;
+        column.bound = undefined;
       }
-      const lastId = column.ids[column.ids.length - 1];
-      const priorBoundary = lastId === undefined ? undefined : this.cards.get(lastId);
+      for (const card of page.items) {
+        if (card.status_id === status && (column.bound === undefined || compareCards(card, column.bound) > 0)) column.bound = { rank: card.rank, id: card.id };
+      }
       const sourceSeq = cursorSeq(page.cursor);
       // Re-ranking does not bump versions: an equal version replaces a stale rank.
       for (const card of page.items) this.mergeCard(card, sourceSeq, this.staleRank.has(card.id), false);
@@ -997,7 +1006,7 @@ export class BoardStore {
       column.failures = 0;
       column.retryAt = 0;
       column.failed = false;
-      this.placeInRange(status, page.items, priorBoundary);
+      this.placeInRange(status);
       this.markColumn(status);
     });
     return true;
@@ -1686,9 +1695,7 @@ export class BoardStore {
       this.addUnplaced(card.id, card.status_id);
       return;
     }
-    const lastId = column.ids[column.ids.length - 1];
-    const last = lastId === undefined ? undefined : this.cards.get(lastId);
-    if (column.next !== undefined && (last === undefined || compareCards(card, last) > 0)) {
+    if (column.next !== undefined && (column.bound === undefined || compareCards(card, column.bound) > 0)) {
       this.addUnplaced(card.id, card.status_id);
       return;
     }
@@ -1737,7 +1744,7 @@ export class BoardStore {
     if (ids?.size === 0) this.unplacedByStatus.delete(status);
   }
 
-  private placeInRange(status: StatusId, pageCards: readonly ItemCard[], priorBoundary: ItemCard | undefined): void {
+  private placeInRange(status: StatusId): void {
     const column = this.columns.get(status);
     const unplaced = this.unplacedByStatus.get(status);
     if (column === undefined) return;
@@ -1753,10 +1760,7 @@ export class BoardStore {
       return;
     }
 
-    let boundary = priorBoundary;
-    for (const card of pageCards) {
-      if (card.status_id === status && (boundary === undefined || compareCards(card, boundary) > 0)) boundary = card;
-    }
+    const boundary = column.bound;
     if (boundary === undefined) return;
 
     for (let index = 0; index < column.ids.length;) {
