@@ -1535,6 +1535,16 @@ pub mod test_support {
             .store(cap, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether a frozen delivery of a notice leaves out the item title (the
+    /// notice of an expired wait target), read on a connection to the store.
+    pub fn hides_item_title(
+        conn: &rusqlite::Connection,
+        topic: Option<board_core::Topic>,
+        seq: Option<board_core::Seq>,
+    ) -> Result<bool, board_store::StoreError> {
+        crate::delivery::hides_item_title(conn, topic, seq)
+    }
+
     /// Sets the clock that write jobs read on the writer thread when they start.
     pub fn set_writer_clock(
         store: &crate::SqliteStore,

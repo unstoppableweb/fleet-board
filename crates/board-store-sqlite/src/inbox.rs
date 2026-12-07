@@ -892,7 +892,18 @@ pub(crate) fn notify_event(
             subscriber_levels,
         })
     };
+    // The notice of an expiry marker goes to the asker of the wait only, so
+    // the states of the item (its status and its subscribers) are not read.
+    let expiry_marker = matches!(
+        &event.body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(
+                change,
+                board_core::ItemChange::WaitingOn { target_expired: true, .. }
+            ))
+    );
     let before = before_card
+        .filter(|_| !expiry_marker)
         .map(|item| {
             state(
                 item,
@@ -900,7 +911,10 @@ pub(crate) fn notify_event(
             )
         })
         .transpose()?;
-    let after = after_card.map(|item| state(item, None)).transpose()?;
+    let after = after_card
+        .filter(|_| !expiry_marker)
+        .map(|item| state(item, None))
+        .transpose()?;
     let board_watch_notifications = board_watch_notifications(m, event, &board)?;
     let MentionContext {
         item: mention_item,

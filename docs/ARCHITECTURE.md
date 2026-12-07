@@ -482,19 +482,20 @@ that duplicate's board.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It finds every item with an active wait on the agent through the
-    `items_waiting_on` index and writes one `item_updated` event for each item,
-    in the order the waits began. The `waiting_on` change of that event has
-    `from` and `to` equal to the unchanged wait snapshot and
-    `target_expired: true`. The card does not change: no save, no version bump,
-    and `waiting_on`, `wait_id` and the question stay. The sweep reads the ids
-    of the waits first and then one stored card at a time. The notice rules
-    send one `waiting_on` notice to the wait's asker only. Its subject is
-    "Wait target expired". Its body names the target, the board slug and the
-    item number only, and never includes the item title or the question text.
-    A wait with no recorded asker creates no notice.
-    Human wait targets and manual disables by an administrator are not
-    covered. `set_waiting` and `reactivate_wait` also refuse a target whose
-    `expires_at` has passed at the time of the write.
+    `items_waiting_since` index and writes one `item_updated` event for each
+    item, in the order the waits began (`waiting_since`, then the item id).
+    The `waiting_on` change of that event has `from` and `to` equal to the
+    unchanged wait snapshot and `target_expired: true`. The card does not
+    change: no save, no version bump, and `waiting_on`, `wait_id` and the
+    question stay. The sweep reads the ids of the waits first and then one
+    stored card at a time. A wait whose card cannot be shown gets no marker;
+    the agent is still disabled. The notice rules send one `waiting_on`
+    notice to the wait's asker only. Its subject is "Wait target expired". Its
+    body names the target, the board slug and the item number only, and never
+    includes the item title or the question text. A wait with no recorded
+    asker creates no notice. Human wait targets and manual disables by an
+    administrator are not covered. `set_waiting` and `reactivate_wait` also
+    refuse a target whose `expires_at` has passed at the time of the write.
   - Owners and subscribers must be registered, active agents.
 - **Projects** have their own status set and their own board view
   (`get_board_view { kind: project }`), and are moved, claimed (for projects

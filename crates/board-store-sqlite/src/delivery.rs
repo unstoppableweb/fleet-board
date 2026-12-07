@@ -311,6 +311,33 @@ fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, Strin
     Ok(from_name.zip(to_name))
 }
 
+fn seq_of(message: &board_core::DeliveryMessage) -> Option<board_core::Seq> {
+    message
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.seq)
+}
+
+/// Whether a frozen notice shows its item without the item title: the notice
+/// of an expired wait target (its source event is an expiry marker).
+pub(crate) fn hides_item_title(
+    conn: &Connection,
+    topic: Option<Topic>,
+    seq: Option<board_core::Seq>,
+) -> Result<bool> {
+    let (Some(Topic::WaitingOn), Some(seq)) = (topic, seq) else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events e WHERE e.seq=?1 AND e.kind='item_updated' \
+         AND EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
+                     WHERE json_extract(c.value,'$.target_expired')=1))",
+        [i64::try_from(seq.0).map_err(db::invalid)?],
+        |row| row.get(0),
+    )
+    .map_err(db::error)
+}
+
 fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
     for message in &mut payload.messages {
         message.sender_name = Some(match message.sender {
@@ -340,7 +367,9 @@ fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()
                 .map_err(db::error)?;
             if let Some((board, number, title)) = display {
                 message.item_ref = Some(format!("{board}#{number}"));
-                message.item_title = Some(title);
+                if !hides_item_title(conn, message.topic, seq_of(message))? {
+                    message.item_title = Some(title);
+                }
             }
         }
         if message.topic == Some(Topic::Status)

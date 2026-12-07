@@ -17017,24 +17017,63 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         .clear_waiting(&asker_mid, task.id, wait_id, Precondition::default())
         .await?;
 
-    // Request context time before expiry, writer clock after expiry: both are refused.
-    clock_now.store(75_000, std::sync::atomic::Ordering::SeqCst);
+    // The writes are queued while the clock reads BEFORE the expiry; the clock
+    // moves AFTER the expiry while they wait; the writer starts them later and
+    // refuses both. A check that read the clock when the write was submitted
+    // would accept them.
+    clock_now.store(50_000, std::sync::atomic::Ordering::SeqCst);
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let (paused, armed) = (Arc::clone(&paused), Arc::clone(&armed));
+        test_support::set_commit_probe(
+            &store,
+            Some(Arc::new(move |_, _| {
+                // The first commit holds the writer until the test releases it.
+                if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    while paused.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            })),
+        );
+    }
     let asker_before = WriteCtx {
         now: Timestamp(40_000),
         ..asker_ctx.clone()
     };
-    let set_refused = store
-        .set_waiting(
-            &asker_before,
-            task.id,
-            board_core::SetWaiting {
-                agent: target_id,
-                question: board_core::WaitingQuestion::parse("After writer clock?")?,
-                questions: None,
-            },
-            Precondition::default(),
+    let hold = store.add_comment(
+        &asker_ctx,
+        task.id,
+        CommentBody::parse("Holds the writer")?,
+        CommentKind::Comment,
+        None,
+        Precondition::default(),
+    );
+    let question = board_core::WaitingQuestion::parse("After writer clock?")?;
+    let queued = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        tokio::join!(
+            store.set_waiting(
+                &asker_before,
+                task.id,
+                board_core::SetWaiting {
+                    agent: target_id,
+                    question,
+                    questions: None,
+                },
+                Precondition::default(),
+            ),
+            store.reactivate_wait(&asker_before, task.id, wait_id, Precondition::default()),
         )
-        .await;
+    };
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        clock_now.store(75_000, std::sync::atomic::Ordering::SeqCst);
+        paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (held, (set_refused, reactivate_refused), ()) = tokio::join!(hold, queued, release);
+    held?;
     assert!(
         matches!(
             &set_refused,
@@ -17042,9 +17081,6 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         ),
         "expected invalid refusal from set_waiting, got {set_refused:?}"
     );
-    let reactivate_refused = store
-        .reactivate_wait(&asker_before, task.id, wait_id, Precondition::default())
-        .await;
     assert!(
         matches!(
             &reactivate_refused,
@@ -17052,6 +17088,185 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         ),
         "expected invalid refusal from reactivate_wait, got {reactivate_refused:?}"
     );
+    test_support::set_commit_probe(&store, None);
+    store.close().await?;
+    Ok(())
+}
+
+/// The notice of an expired wait target is frozen for delivery without the
+/// item title, also when the title is the question; the notice of an ordinary
+/// wait keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-title.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+    };
+    let register = |name: &'static str, ttl: Option<u64>, byte: u8| {
+        let admin = admin.clone();
+        let store = &store;
+        async move {
+            store
+                .register_agent(
+                    &admin,
+                    NewAgent {
+                        name: AgentName::parse(name)?,
+                        parent: None,
+                        ttl_secs: ttl,
+                        kind: AgentKind::Agent,
+                        display_name: None,
+                        harness: None,
+                        harness_ref: None,
+                        delivery_channels: Vec::new(),
+                    },
+                    TokenDigest::new([byte; 32]),
+                )
+                .await
+                .map(|written| written.value)
+        }
+    };
+    let asker = register("title-asker", None, 81).await?;
+    let target = register("title-target", Some(60), 82).await?;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker),
+            token_digest: TokenDigest::new([81; 32]),
+        },
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target),
+            token_digest: TokenDigest::new([82; 32]),
+        },
+        ..asker_ctx.clone()
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("marker-title")?,
+                name: "Marker title".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let question = "Which option should we use for this change?";
+    let item = store
+        .create_item(
+            &asker_ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                board: board.id,
+                kind: ItemKind::Task,
+                title: ItemTitle::parse(question)?,
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                fields: board_core::ItemFields::new(),
+                pull_requests: Vec::new(),
+                key: None,
+                project: None,
+                parent: None,
+                dependencies: Vec::new(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &asker_ctx,
+            item.id,
+            board_core::SetWaiting {
+                agent: target.id,
+                question: board_core::WaitingQuestion::parse(question)?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 60_000),
+        idempotency: None,
+        surface: None,
+    };
+    store.expire_agents(&sweep, 10).await?;
+
+    let waiting_on = |agent| {
+        let store = &store;
+        async move {
+            store
+                .list_inbox(
+                    agent,
+                    board_store::InboxFilter {
+                        topic: Some(board_core::Topic::WaitingOn),
+                        ..board_store::InboxFilter::default()
+                    },
+                    PageRequest::first(),
+                )
+                .await
+                .map(|page| page.items)
+        }
+    };
+    let marker_notice = waiting_on(asker.id).await?;
+    assert_eq!(marker_notice.len(), 1);
+    let marker_seq = marker_notice[0]
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.seq);
+    assert_eq!(
+        marker_notice[0].reference.as_ref().and_then(|r| r.item),
+        Some(item.id)
+    );
+    let ordinary_notice = waiting_on(target.id).await?;
+    assert_eq!(ordinary_notice.len(), 1);
+    let ordinary_seq = ordinary_notice[0]
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.seq);
+
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let waiting_on_topic = Some(board_core::Topic::WaitingOn);
+    assert!(test_support::hides_item_title(
+        &conn,
+        waiting_on_topic,
+        marker_seq
+    )?);
+    assert!(!test_support::hides_item_title(
+        &conn,
+        waiting_on_topic,
+        ordinary_seq
+    )?);
+    assert!(!test_support::hides_item_title(
+        &conn,
+        Some(board_core::Topic::Status),
+        marker_seq
+    )?);
     store.close().await?;
     Ok(())
 }

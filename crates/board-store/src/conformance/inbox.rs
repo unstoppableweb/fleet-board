@@ -5069,6 +5069,13 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         )
     );
     assert!(!notice_body.contains(secret_question));
+    assert_eq!(
+        asker_notices.items[0]
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.item),
+        Some(active_task.id)
+    );
     assert!(
         !asker_notices.items[0]
             .subject
@@ -5091,6 +5098,47 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(
         unread_topic_count(store.as_ref(), asker_id, Topic::WaitingOn).await?,
         1
+    );
+
+    // Deleting the item scrubs the notice that refers to it.
+    store
+        .delete_item(
+            &asker,
+            active_task.id,
+            false,
+            false,
+            Precondition::default(),
+        )
+        .await?;
+    let scrubbed = store
+        .list_inbox(
+            asker_id,
+            InboxFilter {
+                topic: Some(Topic::WaitingOn),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let about_the_item: Vec<_> = scrubbed
+        .items
+        .iter()
+        .filter(|message| {
+            message
+                .reference
+                .as_ref()
+                .and_then(|reference| reference.item)
+                == Some(active_task.id)
+        })
+        .collect();
+    assert_eq!(about_the_item.len(), 1);
+    assert_eq!(about_the_item[0].body.as_str(), "(deleted item)");
+    assert_eq!(
+        about_the_item[0]
+            .subject
+            .as_ref()
+            .map(MessageSubject::as_str),
+        Some("(deleted item)")
     );
 
     // Human target is skipped by the sweep mark.
@@ -5319,7 +5367,7 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
             .reference
             .as_ref()
             .and_then(|reference| reference.item),
-        None
+        Some(clean_task.id)
     );
     assert!(!notices.items[0].body.as_str().contains(&refused_text));
     Ok(())
@@ -5328,8 +5376,8 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
 /// Clearing a wait and sweeping its expiring target in any order leaves no
 /// marker after the clear and ends with the wait cleared.
 pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> CaseResult {
-    fn split_wait_events(
-        events: &[board_core::Event],
+    fn split_wait_events<'a>(
+        events: impl IntoIterator<Item = &'a board_core::Event>,
     ) -> (Vec<board_core::Seq>, Vec<board_core::Seq>) {
         let mut markers = Vec::new();
         let mut clears = Vec::new();
@@ -5420,7 +5468,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         .item_history(comment_item.id, PageRequest::first())
         .await?
         .items;
-    let (markers, clears) = split_wait_events(&history);
+    let (markers, clears) = split_wait_events(history.iter());
     assert!(matches!(markers.as_slice(), []));
     assert_eq!(clears.len(), 1);
     let notices = store
@@ -5494,7 +5542,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         .item_history(sweep_item.id, PageRequest::first())
         .await?
         .items;
-    let (markers, clears) = split_wait_events(&history);
+    let (markers, clears) = split_wait_events(history.iter());
     assert_eq!(markers.len(), 1);
     assert_eq!(clears.len(), 1);
     assert!(markers[0] < clears[0]);
@@ -5586,24 +5634,45 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
                 store.expire_agents(&admin_sweep, 10).await
             })
         };
-        let _cleared = clear_task
+        let cleared = clear_task
             .await
             .map_err(|error| StoreError::Internal(error.to_string()))??;
-        let _swept = sweep_task
+        let swept = sweep_task
             .await
             .map_err(|error| StoreError::Internal(error.to_string()))??;
+        let disable_seq = swept
+            .events
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::AgentUpdated { agent } if agent.id == target_id => Some(event.seq),
+                _ => None,
+            })
+            .ok_or_else(|| StoreError::Internal("the sweep did not disable the target".into()))?;
+        let committed_clear = split_wait_events(cleared.events.iter().map(|event| &**event))
+            .1
+            .first()
+            .copied()
+            .ok_or_else(|| StoreError::Internal("the clear wrote no event".into()))?;
 
         let history = store
             .item_history(item.id, PageRequest::first())
             .await?
             .items;
-        let (markers, clears) = split_wait_events(&history);
+        let (markers, clears) = split_wait_events(history.iter());
         assert_eq!(clears.len(), 1, "round {round}: expected one clear event");
         assert!(
             markers.len() <= 1,
             "round {round}: expected at most one marker"
         );
         let clear_seq = clears[0];
+        assert_eq!(clear_seq, committed_clear, "round {round}: the clear event");
+        // A marker exists exactly when the sweep committed after the wait was
+        // set and before the clear.
+        assert_eq!(
+            markers.len(),
+            usize::from(disable_seq < clear_seq),
+            "round {round}: a marker exists exactly when the sweep committed first"
+        );
         for &marker_seq in &markers {
             assert!(
                 marker_seq < clear_seq,

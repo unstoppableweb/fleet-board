@@ -1312,12 +1312,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                 "@{} cannot answer the wait on {}#{}: its credential expired. Ask another agent or clear the wait.",
                                 snapshot.agent.name, change.board.slug, item.number
                             ),
-                            // No item reference.
-                            &MessageRef {
-                                board: Some(change.board.id),
-                                seq: Some(change.seq),
-                                ..MessageRef::default()
-                            },
+                            &item_reference(change.board.id, item.id, None, change.seq),
                         );
                     }
                     return out;
@@ -2765,7 +2760,7 @@ mod tests {
                         .as_str()
                         .contains(card_state.item.title.as_str())
                 );
-                assert_eq!(notices[0].reference.item, None);
+                assert_eq!(notices[0].reference.item, Some(card_state.item.id));
                 assert_eq!(notices[0].reference.board, Some(board.id));
             }
         }
