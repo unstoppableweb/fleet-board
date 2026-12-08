@@ -978,7 +978,7 @@ export class ItemController {
   async setPriority(priority: Priority, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("update_item", { item: id, priority, if_version: ifVersion }, key);
+    const result = await this.call("update_item", { item: id, priority, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -993,7 +993,7 @@ export class ItemController {
   async setEstimate(estimate: number | null, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("update_item", { item: id, estimate, if_version: ifVersion }, key);
+    const result = await this.call("update_item", { item: id, estimate, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1006,7 +1006,7 @@ export class ItemController {
   async setDue(due: string | null, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("update_item", { item: id, due, if_version: ifVersion }, key);
+    const result = await this.call("update_item", { item: id, due, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1025,7 +1025,7 @@ export class ItemController {
   async setStatus(status: string, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("move_item", { item: id, to: { status, position: "top" }, if_version: ifVersion }, key);
+    const result = await this.call("move_item", { item: id, to: { status, position: "top" }, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1101,7 +1101,7 @@ export class ItemController {
     const pending = this.store.addPendingReply(root, body, author, Date.now());
     let result: CommentWritten;
     try {
-      result = await this.callKeyed("add_comment", { item: id, body, kind: "comment", reply_to: root }, key);
+      result = await this.call("add_comment", { item: id, body, kind: "comment", reply_to: root }, undefined, { idempotency_key: key });
     } catch (error) {
       const posted = this.store.threads.posted(pending.key);
       this.store.dropPendingReply(pending.key);
@@ -1121,13 +1121,13 @@ export class ItemController {
    */
   async resolveThread(root: string, answer: string | undefined, key: string): Promise<void> {
     this.requireId();
-    await this.callKeyed("resolve_thread", answer === undefined ? { root } : { root, answer }, key);
+    await this.call("resolve_thread", answer === undefined ? { root } : { root, answer }, undefined, { idempotency_key: key });
   }
 
   /** Reopens the thread of `root`; shown from its `thread_reopened` event, like a resolve. */
   async reopenThread(root: string, key: string): Promise<void> {
     this.requireId();
-    await this.callKeyed("reopen_thread", { root }, key);
+    await this.call("reopen_thread", { root }, undefined, { idempotency_key: key });
   }
 
   /**
@@ -1167,7 +1167,7 @@ export class ItemController {
   async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
     const params = { item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
     const timeline = this.timelineCount;
-    const result = await (key === undefined ? this.call("add_comment", params) : this.callKeyed("add_comment", params, key));
+    const result = await (key === undefined ? this.call("add_comment", params) : this.call("add_comment", params, undefined, { idempotency_key: key }));
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
   }
@@ -1274,7 +1274,7 @@ export class ItemController {
   async answerWait(wait: string, answers: WaitAnswer[], key: string): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("answer_wait", { item: id, wait, answers }, key);
+    const result = await this.call("answer_wait", { item: id, wait, answers }, undefined, { idempotency_key: key });
     if (!this.current(timeline)) return;
     this.written(result.item, timeline);
     this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
@@ -1357,7 +1357,7 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const message = move.message?.trim();
-    const result = await this.callKeyed(
+    const result = await this.call(
       "move_item_board",
       {
         item: id,
@@ -1367,7 +1367,8 @@ export class ItemController {
         ...(message ? { message } : {}),
         if_version: move.ifVersion,
       },
-      key,
+      undefined,
+      { idempotency_key: key },
     );
     if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyWritten(result.item);
     return result;
@@ -1589,14 +1590,10 @@ export class ItemController {
     }
   }
 
-  private call: Rpc = (method, params) => {
+  private call: Rpc = (method, params, _signal, meta) => {
     if (this.disposed) return Promise.reject(new Error("the item panel is closed"));
-    return this.rpc(method, params, this.abort.signal);
+    return this.rpc(method, params, this.abort.signal, meta);
   };
 
-  /** `call`, with an idempotency key in the request's `meta`. */
-  private callKeyed<M extends MethodName>(method: M, params: ParamsOf<M>, key: string): Promise<ResultOf<M>> {
-    if (this.disposed) return Promise.reject(new Error("the item panel is closed"));
-    return this.rpc(method, params, this.abort.signal, { idempotency_key: key });
-  }
+
 }

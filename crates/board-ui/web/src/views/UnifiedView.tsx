@@ -38,7 +38,7 @@ import { hashQuery, itemHash, parseUnifiedRoute, unifiedItemHash, UNIFIED_HASH, 
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
-import { registerShortcut } from "../ui/shortcuts";
+import { QUICK_OPEN, registerShortcut } from "../ui/shortcuts";
 import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
@@ -537,7 +537,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const pageOpen = (): boolean => opener.pageOpen();
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
-  onCleanup(registerShortcut({ id: "search.open", key: "Mod+k", scope: "global", label: "Quick open", whileTyping: true, when: () => pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
+  onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
   /** What quick open lists: every shown board's loaded cards (fuzzy), then the daemon's title search across boards. */
   const paletteProviders = ({ loadedCards, titleSearch }: PaletteKit): PaletteProvider[] => {
     const slugOf = (board: string): string | undefined => byId.get(board)?.ctx.slug() ?? slugById.get(board);

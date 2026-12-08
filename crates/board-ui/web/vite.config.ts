@@ -42,6 +42,11 @@ export default defineConfig({
         // the palette). Splitting costs about 25 KB of the total, which the
         // total cap counts and no user loads.
         codeSplitting: { groups: [{ name: "index", tags: ["$initial"] }] },
+        // A 7-character content hash in each name: the minimum the build allows for this
+        // number of chunks (a build that needs a longer hash fails). Every import names a chunk.
+        entryFileNames: "assets/[name]-[hash:7].js",
+        chunkFileNames: "assets/[name]-[hash:7].js",
+        assetFileNames: "assets/[name]-[hash:7][extname]",
       },
     },
   },

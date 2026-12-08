@@ -374,7 +374,7 @@ export class BoardController {
     const epoch = this.epoch;
     const membership = this.store.membershipMark;
     try {
-      const result = await this.callKeyed("update_item", { item: task, priority, if_version: ifVersion }, key);
+      const result = await this.call("update_item", { item: task, priority, if_version: ifVersion }, undefined, { idempotency_key: key });
       // After a reload the snapshot (and the write's own event) decide.
       const current = this.acceptCursor(result.cursor, epoch);
       this.store.settlePriority(task, token, current ? { card: result.item, seq: cursorSeq(result.cursor) } : undefined);
@@ -414,7 +414,7 @@ export class BoardController {
     const epoch = this.epoch;
     const membership = this.store.membershipMark;
     try {
-      const result = await this.callKeyed("create_item", { ...params, board: this.board, kind: this.kind }, key);
+      const result = await this.call("create_item", { ...params, board: this.board, kind: this.kind }, undefined, { idempotency_key: key });
       if (this.acceptCursor(result.cursor, epoch)) this.store.applyFetchedItem(result.item, result.cursor);
       return { ok: true, item: result.item, written: result };
     } catch (error) {
@@ -517,16 +517,12 @@ export class BoardController {
   }
 
   /** Sends an RPC that `dispose` aborts. */
-  private call: Rpc = (method, params) => {
+  private call: Rpc = (method, params, _signal, meta) => {
     if (this.disposed) return Promise.reject(new Error("the board view is closed"));
-    return this.rpc(method, params, this.abort.signal);
+    return this.rpc(method, params, this.abort.signal, meta);
   };
 
-  /** `call`, with an idempotency key in the request's `meta`. */
-  private callKeyed<M extends MethodName>(method: M, params: ParamsOf<M>, key: string): Promise<ResultOf<M>> {
-    if (this.disposed) return Promise.reject(new Error("the board view is closed"));
-    return this.rpc(method, params, this.abort.signal, { idempotency_key: key });
-  }
+
 
   /** Runs `fn` after `ms` unless the controller is disposed first. */
   private schedule(fn: () => void, ms: number): void {

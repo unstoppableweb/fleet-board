@@ -56,7 +56,23 @@ const toRect = (anchor: Element | Rect): Rect => {
   return { top: r.top, left: r.left, width: r.width, height: r.height };
 };
 
-const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+/** What can take the focus in a dialog or a popover. */
+export const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+
+/** Keeps Tab and Shift+Tab inside `dialog`: past the last element to the first, and back. */
+export function wrapTab(e: KeyboardEvent, dialog: HTMLElement, selector = FOCUSABLE): void {
+  const focusable = [...dialog.querySelectorAll<HTMLElement>(selector)];
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (first === undefined || last === undefined) return;
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
 
 export function Popover(props: PopoverProps): JSX.Element {
   return (
