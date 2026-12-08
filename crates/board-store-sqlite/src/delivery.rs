@@ -928,22 +928,26 @@ pub(crate) fn claim_probes(
         return Ok(Vec::new());
     }
     let agent_id = agent.map(|id| id.to_string());
-    let candidates: Vec<(String, String)> = {
-        let mut statement = m.conn.prepare("SELECT c.id,c.agent FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.active=1 AND c.state='degraded' AND a.state='active' AND (? IS NULL OR c.agent=?) AND (? IS NOT NULL OR c.next_probe_at IS NULL OR c.next_probe_at<=?) ORDER BY c.next_probe_at,c.id LIMIT ?").map_err(db::error)?;
+    let candidates: Vec<String> = {
+        let mut statement = m.conn.prepare("SELECT c.id FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.active=1 AND c.state='degraded' AND a.state='active' AND (? IS NULL OR c.agent=?) AND (? IS NOT NULL OR c.next_probe_at IS NULL OR c.next_probe_at<=?) ORDER BY c.next_probe_at,c.id LIMIT ?").map_err(db::error)?;
         let rows = statement
             .query_map(
                 params![agent_id, agent_id, agent_id, m.ctx.now.0, limit],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .map_err(db::error)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(db::error)?
     };
     let mut probes = Vec::with_capacity(candidates.len());
-    for (id, agent) in candidates {
-        let agent_id: AgentId = agent.parse()?;
-        let mut owner: Agent = db::one(m.conn, "agents", agent_id, "agent")?;
-        let mut channel = channel(m.conn, &id)?;
+    let mut skipped = 0_u32;
+    for id in candidates {
+        // A channel whose records do not name it is skipped: the others
+        // still claim, and nothing is written for it.
+        let Ok((mut channel, mut owner)) = health_records(m.conn, &id) else {
+            skipped += 1;
+            continue;
+        };
         channel.next_probe_at = Some(Timestamp(
             m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS),
         ));
@@ -953,14 +957,14 @@ pub(crate) fn claim_probes(
                 params![
                     channel.next_probe_at.map(|at| at.0),
                     db::encode(&channel)?,
-                    channel.id
+                    id
                 ],
             )
             .map_err(db::error)?;
         if let Some(current) = owner
             .delivery_channels
             .iter_mut()
-            .find(|current| current.id == channel.id)
+            .find(|current| current.id == id)
         {
             *current = channel.clone();
         }
@@ -978,6 +982,12 @@ pub(crate) fn claim_probes(
             channel,
             session: owner.harness_ref.unwrap_or_default(),
         });
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            unreadable = skipped,
+            "delivery.probe_claim.channels_skipped"
+        );
     }
     Ok(probes)
 }
@@ -1177,22 +1187,22 @@ pub(crate) fn renew(m: &mut Mutation<'_>, batch: &DeliveryBatch) -> Result<bool>
     if degraded {
         m.conn
             .execute(
-                "UPDATE deliveries SET state='retrying',next_at=?1,started_at=NULL,interval_at=NULL WHERE batch_key=?2 AND attempt=?3 AND state='in_flight'",
-                params![m.ctx.now.0, batch.key, batch.attempt],
+                "UPDATE deliveries SET state='retrying',next_at=?1,started_at=NULL,interval_at=NULL WHERE batch_key=?2 AND channel_id=?3 AND attempt=?4 AND state='in_flight'",
+                params![m.ctx.now.0, batch.key, batch.channel.id, batch.attempt],
             )
             .map_err(db::error)?;
         return Ok(false);
     }
     m.conn
         .execute(
-            "UPDATE deliveries SET started_at=? WHERE batch_key=? AND attempt=? AND state='in_flight'",
-            params![m.ctx.now.0, batch.key, batch.attempt],
+            "UPDATE deliveries SET started_at=? WHERE batch_key=? AND channel_id=? AND attempt=? AND state='in_flight'",
+            params![m.ctx.now.0, batch.key, batch.channel.id, batch.attempt],
         )
         .map_err(db::error)?;
     Ok(true)
 }
 pub(crate) fn current(conn: &Connection, batch: &DeliveryBatch) -> Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id JOIN agents a ON a.id=c.agent JOIN messages m ON m.id=d.message_id WHERE d.batch_key=? AND d.attempt=? AND d.state='in_flight' AND d.started_at IS NOT NULL AND c.active=1 AND a.state='active' AND m.read_at IS NULL)",params![batch.key,batch.attempt],|r|r.get(0)).map_err(db::error)
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id JOIN agents a ON a.id=c.agent JOIN messages m ON m.id=d.message_id WHERE d.batch_key=? AND d.channel_id=? AND d.attempt=? AND d.state='in_flight' AND d.started_at IS NOT NULL AND c.active=1 AND a.state='active' AND m.read_at IS NULL)",params![batch.key,batch.channel.id,batch.attempt],|r|r.get(0)).map_err(db::error)
 }
 pub(crate) fn finish(
     m: &mut Mutation<'_>,
@@ -1206,8 +1216,8 @@ pub(crate) fn finish(
     let (failing_ms, interval_at, waits, degraded_at): (u64, Option<i64>, u64, i64) = m
         .conn
         .query_row(
-            "SELECT failing_ms,interval_at,waits,next_at FROM deliveries WHERE batch_key=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
-            params![batch.key, batch.attempt],
+            "SELECT failing_ms,interval_at,waits,next_at FROM deliveries WHERE batch_key=? AND channel_id=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
+            params![batch.key, batch.channel.id, batch.attempt],
             |row| {
                 Ok((
                     db::unsigned(row, 0)?,
@@ -1223,8 +1233,8 @@ pub(crate) fn finish(
     let started_at: i64 = m
         .conn
         .query_row(
-            "SELECT started_at FROM deliveries WHERE batch_key=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
-            params![batch.key, batch.attempt],
+            "SELECT started_at FROM deliveries WHERE batch_key=? AND channel_id=? AND state='in_flight' AND attempt=? ORDER BY seq LIMIT 1",
+            params![batch.key, batch.channel.id, batch.attempt],
             |row| row.get::<_, Option<i64>>(0),
         )
         .map_err(db::error)?
@@ -1288,7 +1298,7 @@ pub(crate) fn finish(
     // A batch that goes back to retrying during the degrade closes its
     // interval, as a degraded renew does; the next claim opens a new one.
     let interval_at = (!(degraded && state == "retrying")).then_some(m.ctx.now.0);
-    m.conn.execute("UPDATE deliveries SET state=?,next_at=?,finished_at=?,started_at=NULL,failing_ms=?,interval_at=?,waits=? WHERE batch_key=? AND state='in_flight' AND attempt=?",params![state,next.0,if state=="retrying"{None}else{Some(m.ctx.now.0)},db::integer(failing_ms)?,interval_at,db::integer(waits)?,batch.key,batch.attempt]).map_err(db::error)?;
+    m.conn.execute("UPDATE deliveries SET state=?,next_at=?,finished_at=?,started_at=NULL,failing_ms=?,interval_at=?,waits=? WHERE batch_key=? AND channel_id=? AND state='in_flight' AND attempt=?",params![state,next.0,if state=="retrying"{None}else{Some(m.ctx.now.0)},db::integer(failing_ms)?,interval_at,db::integer(waits)?,batch.key,batch.channel.id,batch.attempt]).map_err(db::error)?;
     // The process may have run: tell the agent in this transaction that a
     // later attempt can deliver the same messages again.
     if !matches!(outcome, DeliveryOutcome::Delivered)
@@ -1476,12 +1486,14 @@ fn expired_row(row: &rusqlite::Row<'_>) -> Option<Expired> {
 }
 
 /// Whether the batch record and the channel record name the row's own
-/// channel, batch and owner. The check of the agent record is in
-/// `health_records`.
+/// channel, batch, attempt and owner, and the payload names the owner as its
+/// recipient. The check of the agent record is in `health_records`.
 fn names_the_row(expired: &Expired, batch: &DeliveryBatch, channel: &DeliveryChannel) -> bool {
     batch.channel.id == expired.channel
         && batch.key == expired.key
+        && batch.attempt == expired.attempt
         && batch.agent.id.to_string() == expired.agent
+        && batch.payload.agent.id.to_string() == expired.agent
         && channel.id == expired.channel
 }
 
