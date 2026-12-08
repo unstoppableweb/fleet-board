@@ -1169,7 +1169,8 @@ export class BoardStore {
       this.removeUnplaced(taskId);
       const optimistic = withCategory({ ...original, status_id: targetStatus, rank }, this.statusById.get(targetStatus)?.category);
       this.cards.set(taskId, optimistic);
-      this.insertCard(targetStatus, optimistic);
+      // The drop is placed by the range of the receiving column, as every stored card is: above the range it is held until a page covers it.
+      this.placeCard(optimistic);
       ticket.targetIndex = this.indexIn(target, taskId, optimistic);
       this.pendingByTask.set(taskId, token);
       this.provisional.set(taskId, token);

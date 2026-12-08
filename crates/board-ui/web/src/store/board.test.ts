@@ -1764,6 +1764,16 @@ describe("BoardController items of both kinds", () => {
     fake.resolve("get_item", { item: full("tsk_3", "a2", 2), cursor: cursor(boardA, 5) });
     await flush();
     expect(controller.store.card("tsk_3" as ItemId)).toBeUndefined();
+    // A read that starts while its column refreshes is applied: the card is held and not shown, and the fresh first page places it.
+    const refreshOf = (status: StatusId): number => fake.calls.filter((call) => call.method === "list_items").findIndex((call) => (call.params as { status?: string }).status === status);
+    controller.applyEvent(event(boardA, 6, "item_updated", { item: card("tsk_4", todo, "a3", 2), fields: ["waiting_on"] }));
+    fake.resolve("get_item", { item: full("tsk_4", "a3", 2), cursor: cursor(boardA, 6) });
+    await flush();
+    expect(controller.store.card("tsk_4" as ItemId)).toMatchObject({ version: 2 });
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_1", "tsk_2"]);
+    fake.resolve("list_items", page(boardA, 6, [full("tsk_1", "a0", 1), full("tsk_2", "a1", 2), full("tsk_5", "a4", 1)], "more"), refreshOf(todo));
+    await flush();
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_1", "tsk_2", "tsk_4", "tsk_5"]);
   });
 
   it("counts every row of a page in the range of its column, and places a card by the range of the column that receives it", async () => {
@@ -1792,11 +1802,56 @@ describe("BoardController items of both kinds", () => {
     expect(controller.store.columnIds(todo)).toEqual(["tsk_4"]);
     // A column with a further page and no row read: nothing is placed until a page covers the card.
     controller.applyEvent(event(boardA, 6, "item_updated", { item: full("tsk_8", review, "a1", 1), fields: ["title"] }));
+    expect(controller.store.card("tsk_8" as ItemId)).toMatchObject({ version: 1 });
     expect(controller.store.columnIds(review)).toEqual([]);
     loading = controller.loadMore(review);
-    fake.resolve("list_items", page(boardA, 6, [full("tsk_8", review, "a1", 1)]));
+    fake.resolve("list_items", page(boardA, 6, [full("tsk_10", review, "a3", 1)], "more"));
     await loading;
-    expect(controller.store.columnIds(review)).toEqual(["tsk_8"]);
+    expect(controller.store.columnIds(review)).toEqual(["tsk_8", "tsk_10"]);
+  });
+
+  it("places an optimistic move by the range of the column that receives it", async () => {
+    const fake = deferredRpc();
+    const full = (id: string, statusId: StatusId, rank: string, version: number): ItemCard => card(id, statusId, rank, version, { status_category: "active" });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [full("tsk_1", todo, "a0", 1), full("tsk_2", todo, "a1", 1)], total: 5, next: "more" },
+      { status: status(doing, 1), items: [full("tsk_6", doing, "a5", 1), full("tsk_7", doing, "a6", 1)], total: 4, next: "more" },
+    ]));
+    const one = "tsk_1" as ItemId;
+    // A drop after the last visible card lies above the range of a column with a further page: the card is held, and no page changes that.
+    const dropped = controller.move(one, todo, "bottom");
+    expect(controller.store.card(one)).toMatchObject({ status_id: todo });
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_2"]);
+    let loading = controller.loadMore(todo);
+    fake.resolve("list_items", page(boardA, 2, [full("tsk_3", todo, "a1V", 1)], "more"));
+    await loading;
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_2", "tsk_3"]);
+    expect(controller.store.card(one)).toBeDefined();
+    // The answer of the move gives the real rank, still above the range: the card stays held until a page covers it.
+    fake.resolve("move_item", { item: full("tsk_1", todo, "a1c", 2), cursor: cursor(boardA, 3) });
+    expect(await dropped).toEqual({ ok: true });
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_2", "tsk_3"]);
+    loading = controller.loadMore(todo);
+    fake.resolve("list_items", page(boardA, 3, [full("tsk_5", todo, "a2", 1)]));
+    await loading;
+    expect(controller.store.columnIds(todo)).toEqual(["tsk_2", "tsk_3", "tsk_1", "tsk_5"]);
+
+    // A failed move of a card dropped above the range gives the card back to its place.
+    const failed = controller.move("tsk_6" as ItemId, doing, "bottom");
+    expect(controller.store.columnIds(doing)).toEqual(["tsk_7"]);
+    fake.reject("move_item", { code: "internal" });
+    await failed;
+    expect(controller.store.columnIds(doing)).toEqual(["tsk_6", "tsk_7"]);
+    // A drop inside the range places the card at once, and a page leaves it there.
+    const inside = controller.move("tsk_7" as ItemId, doing, { before: "tsk_6" });
+    expect(controller.store.columnIds(doing)).toEqual(["tsk_7", "tsk_6"]);
+    loading = controller.loadMore(doing);
+    fake.resolve("list_items", page(boardA, 4, [full("tsk_8", doing, "a6V", 1)], "more"));
+    await loading;
+    expect(controller.store.columnIds(doing)).toEqual(["tsk_7", "tsk_6", "tsk_8"]);
+    fake.resolve("move_item", { item: full("tsk_7", doing, "a4", 2), cursor: cursor(boardA, 4) });
+    expect(await inside).toEqual({ ok: true });
+    expect(controller.store.columnIds(doing)).toEqual(["tsk_7", "tsk_6", "tsk_8"]);
   });
 
   it("keeps the board's projects for the task view's filter, by version and with tombstones", async () => {
