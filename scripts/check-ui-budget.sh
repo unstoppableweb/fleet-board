@@ -48,6 +48,8 @@ set -euo pipefail
 
 budget_kb="${UI_BUDGET_KB:-80}"
 total_budget_kb="${UI_TOTAL_BUDGET_KB:-288}"
+main_total_bytes="${UI_MAIN_TOTAL_BYTES:-}"
+reviewed_delta_bytes="${UI_REVIEWED_DELTA_BYTES:-}"
 chunk_budget_kb="${UI_CHUNK_BUDGET_KB:-40}"
 task_panel="${UI_TASK_PANEL:-src/views/ItemPanel.tsx}"
 dist="${1:-$(cd "$(dirname "$0")/.." && pwd)/crates/board-ui/web/dist}"
@@ -63,6 +65,25 @@ for kb in "$budget_kb" "$total_budget_kb" "$chunk_budget_kb"; do
     exit 1
   fi
 done
+
+total_limit=$((total_budget_kb * 1024))
+total_cap_label="$total_limit B = $total_budget_kb KB"
+required_total_room=0
+if [[ -n "$main_total_bytes" || -n "$reviewed_delta_bytes" ]]; then
+  if [[ ! "$main_total_bytes" =~ ^(0|[1-9][0-9]{0,8})$ ||
+        ! "$reviewed_delta_bytes" =~ ^(0|-?[1-9][0-9]{0,8})$ ]]; then
+    echo "check-ui-budget: set both UI_MAIN_TOTAL_BYTES and UI_REVIEWED_DELTA_BYTES to decimal byte counts (main must be nonnegative)" >&2
+    exit 1
+  fi
+  reviewed_total=$((main_total_bytes + reviewed_delta_bytes))
+  if ((reviewed_total < 0)); then
+    echo "check-ui-budget: main total plus reviewed delta cannot be negative" >&2
+    exit 1
+  fi
+  required_total_room=100
+  total_limit=$((reviewed_total + required_total_room))
+  total_cap_label="$total_limit B from main $main_total_bytes B + reviewed delta ($reviewed_delta_bytes B) + $required_total_room B"
+fi
 
 scripts="$(cd "$(dirname "$0")" && pwd)"
 gz_size() { node "$scripts/ui-size.mjs" "$1" | cut -d' ' -f1; }
@@ -133,10 +154,9 @@ else
 fi
 
 limit=$((budget_kb * 1024))
-total_limit=$((total_budget_kb * 1024))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
-echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B = $total_budget_kb KB)"
+echo "UI total: $all_total B gzipped JS + CSS (cap $total_cap_label)"
 echo "UI largest lazy chunk: $largest B gzipped, $largest_file (cap $chunk_limit B = $chunk_budget_kb KB each)"
 
 # Where the build left the module graph: in dist (right after `vite build`),
@@ -161,6 +181,9 @@ if ((first_total > limit)); then
 fi
 if ((all_total > total_limit)); then
   echo "check-ui-budget: total over the cap by $((all_total - total_limit)) bytes" >&2
+  status=1
+elif ((total_limit - all_total < required_total_room)); then
+  echo "check-ui-budget: total leaves $((total_limit - all_total)) B of room; needs $required_total_room B" >&2
   status=1
 fi
 # `${a[@]+...}`: an empty array under `set -u` in the bash a Mac ships (3.2).
