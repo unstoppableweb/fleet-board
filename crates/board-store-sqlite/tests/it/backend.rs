@@ -17863,8 +17863,8 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
 }
 
 /// The marker pass reads each wait row on its own and checks it against its
-/// card. One expiring agent has eight waits: each wait whose row or card does
-/// not match is skipped and leaves nothing stored; the three valid waits,
+/// card. One expiring agent has thirteen waits: each wait whose row or card
+/// does not match is skipped and leaves nothing stored; the three valid waits,
 /// around the others, each get one marker and one message, in the order the
 /// waits began.
 #[tokio::test(flavor = "multi_thread")]
@@ -17902,11 +17902,16 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
     let names = [
         "first",
         "bad-id",
+        "null-id",
         "second",
+        "blob-id",
         "other-target",
         "no-wait",
         "other-board",
         "other-item",
+        "other-asker",
+        "other-question",
+        "other-start",
         "third",
     ];
     let mut items = Vec::new();
@@ -17964,8 +17969,31 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
             ],
         )?;
         connection.execute(
+            "UPDATE items SET waiting_by=? WHERE id=?",
+            [
+                other.id.to_string(),
+                id_of("other-asker").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_question='Another question?' WHERE id=?",
+            [id_of("other-question").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_since=waiting_since+1000 WHERE id=?",
+            [id_of("other-start").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
             "UPDATE items SET id='not an id' WHERE id=?",
             [id_of("bad-id").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id=NULL WHERE id=?",
+            [id_of("null-id").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id=x'0102' WHERE id=?",
+            [id_of("blob-id").ok_or("item")?.to_string()],
         )?;
     }
     let sweep = WriteCtx {
@@ -18014,11 +18042,7 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
         Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     for (name, id) in &items {
         let shown = i64::from(matches!(*name, "first" | "second" | "third"));
-        let stored = if *name == "bad-id" {
-            "not an id".to_owned()
-        } else {
-            id.to_string()
-        };
+        let stored = id.to_string();
         assert_eq!(
             stored_markers(&connection, &stored)?,
             shown,

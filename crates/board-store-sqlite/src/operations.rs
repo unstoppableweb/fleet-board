@@ -7776,8 +7776,8 @@ fn mark_expired_waits(m: &mut Mutation<'_>, agent: AgentId, skips: &mut MarkSkip
             .execute_batch("SAVEPOINT marker")
             .map_err(db::error)?;
         match id
-            .parse::<ItemId>()
-            .map_err(|_| Skip::UnreadableCard)
+            .ok_or(Skip::UnreadableCard)
+            .and_then(|id| id.parse::<ItemId>().map_err(|_| Skip::UnreadableCard))
             .and_then(|item_id| mark_wait(m, agent, item_id))
         {
             Ok(()) => m.conn.execute_batch("RELEASE marker").map_err(db::error)?,
@@ -7812,7 +7812,7 @@ fn stop_outside_a_transaction(m: &Mutation<'_>) -> Result<()> {
 }
 
 /// The ids of the items that wait on `agent`, in the order the waits began.
-fn active_wait_ids(m: &Mutation<'_>, agent: AgentId) -> Result<Vec<String>> {
+fn active_wait_ids(m: &Mutation<'_>, agent: AgentId) -> Result<Vec<Option<String>>> {
     let mut statement = m
         .conn
         .prepare(
@@ -7821,7 +7821,12 @@ fn active_wait_ids(m: &Mutation<'_>, agent: AgentId) -> Result<Vec<String>> {
         )
         .map_err(db::error)?;
     let rows = statement
-        .query_map([agent.to_string()], |row| row.get::<_, String>(0))
+        .query_map([agent.to_string()], |row| {
+            Ok(match row.get::<_, rusqlite::types::Value>(0)? {
+                rusqlite::types::Value::Text(id) => Some(id),
+                _ => None,
+            })
+        })
         .map_err(db::error)?;
     rows.map(|row| row.map_err(db::error)).collect()
 }
@@ -7833,19 +7838,42 @@ fn mark_wait(
     agent: AgentId,
     item_id: ItemId,
 ) -> std::result::Result<(), Skip> {
-    let (card_json, board_column): (String, String) = m
+    let (card_json, board_column, asker_column, since_column, question_column): (
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    ) = m
         .conn
         .query_row(
-            "SELECT card,board_id FROM items WHERE id=?1",
+            "SELECT card,board_id,waiting_by,waiting_since,waiting_question FROM items WHERE id=?1",
             [item_id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .map_err(|_| Skip::UnreadableCard)?;
     let card: ItemCard = db::decode(&card_json).map_err(|_| Skip::UnreadableCard)?;
-    // The card must be the one of the indexed row: its item, its board and
-    // the agent that expired.
+    // The card must be the one of the indexed row: its item, its board, the
+    // agent that expired, and the asker, the start and the question of the
+    // wait.
     let target = card.waiting_on.as_ref().map(|target| target.id);
-    if card.id != item_id || card.board_id.to_string() != board_column || target != Some(agent) {
+    let asker = card.waiting_by.as_ref().map(|asker| asker.id.to_string());
+    let since = card.waiting_since.map(|since| since.0);
+    if asker != asker_column
+        || since != since_column
+        || card.waiting_question != question_column
+        || card.id != item_id
+        || card.board_id.to_string() != board_column
+        || target != Some(agent)
+    {
         return Err(Skip::UnreadableCard);
     }
     let Some(snapshot) = waiting_snapshot(&card) else {
