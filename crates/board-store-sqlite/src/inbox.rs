@@ -542,9 +542,18 @@ pub(crate) fn admit_notification(m: &mut Mutation<'_>, mut message: Message) -> 
         .unwrap_or_else(|| "unknown".into());
     m.conn.execute("INSERT INTO inbox_overflow_topics(recipient,topic,count) VALUES(?,?,1) ON CONFLICT(recipient,topic) DO UPDATE SET count=count+1",params![agent.to_string(),topic]).map_err(db::error)?;
     if let Some(item) = message.reference.as_ref().and_then(|r| r.item) {
-        let detail: board_core::ItemDetail = db::one(m.conn, "items", item, "item")?;
-        let board: board_core::Board = db::one(m.conn, "boards", detail.card.board_id, "board")?;
-        let added=m.conn.execute("INSERT OR IGNORE INTO inbox_overflow_items(recipient,item,board_slug,number,count) VALUES(?,?,?,?,0)",params![agent.to_string(),item.to_string(),board.slug.as_str(),db::integer(detail.card.number)?]).map_err(db::error)?;
+        // The digest needs the board slug and the item number only.
+        let (board_slug, number): (String, i64) = m
+            .conn
+            .query_row(
+                "SELECT b.slug,i.number FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+                [item.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db::error)?
+            .ok_or(StoreError::NotFound { what: "item" })?;
+        let added=m.conn.execute("INSERT OR IGNORE INTO inbox_overflow_items(recipient,item,board_slug,number,count) VALUES(?,?,?,?,0)",params![agent.to_string(),item.to_string(),board_slug,number]).map_err(db::error)?;
         m.conn
             .execute(
                 "UPDATE inbox_overflow_items SET count=count+1 WHERE recipient=? AND item=?",
@@ -663,6 +672,7 @@ pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEv
     let mut m = Mutation {
         conn,
         ctx: &ctx,
+        now_at_write: now,
         events: Vec::new(),
         inbox_events: Vec::new(),
         mention_notices: Vec::new(),
@@ -731,6 +741,9 @@ pub(crate) fn notify_event(
     let Some(board_id) = event.board else {
         return Ok(());
     };
+    if is_expiry_marker(&event.body) {
+        return notify_expiry_marker(m, event, board_id);
+    }
     let relevant = matches!(
         &event.body,
         EventBody::BoardCreated { .. }
@@ -1054,27 +1067,7 @@ pub(crate) fn notify_event(
         })
     });
     for notification in notifications {
-        admit_notification(
-            m,
-            Message {
-                id: MessageId::new(),
-                recipient: notification.recipient,
-                thread: None,
-                sender: None,
-                kind: MessageKind::Notification,
-                topic: Some(notification.topic),
-                subject: Some(notification.subject),
-                body: notification.body,
-                reference: Some(notification.reference),
-                created_at: m.ctx.now,
-                read_at: None,
-                instructions: None,
-                answers: notification.answers,
-                role: Some(notification.role),
-                urgency: None,
-                urgent: false,
-            },
-        )?;
+        admit_notification(m, notification_message(m, notification))?;
     }
     if let Some(item) = mention_item {
         let mut notice_agents = Vec::new();
@@ -1146,6 +1139,123 @@ pub(crate) fn notify_event(
                 )
                 .map_err(db::error)?;
         }
+    }
+    Ok(())
+}
+
+/// The inbox message of one notification.
+fn notification_message(m: &Mutation<'_>, notification: board_core::Notification) -> Message {
+    Message {
+        id: MessageId::new(),
+        recipient: notification.recipient,
+        thread: None,
+        sender: None,
+        kind: MessageKind::Notification,
+        topic: Some(notification.topic),
+        subject: Some(notification.subject),
+        body: notification.body,
+        reference: Some(notification.reference),
+        created_at: m.ctx.now,
+        read_at: None,
+        instructions: None,
+        answers: notification.answers,
+        role: Some(notification.role),
+        urgency: None,
+        urgent: false,
+    }
+}
+
+/// Whether `body` is the marker of a wait whose target expired.
+fn is_expiry_marker(body: &board_core::EventBody) -> bool {
+    matches!(
+        body,
+        board_core::EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(
+                change,
+                board_core::ItemChange::WaitingOn { target_expired: true, .. }
+            ))
+    )
+}
+
+/// The notice of an expiry marker. It goes to the asker of the wait only, so
+/// it reads the board id and slug, the asker and the settings: not the board
+/// data (its instructions), not the states or the subscribers of the item.
+fn notify_expiry_marker(
+    m: &mut Mutation<'_>,
+    event: &board_core::Event,
+    board_id: board_core::BoardId,
+) -> Result<()> {
+    let board_core::EventBody::ItemUpdated {
+        changes: Some(changes),
+        ..
+    } = &event.body
+    else {
+        return Ok(());
+    };
+    let Some(asker) = changes.iter().find_map(|change| match change {
+        board_core::ItemChange::WaitingOn { from, to, .. } => to
+            .as_ref()
+            .or(from.as_ref())
+            .and_then(|snapshot| snapshot.asker.as_deref()),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let slug: String = m
+        .conn
+        .query_row(
+            "SELECT slug FROM boards WHERE id=?",
+            [board_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db::error)?
+        .ok_or(StoreError::NotFound { what: "board" })?;
+    let active: bool = m
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state='active' \
+             AND (expires_at IS NULL OR expires_at>?))",
+            params![asker.id.to_string(), m.ctx.now.0],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    let active_agents = if active { vec![asker.id] } else { Vec::new() };
+    // The notice reads the id and the slug of the board only; the other
+    // fields of the summary are not read for a marker.
+    let summary = board_core::BoardSummary {
+        id: board_id,
+        slug: board_core::BoardSlug::parse(&slug).map_err(db::invalid)?,
+        name: String::new(),
+        description: String::new(),
+        move_policy: board_core::MovePolicy::default(),
+        estimate_scale: board_core::EstimateScale::default(),
+        instructions_version: 0,
+        version: 0,
+        created_by: asker.clone(),
+        created_at: event.at,
+        updated_at: event.at,
+    };
+    let notify_self = settings(m.conn)?.inbox.notify_self;
+    let notifications = board_core::notifications(board_core::NotificationChange {
+        event: &event.body,
+        board: &summary,
+        related_board_slug: None,
+        duplicate_canonical: None,
+        duplicate_canonical_owner: None,
+        before: None,
+        after: None,
+        members: &[],
+        active_agents: &active_agents,
+        thread_participants: &[],
+        reaction_recipient: None,
+        actor: m.ctx.actor.id(),
+        actor_name: &event.actor_name,
+        notify_self,
+        seq: event.seq,
+    });
+    for notification in notifications {
+        admit_notification(m, notification_message(m, notification))?;
     }
     Ok(())
 }

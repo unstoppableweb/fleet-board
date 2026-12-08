@@ -320,6 +320,10 @@ pub enum ItemChange {
         /// `reactivate_wait` (feature `wait.reactivate`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reactivated: bool,
+        /// The target of this wait expired; the wait stays active, and `from`
+        /// and `to` hold the same snapshot (feature `wait.target_expired`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        target_expired: bool,
     },
     /// Free-form fields were set (with their previous value, absent for a
     /// new key) or unset (with the value they had).
@@ -1395,6 +1399,7 @@ mod tests {
                 comment: None,
                 answers: None,
                 reactivated: false,
+                target_expired: false,
             },
         ];
 
@@ -1557,5 +1562,53 @@ mod tests {
         assert_eq!(answers.as_deref(), Some(&[][..]));
         let encoded = serde_json::to_value(&decoded).unwrap();
         assert_eq!(encoded.get("answers"), Some(&serde_json::json!([])));
+    }
+
+    #[test]
+    fn waiting_on_target_expired_round_trips_and_skips_false() {
+        let snapshot = WaitingSnapshot {
+            agent: AgentRef {
+                id: AgentId::new(),
+                name: AgentName::parse("expiring").unwrap(),
+                presence: None,
+            },
+            question: "Ready to ship?".to_owned(),
+            wait_id: None,
+            questions: None,
+            asker: None,
+        };
+        let expired = ItemChange::WaitingOn {
+            from: Some(snapshot.clone()),
+            to: Some(snapshot.clone()),
+            comment: None,
+            answers: None,
+            reactivated: false,
+            target_expired: true,
+        };
+        let encoded = serde_json::to_value(&expired).unwrap();
+        assert_eq!(
+            encoded.get("target_expired"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(encoded.get("reactivated").is_none());
+        assert_eq!(
+            serde_json::from_value::<ItemChange>(encoded).unwrap(),
+            expired
+        );
+
+        let active = ItemChange::WaitingOn {
+            from: None,
+            to: Some(snapshot),
+            comment: None,
+            answers: None,
+            reactivated: false,
+            target_expired: false,
+        };
+        let encoded_active = serde_json::to_value(&active).unwrap();
+        assert!(encoded_active.get("target_expired").is_none());
+        assert_eq!(
+            serde_json::from_value::<ItemChange>(encoded_active).unwrap(),
+            active
+        );
     }
 }

@@ -17380,3 +17380,1195 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
     }
     Ok(())
 }
+
+/// Polls a future once. A write puts its job in the writer queue on that
+/// first poll; `unconstrained` keeps the task budget from ending the poll
+/// early.
+async fn poll_once<F: std::future::Future + ?Sized>(mut future: std::pin::Pin<&mut F>) {
+    tokio::task::unconstrained(std::future::poll_fn(move |cx| {
+        let _ = future.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_pick_check_uses_writer_clock() -> TestResult {
+    const EXPIRED_TARGET_REFUSAL: &str = "owners, subscribers and waited-on agents must be active";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("writer-clock.db");
+    let store = SqliteStore::open(&path)?;
+    let clock_now = Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+    let clock_reader = Arc::clone(&clock_now);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(clock_reader.load(std::sync::atomic::Ordering::SeqCst))),
+    );
+
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(10_000),
+        idempotency: None,
+        surface: None,
+    };
+    let asker = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("clock-wait-asker")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([41; 32]),
+        )
+        .await?
+        .value;
+    let target = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("clock-wait-target")?,
+                parent: None,
+                ttl_secs: Some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([42; 32]),
+        )
+        .await?
+        .value;
+    let target_id = target.id;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker),
+            token_digest: TokenDigest::new([41; 32]),
+        },
+        now: Timestamp(20_000),
+        idempotency: None,
+        surface: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target),
+            token_digest: TokenDigest::new([42; 32]),
+        },
+        now: Timestamp(20_000),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("writer-clock")?,
+                name: "Writer clock".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let task = store
+        .create_item(
+            &asker_ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                board: board.id,
+                kind: ItemKind::Task,
+                title: ItemTitle::parse("Writer clock wait check")?,
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                fields: board_core::ItemFields::new(),
+                pull_requests: Vec::new(),
+                key: None,
+                project: None,
+                parent: None,
+                dependencies: Vec::new(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+
+    // Writer clock before expiry (70_000): set_waiting and reactivate_wait both work.
+    clock_now.store(50_000, std::sync::atomic::Ordering::SeqCst);
+    let wait_id = store
+        .set_waiting(
+            &asker_ctx,
+            task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("Before expiry?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .clear_waiting(&asker_ctx, task.id, wait_id, Precondition::default())
+        .await?;
+    let asker_mid = WriteCtx {
+        now: Timestamp(30_000),
+        ..asker_ctx.clone()
+    };
+    store
+        .reactivate_wait(&asker_mid, task.id, wait_id, Precondition::default())
+        .await?;
+    store
+        .clear_waiting(&asker_mid, task.id, wait_id, Precondition::default())
+        .await?;
+
+    // The writes are queued while the clock reads BEFORE the expiry; the clock
+    // moves AFTER the expiry while they wait; the writer starts them later and
+    // refuses both. A check that read the clock when the write was submitted
+    // would accept them. The steps follow each other without a pause: the
+    // commit probe says the writer is held, and the first poll of a write
+    // puts its job in the queue.
+    clock_now.store(50_000, std::sync::atomic::Ordering::SeqCst);
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (paused, held) = (Arc::clone(&paused), Arc::clone(&held));
+        let armed = std::sync::atomic::AtomicBool::new(true);
+        test_support::set_commit_probe(
+            &store,
+            Some(Arc::new(move |_, _| {
+                // The first commit holds the writer until the test releases it.
+                if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    held.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while paused.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            })),
+        );
+    }
+    let asker_before = WriteCtx {
+        now: Timestamp(40_000),
+        ..asker_ctx.clone()
+    };
+    let (held_write, set_refused, reactivate_refused) = {
+        let hold = store.add_comment(
+            &asker_ctx,
+            task.id,
+            CommentBody::parse("Holds the writer")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        );
+        let set = store.set_waiting(
+            &asker_before,
+            task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("After writer clock?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        );
+        let reactivate =
+            store.reactivate_wait(&asker_before, task.id, wait_id, Precondition::default());
+        tokio::pin!(hold, set, reactivate);
+        poll_once(hold.as_mut()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !held.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the writer did not reach the commit probe")?;
+        poll_once(set.as_mut()).await;
+        poll_once(reactivate.as_mut()).await;
+        clock_now.store(75_000, std::sync::atomic::Ordering::SeqCst);
+        paused.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::join!(hold, set, reactivate)
+    };
+    held_write?;
+    assert!(
+        matches!(
+            &set_refused,
+            Err(StoreError::Invalid(message)) if message == EXPIRED_TARGET_REFUSAL
+        ),
+        "expected invalid refusal from set_waiting, got {set_refused:?}"
+    );
+    assert!(
+        matches!(
+            &reactivate_refused,
+            Err(StoreError::Invalid(message)) if message == EXPIRED_TARGET_REFUSAL
+        ),
+        "expected invalid refusal from reactivate_wait, got {reactivate_refused:?}"
+    );
+    test_support::set_commit_probe(&store, None);
+    store.close().await?;
+    Ok(())
+}
+
+/// The notice of an expired wait target is frozen for delivery without the
+/// item title, also when the title is the question; the notice of an ordinary
+/// wait keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-title.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+    };
+    let register = |name: &'static str, ttl: Option<u64>, byte: u8| {
+        let admin = admin.clone();
+        let store = &store;
+        async move {
+            store
+                .register_agent(
+                    &admin,
+                    NewAgent {
+                        name: AgentName::parse(name)?,
+                        parent: None,
+                        ttl_secs: ttl,
+                        kind: AgentKind::Agent,
+                        display_name: None,
+                        harness: None,
+                        harness_ref: None,
+                        delivery_channels: Vec::new(),
+                    },
+                    TokenDigest::new([byte; 32]),
+                )
+                .await
+                .map(|written| written.value)
+        }
+    };
+    let asker = register("title-asker", None, 81).await?;
+    let target = register("title-target", Some(60), 82).await?;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker),
+            token_digest: TokenDigest::new([81; 32]),
+        },
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target),
+            token_digest: TokenDigest::new([82; 32]),
+        },
+        ..asker_ctx.clone()
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("marker-title")?,
+                name: "Marker title".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let question = "Which option should we use for this change?";
+    let item = store
+        .create_item(
+            &asker_ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                board: board.id,
+                kind: ItemKind::Task,
+                title: ItemTitle::parse(question)?,
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                fields: board_core::ItemFields::new(),
+                pull_requests: Vec::new(),
+                key: None,
+                project: None,
+                parent: None,
+                dependencies: Vec::new(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &asker_ctx,
+            item.id,
+            board_core::SetWaiting {
+                agent: target.id,
+                question: board_core::WaitingQuestion::parse(question)?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 60_000),
+        idempotency: None,
+        surface: None,
+    };
+    store.expire_agents(&sweep, 10).await?;
+
+    let waiting_on = |agent| {
+        let store = &store;
+        async move {
+            store
+                .list_inbox(
+                    agent,
+                    board_store::InboxFilter {
+                        topic: Some(board_core::Topic::WaitingOn),
+                        ..board_store::InboxFilter::default()
+                    },
+                    PageRequest::first(),
+                )
+                .await
+                .map(|page| page.items)
+        }
+    };
+    let marker_notice = waiting_on(asker.id).await?;
+    assert_eq!(marker_notice.len(), 1);
+    let marker_seq = marker_notice[0]
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.seq);
+    assert_eq!(
+        marker_notice[0].reference.as_ref().and_then(|r| r.item),
+        Some(item.id)
+    );
+    let ordinary_notice = waiting_on(target.id).await?;
+    assert_eq!(ordinary_notice.len(), 1);
+    let ordinary_seq = ordinary_notice[0]
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.seq);
+
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let waiting_on_topic = Some(board_core::Topic::WaitingOn);
+    assert!(test_support::hides_item_title(
+        &conn,
+        waiting_on_topic,
+        marker_seq
+    )?);
+    assert!(!test_support::hides_item_title(
+        &conn,
+        waiting_on_topic,
+        ordinary_seq
+    )?);
+    assert!(!test_support::hides_item_title(
+        &conn,
+        Some(board_core::Topic::Status),
+        marker_seq
+    )?);
+    store.close().await?;
+    Ok(())
+}
+
+fn marker_context(agent: &board_core::Agent, byte: u8, now: i64) -> WriteCtx {
+    WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(agent),
+            token_digest: TokenDigest::new([byte; 32]),
+        },
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    }
+}
+
+async fn marker_agent(
+    store: &SqliteStore,
+    name: &str,
+    ttl_secs: Option<u64>,
+    byte: u8,
+    now: i64,
+) -> Result<board_core::Agent, Box<dyn std::error::Error>> {
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+    };
+    Ok(store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse(name)?,
+                parent: None,
+                ttl_secs,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([byte; 32]),
+        )
+        .await?
+        .value)
+}
+
+fn marker_new_item(
+    board: board_core::BoardId,
+    title: &str,
+) -> Result<NewItem, Box<dyn std::error::Error>> {
+    Ok(NewItem {
+        estimate: None,
+        due: None,
+        creator_level: None,
+        board,
+        kind: ItemKind::Task,
+        title: ItemTitle::parse(title)?,
+        description: Description::empty(),
+        status: None,
+        position: Position::Bottom,
+        owner: None,
+        subscribers: Vec::new(),
+        priority: Priority::None,
+        labels: Vec::new(),
+        create_missing: false,
+        links: Vec::new(),
+        fields: board_core::ItemFields::new(),
+        pull_requests: Vec::new(),
+        key: None,
+        project: None,
+        parent: None,
+        dependencies: Vec::new(),
+    })
+}
+
+/// The write of an expiry marker reads the card of the item and the asker
+/// only. The marker of an item whose subscriber record is damaged still
+/// commits, and the marker of an item whose stored data is damaged still
+/// commits when the inbox of the asker is full. An ordinary event of an item
+/// with a subscriber still notifies that subscriber.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_reads_only_card_and_asker() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-reads.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let subscriber = marker_agent(&store, "reads-subscriber", None, 91, base_now).await?;
+    let asker_a = marker_agent(&store, "reads-asker-a", None, 92, base_now).await?;
+    let asker_b = marker_agent(&store, "reads-asker-b", None, 93, base_now).await?;
+    let target_a = marker_agent(&store, "reads-target-a", Some(60), 94, base_now).await?;
+    let target_b = marker_agent(&store, "reads-target-b", Some(120), 95, base_now).await?;
+    let ctx_a = marker_context(&asker_a, 92, base_now + 1);
+    let ctx_b = marker_context(&asker_b, 93, base_now + 1);
+    let board = store
+        .create_board(
+            &ctx_a,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("marker-reads")?,
+                name: "Marker reads".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    for (agent, byte) in [
+        (&subscriber, 91),
+        (&asker_b, 93),
+        (&target_a, 94),
+        (&target_b, 95),
+    ] {
+        store
+            .join_board(&marker_context(agent, byte, base_now + 2), board.id)
+            .await?;
+    }
+    let inbox_of = |agent: board_core::AgentId, topic: Option<board_core::Topic>| {
+        let store = &store;
+        async move {
+            store
+                .list_inbox(
+                    agent,
+                    board_store::InboxFilter {
+                        topic,
+                        ..board_store::InboxFilter::default()
+                    },
+                    PageRequest::first(),
+                )
+                .await
+                .map(|page| page.items)
+        }
+    };
+
+    // An ordinary event of an item with a subscriber notifies the subscriber.
+    let plain = store
+        .create_item(&ctx_a, marker_new_item(board.id, "Ordinary event")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &ctx_a,
+            plain.id,
+            vec![subscriber.id],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    let notices_before = inbox_of(subscriber.id, None).await?.len();
+    store
+        .add_comment(
+            &ctx_b,
+            plain.id,
+            CommentBody::parse("An ordinary comment")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        inbox_of(subscriber.id, None).await?.len(),
+        notices_before + 1,
+        "an ordinary event still notifies the subscriber of the item"
+    );
+
+    // The subscriber record of the first item is damaged: the marker must not
+    // read it.
+    let item_a = store
+        .create_item(&ctx_a, marker_new_item(board.id, "Subscribed wait")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &ctx_a,
+            item_a.id,
+            vec![subscriber.id],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .set_waiting(
+            &ctx_a,
+            item_a.id,
+            board_core::SetWaiting {
+                agent: target_a.id,
+                question: board_core::WaitingQuestion::parse("Can you answer before expiry?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    // The inbox of the second asker is full and the stored data of the second
+    // item is damaged: the overflow count needs no more than the board slug
+    // and the item number.
+    let item_b = store
+        .create_item(&ctx_b, marker_new_item(board.id, "Full inbox wait")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &ctx_b,
+            item_b.id,
+            board_core::SetWaiting {
+                agent: target_b.id,
+                question: board_core::WaitingQuestion::parse("Can you answer this too?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    {
+        let connection = Connection::open(&path)?;
+        connection.execute(
+            "UPDATE agents SET data='damaged' WHERE id=?",
+            [subscriber.id.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE agents SET unread_count=10000 WHERE id=?",
+            [asker_b.id.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET data='damaged' WHERE id=?",
+            [item_b.id.to_string()],
+        )?;
+    }
+
+    let sweep_at = |offset: i64| WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + offset),
+        idempotency: None,
+        surface: None,
+    };
+    let first = store
+        .expire_agents(&sweep_at(61_000), 10)
+        .await
+        .map_err(|error| format!("sweep with a damaged subscriber record: {error}"))?;
+    assert_eq!(first.value, vec![target_a.id]);
+    let notices = inbox_of(asker_a.id, Some(board_core::Topic::WaitingOn)).await?;
+    assert_eq!(notices.len(), 1, "the asker is notified once");
+    assert_eq!(
+        notices[0].reference.as_ref().and_then(|r| r.item),
+        Some(item_a.id)
+    );
+
+    let second = store
+        .expire_agents(&sweep_at(121_000), 10)
+        .await
+        .map_err(|error| format!("sweep with a full inbox and damaged item data: {error}"))?;
+    assert_eq!(second.value, vec![target_b.id]);
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let counted: (String, i64, i64) = connection.query_row(
+        "SELECT board_slug,number,count FROM inbox_overflow_items WHERE recipient=? AND item=?",
+        [asker_b.id.to_string(), item_b.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(
+        counted,
+        ("marker-reads".to_owned(), i64::try_from(item_b.number)?, 1)
+    );
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}
+
+/// The marker events stored for an item.
+fn stored_markers(connection: &Connection, item: &str) -> Result<i64, rusqlite::Error> {
+    connection.query_row(
+        "SELECT count(*) FROM events e WHERE e.item_id=?1 AND e.kind='item_updated' \
+         AND EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
+                     WHERE json_extract(c.value,'$.target_expired')=1)",
+        [item],
+        |row| row.get(0),
+    )
+}
+
+/// The messages stored for an item and one recipient.
+fn stored_messages(
+    connection: &Connection,
+    item: &str,
+    recipient: board_core::AgentId,
+) -> Result<i64, rusqlite::Error> {
+    connection.query_row(
+        "SELECT count(*) FROM messages WHERE item=?1 AND recipient=?2",
+        [item, &recipient.to_string()],
+        |row| row.get(0),
+    )
+}
+
+/// The unread count, the inbox sequence, the messages and the inbox events of
+/// an agent.
+fn inbox_state(
+    connection: &Connection,
+    agent: board_core::AgentId,
+) -> Result<(i64, i64, i64, i64), rusqlite::Error> {
+    connection.query_row(
+        "SELECT unread_count,inbox_seq,\
+         (SELECT count(*) FROM messages WHERE recipient=agents.id),\
+         (SELECT count(*) FROM inbox_events WHERE recipient=agents.id) \
+         FROM agents WHERE id=?1",
+        [agent.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+}
+
+/// No step of a marker stops the expiry sweep. One expiring agent has a wait
+/// on each of five boards. On four of them one thing is damaged: the status
+/// rows are missing, the card is unreadable, the slug is invalid, or the board
+/// data is unreadable. The sweep still commits: the agent is disabled, it has
+/// no membership, and each wait that can be shown gets its marker and one
+/// notice. A wait whose card or board slug cannot be read is skipped and
+/// leaves no event and no notice. The status rows and the board data are not
+/// read for a marker, so those two waits are marked. A sixth wait has an asker
+/// whose agent row is damaged: it is skipped, and no inbox event is published
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_never_fails_the_sweep() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-never-fails.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let asker = marker_agent(&store, "never-asker", None, 96, base_now).await?;
+    let target = marker_agent(&store, "never-target", Some(60), 97, base_now).await?;
+    let ctx = marker_context(&asker, 96, base_now + 1);
+    let target_ctx = marker_context(&target, 97, base_now + 1);
+    let mut cases = Vec::new();
+    for (index, name) in ["control", "status", "card", "slug", "data"]
+        .into_iter()
+        .enumerate()
+    {
+        let board = store
+            .create_board(
+                &ctx,
+                NewBoard {
+                    instructions: board_core::Instructions::empty(),
+                    project_statuses: None,
+                    slug: BoardSlug::parse(&format!("never-{name}"))?,
+                    name: format!("Never {name}"),
+                    description: String::new(),
+                    task_statuses: None,
+                },
+            )
+            .await?
+            .value
+            .board;
+        store.join_board(&target_ctx, board.id).await?;
+        let item = store
+            .create_item(
+                &ctx,
+                marker_new_item(board.id, &format!("Never {name}"))?,
+                None,
+            )
+            .await?
+            .value
+            .item;
+        store
+            .set_waiting(
+                &ctx,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target.id,
+                    question: board_core::WaitingQuestion::parse(&format!("Question {index}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        cases.push((name, board.id, item.id));
+    }
+    {
+        let connection = Connection::open(&path)?;
+        for (name, board, item) in &cases {
+            match *name {
+                "status" => {
+                    connection.pragma_update(None, "foreign_keys", false)?;
+                    connection
+                        .execute("DELETE FROM statuses WHERE board_id=?", [board.to_string()])?
+                }
+                "card" => connection.execute(
+                    "UPDATE items SET card='damaged' WHERE id=?",
+                    [item.to_string()],
+                )?,
+                "slug" => connection.execute(
+                    "UPDATE boards SET slug='not a slug!' WHERE id=?",
+                    [board.to_string()],
+                )?,
+                "data" => connection.execute(
+                    "UPDATE boards SET data='damaged' WHERE id=?",
+                    [board.to_string()],
+                )?,
+                _ => 0,
+            };
+        }
+    }
+    // A wait whose asker row is damaged is skipped and has no inbox event.
+    let damaged_asker = marker_agent(&store, "never-asker-b", None, 98, base_now).await?;
+    let damaged_ctx = marker_context(&damaged_asker, 98, base_now + 1);
+    let damaged_board = store
+        .create_board(
+            &damaged_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("never-asker")?,
+                name: "Never asker".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, damaged_board.id).await?;
+    let damaged_item = store
+        .create_item(
+            &damaged_ctx,
+            marker_new_item(damaged_board.id, "Never asker")?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &damaged_ctx,
+            damaged_item.id,
+            board_core::SetWaiting {
+                agent: target.id,
+                question: board_core::WaitingQuestion::parse("Question asker?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    Connection::open(&path)?.execute(
+        "UPDATE agents SET data='damaged' WHERE id=?",
+        [damaged_asker.id.to_string()],
+    )?;
+    let damaged_before = inbox_state(&Connection::open(&path)?, damaged_asker.id)?;
+    let mut inbox_feed = store.inbox_feed();
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 61_000),
+        idempotency: None,
+        surface: None,
+    };
+    let swept = store
+        .expire_agents(&sweep, 10)
+        .await
+        .map_err(|error| format!("a damaged row stopped the sweep: {error}"))?;
+    assert_eq!(swept.value, vec![target.id]);
+    // The feed holds every event of the commit before the call returns.
+    let mut published = Vec::new();
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::ZERO, inbox_feed.recv()).await
+    {
+        published.push(event.recipient);
+    }
+    assert!(
+        !published.contains(&damaged_asker.id),
+        "a skipped wait has no inbox event"
+    );
+    assert!(
+        published.contains(&asker.id),
+        "the notices of the other waits are published"
+    );
+
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (state, memberships): (String, i64) = connection.query_row(
+        "SELECT state,(SELECT count(*) FROM board_members WHERE agent_id=agents.id) \
+         FROM agents WHERE id=?",
+        [target.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((state.as_str(), memberships), ("disabled", 0));
+    // The rollback is durable: a skipped wait leaves no stored event, no
+    // message, no inbox event and no change of the counters of its asker.
+    assert_eq!(
+        inbox_state(&connection, damaged_asker.id)?,
+        damaged_before,
+        "a skipped wait changes nothing for its asker"
+    );
+    for (name, _, item) in &cases {
+        let shown = i64::from(!matches!(*name, "card" | "slug"));
+        assert_eq!(
+            stored_markers(&connection, &item.to_string())?,
+            shown,
+            "stored markers of the {name} wait"
+        );
+        assert_eq!(
+            stored_messages(&connection, &item.to_string(), asker.id)?,
+            shown,
+            "stored messages of the {name} wait"
+        );
+    }
+    assert_eq!(
+        (
+            stored_markers(&connection, &damaged_item.id.to_string())?,
+            stored_messages(&connection, &damaged_item.id.to_string(), damaged_asker.id)?
+        ),
+        (0, 0),
+        "a skipped wait has no stored marker and no message"
+    );
+    let marked: Vec<board_core::ItemId> = swept
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::EventBody::ItemUpdated {
+                changes: Some(changes),
+                item,
+                ..
+            } if changes.iter().any(|change| {
+                matches!(
+                    change,
+                    board_core::ItemChange::WaitingOn {
+                        target_expired: true,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                Some(item.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let notified: Vec<board_core::ItemId> = store
+        .list_inbox(
+            asker.id,
+            board_store::InboxFilter {
+                topic: Some(board_core::Topic::WaitingOn),
+                ..board_store::InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .iter()
+        .filter_map(|notice| notice.reference.as_ref().and_then(|r| r.item))
+        .collect();
+    for (name, _, item) in &cases {
+        let shown = !matches!(*name, "card" | "slug");
+        assert_eq!(
+            marked.contains(item),
+            shown,
+            "the marker of the {name} wait: expected {shown}"
+        );
+        assert_eq!(
+            notified.contains(item),
+            shown,
+            "the notice of the {name} wait: expected {shown}"
+        );
+    }
+    assert_eq!(marked.len(), 3);
+    assert_eq!(notified.len(), 3);
+    assert!(
+        !swept
+            .events
+            .iter()
+            .any(|event| event.item == Some(damaged_item.id)),
+        "the skipped wait has no event"
+    );
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}
+
+/// The marker pass reads each wait row on its own and checks it against its
+/// card. One expiring agent has thirteen waits: each wait whose row or card
+/// does not match is skipped and leaves nothing stored; the three valid waits,
+/// around the others, each get one marker and one message, in the order the
+/// waits began.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_checks_each_wait_row() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-rows.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let asker = marker_agent(&store, "rows-asker", None, 101, base_now).await?;
+    let target = marker_agent(&store, "rows-target", Some(60), 102, base_now).await?;
+    let other = marker_agent(&store, "rows-other", None, 103, base_now).await?;
+    let ctx = marker_context(&asker, 101, base_now + 1);
+    let target_ctx = marker_context(&target, 102, base_now + 1);
+    let new_board = |slug: &str| -> Result<NewBoard, Box<dyn std::error::Error>> {
+        Ok(NewBoard {
+            instructions: board_core::Instructions::empty(),
+            project_statuses: None,
+            slug: BoardSlug::parse(slug)?,
+            name: slug.into(),
+            description: String::new(),
+            task_statuses: None,
+        })
+    };
+    let board = store
+        .create_board(&ctx, new_board("rows-board")?)
+        .await?
+        .value
+        .board;
+    let elsewhere = store
+        .create_board(&ctx, new_board("rows-elsewhere")?)
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let names = [
+        "first",
+        "bad-id",
+        "null-id",
+        "second",
+        "blob-id",
+        "other-target",
+        "no-wait",
+        "other-board",
+        "other-item",
+        "other-asker",
+        "other-question",
+        "other-start",
+        "third",
+    ];
+    let mut items = Vec::new();
+    for (index, name) in names.into_iter().enumerate() {
+        let item = store
+            .create_item(&ctx, marker_new_item(board.id, name)?, None)
+            .await?
+            .value
+            .item;
+        let at = marker_context(&asker, 101, base_now + 10 + i64::try_from(index)?);
+        store
+            .set_waiting(
+                &at,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target.id,
+                    question: board_core::WaitingQuestion::parse(&format!("Question {name}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        items.push((name, item.id));
+    }
+    let id_of = |name: &str| {
+        items
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, id)| *id)
+    };
+    {
+        let connection = Connection::open(&path)?;
+        connection.pragma_update(None, "foreign_keys", false)?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.waiting_on.id',?,'$.waiting_on.name','rows-other') \
+             WHERE id=?",
+            [other.id.to_string(), id_of("other-target").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_remove(card,'$.waiting_on') WHERE id=?",
+            [id_of("no-wait").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.board_id',?) WHERE id=?",
+            [
+                elsewhere.id.to_string(),
+                id_of("other-board").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.id',?) WHERE id=?",
+            [
+                id_of("first").ok_or("item")?.to_string(),
+                id_of("other-item").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_by=? WHERE id=?",
+            [
+                other.id.to_string(),
+                id_of("other-asker").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_question='Another question?' WHERE id=?",
+            [id_of("other-question").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_since=waiting_since+1000 WHERE id=?",
+            [id_of("other-start").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id='not an id' WHERE id=?",
+            [id_of("bad-id").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id=NULL WHERE id=?",
+            [id_of("null-id").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id=x'0102' WHERE id=?",
+            [id_of("blob-id").ok_or("item")?.to_string()],
+        )?;
+    }
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 61_000),
+        idempotency: None,
+        surface: None,
+    };
+    let swept = store
+        .expire_agents(&sweep, 10)
+        .await
+        .map_err(|error| format!("a damaged wait row stopped the sweep: {error}"))?;
+    assert_eq!(swept.value, vec![target.id]);
+    let marked: Vec<board_core::ItemId> = swept
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::EventBody::ItemUpdated {
+                changes: Some(changes),
+                item,
+                ..
+            } if changes.iter().any(|change| {
+                matches!(
+                    change,
+                    board_core::ItemChange::WaitingOn {
+                        target_expired: true,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                Some(item.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let valid: Vec<board_core::ItemId> = ["first", "second", "third"]
+        .into_iter()
+        .filter_map(id_of)
+        .collect();
+    assert_eq!(
+        marked, valid,
+        "the valid waits get a marker, in the order the waits began"
+    );
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for (name, id) in &items {
+        let shown = i64::from(matches!(*name, "first" | "second" | "third"));
+        let stored = id.to_string();
+        assert_eq!(
+            stored_markers(&connection, &stored)?,
+            shown,
+            "stored markers of the {name} wait"
+        );
+        assert_eq!(
+            stored_messages(&connection, &stored, asker.id)?,
+            shown,
+            "stored messages of the {name} wait"
+        );
+    }
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}

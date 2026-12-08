@@ -3,7 +3,7 @@ use board_core::{
     Agent, AgentId, AgentRef, Board, BoardId, BoardSlug, Color, ConflictReason, Cursor, Event,
     EventBody, EventTag, Fingerprint, ItemCard, ItemDetail, ItemId, ItemKey, ItemKind, ItemMention,
     Label, MentionOccurrence, MentionSource, ProjectId, Seq, Status, StoreId, SubscriptionLevel,
-    SubscriptionRef, TaskId,
+    SubscriptionRef, TaskId, Timestamp,
 };
 use board_store::{StoreError, WriteCtx};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
@@ -1557,6 +1557,20 @@ pub(crate) fn active_agent(conn: &Connection, id: AgentId) -> Result<AgentRef> {
     }
     Ok(AgentRef::from(&agent))
 }
+
+/// Like [`active_agent`], but also refuses an agent whose `expires_at` has
+/// passed at `now` before the expiry sweep has disabled it.
+pub(crate) fn active_agent_at(conn: &Connection, id: AgentId, now: Timestamp) -> Result<AgentRef> {
+    let agent: Agent = one(conn, "agents", id, "agent")?;
+    if agent.state != board_core::AgentState::Active
+        || agent.expires_at.is_some_and(|expires| expires <= now)
+    {
+        return Err(StoreError::Invalid(
+            "owners, subscribers and waited-on agents must be active".into(),
+        ));
+    }
+    Ok(AgentRef::from(&agent))
+}
 pub(crate) fn member(conn: &Connection, ctx: &WriteCtx, board: BoardId) -> Result<()> {
     let _: Board = one(conn, "boards", board, "board")?;
     let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
@@ -1748,6 +1762,8 @@ pub(crate) fn remember(conn: &Connection, ctx: &WriteCtx, result: &Outcome) -> R
 pub(crate) struct Mutation<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) ctx: &'a WriteCtx,
+    /// Writer-side timestamp computed when the job starts (`max(ctx.now, clock)`).
+    pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
     pub(crate) inbox_events: Vec<Arc<board_core::InboxEvent>>,
     pub(crate) mention_notices: Vec<board_core::MentionNotice>,
@@ -1772,7 +1788,26 @@ impl Mutation<'_> {
         item: Option<ItemId>,
         body: EventBody,
     ) -> Result<()> {
-        self.emit_inner(board, item, body, EventProject::FromItem, None, &[])
+        self.emit_inner(board, item, body, EventProject::FromItem, None, &[], true)
+    }
+
+    /// Emits an expiry marker: the card as stored, so no status lookup and no
+    /// before-state (the notice of a marker goes to the asker only).
+    pub(crate) fn emit_marker(
+        &mut self,
+        board: BoardId,
+        item: ItemId,
+        body: EventBody,
+    ) -> Result<()> {
+        self.emit_inner(
+            board,
+            Some(item),
+            body,
+            EventProject::FromItem,
+            None,
+            &[],
+            false,
+        )
     }
 
     pub(crate) fn emit_suppressing_recipients(
@@ -1789,6 +1824,7 @@ impl Mutation<'_> {
             EventProject::FromItem,
             None,
             suppressed_recipients,
+            true,
         )
     }
 
@@ -1809,6 +1845,7 @@ impl Mutation<'_> {
             EventProject::FromItem,
             Some(&before),
             &[],
+            true,
         )
     }
 
@@ -1826,9 +1863,14 @@ impl Mutation<'_> {
             EventProject::Explicit(project),
             None,
             &[],
+            true,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The four wrappers above pass their own parts; a struct would only rename them."
+    )]
     fn emit_inner(
         &mut self,
         board: impl Into<Option<BoardId>>,
@@ -1837,6 +1879,7 @@ impl Mutation<'_> {
         project_override: EventProject,
         before: Option<&ItemDetail>,
         suppressed_recipients: &[AgentId],
+        project_status: bool,
     ) -> Result<()> {
         let board = board.into();
         let tag = EventTag(rand::random());
@@ -1853,7 +1896,9 @@ impl Mutation<'_> {
             | EventBody::ItemReleased { item, .. }
             | EventBody::OwnerChanged { item, .. }
             | EventBody::SubscribersChanged { item, .. }
-            | EventBody::DescriptionRevisionsPurged { item } => {
+            | EventBody::DescriptionRevisionsPurged { item }
+                if project_status =>
+            {
                 project_status_category(self.conn, item)?;
             }
             _ => {}

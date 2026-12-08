@@ -82,7 +82,9 @@ pub use inbox::{
     wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
     wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
     wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
-    wait_reactivate_stored_text_contract, waiting_on_contract,
+    wait_reactivate_stored_text_contract, wait_target_expired_concurrency_contract,
+    wait_target_expired_contract, wait_target_expired_delivery_contract,
+    wait_target_expired_stored_text_contract, waiting_on_contract,
 };
 mod history;
 pub use history::{
@@ -2392,6 +2394,10 @@ where
     Box::pin(wait_reactivate_contract(factory().await)).await?;
     wait_reactivate_concurrency_contract(factory().await).await?;
     Box::pin(wait_reactivate_stored_text_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_stored_text_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_concurrency_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_delivery_contract(factory().await)).await?;
     wait_answered_comment_delete_contract(factory().await).await?;
     wait_lookup_ignores_custom_field_contract(factory().await).await?;
     wait_reactivate_duplicate_active_contract(factory().await).await?;
@@ -3010,6 +3016,34 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::wait_reactivate_stored_text_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_stored_text_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_stored_text_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_concurrency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_concurrency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_delivery_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_delivery_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

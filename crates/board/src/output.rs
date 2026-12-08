@@ -276,6 +276,11 @@ fn marks(
         .get("waiting_on")
         .filter(|agent| agent.is_object())
         .map_or_else(String::new, |agent| {
+            let expired = if agent["presence"]["state"].as_str() == Some("expired") {
+                " (expired)"
+            } else {
+                ""
+            };
             let asker = item
                 .get("waiting_by")
                 .filter(|agent| agent.is_object())
@@ -290,7 +295,10 @@ fn marks(
                     || text(item, "waiting_question"),
                     |questions| format!("{} structured question(s)", questions.len()),
                 );
-            format!(" waiting on @{}{asker}: {question}", text(agent, "name"))
+            format!(
+                " waiting on @{}{expired}{asker}: {question}",
+                text(agent, "name")
+            )
         });
     let estimate = estimate_label(item, board.map(|b| &b["board"]));
     let due = due_label(item, today);
@@ -1463,7 +1471,20 @@ fn item_change_detail(change: &Value) -> Option<String> {
             }
         }
         "waiting_on" => {
-            if to.is_object() {
+            if change.get("target_expired").and_then(Value::as_bool) == Some(true) {
+                let snapshot = if to.is_object() { to } else { from };
+                snapshot.is_object().then(|| {
+                    let question = snapshot
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .and_then(|question| question.lines().next())
+                        .map_or_else(String::new, safe_text);
+                    format!(
+                        "wait target @{} expired: {question}",
+                        text(&snapshot["agent"], "name"),
+                    )
+                })
+            } else if to.is_object() {
                 Some(format!(
                     "waiting on @{}: {}",
                     text(&change["to"]["agent"], "name"),

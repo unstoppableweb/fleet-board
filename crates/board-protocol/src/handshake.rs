@@ -225,6 +225,12 @@ pub mod feature {
     /// `answer_wait` also accepts a cleared wait. The `waiting_on` change of
     /// the event of a re-activation has `reactivated: true`.
     pub const WAIT_REACTIVATE: &str = "wait.reactivate";
+    /// When the expiry sweep disables a non-human agent with active waits,
+    /// each wait stays on its card, receives one `item_updated` event whose
+    /// `waiting_on` change has `target_expired: true` and equal `from`/`to`
+    /// snapshots, and sends one `waiting_on` notice to its asker.
+    /// `set_waiting` and `reactivate_wait` refuse an expired target.
+    pub const WAIT_TARGET_EXPIRED: &str = "wait.target_expired";
     /// `list_comments` and `item_history` take `newest_first`: the page
     /// lists the newest items first, and its `next` token pages to older ones.
     pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
@@ -444,6 +450,7 @@ impl Manifest {
                 feature::WAIT_REACTIVATE,
                 feature::DELIVERY_LANES,
                 feature::LIST_NEWEST_FIRST,
+                feature::WAIT_TARGET_EXPIRED,
             ]
             .into_iter()
             .map(str::to_owned)

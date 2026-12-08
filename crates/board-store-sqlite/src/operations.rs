@@ -2048,6 +2048,7 @@ fn mark_duplicate(
             comment: None,
             answers: None,
             reactivated: false,
+            target_expired: false,
         });
     }
 
@@ -4129,10 +4130,15 @@ impl Store for SqliteStore {
                 rows.map(|row| row.map_err(db::error)?.parse().map_err(db::invalid))
                     .collect::<Result<Vec<_>>>()?
             };
+            let mut skips = MarkSkips::default();
             for id in &ids {
                 let agent = disable_agent(m, *id, Some(ReleaseDetail::Expired))?;
                 remove_agent_memberships(m, &board_core::AgentRef::from(&agent))?;
+                if agent.kind != board_core::AgentKind::Human {
+                    mark_expired_waits(m, *id, &mut skips)?;
+                }
             }
+            skips.log();
             Ok(ids)
         })
         .await
@@ -6709,7 +6715,8 @@ impl Store for SqliteStore {
                     to: None,
                     comment: Some(comment.id),
                     answers: None,
-reactivated: false,
+                    reactivated: false,
+                    target_expired: false,
                 })
             } else if subscriber_changes.is_empty() {
                 db::save_item(m.conn, &t, None)?;
@@ -7709,6 +7716,194 @@ fn remove_agent_memberships(m: &mut Mutation<'_>, agent: &board_core::AgentRef) 
     Ok(())
 }
 
+/// Whether the guard refuses any key or string of `card`.
+fn card_holds_token(card: &ItemCard) -> bool {
+    let Ok(value) = serde_json::to_value(card) else {
+        return true;
+    };
+    crate::token_pass::json_holds_token(&value)
+}
+
+/// The waits that one sweep did not mark, by class. Only the counts are
+/// logged: never the text of a wait, an id or an error.
+#[derive(Default)]
+struct MarkSkips {
+    /// A wait whose text or card the guard refuses.
+    refused: u64,
+    /// A wait whose card cannot be read.
+    unreadable_card: u64,
+    /// A wait whose event or notice cannot be written.
+    emit_failed: u64,
+}
+
+impl MarkSkips {
+    fn log(&self) {
+        if self.refused + self.unreadable_card + self.emit_failed > 0 {
+            tracing::warn!(
+                refused = self.refused,
+                unreadable_card = self.unreadable_card,
+                emit_failed = self.emit_failed,
+                "expiry.marker.rows_skipped"
+            );
+        }
+    }
+}
+
+/// Why one wait got no marker.
+enum Skip {
+    Refused,
+    UnreadableCard,
+    EmitFailed,
+}
+
+/// Writes one `target_expired` event for each active wait on an expired
+/// non-human agent, in the order the waits began, without changing the item
+/// cards or their versions. It reads the wait ids first and then one stored
+/// card at a time. No step of a marker fails the sweep: each wait runs in its
+/// own savepoint, and a wait that cannot be marked is rolled back, counted in
+/// `skips` and left as it is, so the disable of the agent still commits.
+fn mark_expired_waits(m: &mut Mutation<'_>, agent: AgentId, skips: &mut MarkSkips) -> Result<()> {
+    stop_outside_a_transaction(m)?;
+    let Ok(ids) = active_wait_ids(m, agent) else {
+        stop_outside_a_transaction(m)?;
+        skips.unreadable_card += 1;
+        return Ok(());
+    };
+    for id in ids {
+        stop_outside_a_transaction(m)?;
+        let inbox_events = m.inbox_events.len();
+        m.conn
+            .execute_batch("SAVEPOINT marker")
+            .map_err(db::error)?;
+        match id
+            .ok_or(Skip::UnreadableCard)
+            .and_then(|id| id.parse::<ItemId>().map_err(|_| Skip::UnreadableCard))
+            .and_then(|item_id| mark_wait(m, agent, item_id))
+        {
+            Ok(()) => m.conn.execute_batch("RELEASE marker").map_err(db::error)?,
+            Err(skip) => {
+                // The inbox event of the notice goes back with the rolled-back
+                // rows. The marker event is pushed after every step that can
+                // fail.
+                m.inbox_events.truncate(inbox_events);
+                m.conn
+                    .execute_batch("ROLLBACK TO marker; RELEASE marker")
+                    .map_err(db::error)?;
+                match skip {
+                    Skip::Refused => skips.refused += 1,
+                    Skip::UnreadableCard => skips.unreadable_card += 1,
+                    Skip::EmitFailed => skips.emit_failed += 1,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A marker needs the transaction of the write. When the connection is in
+/// autocommit, the pass stops with an error.
+fn stop_outside_a_transaction(m: &Mutation<'_>) -> Result<()> {
+    if m.conn.is_autocommit() {
+        return Err(StoreError::Internal(
+            "the expiry marker pass has no transaction".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The ids of the items that wait on `agent`, in the order the waits began.
+fn active_wait_ids(m: &Mutation<'_>, agent: AgentId) -> Result<Vec<Option<String>>> {
+    let mut statement = m
+        .conn
+        .prepare(
+            "SELECT i.id FROM items i INDEXED BY items_waiting_since \
+             WHERE i.waiting_on=?1 ORDER BY i.waiting_since,i.id",
+        )
+        .map_err(db::error)?;
+    let rows = statement
+        .query_map([agent.to_string()], |row| {
+            Ok(match row.get::<_, rusqlite::types::Value>(0)? {
+                rusqlite::types::Value::Text(id) => Some(id),
+                _ => None,
+            })
+        })
+        .map_err(db::error)?;
+    rows.map(|row| row.map_err(db::error)).collect()
+}
+
+/// Marks one wait from its stored card alone: no status, no subscriber and no
+/// stored item data is read.
+fn mark_wait(
+    m: &mut Mutation<'_>,
+    agent: AgentId,
+    item_id: ItemId,
+) -> std::result::Result<(), Skip> {
+    let (card_json, board_column, asker_column, since_column, question_column): (
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    ) = m
+        .conn
+        .query_row(
+            "SELECT card,board_id,waiting_by,waiting_since,waiting_question FROM items WHERE id=?1",
+            [item_id.to_string()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .map_err(|_| Skip::UnreadableCard)?;
+    let card: ItemCard = db::decode(&card_json).map_err(|_| Skip::UnreadableCard)?;
+    // The card must be the one of the indexed row: its item, its board, the
+    // agent that expired, and the asker, the start and the question of the
+    // wait.
+    let target = card.waiting_on.as_ref().map(|target| target.id);
+    let asker = card.waiting_by.as_ref().map(|asker| asker.id.to_string());
+    let since = card.waiting_since.map(|since| since.0);
+    if asker != asker_column
+        || since != since_column
+        || card.waiting_question != question_column
+        || card.id != item_id
+        || card.board_id.to_string() != board_column
+        || target != Some(agent)
+    {
+        return Err(Skip::UnreadableCard);
+    }
+    let Some(snapshot) = waiting_snapshot(&card) else {
+        return Err(Skip::UnreadableCard);
+    };
+    if wait_text_is_refused(m, Some(&snapshot), &card).map_err(|_| Skip::UnreadableCard)?
+        || card_holds_token(&card)
+    {
+        return Err(Skip::Refused);
+    }
+    let board_id = card.board_id;
+    m.emit_marker(
+        board_id,
+        item_id,
+        EventBody::ItemUpdated {
+            item: card,
+            fields: vec!["waiting_on".into()],
+            changes: Some(vec![ItemChange::WaitingOn {
+                from: Some(snapshot.clone()),
+                to: Some(snapshot),
+                comment: None,
+                answers: None,
+                reactivated: false,
+                target_expired: true,
+            }]),
+        },
+    )
+    .map_err(|_| Skip::EmitFailed)
+}
+
 pub(crate) fn waiting_snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
     Some(WaitingSnapshot {
         agent: card.waiting_on.clone()?,
@@ -7858,7 +8053,7 @@ fn set_waiting(
     if m.ctx.actor.id() == Some(waiting.agent) {
         return Err(StoreError::Invalid("cannot wait on yourself".into()));
     }
-    let agent = db::active_agent(m.conn, waiting.agent)?;
+    let agent = db::active_agent_at(m.conn, waiting.agent, m.now_at_write)?;
     let question = waiting.question.into_string();
     let before = item.clone();
     join(m, item.card.board_id, agent.id, true)?;
@@ -7885,6 +8080,7 @@ fn set_waiting(
                 comment: None,
                 answers: None,
                 reactivated: false,
+                target_expired: false,
             }]),
         },
         before,
@@ -8091,6 +8287,7 @@ fn answer_wait(
                 comment: Some(comment.id),
                 answers: Some(resolved_answers.clone().into_boxed_slice()),
                 reactivated: false,
+                target_expired: false,
             }]),
         },
         before,
@@ -8144,7 +8341,7 @@ fn reactivate_wait(
         check_wait_question_contexts(m.conn, item.card.board_id, questions)?;
     }
     precondition(&item.card, pre)?;
-    let agent = db::active_agent(m.conn, ended.snapshot.agent.id)?;
+    let agent = db::active_agent_at(m.conn, ended.snapshot.agent.id, m.now_at_write)?;
     let before = item.clone();
     join(m, item.card.board_id, agent.id, true)?;
     item.card.waiting_on = Some(agent);
@@ -8167,6 +8364,7 @@ fn reactivate_wait(
                 comment: None,
                 answers: None,
                 reactivated: true,
+                target_expired: false,
             }]),
         },
         before,
@@ -8218,6 +8416,7 @@ fn clear_waiting(
                 comment: None,
                 answers: None,
                 reactivated: false,
+                target_expired: false,
             }]),
         },
         before,
