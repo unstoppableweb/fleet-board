@@ -763,7 +763,13 @@ export class BoardController {
       const result = await this.call("get_item", { item });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(result.cursor, epoch)) return;
-      if (columns === undefined ? this.store.generationMark !== mark : this.store.columnGeneration(result.item.status_id) !== columns.get(result.item.status_id)) return;
+      if (columns === undefined) {
+        if (this.store.generationMark !== mark) return;
+      } else {
+        // The column that receives the card must have been observed when the read began, and must not have changed.
+        const seen = columns.get(result.item.status_id);
+        if (seen === undefined || this.store.columnGeneration(result.item.status_id) !== seen) return;
+      }
       this.store.applyFetchedItem(result.item, result.cursor);
       this.reloadOnOverflow();
     } catch (error) {

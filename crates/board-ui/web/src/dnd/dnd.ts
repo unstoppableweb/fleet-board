@@ -177,11 +177,22 @@ export function attachDnd(opts: DndOptions): () => void {
     } else {
       opts.announce(`${opts.label(d.task)} not moved.`);
     }
-    if (d.keyboard) refocus(d.task);
+    if (d.keyboard) refocus(d.task, t?.status ?? d.from.status);
   }
 
-  function refocus(task: string): void {
-    requestAnimationFrame(() => root.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`)?.focus());
+  /** Puts the focus back on the card; a card that is not shown (held below the loaded range) leaves it on the column that received it. */
+  function refocus(task: string, status: string): void {
+    requestAnimationFrame(() => {
+      const card = root.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`);
+      if (card) {
+        card.focus();
+        return;
+      }
+      const target = column(status);
+      if (!target) return;
+      if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+      target.focus();
+    });
   }
 
   function autoScroll(): void {
