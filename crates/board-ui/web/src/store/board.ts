@@ -115,10 +115,16 @@ interface ColumnState {
   retryAt: number;
   /** Automatic paging gave up; only a manual retry requests again. */
   failed: boolean;
+  /**
+   * The highest (rank, id) the pages of this generation covered, whether or not
+   * the store kept each row (the column's start is the low end). A card at or
+   * below it belongs in `ids`; one above it waits for a page.
+   */
+  bound: Pick<ItemCard, "rank" | "id"> | undefined;
 }
 
 function newColumn(generation: number, total = 0, next?: PageToken): ColumnState {
-  return { ids: [], total, next, loading: false, generation, stale: false, failures: 0, retryAt: 0, failed: false };
+  return { ids: [], total, next, loading: false, generation, stale: false, failures: 0, retryAt: 0, failed: false, bound: undefined };
 }
 
 /** The counter map's entry for one item: each counter's value and the seq of its event. */
@@ -373,6 +379,10 @@ export class BoardStore {
   private changedCards = new Set<ItemId>();
   private forceNotify = false;
   private overflow = false;
+  /** Cards the store does not hold whose `item_updated` came without a status category: read, not stored. */
+  private incomplete = new Set<ItemId>();
+  /** The newest version seen in an incomplete event for a card the store does not hold: an older card is not stored. */
+  private floor = new Map<ItemId, number>();
   /** The item kind this view shows; events about the other kind's items are skipped. */
   readonly kind: ItemKind;
   /** The signed-in agent, whose membership events the view follows. */
@@ -578,6 +588,8 @@ export class BoardStore {
       this.projectTombstones.clear();
       this.projectOrder = null;
       this.overflow = false;
+      this.incomplete.clear();
+      this.floor.clear();
 
       const ordered = [...snapshot.columns].sort((a, b) => a.status.position - b.status.position);
       for (const column of ordered) {
@@ -597,6 +609,7 @@ export class BoardStore {
           this.activitySeq.set(card.id, this.currentLastSeq);
           state.ids.push(card.id);
           this.changedCards.add(card.id);
+          if (state.bound === undefined || compareCards(card, state.bound) > 0) state.bound = { rank: card.rank, id: card.id };
         }
         this.changedColumns.add(column.status.id);
       }
@@ -846,6 +859,13 @@ export class BoardStore {
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
             this.applyCategory(item, event.seq);
+          } else if (item !== undefined && event.kind === "item_updated" && item.status_category === undefined && !this.cards.has(item.id)) {
+            // A card without a status category is incomplete: a card that is not held is read, not stored from this event.
+            if (this.mayHold(item)) {
+              this.incomplete.add(item.id);
+              this.floor.set(item.id, Math.max(this.floor.get(item.id) ?? 0, item.version));
+              if (this.floor.size > this.mapLimit) this.overflow = true;
+            }
           } else if (item !== undefined) this.mergeCard(item, event.seq);
           break;
         }
@@ -973,9 +993,12 @@ export class BoardStore {
         for (const id of column.ids) this.addUnplaced(id, status);
         column.ids = [];
         column.stale = false;
+        column.bound = undefined;
       }
-      const lastId = column.ids[column.ids.length - 1];
-      const priorBoundary = lastId === undefined ? undefined : this.cards.get(lastId);
+      // Every row of the page counts, whatever its status and whether or not the store keeps it.
+      for (const card of page.items) {
+        if (column.bound === undefined || compareCards(card, column.bound) > 0) column.bound = { rank: card.rank, id: card.id };
+      }
       const sourceSeq = cursorSeq(page.cursor);
       // Re-ranking does not bump versions: an equal version replaces a stale rank.
       for (const card of page.items) this.mergeCard(card, sourceSeq, this.staleRank.has(card.id), false);
@@ -984,7 +1007,7 @@ export class BoardStore {
       column.failures = 0;
       column.retryAt = 0;
       column.failed = false;
-      this.placeInRange(status, page.items, priorBoundary);
+      this.placeInRange(status);
       this.markColumn(status);
     });
     return true;
@@ -1067,6 +1090,13 @@ export class BoardStore {
     return result;
   }
 
+  /** @internal The cards an incomplete event named, to be read once. */
+  takeIncomplete(): ItemId[] {
+    const ids = [...this.incomplete];
+    this.incomplete.clear();
+    return ids;
+  }
+
   /**
    * @internal Shows `priority` on a held card at once (the quick picker).
    * Until `settlePriority` with the returned token, every newer card that
@@ -1139,7 +1169,8 @@ export class BoardStore {
       this.removeUnplaced(taskId);
       const optimistic = withCategory({ ...original, status_id: targetStatus, rank }, this.statusById.get(targetStatus)?.category);
       this.cards.set(taskId, optimistic);
-      this.insertCard(targetStatus, optimistic);
+      // The drop is placed by the range of the receiving column, as every stored card is: above the range it is held until a page covers it.
+      this.placeCard(optimistic);
       ticket.targetIndex = this.indexIn(target, taskId, optimistic);
       this.pendingByTask.set(taskId, token);
       this.provisional.set(taskId, token);
@@ -1179,6 +1210,16 @@ export class BoardStore {
    */
   get generationMark(): number {
     return this.generations;
+  }
+
+  /** @internal Each column's generation: it changes when that column is re-ranked, refreshed or rebuilt. */
+  columnGenerations(): ReadonlyMap<StatusId, number> {
+    return new Map([...this.columns].map(([status, column]) => [status, column.generation]));
+  }
+
+  /** @internal One column's generation, or undefined when the board has no such column. */
+  columnGeneration(status: StatusId): number | undefined {
+    return this.columns.get(status)?.generation;
   }
 
   /**
@@ -1451,6 +1492,7 @@ export class BoardStore {
       this.cardCounterSeq.delete(id);
       this.changedCards.add(id);
     }
+    this.floor.delete(id);
     this.activitySeq.delete(id);
     this.pendingActivity.delete(id);
     this.removeUnplaced(id);
@@ -1494,6 +1536,13 @@ export class BoardStore {
     if (this.currentBoard !== null && card.board_id !== undefined && card.board_id !== this.currentBoard.id) return false;
     this.departed.delete(card.id);
     const previous = this.cards.get(card.id);
+    if (previous === undefined) {
+      const seen = this.floor.get(card.id);
+      if (seen !== undefined) {
+        if (card.version < seen) return false;
+        this.floor.delete(card.id);
+      }
+    }
     if (previous !== undefined && (allowEqual ? card.version < previous.version : card.version <= previous.version)) {
       this.mergeIncomingCounters(previous, card, sourceSeq);
       return false;
@@ -1658,9 +1707,7 @@ export class BoardStore {
       this.addUnplaced(card.id, card.status_id);
       return;
     }
-    const lastId = column.ids[column.ids.length - 1];
-    const last = lastId === undefined ? undefined : this.cards.get(lastId);
-    if (column.next !== undefined && (last === undefined || compareCards(card, last) > 0)) {
+    if (column.next !== undefined && (column.bound === undefined || compareCards(card, column.bound) > 0)) {
       this.addUnplaced(card.id, card.status_id);
       return;
     }
@@ -1709,7 +1756,7 @@ export class BoardStore {
     if (ids?.size === 0) this.unplacedByStatus.delete(status);
   }
 
-  private placeInRange(status: StatusId, pageCards: readonly ItemCard[], priorBoundary: ItemCard | undefined): void {
+  private placeInRange(status: StatusId): void {
     const column = this.columns.get(status);
     const unplaced = this.unplacedByStatus.get(status);
     if (column === undefined) return;
@@ -1725,10 +1772,7 @@ export class BoardStore {
       return;
     }
 
-    let boundary = priorBoundary;
-    for (const card of pageCards) {
-      if (card.status_id === status && (boundary === undefined || compareCards(card, boundary) > 0)) boundary = card;
-    }
+    const boundary = column.bound;
     if (boundary === undefined) return;
 
     for (let index = 0; index < column.ids.length;) {

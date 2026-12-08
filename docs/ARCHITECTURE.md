@@ -629,7 +629,10 @@ again by it (maintainer decision 6).
   transaction emits, after `status_updated`, one `item_updated { fields:
   ["status_category"] }` for every item in that status, **without** a
   version bump (like a re-rank): the item itself did not change, so no
-  agent's `if_version` breaks, and clients accept the equal version.
+  agent's `if_version` breaks, and clients accept the equal version. A
+  client reads a card that an incomplete `item_updated` (one without
+  `status_category`) names when the store does not hold it, and does not
+  store an older card for it.
 - **Search.** `list_items { field: ["k=v", …] }` filters one board (every
   field must match). `find_items` searches every board the caller can
   read, keyset-paged by `(board, number)`, by any combination of `field`,
@@ -2090,7 +2093,9 @@ Application rules (the UI and any caching client follow them):
   the old timeline survives: after a restore, versions and ids from it are
   not comparable with the new log's.
 
-Payloads carry the full card, so a client applies them without a read;
+Payloads carry the full card, so a client applies them without a read, except
+an `item_updated` without `status_category` for a card that the client does not
+hold: the client reads that card (see the `status_category` entry above);
 invalidations (`column_reranked`) are used only where the change touches
 many rows and no per-row history is needed.
 
