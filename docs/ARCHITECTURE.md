@@ -2068,7 +2068,9 @@ Application rules (the UI and any caching client follow them):
   the old timeline survives: after a restore, versions and ids from it are
   not comparable with the new log's.
 
-Payloads carry the full card, so a client applies them without a read;
+Payloads carry the full card, so a client applies them without a read, except
+an `item_updated` without `status_category` for a card that the client does not
+hold: the client reads that card (see the `status_category` entry above);
 invalidations (`column_reranked`) are used only where the change touches
 many rows and no per-row history is needed.
 

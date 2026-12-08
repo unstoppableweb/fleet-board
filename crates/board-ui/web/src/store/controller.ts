@@ -627,7 +627,7 @@ export class BoardController {
     if (effect.refreshBoard) void this.refreshBoard(this.epoch);
     if (effect.rerank !== undefined) void this.reloadRerankedColumn(effect.rerank.status, effect.rerank.generation, this.epoch);
     if (effect.reload || this.store.takeReloadRequest()) void this.startLoad().catch(() => undefined);
-    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch);
+    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch, true);
   }
 
   /**
@@ -755,13 +755,15 @@ export class BoardController {
    * only by the strictly-newer version rule. Otherwise it is dropped: the
    * conflicting change's own event, and the columns' fresh pages, decide.
    */
-  private async repullConflictedItem(item: ItemId, epoch: number): Promise<void> {
+  private async repullConflictedItem(item: ItemId, epoch: number, incomplete = false): Promise<void> {
     const mark = this.store.generationMark;
+    // A read for an incomplete event is dropped only when the column that receives the card changed meanwhile.
+    const columns = incomplete ? this.store.columnGenerations() : undefined;
     try {
       const result = await this.call("get_item", { item });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(result.cursor, epoch)) return;
-      if (this.store.generationMark !== mark) return;
+      if (columns === undefined ? this.store.generationMark !== mark : this.store.columnGeneration(result.item.status_id) !== columns.get(result.item.status_id)) return;
       this.store.applyFetchedItem(result.item, result.cursor);
       this.reloadOnOverflow();
     } catch (error) {

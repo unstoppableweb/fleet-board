@@ -995,8 +995,9 @@ export class BoardStore {
         column.stale = false;
         column.bound = undefined;
       }
+      // Every row of the page counts, whatever its status and whether or not the store keeps it.
       for (const card of page.items) {
-        if (card.status_id === status && (column.bound === undefined || compareCards(card, column.bound) > 0)) column.bound = { rank: card.rank, id: card.id };
+        if (column.bound === undefined || compareCards(card, column.bound) > 0) column.bound = { rank: card.rank, id: card.id };
       }
       const sourceSeq = cursorSeq(page.cursor);
       // Re-ranking does not bump versions: an equal version replaces a stale rank.
@@ -1208,6 +1209,16 @@ export class BoardStore {
    */
   get generationMark(): number {
     return this.generations;
+  }
+
+  /** @internal Each column's generation: it changes when that column is re-ranked, refreshed or rebuilt. */
+  columnGenerations(): ReadonlyMap<StatusId, number> {
+    return new Map([...this.columns].map(([status, column]) => [status, column.generation]));
+  }
+
+  /** @internal One column's generation, or undefined when the board has no such column. */
+  columnGeneration(status: StatusId): number | undefined {
+    return this.columns.get(status)?.generation;
   }
 
   /**
