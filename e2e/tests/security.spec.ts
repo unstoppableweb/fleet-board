@@ -37,7 +37,9 @@ test("serves security and cache headers and loads without CSP violations", async
   const html = await index.text();
   const assetPath = html.match(/(?:src|href)=["']([^"']*\/assets\/[^"']+\.js)["']/)?.[1];
   expect(assetPath, "HTML should reference a bundled JavaScript asset").toBeTruthy();
-  expect(assetPath).toMatch(/-[\w-]{8,}\.js$/);
+  // An immutable asset's name carries a content hash: the build writes 7 characters, the minimum it
+  // allows for this number of chunks (a build that needs a longer hash fails).
+  expect(assetPath).toMatch(/-[\w-]{7,}\.js$/);
   const assetUrl = new URL(assetPath!, state.httpUrl).toString();
   const asset = await request.get(assetUrl);
   expect(asset.status()).toBe(200);

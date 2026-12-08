@@ -27,7 +27,7 @@ import { createToast, Topbar, TopbarMore } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
 import { propertyPicker, propertyShortcuts } from "./properties";
-import { keyLabel, registerShortcut, shortcutKey } from "../ui/shortcuts";
+import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { ROW, type BoardCtx } from "./context";
 import { dismissOutside } from "../ui/dismiss";
@@ -590,7 +590,7 @@ export function BoardView(props: {
   const layoutKey = shortcutKey("board.layout");
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
-  onCleanup(registerShortcut({ id: "search.open", key: "Mod+k", scope: "global", label: "Quick open", whileTyping: true, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
+  onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
   /** What quick open lists: this board's loaded cards (fuzzy), then the daemon's title search. */
   const paletteProviders = ({ loadedCards, titleSearch }: PaletteKit): PaletteProvider[] => {
     const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {

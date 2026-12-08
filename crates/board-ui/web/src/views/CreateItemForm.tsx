@@ -11,6 +11,7 @@
 // Owner, and SelectMany (checkbox rows, led by a label's dot) for Labels and
 // Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
 // (docs/design/buttons.md, "Dialog actions").
+import { wrapTab } from "../ui/Popover";
 import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
@@ -52,7 +53,6 @@ export interface CreateItemFormProps {
 }
 
 const NOUN: Record<ItemKind, string> = { task: "task", project: "project" };
-const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
 
 /** The column a new item goes to by default: the preset, else the first queued one, else the first. */
 export function defaultStatus(statuses: readonly Status[], preset?: StatusId): StatusId | undefined {
@@ -190,17 +190,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       if (!busy()) props.onCancel();
     } else if (e.key === "Tab" && dialog !== undefined) {
       // Focus stays in the dialog: Tab and Shift+Tab wrap around.
-      const focusable = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)];
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (first === undefined || last === undefined) return;
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
+      wrapTab(e, dialog);
     }
   };
 

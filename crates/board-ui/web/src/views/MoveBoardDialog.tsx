@@ -14,6 +14,7 @@
 // Select, TextArea, Notice and Button. Focus stays inside (Tab wraps; a
 // Select's menu is its own layer), Escape closes it (not while the move is in
 // flight; an open menu closes first), and focus goes back to what opened it.
+import { wrapTab } from "../ui/Popover";
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, BoardSummary, ItemCard, Label, LabelId, MoveItemBoardResult, Rpc, Status, StatusCategory } from "../api/types";
@@ -59,7 +60,6 @@ export interface MoveBoardDialogProps {
   onUnauthorized: () => void;
 }
 
-const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
 /** Boards whose membership is read at once. */
 const MEMBERSHIP_WIDTH = 4;
 /** A choice that sends no `status`: the daemon's mapping (also a duplicate's Duplicate status). */
@@ -281,17 +281,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
       e.preventDefault();
       submit();
     } else if (e.key === "Tab" && dialog !== undefined) {
-      const focusable = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)];
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (first === undefined || last === undefined) return;
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
+      wrapTab(e, dialog);
     }
   };
 
