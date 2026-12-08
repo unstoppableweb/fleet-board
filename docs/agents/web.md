@@ -21,7 +21,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/api/` | `types.ts` (wire types, protocol 4, snake_case as serialized), `client.ts` (token, `hello`'s signed-in agent and manifest, `rpc`, `ApiError`, the `X-Board-Unread` hook, `uploadAttachment` and `downloadAttachment`), `sse.ts` (fetch-based SSE parser and reconnecting stream, for the board stream and the private inbox stream) |
 | `crates/board-ui/web/src/store/` | `board.ts` (normalised store of one board view: one item kind, the label catalog, the signed-in agent's membership, the task view's project list) and `controller.ts` (snapshot, events, paging, optimistic moves, membership reads, `join_board`): framework-agnostic, unit-tested; `inbox.ts` (the signed-in agent's loaded messages, read state and unread count) and `inboxController.ts` (`list_inbox` paging, `inbox_counts`, private stream events, `read_messages`, `mark_read`, sender names, ref links), unit-tested the same way; `item.ts` (one item's card, description and links, comments and history, with the version and seq rules below) and `itemController.ts` (`get_item`, comment and history paging, the panel's writes, description revisions), unit-tested; `feed.ts` (the panel's activity feed: history and comments merged, see "Activity history" below) and `threads.ts` (comment threads: replies by root, resolutions by seq, pending replies; see "Comment threads") with `threadReader.ts` (a long task's thread reads: comment pages first, then `list_thread`; a lazy chunk) and `activity.ts` (the board activity panel's `activity` paging, kind filter and live events), unit-tested; `attachments.ts` (one item's attachments by id with tombstones, sizes, the preview allowlist, removal and refusal wording; see "Attachments" below); `agents.ts` (`list_agents` for the pickers); `waiting.ts` (the "Waiting on you" feed: `find_items { waiting_on }`, its re-reads and board slugs); `members.ts` (`list_members` pages for the Members panel and the settings page, role changes by seq) and `statuses.ts` (the settings page's status sets of both kinds, by seq, with the optimistic reorder; see "Board settings"), unit-tested in `board.test.ts` |
 | `crates/board-ui/web/src/navGuard.ts`, `views/prompts.ts` | the tab's draft registry (see "Unsaved drafts"), the confirmed-leave pass and the history positions App gives each entry; App's two questions, one lazy chunk: the switch question (`TokenSwitch.tsx`) and the unsaved-changes question (`UnsavedPrompt.tsx`) |
-| `crates/board-ui/web/src/route.ts` | hash routes: `#/b/<slug>` (a board's task view), `#/b/<slug>/projects` (its project view), either followed by `/i/<number>` (that item's detail panel over the view), `#/b/<slug>/settings[/<section>]` (the board settings page, over the task view's key), anything else the board picker |
+| `crates/board-ui/web/src/route.ts` | hash routes: `#/b/<slug>` (a board's task view), `#/b/<slug>/projects` (its project view), either followed by `/i/<number>` (that item's detail panel over the view), `#/b/<slug>/settings[/<section>]` (the board settings page, over the task view's key), `#/unified[/b/<slug>/i/<number>]` (the unified view), `#/waiting[/b/<slug>/i/<number>]` (the "Waiting on you" view and its selected item), anything else the board picker |
 | `crates/board-ui/web/src/markdown.ts`, `markdownDom.ts` | the markdown parser (a tree, never HTML) and the DOM builder (`createElement`/`createTextNode` only); see "Markdown" below |
 | `crates/board-ui/web/src/safeLinks.ts` (with `tokenEntities.ts`, generated), `tokenProjection.ts`, `copyRedaction.ts`, `views/TokenNote.tsx` | sign-in token redaction: `safeHref`, `redactText` and the one scanner's edits (entry); the editors' projection with its markers and note (lazy, with the editors); the page's copy and cut handler (entry); see "CSP and security constraints" |
 | `crates/board-ui/web/src/mentions.ts`, `mentionOutcome.ts`, `mentionNotes.ts`, `mentionSuggest.ts`, `views/MentionField.tsx` | mention offsets (bytes to string indexes) and stale-span checks (entry, for rendering); the chip label and the "notes to show" check (item panel); the save notes (loaded on demand); autocomplete ranking and insertion (with the lazy list); the `@` autocomplete field; see "Mentions in the panel" |
@@ -67,7 +67,9 @@ scripts/ui-screenshots.sh "$PWD/target/ui-shots"   # board.png (task view), boar
     # item-cross-board-deps.png, item-cross-board-deps-dark.png,
     # item-subscription-level.png, item-subscription-level-dark.png,
     # waiting-on-you.png, item-waiting.png, waiting-on-you-dark.png,
-    # item-waiting-dark.png, item-attachments.png, item-comment-files.png,
+    # item-waiting-dark.png, waiting-view.png, waiting-view-dark.png,
+    # waiting-view-narrow.png, waiting-view-narrow-item.png,
+    # item-attachments.png, item-comment-files.png,
     # item-attachments-dark.png, item-comment-files-dark.png,
     # item-attachment-preview.png and item-attachment-preview-dark.png,
     # item-comment-mention-menu.png, item-comment-mention.png, both with -dark,
@@ -154,13 +156,16 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total ≤ 288 KB** (`UI_TOTAL_BUDGET_KB`, 294,912 B): all JS and CSS in
+- **Total ≤ 300,202 B** (about 293.2 KB; `UI_TOTAL_BUDGET_KB` overrides it in whole KB): all JS and CSS in
   `dist/`, lazy chunks included. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
-  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The UI
-  budget plan (agreed by the orchestrator 2026-11-15) set
+  bundle measured 205,674 B against 230,954 B split on 2026-11-15). It is
+  300,202 B from 2026-12-08, for the "Waiting on you" view: main's measured
+  total (292,406 B) plus this change's measured delta (7,696 B) plus 100 B of
+  room, the owner's choice, agreed by the orchestrator. Before it, the UI budget plan (agreed by the
+  orchestrator 2026-11-15) set
   it to 288 KB in one step for Linear Visual Parity's phases 2 and 3, with
   main at 231,132 B (first load 69,487 B, a typical task open 154,751 B).
   A trim pass found no saving that keeps every surface's load: no module is
@@ -227,7 +232,18 @@ board activity panel
 (`BoardActivity.tsx` with `store/activity.ts`), the description revision
 diff (`RevisionDiff.tsx` with `diff.ts`), the "Waiting on you" list
 (`WaitingList.tsx`; the header button, its count and the feed stay in the
-entry), the Members panel (`Members.tsx` with `store/members.ts`; the
+entry), the "Waiting on you" view (`WaitingView.tsx` with
+`store/triage.ts` and `waiting-view.css`, loaded on `#/waiting`; it mounts
+the item panel's chunk in its `pane` layout keyed by item id alone, reads its
+own pages past the feed's one in `WaitingPages`, and updates the list without
+unmounting or replacing the open pane on stream events, resets or external
+changes—there is no automatic advance after an external change, so an item
+whose wait ends elsewhere or that is deleted stays open with its note, while
+the viewer's own answer, reply, comment or Clear advances to the next visible
+row once its requests and uploads settle. During an inbox reset before a paged
+read has completed, the list drops its feed fallback and shows its loading
+state until a post-reset paged read lands (pre-reset feed reads never publish).
+The route and the header's split entry stay in the entry, and the feed keeps one page), the Members panel (`Members.tsx` with `store/members.ts`; the
 presence dots and cache stay in the entry), the board settings page
 (`BoardSettings.tsx` with `SettingsCatalog.tsx`, `settingsKit.tsx` and
 `store/statuses.ts`, loaded on the header's gear or a settings address;

@@ -150,9 +150,13 @@ export interface ItemPanelProps {
   /**
    * How the item shows: `page`, the full task page over the view (a
    * central lane and a sticky properties gutter), or `peek`, the side panel
-   * (`Space`). The two share every section; only the layout differs.
+   * (`Space`). The two share every section; only the layout differs. `pane`:
+   * the page's layout inside a view's main panel (the "Waiting on you" view),
+   * which places it and keeps the focus where it is on mount.
    */
-  layout?: "page" | "peek";
+  layout?: "page" | "peek" | "pane";
+  /** Gets the panel's upload count (a view that waits for uploads to end before it moves on). */
+  uploads?: (count: () => number) => void;
   /** The view the page came from, walked by previous and next ("3 / 89"). */
   walk?: PageWalk;
   /** Opens this item as the full page (the peek's expand button). */
@@ -280,6 +284,7 @@ function itemNotice(item: string, text: string): void {
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const ref = `${props.boardId}#${props.number}`;
   const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
+  props.uploads?.(() => controller.uploadCount);
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
   const [now, setNow] = createSignal(Date.now());
@@ -433,8 +438,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (shown !== null && notice() === shown) itemNotice(id, shown);
     });
   });
-  /** The full task page rather than the side panel (the peek). */
-  const page = (): boolean => props.layout === "page";
+  /** The full task page rather than the side panel (the peek); `pane` is the page's layout inside a view. */
+  const page = (): boolean => props.layout === "page" || props.layout === "pane";
   /** Previous and next in the view the page came from (only while it is the page). */
   const siblings = props.walk === undefined ? undefined : pageSiblings({ ...props.walk, key: () => (page() ? (props.walk?.key() ?? null) : null) });
   /** The page's last copy, said for a moment ("Copied plat#12"). */
@@ -639,7 +644,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   // Focus moves into the panel, so Escape and Tab work from there.
   onMount(() => {
     props.shown?.(true);
-    panel?.focus();
+    if (props.layout !== "pane") panel?.focus();
   });
   onCleanup(() => props.shown?.(false));
   // A change of layout (the peek's Open) replaces the header that held the focus: it goes back to
@@ -692,7 +697,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       class="panel item-panel"
       classList={{ "item-page": page() }}
       id="item-panel"
-      data-layout={page() ? "page" : "peek"}
+      data-layout={props.layout ?? "peek"}
       ref={panel}
       tabindex="-1"
       data-testid="item-panel"

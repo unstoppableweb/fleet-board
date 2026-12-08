@@ -4833,13 +4833,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and every JS and CSS file together stays ≤ 288 KB
+  and every JS and CSS file together stays ≤ 300,202 B (about 293.2 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, each raise sent to the orchestrator
-  first (288 KB from 2026-11-15, the UI budget plan, for
+  first (300,202 B from 2026-12-08, for the "Waiting on you" view: main's
+  total plus the view's measured delta plus 100 B; 288 KB from 2026-11-15, the UI budget plan, for
   Linear Visual Parity's phases 2 and 3, with main at 231,132 B; earlier
   144, 160, 168, 184, 192, 208 and 240 KB as features landed). A
   new

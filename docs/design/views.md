@@ -15,6 +15,7 @@ rules for each view: docs/agents/web.md.
 | Team's projects | Project view | `#/b/<slug>/projects` |
 | Issue, opened over the list | Item panel | `…/i/<number>` |
 | A view across teams | Unified view | `#/unified` |
+| Inbox / Triage: a list and the selected issue | Waiting on you view | `#/waiting`, `#/waiting/b/<board id>/i/<number>` (a link by `<slug>` is accepted) |
 | Team settings | Board settings, instructions, members | |
 
 Follow Linear's model where it fits: boards are teams with their own
@@ -74,6 +75,32 @@ opens its normal item panel over this view. Like a Linear view across
 teams, each board keeps its own workflow; the departure is that the order
 within a column is fixed (priority, then board, then rank), since rank is
 per board. Wording and keys match the board view.
+
+## Waiting on you view
+
+The items whose question waits on the viewer, from every board, in one
+list on the left (about 360 px, with its own scroll), and the selected item
+in the main panel (the item panel's `pane` layout). The top bar's "Waiting
+on you" opens it; its chevron opens the quick view (the dropdown) as
+before.
+
+- **Rows** show the title (one line, with an ellipsis), the ID in mono, who
+  asked, the age of the wait and, for a structured wait, "N questions". The
+  newest wait is first, up to 500 waits ("Showing the first 500." past the
+  cap). A new wait comes in at the top.
+- **The selection opens the item at once** (Linear's Inbox). Stream events,
+  resets and list reads update the list only; the open pane stays mounted
+  by item id so unsaved text, files and uploads are never dropped. When the
+  viewer answers, replies to, comments on or clears the open item, once its
+  requests and uploads settle, the next visible row opens at the same
+  scroll (else `#/waiting`). When another client ends the wait or deletes
+  or moves the item, the open item stays in place with a note rather than
+  advancing automatically.
+- **Below 768 px** there is one column: the list, or the selected item.
+  Back or Esc returns to the list.
+- **Departs from Linear:** the list holds waits on the viewer, not all
+  notifications (the inbox stays separate), and the panel header has no
+  Accept, Decline or Snooze: the wait's own form answers it.
 
 ## Item panel
 

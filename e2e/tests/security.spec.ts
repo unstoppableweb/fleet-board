@@ -1074,6 +1074,20 @@ test("a structured wait's questions, options and context show no token, to the w
   await page.locator('[data-testid="waiting-toggle"]').click();
   await expect(row).toHaveCount(0);
 
+  // The Waiting on you view, with a title that holds markup:
+  // its row shows the title as text, and the asker, the questions and the context
+  // in its row and its panel stay redacted. (Back to the board's panel after, with the pick kept.)
+  await rpc(state, "update_item", { item: ref, title: "<img src=x onerror=alert(1)> Answer the wait" });
+  await page.goto(`${state.httpUrl}/#/waiting/b/${board}/i/${created.item.number}`);
+  const viewRow = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
+  await showsText(viewRow.locator(".waiting-row-title"), "<img src=x onerror=alert(1)> Answer the wait", "equals", "the view's row: the title as text");
+  await showsText(viewRow.locator(".waiting-row-asker"), "@bat_…", "equals", "the view's row: the asker redacted");
+  await expect(page.locator('[data-testid="waiting-view"] img')).toHaveCount(0);
+  await expect(page.locator('[data-testid="waiting-pane"] [data-testid="waiting-questions-form"] [data-testid="question"]')).toHaveCount(1);
+  expect(await tokenOnPage(page, secrets), "the Waiting on you view").toEqual({ text: false, html: false, values: false, copied: false });
+  await page.goto(`${boardUrl(state, board)}/i/${created.item.number}`);
+  await expect(form.locator('[data-testid="question-option"]').first().locator("input")).toBeChecked();
+
   // Sent: the feed's answer reads compactly, redacted, and the daemon keeps the answer as chosen.
   await form.locator('[data-testid="question-form-submit"]').click();
   const answered = panel.locator('[data-testid="comment"] [data-testid="answered-questions"]');

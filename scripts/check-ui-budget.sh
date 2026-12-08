@@ -23,12 +23,16 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   288). This is only a growth alarm: it counts code no user loads at once,
+#   unset: 300,202 B, about 293.2 KB). This is only a growth alarm: it counts code no user loads at once,
 #   and the overhead of splitting (each chunk compresses alone and carries
 #   import glue: the same code as one bundle measured 205,674 B against
 #   230,954 B split, on 2026-11-15). It does not measure what a user loads.
 #
-# The total cap (the UI budget plan, agreed by the
+# The total cap: 300,202 B from 2026-12-08, for the "Waiting on you" view:
+# main's measured total (292,406 B) plus this change's measured delta
+# (7,696 B) plus 100 B of room, the owner's choice, agreed by the
+# orchestrator. Before it (the UI
+# budget plan, agreed by the
 # orchestrator 2026-11-15): 288 KB (294,912 B) from 2026-11-15, raised once
 # for Linear Visual Parity's phases 2 and 3 (about 40 KB), with main at
 # 231,132 B (first load 69,487 B; a typical task open 154,751 B; largest
@@ -47,7 +51,7 @@
 set -euo pipefail
 
 budget_kb="${UI_BUDGET_KB:-80}"
-total_budget_kb="${UI_TOTAL_BUDGET_KB:-288}"
+total_budget_kb="${UI_TOTAL_BUDGET_KB:-}"
 chunk_budget_kb="${UI_CHUNK_BUDGET_KB:-40}"
 task_panel="${UI_TASK_PANEL:-src/views/ItemPanel.tsx}"
 dist="${1:-$(cd "$(dirname "$0")/.." && pwd)/crates/board-ui/web/dist}"
@@ -57,7 +61,7 @@ if [[ ! -f "$index" ]]; then
   echo "check-ui-budget: $index not found; run scripts/build-ui.sh" >&2
   exit 1
 fi
-for kb in "$budget_kb" "$total_budget_kb" "$chunk_budget_kb"; do
+for kb in "$budget_kb" "${total_budget_kb:-0}" "$chunk_budget_kb"; do
   if [[ ! "$kb" =~ ^[0-9]+$ ]]; then
     echo "check-ui-budget: budgets must be whole kilobytes, got '$kb'" >&2
     exit 1
@@ -133,10 +137,11 @@ else
 fi
 
 limit=$((budget_kb * 1024))
-total_limit=$((total_budget_kb * 1024))
+# The total's default is in bytes (half a kilobyte); UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 300202))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
-echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B = $total_budget_kb KB)"
+echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"
 echo "UI largest lazy chunk: $largest B gzipped, $largest_file (cap $chunk_limit B = $chunk_budget_kb KB each)"
 
 # Where the build left the module graph: in dist (right after `vite build`),

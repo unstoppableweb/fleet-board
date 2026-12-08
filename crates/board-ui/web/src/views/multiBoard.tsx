@@ -14,6 +14,7 @@ import {
   type Agent,
   type EventEnvelope,
   type ItemKind,
+  type Rpc,
 } from "../api/types";
 import { hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
 import { waitingEntry, type Identity } from "../session";
@@ -45,6 +46,8 @@ export interface MultiBoardStreamOptions<E extends BoardEntry> {
   onUnauthorized: () => void;
   /** View handler after the board controller and before the panel listeners. */
   onEvent: (envelope: EventEnvelope, entry: E | undefined) => void;
+  /** Extra handler after a stream reset has queued every board's controller reset. */
+  onReset?: () => void;
 }
 
 /**
@@ -84,6 +87,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     hooks?: {
       onFirst?: () => void;
       onSubsequent?: () => void;
+      onAny?: () => void;
     },
   ): () => void {
     let first = true;
@@ -97,6 +101,7 @@ export class MultiBoardStream<E extends BoardEntry> {
         for (const reload of this.reloads.get(entry) ?? []) reload();
         hooks?.onSubsequent?.();
       }
+      hooks?.onAny?.();
       this.queueRestart();
     });
   }
@@ -178,6 +183,7 @@ export class MultiBoardStream<E extends BoardEntry> {
             this.awaiting.add(entry);
             void entry.controller.reset().catch(() => undefined);
           }
+          this.opts.onReset?.();
         },
         state: this.opts.onState,
         unauthorized: this.opts.onUnauthorized,
@@ -203,14 +209,18 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
   number: number;
   mount: number;
   kind: ItemKind;
+  addressBoard?: string;
   slug: () => string;
   boardSlug: (id: string) => string | undefined;
+  rpc?: Rpc;
   agents: Accessor<Agent[] | undefined>;
   presence: PresenceUi | null;
   notify: (text: string) => void;
+  onLabelsTick?: () => void;
   relocate: (board: string, number: number, slug?: string) => void;
   close: () => void;
-  layout?: "page" | "peek";
+  layout?: "page" | "peek" | "pane";
+  uploads?: (count: () => number) => void;
   walk?: PageWalk;
   shown?: (up: boolean) => void;
   expand?: () => void;
@@ -237,13 +247,14 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       number={props.number}
       mount={props.mount}
       boardId={props.entry.id}
+      addressBoard={props.addressBoard}
       slug={props.slug}
       estimateScale={() => {
         props.entry.view.board();
         return store.board()?.estimate_scale;
       }}
       kind={props.kind}
-      rpc={props.client.rpc}
+      rpc={props.rpc ?? props.client.rpc}
       self={props.client.agent?.id ?? null}
       member={member}
       membershipMark={() => store.membershipMark}
@@ -281,7 +292,10 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       }}
       joining={joining}
       label={(id) => store.label(id)}
-      labelsTick={() => props.entry.view.labels()}
+      labelsTick={() => {
+        props.onLabelsTick?.();
+        props.entry.view.labels();
+      }}
       labelCatalog={() => store.labels()}
       agents={props.agents}
       presence={props.presence}
@@ -289,6 +303,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       onReload={(fn) => props.stream.onReload(props.entry, fn)}
       close={props.close}
       layout={props.layout}
+      uploads={props.uploads}
       walk={props.walk}
       shown={props.shown}
       expand={props.expand}
