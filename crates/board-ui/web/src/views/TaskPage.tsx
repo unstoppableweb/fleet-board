@@ -87,7 +87,7 @@ export interface PageHeaderProps {
   addressBoard?: string;
   /** The board view's address (the first crumb's link). */
   boardHref: string;
-  /** The task's project or parent, as a crumb: its text and address. */
+  /** The task's parent, else its project, as a crumb: its text and address. */
   middle?: { text: string; href: string } | undefined;
   title: string;
   kind: ItemKind;
