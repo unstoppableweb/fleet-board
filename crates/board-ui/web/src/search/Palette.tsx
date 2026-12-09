@@ -228,7 +228,12 @@ export function Palette(props: PaletteProps): JSX.Element {
             onKeyDown={onKeyDown}
           />
         </div>
-        <div class="palette-list">
+        <div
+          class="palette-list"
+          onMouseMove={(e) => {
+            if (e.target instanceof Element && e.target.closest(".ui-menu-row") !== null) navigated = true;
+          }}
+        >
           {/* The palette's own rows: already matched and ranked, so the list does no filtering. */}
           <MenuList
             items={rows()}
