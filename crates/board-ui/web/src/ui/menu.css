@@ -107,6 +107,15 @@
   background: var(--line-primary);
 }
 
+.ui-menu-group-label {
+  padding: var(--space-tight) var(--space-inline);
+  color: var(--fg-secondary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  font-weight: var(--font-weight-medium);
+  user-select: none;
+}
+
 .ui-menu-filter {
   padding: var(--space-tight) var(--space-inline);
   color: var(--fg-secondary);
