@@ -456,12 +456,16 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   });
   const [crumbItem] = createResource(crumbKey, (key) => {
     const [kind, id] = key.split(" ") as ["task" | "project", string];
-    return controller.relatedItem(id).then((found) => (found === null ? null : { ...found, kind, key }));
+    return controller.relatedItem(id).then((found) => ({ found, kind, key }));
   });
-  const crumb = (): { text: string; href: string } | undefined => {
+  const crumb = (): { text: string; href?: string } | undefined => {
     const key = crumbKey();
-    const found = key === null ? null : crumbItem();
-    return found && found.key === key ? { text: `#${found.number} ${found.title}`, href: itemHash(addressBoard(), found.kind, found.number) } : undefined;
+    const resolved = key === null ? undefined : crumbItem();
+    if (resolved === undefined || resolved.key !== key) return undefined;
+    if (resolved.found !== null) {
+      return { text: `#${resolved.found.number} ${resolved.found.title}`, href: itemHash(addressBoard(), resolved.kind, resolved.found.number) };
+    }
+    return resolved.kind === "task" ? { text: "Parent task" } : undefined;
   };
   const timeline = (): number => {
     track();
