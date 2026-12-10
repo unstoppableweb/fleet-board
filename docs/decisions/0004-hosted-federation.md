@@ -43,8 +43,8 @@ Commit the keyed outcome, mutation, and cursor together. Do not execute
 the mutation again for a matching retry. Reject different input with the
 same key. Before the daemon returns any stored result, it must verify
 current workspace membership and the applicable board or recipient grant.
-On SQLite and PostgreSQL, Phase 02 moves both early keyed replay and
-upload replay behind this current-access check.
+In Phase 02, this current-access check applies to keyed write replay and
+upload replay on SQLite and PostgreSQL.
 Only the board home confirms a forwarded write.
 A snapshot alone cannot confirm a write. Phase 04 defines the mapping to a
 local cursor. Test concurrent retries, rollback, changed input, and replay
