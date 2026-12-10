@@ -127,8 +127,10 @@ jobs:
         # the runner. The runner passes this value to `docker create -p`.
         ports:
           - 127.0.0.1:5432:5432
+        # The health check uses TCP, as the tests do. The image's first
+        # startup server listens on the Unix socket only.
         options: >-
-          --health-cmd "pg_isready -U postgres"
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres"
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30

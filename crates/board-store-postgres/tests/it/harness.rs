@@ -2,13 +2,17 @@
 //! query. The fixture refuses a server that is not on this machine before
 //! it connects.
 
-use std::{error::Error, net::IpAddr, time::Duration};
+use std::{error::Error, net::IpAddr, sync::mpsc, thread, time::Duration};
 
 use postgres::{Config, NoTls, config::Host};
 
 /// The CI-only connection. Only the `postgres` CI job sets it. No runtime
 /// code reads it.
 const URL_VAR: &str = "BOARD_TEST_POSTGRES_URL";
+
+/// The limit for the whole probe: the socket, the protocol startup and the
+/// queries. The driver's `connect_timeout` covers only the socket.
+const DEADLINE: Duration = Duration::from_secs(30);
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -53,10 +57,45 @@ fn safe(step: &'static str) -> impl FnOnce(postgres::Error) -> String {
                     .and_then(|source| source.downcast_ref::<std::io::Error>())
                     .map_or_else(|| "no SQLSTATE".to_owned(), |io| format!("{:?}", io.kind()))
             },
-            |code| format!("SQLSTATE {}", code.code()),
+            |code| sqlstate_text(code.code()),
         );
         format!("{step} failed ({cause})")
     }
+}
+
+/// `SQLSTATE <code>` only for a code in the protocol's form: five ASCII
+/// digits or uppercase letters. The server sends the code, so other text is
+/// replaced.
+fn sqlstate_text(code: &str) -> String {
+    if code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+    {
+        format!("SQLSTATE {code}")
+    } else {
+        "an invalid SQLSTATE".to_owned()
+    }
+}
+
+/// Runs `work` on its own thread and waits at most [`DEADLINE`]. After the
+/// limit the case fails with fixed text. The blocked thread ends with the
+/// test process.
+fn within_deadline<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.recv_timeout(DEADLINE).unwrap_or_else(|error| {
+        Err(match error {
+            mpsc::RecvTimeoutError::Timeout => {
+                format!("the server did not answer in {} s", DEADLINE.as_secs())
+            }
+            mpsc::RecvTimeoutError::Disconnected => "the probe thread stopped".to_owned(),
+        })
+    })
 }
 
 #[test]
@@ -67,25 +106,28 @@ fn the_disposable_server_answers_a_read_only_query() -> TestResult {
         .map_err(|_| format!("{URL_VAR} is not set: this binary needs a disposable server"))?;
     let mut config = local_config(&raw)?;
     config.connect_timeout(Duration::from_secs(10));
-    // NoTls only for this disposable fixture: `local_config` refused every
-    // server that is not on this machine.
-    let mut client = config.connect(NoTls).map_err(safe("connect"))?;
-    let mut transaction = client
-        .build_transaction()
-        .read_only(true)
-        .start()
-        .map_err(safe("begin read only"))?;
-    let one: i32 = transaction
-        .query_one("SELECT 1", &[])
-        .map_err(safe("select"))?
-        .get(0);
+    let (one, read_only) = within_deadline(move || {
+        // NoTls only for this disposable fixture: `local_config` refused
+        // every server that is not on this machine.
+        let mut client = config.connect(NoTls).map_err(safe("connect"))?;
+        let mut transaction = client
+            .build_transaction()
+            .read_only(true)
+            .start()
+            .map_err(safe("begin read only"))?;
+        let one: i32 = transaction
+            .query_one("SELECT 1", &[])
+            .map_err(safe("select"))?
+            .get(0);
+        let read_only: String = transaction
+            .query_one("SHOW transaction_read_only", &[])
+            .map_err(safe("show"))?
+            .get(0);
+        transaction.rollback().map_err(safe("rollback"))?;
+        Ok((one, read_only))
+    })?;
     assert_eq!(one, 1);
-    let read_only: String = transaction
-        .query_one("SHOW transaction_read_only", &[])
-        .map_err(safe("show"))?
-        .get(0);
     assert_eq!(read_only, "on");
-    transaction.rollback().map_err(safe("rollback"))?;
     Ok(())
 }
 
@@ -98,12 +140,35 @@ fn a_server_that_is_not_local_is_refused_before_contact() {
         "host=/tmp hostaddr=192.0.2.10 user=fixture",
         "host=127.0.0.1,192.0.2.10 user=fixture",
         "user=fixture",
-        "not a connection string = =",
     ] {
         let error = local_config(raw).err();
         let message = error.as_deref().unwrap_or("accepted");
         assert_ne!(message, "accepted", "a nonlocal value was accepted");
         assert!(!message.contains("fixture"), "the error shows the value");
+    }
+    // Local values that cannot parse (an unclosed quote, a port that is not a
+    // number). Each holds a fake password marker that must not show.
+    for raw in [
+        "host=127.0.0.1 user=fixture password='fixture-secret",
+        "host=127.0.0.1 user=fixture password=fixture-secret port=fixture-port",
+    ] {
+        let message = local_config(raw).err().unwrap_or_default();
+        assert_eq!(
+            message,
+            format!("{URL_VAR} is not a valid connection string"),
+            "a malformed value did not fail to parse"
+        );
+        assert!(!message.contains("fixture"), "the error shows the value");
+    }
+    for (code, expected) in [
+        ("40001", "SQLSTATE 40001"),
+        ("57P01", "SQLSTATE 57P01"),
+        ("4000", "an invalid SQLSTATE"),
+        ("40001x", "an invalid SQLSTATE"),
+        ("4000a", "an invalid SQLSTATE"),
+        ("bad\ntext", "an invalid SQLSTATE"),
+    ] {
+        assert_eq!(sqlstate_text(code), expected);
     }
     for raw in [
         "postgresql://fixture@127.0.0.1:5432/postgres",
