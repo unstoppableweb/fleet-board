@@ -1,5 +1,5 @@
-import { createComputed, createEffect, createMemo, createSignal, For, mapArray, on, onCleanup, onMount, Show, type JSX } from "solid-js";
-import type { Status } from "../api/types";
+import { createComputed, createEffect, createMemo, createSignal, mapArray, on, onCleanup, onMount, Show, For, type JSX } from "solid-js";
+import type { ItemCard, Label, Status, StatusCategory } from "../api/types";
 import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
@@ -7,22 +7,40 @@ import { Button } from "../ui/Button";
 import { registerShortcut } from "../ui/shortcuts";
 import { minuteNow } from "./clock";
 import { HEX, OVERSCAN, type BoardCtx } from "./context";
-import { GroupedRows } from "./GroupedRows";
+import { GroupedRows, type RowGroup } from "./GroupedRows";
 import "../styles/list-view.css";
 
 const ROW_HEIGHT = 44;
 type RowOrder = { rows: readonly string[] };
 
-export default function ListView(props: {
-  ctx: BoardCtx;
+export interface ListGroup extends RowGroup<string> {
+  rowOrder: () => RowOrder;
+  readonly count: string | number;
+}
+
+export interface GroupedListHandle {
+  focusItem: (id: string) => boolean;
+}
+
+export function GroupedList(props: {
   viewKey: string;
-  statuses: () => readonly Status[];
+  ariaLabel: string;
+  groups: () => readonly ListGroup[];
+  card: (id: string) => ItemCard | undefined;
+  label: (id: string, card: ItemCard) => Label | undefined;
+  href: (card: ItemCard) => string;
+  open: (card: ItemCard) => void;
+  groupOf: (id: string) => string | undefined;
+  board?: (card: ItemCard) => { slug: string; name: string } | undefined;
+  status?: (card: ItemCard) => { name: string; color?: string | undefined; note?: string | undefined } | undefined;
+  footer?: (group: ListGroup) => JSX.Element;
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
-  open: (number: number) => void;
-  item: () => number | null;
+  item: () => string | number | null;
   keyboard: () => boolean;
+  fallbackToLayout?: boolean;
+  onApi?: (api: GroupedListHandle | undefined) => void;
 }): JSX.Element {
-  const { ctx, viewKey } = props;
+  const { viewKey } = props;
   const saved = readPreference(viewKey).closed;
   const [closed, setClosed] = createSignal<ReadonlySet<string>>(new Set(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []));
   const [selected, setSelected] = createSignal<string>();
@@ -59,29 +77,7 @@ export default function ListView(props: {
     });
   });
 
-  const groups = mapArray(props.statuses, (status) => {
-    const rowOrder = createMemo((): RowOrder => {
-      ctx.view.column(status.id);
-      if (ctx.filtering() || ctx.sortedByActivity()) {
-        for (const id of ctx.store.columnIds(status.id)) ctx.view.card(id);
-      }
-      return { rows: ctx.ids(status.id) };
-    });
-    return {
-      id: status.id,
-      name: status.name,
-      category: status.category,
-      color: status.color && HEX.test(status.color) ? status.color : undefined,
-      rowOrder,
-      get rows() { return rowOrder().rows; },
-      get count() {
-        ctx.view.column(status.id);
-        const total = ctx.store.total(status.id);
-        return ctx.filtering() ? `${rowOrder().rows.length}/${total}` : total;
-      },
-    };
-  });
-  const expanded = createMemo(() => groups().filter((group) => !closed().has(group.id)));
+  const expanded = createMemo(() => props.groups().filter((group) => !closed().has(group.id)));
   function* order(): Iterable<string> {
     for (const group of expanded()) yield* group.rows;
   }
@@ -98,6 +94,22 @@ export default function ListView(props: {
     const at = focusEpoch;
     queueMicrotask(() => { if (at === focusEpoch && scroll.isConnected) rowElement(id)?.focus(); });
   };
+  const focusItem = (id: string): boolean => {
+    const groupId = props.groupOf(id);
+    const group = groupId === undefined ? undefined : expanded().find((entry) => entry.id === groupId);
+    if (group === undefined || !group.rowOrder().rows.includes(id)) return false;
+    setSelected(id);
+    const element = rowElement(id);
+    if (element?.isConnected) {
+      element.focus();
+      return true;
+    }
+    const at = focusEpoch;
+    queueMicrotask(() => { if (at === focusEpoch && scroll.isConnected) rowElement(id)?.focus(); });
+    return true;
+  };
+  props.onApi?.({ focusItem });
+  onCleanup(() => props.onApi?.(undefined));
   let previous: { id: string; group: string; order: RowOrder; rows: readonly string[] } | undefined;
   const reconcileRowFocus = (leaving = false): void => {
     if (!leaving && props.item() !== null) return;
@@ -109,10 +121,9 @@ export default function ListView(props: {
       target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
     } else {
       if (id === undefined) { previous = undefined; return; }
-      ctx.view.card(id);
-      const status = ctx.store.card(id)?.status_id;
+      const groupId = props.groupOf(id);
       const shown = expanded();
-      const group = shown.find((entry) => entry.id === status);
+      const group = shown.find((entry) => entry.id === groupId);
       const current = group?.rowOrder();
       if (group !== undefined && current?.rows.includes(id)) {
         if (back !== undefined) setSelected(id);
@@ -122,6 +133,9 @@ export default function ListView(props: {
           ? before.rows : current.rows.slice();
         previous = { id, group: group.id, order: current, rows };
         target = () => rowElement(id);
+      } else if (back !== undefined && props.fallbackToLayout) {
+        target = () => layout?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+        setSelected(undefined);
       } else {
         const before = previous?.id === id ? previous : undefined;
         const source = shown.find((entry) => entry.id === before?.group);
@@ -169,15 +183,17 @@ export default function ListView(props: {
   }
 
   return (
-    <div class="board-list" role="region" aria-label={ctx.kind === "project" ? "Project list" : "Task list"} tabIndex={-1} ref={scroll} onScroll={refresh} style={{ "--list-row-height": `${ROW_HEIGHT}px` }}>
+    <div class="board-list" role="region" aria-label={props.ariaLabel} tabIndex={-1} ref={scroll} onScroll={refresh} style={{ "--list-row-height": `${ROW_HEIGHT}px` }}>
       <GroupedRows
         testid="list-view"
-        groups={groups()}
-        card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
-        label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
+        groups={props.groups()}
+        card={props.card}
+        label={props.label}
+        board={props.board}
+        status={props.status}
         now={minuteNow}
-        href={(card) => itemHash(ctx.slug(), ctx.kind, card.number)}
-        open={(card) => props.open(card.number)}
+        href={props.href}
+        open={props.open}
         closed={closed()}
         onToggle={(next) => { setClosed(next); writePreference(viewKey, { ...readPreference(viewKey), closed: [...next] }); }}
         onSelect={(card) => setSelected(card.id)}
@@ -186,7 +202,7 @@ export default function ListView(props: {
           const pinned = createMemo(() => {
             const rows = group.rows;
             const id = selected();
-            return id !== undefined && ctx.store.card(id)?.status_id === group.id ? rows.indexOf(id) : -1;
+            return id !== undefined && props.groupOf(id) === group.id ? rows.indexOf(id) : -1;
           });
           const range = createMemo(() => {
             const { top, height } = viewport();
@@ -228,38 +244,88 @@ export default function ListView(props: {
             </Show>
           );
         }}
-        footer={(group) => {
-          const paging = () => { ctx.view.column(group.id); return ctx.store.hasMore(group.id); };
-          const loading = () => { ctx.view.column(group.id); return ctx.store.isLoading(group.id); };
-          const failed = () => { ctx.view.column(group.id); return ctx.store.pageError(group.id); };
-          const stale = () => { ctx.view.column(group.id); return ctx.store.isStale(group.id); };
-          const [reloading, setReloading] = createSignal(false);
-          createEffect(() => {
-            if (!stale() && paging() && !loading() && !failed() && ctx.store.failures(group.id) > 0) {
-              void ctx.controller.loadMore(group.id);
-            }
-          });
-          const retry = (): void => {
-            if (!stale()) { void ctx.controller.loadMore(group.id, failed()); return; }
-            setReloading(true);
-            void ctx.controller.load().catch(() => ctx.notify("Could not refresh the board.")).finally(() => setReloading(false));
-          };
-          return (
-            <Show when={stale() || paging()}>
-              <Show when={!stale() || failed()} fallback={<span class="muted" role="status">Refreshing…</span>}>
-                <Show when={failed() && !stale()}>
-                  <span class="column-error" role="alert">
-                    Could not load more {ctx.kind === "project" ? "projects" : "tasks"}.
-                  </span>
-                </Show>
-                <Button size="sm" variant="ghost" class="list-more" busy={loading() || reloading()} onClick={retry}>
-                  {reloading() ? "Refreshing…" : loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
-                </Button>
-              </Show>
-            </Show>
-          );
-        }}
+        footer={props.footer ? (group) => props.footer!(group as ListGroup) : undefined}
       />
     </div>
+  );
+}
+
+export default function ListView(props: {
+  ctx: BoardCtx;
+  viewKey: string;
+  statuses: () => readonly Status[];
+  onOrder: (order: (() => Iterable<string>) | undefined) => void;
+  open: (number: number) => void;
+  item: () => number | null;
+  keyboard: () => boolean;
+}): JSX.Element {
+  const { ctx } = props;
+  const groups = mapArray(props.statuses, (status): ListGroup => {
+    const rowOrder = createMemo((): RowOrder => {
+      ctx.view.column(status.id);
+      if (ctx.filtering() || ctx.sortedByActivity()) {
+        for (const id of ctx.store.columnIds(status.id)) ctx.view.card(id);
+      }
+      return { rows: ctx.ids(status.id) };
+    });
+    return {
+      id: status.id,
+      name: status.name,
+      category: status.category,
+      color: status.color && HEX.test(status.color) ? status.color : undefined,
+      rowOrder,
+      get rows() { return rowOrder().rows; },
+      get count() {
+        ctx.view.column(status.id);
+        const total = ctx.store.total(status.id);
+        return ctx.filtering() ? `${rowOrder().rows.length}/${total}` : total;
+      },
+    };
+  });
+  return (
+    <GroupedList
+      viewKey={props.viewKey}
+      ariaLabel={ctx.kind === "project" ? "Project list" : "Task list"}
+      groups={groups}
+      card={(id) => { ctx.view.card(id); return ctx.store.card(id); }}
+      label={(id) => { ctx.view.labels(); return ctx.store.label(id); }}
+      href={(card) => itemHash(ctx.slug(), ctx.kind, card.number)}
+      open={(card) => props.open(card.number)}
+      groupOf={(id) => { ctx.view.card(id); return ctx.store.card(id)?.status_id; }}
+      onOrder={props.onOrder}
+      item={props.item}
+      keyboard={props.keyboard}
+      footer={(group) => {
+        const paging = () => { ctx.view.column(group.id); return ctx.store.hasMore(group.id); };
+        const loading = () => { ctx.view.column(group.id); return ctx.store.isLoading(group.id); };
+        const failed = () => { ctx.view.column(group.id); return ctx.store.pageError(group.id); };
+        const stale = () => { ctx.view.column(group.id); return ctx.store.isStale(group.id); };
+        const [reloading, setReloading] = createSignal(false);
+        createEffect(() => {
+          if (!stale() && paging() && !loading() && !failed() && ctx.store.failures(group.id) > 0) {
+            void ctx.controller.loadMore(group.id);
+          }
+        });
+        const retry = (): void => {
+          if (!stale()) { void ctx.controller.loadMore(group.id, failed()); return; }
+          setReloading(true);
+          void ctx.controller.load().catch(() => ctx.notify("Could not refresh the board.")).finally(() => setReloading(false));
+        };
+        return (
+          <Show when={stale() || paging()}>
+            <Show when={!stale() || failed()} fallback={<span class="muted" role="status">Refreshing…</span>}>
+              <Show when={failed() && !stale()}>
+                <span class="column-error" role="alert">
+                  Could not load more {ctx.kind === "project" ? "projects" : "tasks"}.
+                </span>
+              </Show>
+              <Button size="sm" variant="ghost" class="list-more" busy={loading() || reloading()} onClick={retry}>
+                {reloading() ? "Refreshing…" : loading() ? "Loading…" : failed() ? "Retry" : "Load more"}
+              </Button>
+            </Show>
+          </Show>
+        );
+      }}
+    />
   );
 }

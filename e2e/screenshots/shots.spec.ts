@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { test, expect, type Page } from "@playwright/test";
-import { column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
+import { authorize, column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
 import { E2E_HUMAN, registerAgent } from "../rpc";
 
 /** How long the dependency picker's list is given to answer before its screenshot. */
@@ -219,6 +219,62 @@ test("captures the list view at desktop and phone widths in both themes", async 
         await page.keyboard.press("j");
         await expect(rows.first()).toHaveAttribute("aria-selected", "true");
         await page.screenshot({ path: join(output, `board-list-${width}-${colorScheme}.png`), animations: "disabled" });
+      } finally {
+        await context.close();
+      }
+    }
+  }
+});
+
+test("captures the unified list view at desktop and phone widths in both themes", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(120_000);
+  const state = readState();
+  const alpha = await createBoard(state, "unified-list-shots-a", { name: "Platform" });
+  const beta = uniqueSlug("unified-list-shots-b");
+  await rpc(state, "create_board", {
+    slug: beta,
+    name: "Release Ops",
+    task_statuses: [
+      { name: "Todo", category: "queued" },
+      { name: "Doing", category: "active" },
+      { name: "Shipped", category: "done" },
+    ],
+  });
+  const owner = await newAgent(state, "unified-writer");
+  await joinBoard(state, alpha, owner);
+  await joinBoard(state, beta, owner);
+  await rpc(state, "create_label", { board: alpha, name: "docs", color: "#d38a12" });
+  await rpc(state, "create_label", { board: beta, name: "release", color: "#2f9e5b" });
+  await createTask(state, alpha, "Draft the upgrade checklist", { status: "Queued", priority: "high", labels: ["docs"], owner: owner.agent.name });
+  await createTask(state, beta, "Verify the rollout schedule", { status: "Todo", priority: "urgent", labels: ["release"] });
+  await createTask(state, alpha, "Audit keyboard focus return", { status: "In Progress", owner: owner.agent.name });
+  await createTask(state, beta, "Run final staging checks", { status: "Doing", labels: ["release"] });
+  const alphaView = await rpc(state, "get_board_view", { board: alpha, kind: "task" });
+  const betaView = await rpc(state, "get_board_view", { board: beta, kind: "task" });
+
+  for (const colorScheme of ["light", "dark"] as const) {
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme });
+      try {
+        const page = await context.newPage();
+        await authorize(page, state);
+        await page.addInitScript(
+          ([aId, bId]: [string, string]) => {
+            localStorage.setItem("board.unified.boards", JSON.stringify([aId, bId]));
+            localStorage.setItem("board.view.unified", JSON.stringify({ list: true }));
+          },
+          [alphaView.board.id, betaView.board.id] as [string, string],
+        );
+        await page.goto(`${state.httpUrl}/#/unified`);
+        await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+        const rows = page.getByTestId("list-view").getByRole("row");
+        await expect(rows.first()).toBeVisible({ timeout: 10_000 });
+        await page.keyboard.press("j");
+        await expect(rows.first()).toHaveAttribute("aria-selected", "true");
+        await page.screenshot({ path: join(output, `unified-list-${width}-${colorScheme}.png`), animations: "disabled" });
       } finally {
         await context.close();
       }

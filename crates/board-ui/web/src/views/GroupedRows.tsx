@@ -34,8 +34,10 @@ export function GroupedRows<Row>(props: {
   groups: readonly RowGroup<Row>[];
   card: (row: Row) => ItemCard | undefined;
   href: (card: ItemCard) => string;
-  label: (id: string) => Label | undefined;
+  label: (id: string, card: ItemCard) => Label | undefined;
   now: () => number;
+  board?: (card: ItemCard) => { slug: string; name: string } | undefined;
+  status?: (card: ItemCard) => { name: string; color?: string | undefined; note?: string | undefined } | undefined;
   testid?: string;
   closed?: ReadonlySet<string>;
   onToggle?: (closed: ReadonlySet<string>) => void;
@@ -58,12 +60,18 @@ export function GroupedRows<Row>(props: {
     return (
       <Show when={findCard()}>
         {(card) => {
+          const board = () => props.board?.(card());
+          const status = () => props.status?.(card());
+          const ref = () => {
+            const b = board();
+            return b ? `${b.slug}#${card().number}` : `#${card().number}`;
+          };
           const link = (
             <a
               class="grouped-row"
               href={props.href(card())}
               data-testid="grouped-row"
-              data-ref={`#${card().number}`}
+              data-ref={ref()}
               data-task={grid ? card().id : undefined}
               aria-keyshortcuts={grid ? "Enter Space" : undefined}
               tabIndex={position?.().tabIndex}
@@ -75,11 +83,27 @@ export function GroupedRows<Row>(props: {
                 props.open(card());
               }}
             >
-              <span class="grouped-ref">#{card().number}</span>
-              <StatusGlyph category={group.category} color={group.color} label={redactText(group.name)} />
+              <span class="grouped-ref" title={board() ? ref() : undefined}>
+                <Show when={board()}>
+                  {(b) => (
+                    <span class="board-chip" data-testid="board-chip" title={redactText(b().name)}>
+                      {b().slug}
+                    </span>
+                  )}
+                </Show>
+                #{card().number}
+              </span>
+              <StatusGlyph category={group.category} color={status()?.color ?? group.color} label={redactText(status()?.name ?? group.name)} />
               <span class="grouped-title">{redactText(card().title)}</span>
+              <Show when={status()?.note}>
+                {(note) => (
+                  <span class="status-note" data-testid="status-note" title="Its board's status">
+                    {redactText(note())}
+                  </span>
+                )}
+              </Show>
               <span class="grouped-labels">
-                <For each={card().labels ?? []}>{(id) => <Show when={props.label(id)}>{(label) => <LabelChip label={label()} />}</Show>}</For>
+                <For each={card().labels ?? []}>{(id) => <Show when={props.label(id, card())}>{(label) => <LabelChip label={label()} />}</Show>}</For>
               </span>
               <span class="grouped-owner">
                 <Show when={card().owner}>{(owner) => redactText(`@${owner().name}`)}</Show>
