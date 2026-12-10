@@ -79,9 +79,10 @@ The neutral integration decision is separate. See
   relay security review.
 - The local federation worker may make outbound network calls only to
   workspaces paired by the local administrator. Hosted request handlers
-  may access operator-configured platform dependencies. Only the hosted
+  may access only operator-configured platform dependencies. Only the hosted
   delivery worker may call tenant-selected outbound destinations.
-  Hosted processes cannot spawn children.
+  Hosted processes cannot spawn children. The existing blob I/O exception
+  stays in place. Update contributor rules when implementation needs them.
 - Before publication or a home transfer, warn users and agents when
   existing links will span homes. Keep those links as unavailable
   references, apply existing read checks, and hide target titles and
@@ -115,6 +116,10 @@ The neutral integration decision is separate. See
   and invitations for people removed from the workspace. Keep invitation
   secrets out of logs and events. Set the proof method, exact invite
   lifetime, and delivery method in implementation review.
+- After a staging restore, keep admission closed until restored invitations
+  are invalid, restored sessions and refresh credentials are revoked, and
+  later revocations are reconciled from audit. The operator can issue fresh
+  invitations to eligible people.
 - Issue one opaque staging token for the workspace agent. Give it explicit
   workspace and board scope and an expiry. Store only its digest. Authorized
   revocation takes effect immediately on the server.
@@ -140,6 +145,14 @@ available, reject the device with a clear upgrade error before bootstrap
 or replay. Check both cases without adding another protocol version solely
 for the check. Authorization and revocation checks still apply. If an
 unknown event cannot apply safely, stop replication for that board.
+
+During replica replacement, withhold affected data until scope and redaction
+checks pass. Plain v4 watchers use the existing reset frame and resume cursor
+after readiness. The cursor lets an authorized client resume delivery. A
+caller that needs a coherent view reads a fresh snapshot. The stricter
+snapshot-gated mode needs future negotiation and stays outside the Internal
+MVP. See
+[replica export and apply](../ARCHITECTURE.md#replica-export-and-apply-planned).
 
 ## Pending decisions
 

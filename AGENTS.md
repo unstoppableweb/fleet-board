@@ -75,17 +75,9 @@ that says why, with no `Co-Authored-By` or other attribution lines.
   `crates/board-store-sqlite/migrations/`; add the next one, keep data and the
   `store_id` unless the reset contract says otherwise, and test the upgrade
   from the previous version (ARCHITECTURE §6).
-- **Outbound I/O stays within the worker and platform boundaries.** Local
-  outbound network calls and child processes belong to the delivery worker,
-  with the existing blob I/O exception in ARCHITECTURE §4. The local
-  federation worker may make outbound network calls only to workspaces
-  paired by the local administrator. Local request handlers and the store
-  writer never call out to the network or spawn processes. Hosted request
-  handlers may access operator-configured platform dependencies. Only the
-  hosted delivery worker may call tenant-selected outbound destinations.
-  Hosted processes cannot spawn children (ARCHITECTURE §4).
-  Local delivery channels stay local-administrator only (ARCHITECTURE §8.5).
-  The one exception to channel administration
+- **Outbound I/O only in the delivery worker.** Request handlers and the store
+  writer never call out to the network or spawn processes; delivery channels
+  stay local-administrator only (ARCHITECTURE §4, §8.5). The one exception
   (a maintainer decision in phase 11) is a token repointing the session of its own
   `fleet` channel with `repoint_fleet_channel`, which the delivery worker
   accepts only within the same fleet worktree and project; every other
@@ -96,10 +88,9 @@ that says why, with no `Co-Authored-By` or other attribution lines.
 - Leave the workspace green: run the commands in `docs/agents/rust.md`
   (fmt, clippy `-D warnings`, tests) before declaring work done, and report
   failures honestly with their output.
-- Review enforces the crate boundaries in ARCHITECTURE §2. `board-daemon`
-  uses the `Store` trait. `boardd` selects concrete backends for local
-  mode. The planned `board-hostd` selects them for hosted mode.
-  `board-core` does no I/O.
+- Crate boundaries (ARCHITECTURE §2) are enforced by review: `board-daemon`
+  depends on the `Store` trait, never on a backend; only `boardd` names a
+  concrete backend; `board-core` does no I/O.
 - Prove every change with a red-green test, but commit a test only for a
   critical component or contract ("Test policy" below). Race-sensitive
   behavior (claims, preconditions, idempotency, event ordering) is critical:

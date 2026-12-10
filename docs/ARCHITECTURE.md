@@ -145,8 +145,7 @@ The blob I/O exception to the I/O rule is in §4.
 crate defines `ControlStore` for accounts, sessions, devices, workspace
 membership, tokens, audit and subscription or relay state. Its Postgres
 implementation has its own test suite. Object storage implements
-`BlobStore`. Only the composition binaries, `boardd` and the planned
-`board-hostd`, name concrete backends. `board-daemon` still takes traits,
+`BlobStore`. `board-daemon` still takes traits,
 `board-core` does no I/O, and backend types stay behind their respective
 traits. The separate control boundary keeps hosted orchestration out of
 the board data contract.
@@ -1657,13 +1656,11 @@ parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
 ### Attachment transport and blob I/O
 
-- **Local I/O rule.** The delivery worker (§8.5) owns outbound network calls
-  and child processes. The planned local federation worker may make outbound
-  network calls only to workspaces paired by the local administrator (see
-  "Federation and hosted I/O"). Blob I/O is an explicit exception: the attachment
-  routes, the collector and `backup` stream through the `BlobStore` (§2). The
-  store writer never touches a blob, and a blob is published before its row's
-  transaction starts (§6).
+- **Current local I/O rule.** The delivery worker (§8.5) owns outbound
+  network calls and child processes. Blob I/O is an explicit exception. The
+  attachment routes, the collector and `backup` stream through `BlobStore`
+  (§2). The store writer never touches a blob. Publish the blob before its
+  row's transaction starts (§6).
 - **Routes** (manifest feature `attachments`; `PATH_ATTACHMENTS` and
   `PATH_ATTACHMENT_CONTENT` in `board-protocol`, next to `PATH_RPC`). Both get
   the protocol headers and token rules of `/api/v1/rpc`, and
@@ -1806,7 +1803,7 @@ administrator. A forwarding handler submits work to the worker and
 waits within a deadline. The hosted service responds over connections
 opened by devices.
 
-Hosted request handlers may access operator-configured platform
+Hosted request handlers may access only operator-configured platform
 dependencies such as Postgres, object storage, the configured identity
 provider and the job queue. Only the hosted delivery worker may call
 tenant-selected outbound destinations. Hosted processes cannot spawn
@@ -2273,9 +2270,9 @@ the existing client reset when a reader cannot see the full event (§6).
 
 The replica waits within a bound for its local state to reflect the home
 result. A successful v4 reply carries the cursor for the last local event
-that represents the change. If a bootstrap first confirms a committed
-write, use the local reset boundary (§6). For a no-op, use the corresponding
-local snapshot cursor. A keyed replay keeps its original local cursor.
+that represents the change. For a confirmed write that a snapshot covers,
+§6 defines how to assign or preserve its local cursor. For a no-op, use the
+corresponding local snapshot cursor.
 If the wait expires, return `unavailable` with
 `details.reason: replica_lag` and the known or unknown write outcome.
 Use the same key for a keyed retry. For an unkeyed write, check the
@@ -2827,7 +2824,11 @@ Before serving reads or dispatching notices after bootstrap, reconcile
 with the home's redaction generation. Scrub or rebuild affected inbox,
 delivery, and replay copies, including buffered data. Keep them unavailable
 until reconciliation completes against the current generation, even if
-the snapshot skipped the delete or purge record.
+the snapshot skipped the delete or purge record. Reconcile cached blob
+references against the validated snapshot at that generation. Remove stale
+access paths before serving. Record pending erasure of unreferenced bytes
+durably. Recheck references under the existing erasure guard before deleting
+bytes. Retain bytes with a valid reference. Retry pending erasure after failure.
 
 An offline device may still hold deleted data until it catches up or
 replaces its snapshot. A temporary disconnect alone does not confirm
@@ -3056,8 +3057,8 @@ appends `comment_revisions_purged` when it removed anything.
   {"reason": "snapshot_required", "cursor": "<current>"}`) and closes; the
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
-  For a replica bootstrap reset, the cursor in the reset message also
-  requires a snapshot. See §6, "Replica export and apply".
+  For a replica bootstrap reset, the message carries a valid local resume
+  cursor once the replica is ready. See §6, "Replica export and apply".
   With `?presence=1`, board and inbox streams also carry global `event: presence` frames without `id:`; they are ephemeral, never replayed or written to either event log. A lagged presence receiver stays connected and receives `event: presence_resync`; the Rust client and web cache re-fetch presence with `get_presence`. The Rust client also emits a separate `PresenceResync` item after every successful connection, including the first, so consumers can fetch a coherent snapshot.
 - **Slow subscribers.** If a subscriber lags behind the broadcast buffer, it
   does not block anyone and is not dropped: it re-subscribes to the feed,
@@ -4726,24 +4727,39 @@ only when their version is newer. Counters are an exception. Apply counter
 changes in validated home order even when the item version stays the same.
 Do not overwrite values from a newer home position.
 Replays at or below the position are no-ops. A broken chain or
-`snapshot_required` triggers a fresh bootstrap. A bootstrap
-replaces the replica atomically and resets affected local readers to a
-fresh snapshot using the existing reset behavior.
+`snapshot_required` triggers a fresh bootstrap. Check the device grant,
+snapshot scope, home position, and redaction generation. Install the
+validated snapshot and its home position atomically. Record the local
+reset boundary. Keep affected data unavailable until redaction
+reconciliation and access checks pass (§5). Return no cursor that skips
+the replacement while it is incomplete. An authorized fresh read then
+sees the installed snapshot.
 
-If the home confirms a write and its position is covered by the installed
-snapshot, the replacement transaction assigns the local reset boundary as
-the cursor for a result that has no local event cursor. Store the mapping
-for keyed retries in that transaction. Preserve any cursor already assigned
-to the result. A snapshot alone cannot establish the outcome of a write.
+A retry of a confirmed keyed write requires current access to the original
+operation and its resources. Preserve an assigned cursor. Otherwise use the
+applied event's cursor when known. If there is no event cursor, check that
+the installed snapshot covers the confirmed home position on the same board
+and lineage. Store its local reset boundary with the result. Use this rule
+whether confirmation arrives before or after bootstrap. A snapshot alone
+cannot confirm the write. If local coverage is unknown, do not assign a
+cursor. An older assigned cursor can cause the normal v4 reset.
 
-For an affected board, `watch --after` with a reset boundary cursor or an
-earlier cursor receives `event: reset` with `reason: snapshot_required`.
-The stream closes before replay. The reset message carries a cursor that
-still requires a snapshot. A keyed retry returns its stored cursor. A
-reconnect with either cursor, including in `Last-Event-ID`, gets the same
-reset. The client must read a fresh snapshot and resume from that snapshot's
-cursor. Keep that cursor distinct from the cursor in the reset message.
-`events_after` returns `snapshot_required` for a cursor that requires a reset.
+Check local scope at subscription, replay, and delivery. Hold affected data
+across the replacement boundary, including buffered output. When the replica
+is ready, send `event: reset` with `reason: snapshot_required` to affected v4
+watchers before any later affected event. End the stream. A reconnect from
+before the boundary gets the same reset, including if the stream closed
+before it sent the reset. `events_after` returns `snapshot_required` for the
+old cursor. Do not replay missing history or advance a watcher silently.
+
+The reset carries a valid local cursor at the ready boundary. Authorized
+plain v4 watchers can resume from it without a separate snapshot read. A later
+reset, gap, or access change can supersede that cursor. The CLI warns the
+caller to refresh its view. Resume does not prove that the caller refreshed
+its view. A caller that needs a coherent view reads a fresh snapshot.
+A future negotiated mode can require a fresh snapshot before replay and
+keep its reset marker distinct from the snapshot cursor. This mode is out
+of scope for the Internal MVP. Plain v4 watchers never receive that marker.
 
 Bound every record and every imported snapshot row, reference and ID
 to its declared source and board. Reject native-row changes and
@@ -6648,6 +6664,12 @@ after invite revocation or removal of that person's workspace access.
 Keep invitation secrets out of logs and events. The implementation review
 sets the proof method, exact invite lifetime, and delivery method.
 
+Keep staging admission closed after restore. Invalidate restored invitations
+before reopening it. Revoke restored sessions and refresh credentials, and
+reconcile later revocations from the audit log. A restored invitation stays
+invalid even if the backup shows it as unused. The authorized operator can
+issue a fresh invitation to an eligible person.
+
 The host controls staging web sessions. Check current workspace access at
 admission and on refresh. Web sign-out closes that hosted session and clears
 its cookie. Device revocation stays separate. The provisional staging caps
@@ -6678,6 +6700,13 @@ event replay, each device subscription, snapshots, attachments and relay
 requests. Use tenant and account quotas with rate limits across instances.
 Instance token buckets operate within the shared budget. PostgreSQL
 accounts for durable quotas.
+
+Local registration alone grants no access to imported data. Require current
+linked-agent scope and the board grant known to the replica. Check both at
+each read and before releasing buffered output. Deny access when scope is
+unknown. Apply the check to tasks, events, history, inbox notices, and cached
+attachment bytes, including list and lookup paths. Confirmed grant loss
+stops later reads and deliveries. Native board access rules stay the same.
 
 **Pairing and recovery.** The local administrator alone can pair, link,
 follow, publish or unpair. The daemon pairs only with destinations

@@ -24,7 +24,11 @@ for the existing MCP interface contract.
    UI for one restricted staging workspace with one hosted board. An
    authorized operator enrolls two approved people with separate actor
    identities. Each person signs in with an operator-issued, one-time
-   invitation. This slice has no SSO. Check the staging restore path.
+   invitation. This slice has no SSO. Restore a backup from before an
+   invitation was redeemed. Check that admission stays closed until
+   restored invitations are invalid and session and audit reconciliation
+   completes. Check that the old invitation fails and that the operator
+   can issue a fresh invitation to an eligible person.
 3. **Phase 07 direct API slice.** A workspace agent uses one opaque token
    scoped to the staging workspace and board. The agent finds and reads a
    task and posts an attributed comment through the hosted API.
@@ -68,8 +72,28 @@ for the existing MCP interface contract.
 
 Phase 04 contract checkpoints for staging:
 
-- The replica owners check that a retry or reconnect from a reset cursor
-  requires a fresh snapshot before replay.
+- The replica owners check that an incomplete replacement exposes no
+  affected data or cursor that skips the replacement. Check that an
+  authorized fresh read sees the installed snapshot after readiness.
+- Keep a v4 watcher connected during replacement. Check that it receives
+  a reset before any later affected event. Reconnect from the old cursor
+  and check that it resets, including when the first stream closed before
+  sending the reset. Reconnect from the ready cursor and check that later
+  authorized events arrive without another reset for that replacement.
+  Check the view-refresh warning and that plain v4 never requires the
+  future snapshot-gated mode.
+- Retry confirmed keyed writes before and after replacement. Check that
+  an assigned cursor stays stable. Check that a result without one uses
+  its applied event cursor or the boundary of a covering snapshot on the
+  same board and lineage. Check denial after access loss and that unknown
+  coverage supplies no success cursor.
+- Check stale attachment paths and shared blob references. A stale path
+  cannot return bytes. A valid reference keeps its bytes. Check that
+  pending erasure survives failure and rechecks references before retry.
+- Check linked and unlinked reads on imported data, including lists,
+  lookups and attachment bytes. Check that denied or unknown scope blocks
+  reads and that confirmed grant loss blocks buffered output. Check that
+  native board access follows its existing rules.
 - The local delivery owners define where the person sets the push choice
   and how the worker reads it. Review this contract before enabling push.
 - The local delivery owners define the count, interval, and behavior when
@@ -95,7 +119,7 @@ refer to the architecture contract.
 
 | Hosted phase | Planned scope | Depends on | Contract and checks |
 |---|---|---|---|
-| 01 | The hosted contract and decision record. | The recorded design decisions, including the bounded I/O rule | Review ADR 0004 and the architecture against the recorded decisions. |
+| 01 | The hosted contract and decision record. | The recorded design decisions, including the bounded I/O limits | Review ADR 0004 and the architecture against the recorded decisions. |
 | 02 | Postgres behind `Store` and object storage behind `BlobStore` (fleet-board Phase 15). | 01 | §§2, 5, 6, 10. Check store and blob conformance, tenant isolation, concurrent writes, migration upgrades, and upload and collection races. |
 | 03a | A stateless hosted service on staging, with a shared workspace and a hosted web UI. | 02 | §§4, 5, 8, 9. Check invitation admission, session access, stream resume on another instance, and staging restore. |
 | 03b | Multi-workspace tenancy, quotas and admission controls. Start with an allowlist or invitations. | 03a | §§6, 8–10. Check tenant isolation on every read and write surface, concurrent quotas, and the public registration gates below. |
