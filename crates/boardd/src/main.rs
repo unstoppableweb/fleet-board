@@ -30,7 +30,6 @@ mod startup;
 
 /// How long an exit waits for queued log lines to reach stderr.
 const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
-const DELETE_DRAIN_BOUND: Duration = Duration::from_secs(15);
 
 /// Who ends the start: the startup signal watcher or `run_owned`, and the
 /// signal the watcher kept.
@@ -390,9 +389,10 @@ async fn run_owned(
     };
     let blobs: Arc<dyn BlobStore> =
         Arc::new(LocalBlobStore::open(owner.home().join("attachments")).await?);
+    let blob_lock = BlobLock::default();
     let board = Arc::new(
         Board::with_presence_window(store.clone(), meta, presence_window)
-            .with_attachments(blobs, BlobLock::default(), attachment_limits)
+            .with_attachments(blobs, blob_lock.clone(), attachment_limits)
             .with_mcp_http(mcp_http)
             .with_mcp_events(mcp_events),
     );
@@ -407,73 +407,79 @@ async fn run_owned(
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let collector = board.start_attachment_collector();
-    // The first heartbeat lands before readiness, so a running daemon always
-    // has a record.
-    let first_beat = Arc::clone(&liveness);
-    if let Err(error) = tokio::task::spawn_blocking(move || first_beat.beat()).await? {
-        tracing::warn!(error = %error, "daemon.heartbeat_failed");
-    }
-    // The normal handler's streams exist (above), so a signal from here on is
-    // queued for it; the startup watcher can go, unless it already took a
-    // signal: then it ends the process, and discovery is never published.
-    let mut late_signal = None;
-    if STARTUP.run_takes() {
-        startup_signals.abort();
-        // Once the watcher is finished, a signal it kept is stored.
-        let _ = startup_signals.await;
-        late_signal = STARTUP.take_kept();
-    } else {
-        let _ = startup_signals.await;
-    }
-    // Serialize discovery off the runtime, retaining the run-dir owner here.
-    let publish_owner = Arc::clone(owner);
-    let info_for_publish = info.clone();
-    tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
-    startup.ready();
-    tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
-    let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
-    let signal_board = Arc::clone(&board);
-    let watched_home = owner.home().to_path_buf();
-    // Set before a signal or parent exit requests shutdown, so a shutdown
-    // without it came from the shutdown request (`board daemon stop`).
-    let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let signal_flag = Arc::clone(&signalled);
-    let signals = tokio::spawn(async move {
-        let cause = tokio::select! {
-            signal = shutdown_signal(interrupt, terminate, hangup) => signal,
-            () = process_exited(exit_with_pid) => {
-                tracing::info!("daemon.parent_exited");
-                "parent_exited"
-            }
-            () = home_removed(watched_home) => {
-                tracing::info!("daemon.home_removed");
-                "home_removed"
-            }
-        };
-        signal_flag.store(true, std::sync::atomic::Ordering::Release);
-        signal_board.request_shutdown();
-        tracing::info!(cause, "daemon.shutdown_requested");
-    });
-    if let Some(signal) = late_signal {
-        signalled.store(true, std::sync::atomic::Ordering::Release);
+    let served: Result<std::io::Result<()>> = async {
+        // The first heartbeat lands before readiness, so a running daemon always
+        // has a record.
+        let first_beat = Arc::clone(&liveness);
+        if let Err(error) = tokio::task::spawn_blocking(move || first_beat.beat()).await? {
+            tracing::warn!(error = %error, "daemon.heartbeat_failed");
+        }
+        // The normal handler's streams exist (above), so a signal from here on is
+        // queued for it; the startup watcher can go, unless it already took a
+        // signal: then it ends the process, and discovery is never published.
+        let mut late_signal = None;
+        if STARTUP.run_takes() {
+            startup_signals.abort();
+            // Once the watcher is finished, a signal it kept is stored.
+            let _ = startup_signals.await;
+            late_signal = STARTUP.take_kept();
+        } else {
+            let _ = startup_signals.await;
+        }
+        // Serialize discovery off the runtime, retaining the run-dir owner here.
+        let publish_owner = Arc::clone(owner);
+        let info_for_publish = info.clone();
+        tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
+        startup.ready();
+        tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
+        let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
+        let signal_board = Arc::clone(&board);
+        let watched_home = owner.home().to_path_buf();
+        // Set before a signal or parent exit requests shutdown, so a shutdown
+        // without it came from the shutdown request (`board daemon stop`).
+        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal_flag = Arc::clone(&signalled);
+        let signals = tokio::spawn(async move {
+            let cause = tokio::select! {
+                signal = shutdown_signal(interrupt, terminate, hangup) => signal,
+                () = process_exited(exit_with_pid) => {
+                    tracing::info!("daemon.parent_exited");
+                    "parent_exited"
+                }
+                () = home_removed(watched_home) => {
+                    tracing::info!("daemon.home_removed");
+                    "home_removed"
+                }
+            };
+            signal_flag.store(true, std::sync::atomic::Ordering::Release);
+            signal_board.request_shutdown();
+            tracing::info!(cause, "daemon.shutdown_requested");
+        });
+        if let Some(signal) = late_signal {
+            signalled.store(true, std::sync::atomic::Ordering::Release);
+            board.request_shutdown();
+            tracing::info!(cause = signal.name(), "daemon.shutdown_requested");
+        }
+        let result =
+            board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
+        if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
+        }
         board.request_shutdown();
-        tracing::info!(cause = signal.name(), "daemon.shutdown_requested");
+        presence_sweeper.await?;
+        delivery.await?;
+        heartbeat.await?;
+        signals.abort();
+        let _ = signals.await;
+        Ok(result)
     }
-    let result = board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
-    if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
-        tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
-    }
-    board.request_shutdown();
-    // Wait for running deletes before the store closes. Never end one early.
-    board.drain_delete_tasks(DELETE_DRAIN_BOUND).await;
-    presence_sweeper.await?;
-    collector
-        .await
-        .context("attachment collector task failed")?;
-    delivery.await?;
-    heartbeat.await?;
-    signals.abort();
-    let _ = signals.await;
+    .await;
+
+    // Stop the collector before closing its store. Wait for unlinks without a
+    // deadline: a stuck unlink keeps the home lock, and the stop command times out.
+    let (collector_joined, _idle) = board.stop_erase_sources(collector).await;
+    let result = served?;
+    collector_joined.context("attachment collector task failed")?;
     drop(board);
     // SSE producers cancel when shutdown is signalled. Give their Drop paths a
     // chance to release store handles before explicitly joining the writer.

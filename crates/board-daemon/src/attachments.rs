@@ -17,7 +17,8 @@ use std::{
 
 use crate::map_store_error;
 use board_blob::{
-    BlobError, BlobKey, BlobLock, BlobObject, BlobStore, Marker, PinnedBlobRoot, sniff,
+    BlobError, BlobKey, BlobLock, BlobObject, BlobStore, ExclusiveGuard, Marker, PinnedBlobRoot,
+    sniff,
 };
 use board_core::{
     AgentId, AgentLookup, Attachment, AttachmentId, AttachmentName, BlobDigest, CommentId,
@@ -197,6 +198,44 @@ pub(crate) enum ErasePassError {
     OwnerAfterRecords(ApiError),
     Records(ApiError),
     Other(ApiError),
+    /// An unlink task failed, so the pass no longer holds the blob lock.
+    GuardLost(ApiError),
+}
+
+/// The unlink task failed and took the blob lock guard with it.
+struct GuardLost;
+
+fn guard_lost_error() -> ApiError {
+    tracing::error!("attachment.unlink.task_failed");
+    ApiError::internal("The attachment erase did not finish.")
+}
+
+struct PassGuard(Option<ExclusiveGuard>);
+
+impl PassGuard {
+    async fn new(lock: &BlobLock) -> Self {
+        Self(Some(lock.exclusive().await))
+    }
+
+    /// The task owns the lock so a dropped pass cannot unlock a running unlink.
+    async fn unlink<T: Send + 'static>(
+        &mut self,
+        work: impl Future<Output = Result<T, BlobError>> + Send + 'static,
+    ) -> Result<Result<T, BlobError>, GuardLost> {
+        let Some(guard) = self.0.take() else {
+            return Err(GuardLost);
+        };
+        let Ok((guard, result)) = tokio::spawn(async move {
+            let result = work.await;
+            (guard, result)
+        })
+        .await
+        else {
+            return Err(GuardLost);
+        };
+        self.0 = Some(guard);
+        Ok(result)
+    }
 }
 
 impl AttachmentService {
@@ -239,6 +278,19 @@ impl AttachmentService {
     /// Waits until deleted bytes or low free space requests an early collection pass.
     pub async fn wait_for_collection(&self) {
         self.collection_wake.notified().await;
+    }
+
+    /// Waits until no pass, unlink task, upload or backup holds the blob lock.
+    /// Keep the returned guard to stop a new holder.
+    pub async fn wait_idle(&self) -> board_blob::ExclusiveGuard {
+        self.lock.exclusive().await
+    }
+
+    /// Takes the same shared lock as uploads and backups.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn shared_lock_for_testing(&self) -> board_blob::SharedGuard {
+        self.lock.shared().await
     }
 
     /// Sets a short collection grace period for integration tests.
@@ -487,10 +539,9 @@ impl AttachmentService {
             total_quota_bytes: self.limits.total_quota_bytes,
             if_owner,
         };
-        // Hold the publication lock until the write finishes. If the write
-        // fails, run the erase in the same task.
+        // Keep the publication lock through the write and any attempt to record
+        // an erasure, even if the client drops the request.
         let key = blob.key.to_string();
-        let service = Arc::clone(self);
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
         // with the result.
@@ -512,16 +563,6 @@ impl AttachmentService {
             drop(upload_permit);
             drop(agent_permit);
             drop(space_reservation);
-            if result.is_err() {
-                // Erase the published file unless another attachment uses it.
-                match service.erase_pending_blobs().await {
-                    Ok(report) if report.failed == 0 => {}
-                    Ok(_) => tracing::warn!("attachment.erase.incomplete"),
-                    Err(error) => {
-                        tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
-                    }
-                }
-            }
             (result, note)
         })
         .await
@@ -530,7 +571,20 @@ impl AttachmentService {
         if let Some(generation) = note.expected() {
             board_store::commit_note::record(generation, false);
         }
-        let written = written.map_err(map_store_error)?;
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                // Erase the published file unless another attachment uses it.
+                match self.erase_pending_blobs().await {
+                    Ok(report) if report.failed == 0 => {}
+                    Ok(_) => tracing::warn!("attachment.erase.incomplete"),
+                    Err(error) => {
+                        tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                    }
+                }
+                return Err(map_store_error(error));
+            }
+        };
         Ok(AttachmentUploaded {
             attachment: written.value,
             cursor: written.cursor,
@@ -616,12 +670,13 @@ impl AttachmentService {
             ErasePassError::Owner(error)
             | ErasePassError::OwnerAfterRecords(error)
             | ErasePassError::Records(error)
-            | ErasePassError::Other(error) => error,
+            | ErasePassError::Other(error)
+            | ErasePassError::GuardLost(error) => error,
         })
     }
 
     pub(crate) async fn erase_pass(&self) -> Result<EraseReport, ErasePassError> {
-        let _guard = self.lock.exclusive().await;
+        let mut guard = PassGuard::new(&self.lock).await;
         let records = match self.store.checked_blob_erasures().await {
             Ok(records) => records,
             Err(error) => {
@@ -670,7 +725,13 @@ impl AttachmentService {
                 done.push(BlobErasure::Erased(key));
                 continue;
             };
-            match pinned.delete(&blob).await {
+            let root = Arc::clone(&pinned);
+            // A lost lock ends the pass before it records any result.
+            let unlinked = guard
+                .unlink(async move { root.delete(&blob).await })
+                .await
+                .map_err(|GuardLost| ErasePassError::GuardLost(guard_lost_error()))?;
+            match unlinked {
                 Ok(()) => {
                     report.erased = report.erased.saturating_add(1);
                     done.push(BlobErasure::Erased(key));
@@ -714,6 +775,7 @@ impl AttachmentService {
             Err(ErasePassError::Other(error)) => {
                 tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
             }
+            Err(ErasePassError::GuardLost(error)) => return Err(error),
         }
         if self
             .collector_running
@@ -742,7 +804,7 @@ impl AttachmentService {
         // Do not log the blob key.
         let (mut stat_failed, mut delete_failed) = ((0_u64, ""), (0_u64, ""));
         loop {
-            let _page_guard = self.lock.exclusive().await;
+            let mut guard = PassGuard::new(&self.lock).await;
             let keys = pinned
                 .list(after.as_ref(), COLLECT_PAGE_SIZE)
                 .await
@@ -807,7 +869,14 @@ impl AttachmentService {
             }
 
             if !eligible.is_empty() {
-                match pinned.delete_many(&eligible).await {
+                let root = Arc::clone(&pinned);
+                let keys = eligible.clone();
+                // A lost lock ends the pass before any later bookkeeping.
+                let unlinked = guard
+                    .unlink(async move { root.delete_many(&keys).await })
+                    .await
+                    .map_err(|GuardLost| guard_lost_error())?;
+                match unlinked {
                     Ok(deleted) => {
                         stats.deleted = stats.deleted.saturating_add(deleted);
                         for key in &eligible {
@@ -820,7 +889,13 @@ impl AttachmentService {
                             "attachment.collector.batch_delete_failed"
                         );
                         for key in &eligible {
-                            match pinned.delete(key).await {
+                            let root = Arc::clone(&pinned);
+                            let blob = key.clone();
+                            let unlinked = guard
+                                .unlink(async move { root.delete(&blob).await })
+                                .await
+                                .map_err(|GuardLost| guard_lost_error())?;
+                            match unlinked {
                                 Ok(()) => {
                                     stats.deleted = stats.deleted.saturating_add(1);
                                     self.forget_pending(&key.to_string())?;

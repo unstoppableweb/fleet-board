@@ -581,6 +581,34 @@ async fn a_group_listing_keeps_scanning_after_an_unreadable_shard() -> TestResul
 }
 
 #[tokio::test]
+async fn a_group_listing_counts_unexpected_entries_after_a_skipped_lookup() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let shard = root.join("sha256/00");
+    fs::create_dir(&shard)?;
+    fs::write(shard.join("stray"), b"Not a blob.")?;
+    fs::write(shard.join("00".repeat(32)), b"First leaf.")?;
+    fs::write(
+        shard.join(format!("00{}", "11".repeat(31))),
+        b"Second leaf.",
+    )?;
+    let pinned = store.pin_root().await?;
+
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o400))?;
+    let page = pinned.list_group(None).await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+
+    let page = page?;
+    assert!(page.skipped);
+    assert!(page.unexpected > 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_group_listing_reports_an_inaccessible_shard() -> TestResult {
     if nix::unistd::geteuid().is_root() {
         return Ok(());

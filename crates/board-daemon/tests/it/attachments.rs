@@ -30,8 +30,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    sync::{Notify, Semaphore},
-    task::JoinSet,
+    sync::Notify,
     time::{sleep, timeout},
 };
 
@@ -43,7 +42,6 @@ const UNAVAILABLE: &str = "attachment storage is unavailable";
 const UNINSPECTABLE: &str = "attachment storage could not be inspected; retry later";
 const UNADOPTED: &str =
     "attachment storage has files but no owner record; see the daemon log and the restore guide";
-const DELETE_BUSY: &str = "delete capacity is busy; retry later";
 
 #[derive(Debug, Default)]
 struct Gate {
@@ -55,6 +53,14 @@ impl Gate {
     async fn stop(&self) {
         self.entered.notify_one();
         self.release.notified().await;
+    }
+}
+
+struct ReleaseGate<'a>(&'a Gate);
+
+impl Drop for ReleaseGate<'_> {
+    fn drop(&mut self) {
+        self.0.release.notify_one();
     }
 }
 
@@ -89,11 +95,14 @@ struct ControlledBlobStore {
     space: Option<Arc<SpaceScript>>,
     /// Stops each delete before it runs.
     delete_gate: Option<Arc<Gate>>,
+    block_thread: bool,
     /// Arms `delete_gate` for one delete only.
     delete_once: Option<Arc<AtomicBool>>,
     /// The number of deletes that fail before they run.
     failing_deletes: Arc<AtomicU64>,
     fail_delete_many_once: Arc<AtomicBool>,
+    /// Makes the next unlink panic once, so its task fails.
+    panic_unlink_once: Arc<AtomicBool>,
     store_deletes: AtomicU64,
     /// Keys whose every delete fails (a file that keeps failing).
     failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
@@ -125,9 +134,11 @@ impl ControlledBlobStore {
             copy_gate: None,
             space: None,
             delete_gate: None,
+            block_thread: false,
             delete_once: None,
             failing_deletes: Arc::new(AtomicU64::new(0)),
             fail_delete_many_once: Arc::default(),
+            panic_unlink_once: Arc::default(),
             store_deletes: AtomicU64::new(0),
             failing_keys: Arc::new(std::sync::Mutex::new(Vec::new())),
             published: Arc::new(AtomicU64::new(0)),
@@ -188,9 +199,11 @@ impl BlobStore for ControlledBlobStore {
             before_publish: Arc::clone(&self.before_publish),
             published: Arc::clone(&self.published),
             delete_gate: self.delete_gate.clone(),
+            block_thread: self.block_thread,
             delete_once: self.delete_once.clone(),
             failing_deletes: Arc::clone(&self.failing_deletes),
             fail_delete_many_once: Arc::clone(&self.fail_delete_many_once),
+            panic_unlink_once: Arc::clone(&self.panic_unlink_once),
             failing_keys: Arc::clone(&self.failing_keys),
             marker_read: Arc::clone(&self.marker_read),
             marker_gate: self.marker_gate.clone(),
@@ -288,9 +301,11 @@ struct ControlledBlobRoot {
     before_publish: Arc<BeforePublish>,
     published: Arc<AtomicU64>,
     delete_gate: Option<Arc<Gate>>,
+    block_thread: bool,
     delete_once: Option<Arc<AtomicBool>>,
     failing_deletes: Arc<AtomicU64>,
     fail_delete_many_once: Arc<AtomicBool>,
+    panic_unlink_once: Arc<AtomicBool>,
     failing_keys: Arc<std::sync::Mutex<Vec<String>>>,
     marker_read: Arc<std::sync::Mutex<MarkerRead>>,
     marker_gate: Option<(Arc<Gate>, Arc<AtomicBool>)>,
@@ -303,6 +318,27 @@ impl fmt::Debug for ControlledBlobRoot {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("ControlledBlobRoot")
             .finish_non_exhaustive()
+    }
+}
+
+impl ControlledBlobRoot {
+    async fn wait_at_delete_gate(&self) -> Result<(), BlobError> {
+        if let Some(gate) = &self.delete_gate
+            && self
+                .delete_once
+                .as_ref()
+                .is_none_or(|armed| armed.swap(false, Ordering::AcqRel))
+        {
+            if self.block_thread {
+                let (gate, handle) = (Arc::clone(gate), tokio::runtime::Handle::current());
+                tokio::task::spawn_blocking(move || handle.block_on(gate.stop()))
+                    .await
+                    .map_err(|_| BlobError::Internal("join".to_owned()))?;
+            } else {
+                gate.stop().await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -384,14 +420,11 @@ impl PinnedBlobRoot for ControlledBlobRoot {
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        if let Some(gate) = &self.delete_gate
-            && self
-                .delete_once
-                .as_ref()
-                .is_none_or(|armed| armed.swap(false, Ordering::AcqRel))
-        {
-            gate.stop().await;
-        }
+        self.wait_at_delete_gate().await?;
+        assert!(
+            !self.panic_unlink_once.fetch_and(false, Ordering::AcqRel),
+            "scripted unlink task failure"
+        );
         if self
             .failing_deletes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
@@ -413,6 +446,11 @@ impl PinnedBlobRoot for ControlledBlobRoot {
     }
 
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
+        self.wait_at_delete_gate().await?;
+        assert!(
+            !self.panic_unlink_once.fetch_and(false, Ordering::AcqRel),
+            "scripted unlink task failure"
+        );
         if self
             .fail_delete_many_once
             .fetch_and(false, Ordering::AcqRel)
@@ -1708,6 +1746,161 @@ async fn the_collector_fallback_deletes_through_the_checked_handle() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_collector_pass_leaves_its_blocking_unlink_owning_the_lock() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseGate(&gate);
+    let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore {
+        delete_gate: Some(Arc::clone(&gate)),
+        block_thread: true,
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    });
+    let (_board_home, board, _, _) = Box::pin(setup(blobs)).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    local.write_store_id(board.store().store_id()).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+    let staged = local.stage(&mut Cursor::new(b"an orphan"), 1024).await?;
+    let orphan = local.publish(staged).await?;
+
+    let mut pass = Box::pin(service.collect_garbage());
+    tokio::select! {
+        entered = timeout(Duration::from_secs(10), gate.entered.notified()) => entered?,
+        result = &mut pass => return Err(format!("collection ended before the gate: {result:?}").into()),
+    }
+    assert!(timeout(Duration::from_millis(250), pass).await.is_err());
+    assert!(
+        timeout(Duration::from_millis(800), service.erase_pending_blobs())
+            .await
+            .is_err()
+    );
+
+    gate.release.notify_one();
+    timeout(Duration::from_secs(10), service.erase_pending_blobs()).await??;
+    assert!(matches!(
+        local.stat(&orphan.key).await,
+        Err(BlobError::NotFound)
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_unlink_task_ends_the_erase_pass_without_bookkeeping() -> TestResult {
+    const FILE: &[u8] = b"file for a failed unlink task";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let panic_once = Arc::clone(&controlled.panic_unlink_once);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    // The store delete leaves the record for the pass; nothing erases yet.
+    board
+        .store()
+        .delete_comment(
+            &board_store::WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+            },
+            comment.parse()?,
+        )
+        .await?;
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    panic_once.store(true, Ordering::Release);
+    let failed = timeout(Duration::from_secs(10), service.erase_pending_blobs()).await?;
+    assert!(
+        matches!(&failed, Err(error) if error.code == ErrorCode::Internal),
+        "a failed unlink task did not end the pass: {failed:?}"
+    );
+    assert!(holds_file(&local, FILE).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+
+    // The failed task freed the lock, so the next pass runs.
+    let report = timeout(Duration::from_secs(10), service.erase_pending_blobs()).await??;
+    assert_eq!(report.erased, 1);
+    assert!(!holds_file(&local, FILE).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_unlink_task_ends_the_collector_pass() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let panic_once = Arc::clone(&controlled.panic_unlink_once);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (_board_home, board, _, _) = Box::pin(setup(blobs)).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    local.write_store_id(board.store().store_id()).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+    let staged = local.stage(&mut Cursor::new(b"an orphan"), 1024).await?;
+    let orphan = local.publish(staged).await?;
+
+    panic_once.store(true, Ordering::Release);
+    let failed = timeout(Duration::from_secs(10), service.collect_garbage()).await?;
+    assert!(
+        matches!(&failed, Err(error) if error.code == ErrorCode::Internal),
+        "a failed unlink task did not end the collector pass: {failed:?}"
+    );
+    assert!(local.stat(&orphan.key).await.is_ok());
+
+    let stats = timeout(Duration::from_secs(10), service.collect_garbage()).await??;
+    assert_eq!(stats.deleted, 1);
+    assert!(matches!(
+        local.stat(&orphan.key).await,
+        Err(BlobError::NotFound)
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_unlink_task_in_the_erase_pass_ends_the_collection() -> TestResult {
+    const FILE: &[u8] = b"file for a failed unlink task before collection";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let panic_once = Arc::clone(&controlled.panic_unlink_once);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    board
+        .store()
+        .delete_comment(
+            &board_store::WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+            },
+            comment.parse()?,
+        )
+        .await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    local.write_store_id(board.store().store_id()).await?;
+    service.set_collection_grace_for_testing(Duration::ZERO);
+    let staged = local.stage(&mut Cursor::new(b"an orphan"), 1024).await?;
+    let orphan = local.publish(staged).await?;
+
+    // The leading erase pass loses its lock, so no collector pass runs.
+    panic_once.store(true, Ordering::Release);
+    let failed = timeout(Duration::from_secs(10), service.collect_garbage()).await?;
+    assert!(
+        matches!(&failed, Err(error) if error.code == ErrorCode::Internal),
+        "a failed unlink task did not end the collection: {failed:?}"
+    );
+    assert!(local.stat(&orphan.key).await.is_ok());
+    assert!(holds_file(&local, FILE).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn erase_keeps_files_and_records_when_the_owner_is_unknown() -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("attachments");
@@ -2514,10 +2707,8 @@ async fn an_upload_admitted_before_a_delete_cannot_publish_the_erased_file_again
     Ok(())
 }
 
-/// Security boundary: a file that an upload published before its
-/// attachment commit failed has no attachment row; it is recorded and
-/// erased at once, not left to the collector. The gate holds the upload
-/// right after the publication while a delete of its comment commits.
+/// The upload records and erases its unused file before it returns the write error.
+/// The gate pauses the upload after publication so the test can delete its comment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_published_before_a_failed_attachment_commit_is_erased() -> TestResult {
     const ORPHAN: &[u8] = b"ghp_LVP08OrphanSecret0123456789";
@@ -2870,22 +3061,21 @@ async fn a_writer_replay_after_a_slug_reuse_checks_the_deleted_boards_file() -> 
     Ok(())
 }
 
-/// Security boundary: a client that drops a delete request after
-/// the commit does not stop the erase. The gate holds the erase inside the
-/// blob delete while the test drops the request future.
+/// The gate pauses the erase before it unlinks the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_delete_request_still_erases_the_file() -> TestResult {
-    const SECRET: &[u8] = b"ghp_LVP08DroppedDelete0123456789";
+async fn a_request_dropped_during_erase_leaves_the_record_for_the_next_pass() -> TestResult {
+    const FILE: &[u8] = b"file for a request dropped during erase";
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
     let gate = Arc::new(Gate::default());
     let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore {
         delete_gate: Some(Arc::clone(&gate)),
+        delete_once: Some(Arc::new(AtomicBool::new(true))),
         ..ControlledBlobStore::plain(Arc::clone(&local))
     });
     let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
     let comment = erase_case_comment(&board, &actor, item).await?;
-    erase_case_upload(&board, &actor, item, &comment, SECRET).await?;
+    erase_case_upload(&board, &actor, item, &comment, FILE).await?;
     let request = tokio::spawn({
         let (board, actor) = (Arc::clone(&board), actor.clone());
         async move {
@@ -2900,16 +3090,145 @@ async fn a_dropped_delete_request_still_erases_the_file() -> TestResult {
     timeout(Duration::from_secs(10), gate.entered.notified()).await?;
     // The request future goes away after the commit, during the erase.
     request.abort();
-    let _ = request.await;
+    assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+    assert!(holds_file(&local, FILE).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+
+    let service = board.attachments().ok_or("attachments were not enabled")?;
     gate.release.notify_one();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while holds_file(&local, SECRET).await? {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the dropped request stopped the erase"
-        );
-        sleep(Duration::from_millis(20)).await;
-    }
+    let idle = timeout(Duration::from_secs(10), service.wait_idle()).await?;
+    assert!(!holds_file(&local, FILE).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+    drop(idle);
+    let report = timeout(Duration::from_secs(10), service.erase_pending_blobs()).await??;
+    assert_eq!(report.erased, 1);
+    assert!(!holds_file(&local, FILE).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_request_leaves_its_blocking_unlink_owning_the_lock() -> TestResult {
+    const FILE: &[u8] = b"file for a dropped request with a blocking unlink";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let _release = ReleaseGate(&gate);
+    let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore {
+        delete_gate: Some(Arc::clone(&gate)),
+        block_thread: true,
+        delete_once: Some(Arc::new(AtomicBool::new(true))),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    });
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let request = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move {
+            dispatch(
+                &board,
+                &actor,
+                json!({"method":"delete_comment","params":{"comment":comment}}),
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    request.abort();
+    assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    assert!(
+        timeout(Duration::from_millis(800), service.erase_pending_blobs())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(800),
+            service.shared_lock_for_testing()
+        )
+        .await
+        .is_err()
+    );
+
+    gate.release.notify_one();
+    timeout(Duration::from_secs(10), service.erase_pending_blobs()).await??;
+    let _shared = timeout(Duration::from_secs(10), service.shared_lock_for_testing()).await?;
+    assert!(!holds_file(&local, FILE).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 0);
+    Ok(())
+}
+
+/// The shutdown stop waits for a collector that has not reached its first
+/// erase pass, so no erase starts after the stop returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_erase_sources_waits_for_a_collector_that_has_not_started() -> TestResult {
+    const FILE: &[u8] = b"file for a collector that starts late";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let delete_gate = Arc::new(Gate::default());
+    let _release_delete = ReleaseGate(&delete_gate);
+    let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore {
+        delete_gate: Some(Arc::clone(&delete_gate)),
+        delete_once: Some(Arc::new(AtomicBool::new(true))),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    });
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    // A dropped delete leaves its file and its record for the collector.
+    let request = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move {
+            dispatch(
+                &board,
+                &actor,
+                json!({"method":"delete_comment","params":{"comment":comment}}),
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(10), delete_gate.entered.notified()).await?;
+    request.abort();
+    assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+    // The unlink task finishes the unlink; the dropped pass keeps its record.
+    delete_gate.release.notify_one();
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    drop(timeout(Duration::from_secs(10), service.shared_lock_for_testing()).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+
+    let start_gate = Arc::new(Gate::default());
+    let _release_start = ReleaseGate(&start_gate);
+    let hook: board_daemon::attachments::UploadHook = {
+        let start_gate = Arc::clone(&start_gate);
+        Arc::new(move || {
+            let start_gate = Arc::clone(&start_gate);
+            Box::pin(async move { start_gate.stop().await })
+        })
+    };
+    let board = Arc::new(board.as_ref().clone().with_collector_start_hook(hook));
+    let collector = board.start_attachment_collector();
+    timeout(Duration::from_secs(10), start_gate.entered.notified()).await?;
+    let mut stop = tokio::spawn({
+        let board = Arc::clone(&board);
+        async move { board.stop_erase_sources(collector).await }
+    });
+    assert!(
+        timeout(Duration::from_millis(500), &mut stop)
+            .await
+            .is_err(),
+        "the stop returned before the collector's first erase"
+    );
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+
+    start_gate.release.notify_one();
+    let (joined, idle) = timeout(Duration::from_secs(10), stop).await??;
+    assert!(joined.is_ok());
+    assert!(idle.is_some());
+    assert!(!holds_file(&local, FILE).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 0);
     Ok(())
 }
 
@@ -3433,316 +3752,9 @@ async fn assert_delete_owner_refusal(fail_lookup: bool) -> TestResult {
     Ok(())
 }
 
-async fn create_delete_target(board: &Board, actor: &ActorRef) -> TestResult<ItemId> {
-    let created = dispatch(
-        board,
-        actor,
-        json!({"method":"create_item","params":{"board":"attachments-race","kind":"task","title":"Delete target"}}),
-    )
-    .await?;
-    Ok(serde_json::from_value(created["item"]["id"].clone())?)
-}
-
-async fn delete_target(board: &Board, actor: &ActorRef, item: ItemId) -> Result<Value, ApiError> {
-    dispatch(
-        board,
-        actor,
-        json!({"method":"delete_item","params":{"item":item}}),
-    )
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replay_of_a_delete_with_no_files_takes_no_permit() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let gate = Arc::new(Gate::default());
-    let armed = Arc::new(AtomicBool::new(false));
-    let (_home, board, actor, earlier) =
-        Box::pin(setup_with(local, None, Some(armed_hook(&gate, &armed)))).await?;
-    let board = Arc::new(board.as_ref().clone().with_delete_workers_for_testing(1));
-    let request = json!({
-        "method":"delete_item",
-        "params":{"item":earlier},
-        "meta":{"idempotency_key":"Delete-item"}
-    });
-    let original = dispatch(&board, &actor, request.clone()).await?;
-    let next = create_delete_target(&board, &actor).await?;
-    armed.store(true, Ordering::Release);
-    let pending = tokio::spawn({
-        let (board, actor) = (Arc::clone(&board), actor.clone());
-        async move { delete_target(&board, &actor, next).await }
-    });
-    let wait = Duration::from_secs(10);
-    timeout(wait, gate.entered.notified()).await?;
-    let replay = timeout(wait, dispatch(&board, &actor, request)).await;
-    gate.release.notify_one();
-    timeout(wait, pending).await???;
-
-    let replay = replay??;
-    assert_eq!(replay["replayed"], true);
-    assert_eq!(replay["cursor"], original["cursor"]);
-    assert_eq!(board.replay_erase_starts_for_testing(), 0);
-    Ok(())
-}
-
-async fn leave_pending_keyed_delete(
-    board: &Board,
-    actor: &ActorRef,
-    item: ItemId,
-    failing: &AtomicU64,
-) -> TestResult<Value> {
-    let comment = erase_case_comment(board, actor, item).await?;
-    let uploaded = erase_case_upload(
-        board,
-        actor,
-        item,
-        &comment,
-        b"Keep this file for the retry.",
-    )
-    .await?;
-    let id = uploaded.attachment.id;
-    let request = json!({
-        "method":"delete_attachment",
-        "params":{"attachment":id},
-        "meta":{"idempotency_key":"Delete-file"}
-    });
-    failing.store(1, Ordering::Release);
-    assert!(matches!(
-        dispatch(board, actor, request.clone()).await,
-        Err(ApiError {
-            code: ErrorCode::Unavailable,
-            retryable: true,
-            ..
-        })
-    ));
-    assert!(
-        board
-            .store()
-            .has_blob_erasures(board_store::ErasureSource::Attachment(id))
-            .await?
-    );
-    Ok(request)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_replays_of_one_key_share_one_worker() -> TestResult {
-    const REPLAYS: usize = 16;
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let blobs = Arc::new(ControlledBlobStore::plain(local));
-    let gate = Arc::new(Gate::default());
-    let armed = Arc::new(AtomicBool::new(false));
-    let (_home, board, actor, item) = Box::pin(setup(blobs.clone())).await?;
-    let lock = BlobLock::default();
-    let limits = board
-        .attachments()
-        .ok_or("Attachments are not enabled.")?
-        .limits();
-    let board = Arc::new(
-        board
-            .as_ref()
-            .clone()
-            .with_attachments(blobs.clone(), lock.clone(), limits)
-            .with_delete_committed_hook(armed_hook(&gate, &armed))
-            .with_delete_workers_for_testing(2),
-    );
-    let request = leave_pending_keyed_delete(&board, &actor, item, &blobs.failing_deletes).await?;
-    let other = create_delete_target(&board, &actor).await?;
-    let held = lock.exclusive().await;
-    let mut pending = JoinSet::new();
-    for _ in 0..REPLAYS {
-        let (board, actor, request) = (Arc::clone(&board), actor.clone(), request.clone());
-        pending.spawn(async move { dispatch(&board, &actor, request).await });
-    }
-    let wait = Duration::from_secs(10);
-    timeout(wait, async {
-        while board.replay_erase_waits_for_testing() < REPLAYS {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-
-    armed.store(true, Ordering::Release);
-    let unrelated = tokio::spawn({
-        let (board, actor) = (Arc::clone(&board), actor.clone());
-        async move { delete_target(&board, &actor, other).await }
-    });
-    timeout(wait, gate.entered.notified()).await?;
-    drop(held);
-
-    let replays = timeout(wait, async {
-        let mut answers = Vec::with_capacity(REPLAYS);
-        while let Some(answer) = pending.join_next().await {
-            answers.push(answer??);
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(answers)
-    })
-    .await;
-    gate.release.notify_one();
-    timeout(wait, unrelated).await???;
-    let answers = replays??;
-    let answer = answers.first().ok_or("No replay answered.")?;
-    assert_eq!(answers.len(), REPLAYS);
-    assert!(answers.iter().all(|candidate| candidate == answer));
-    assert_eq!(answer["replayed"], true);
-    assert_eq!(board.replay_erase_starts_for_testing(), 1);
-    assert_eq!(dispatch(&board, &actor, request).await?, *answer);
-    assert_eq!(board.replay_erase_waits_for_testing(), REPLAYS);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replay_after_the_worker_ended_starts_a_new_attempt() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let blobs = Arc::new(ControlledBlobStore::plain(local));
-    let (_home, board, actor, item) = Box::pin(setup(blobs.clone())).await?;
-    let request = leave_pending_keyed_delete(&board, &actor, item, &blobs.failing_deletes).await?;
-    blobs.failing_deletes.store(1, Ordering::Release);
-    assert!(matches!(
-        dispatch(&board, &actor, request.clone()).await,
-        Err(ApiError {
-            code: ErrorCode::Unavailable,
-            retryable: true,
-            ..
-        })
-    ));
-    assert_eq!(board.replay_erase_starts_for_testing(), 1);
-
-    let replay = dispatch(&board, &actor, request).await?;
-    assert_eq!(replay["replayed"], true);
-    assert_eq!(board.replay_erase_starts_for_testing(), 2);
-    assert_eq!(
-        board.store().pending_blob_erasures().await?,
-        Vec::<String>::new()
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_busy_delete_gate_accepts_four_and_answers_the_rest_busy() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let entered = Arc::new(Semaphore::new(0));
-    let release = Arc::new(Semaphore::new(0));
-    let hook: board_daemon::attachments::UploadHook = Arc::new({
-        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
-        move || {
-            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
-            Box::pin(async move {
-                entered.add_permits(1);
-                if let Ok(permit) = release.acquire().await {
-                    permit.forget();
-                }
-            })
-        }
-    });
-    let (_board_home, board, actor, ninth) = Box::pin(setup_with(local, None, Some(hook))).await?;
-    let mut items = Vec::new();
-    for _ in 0..8 {
-        items.push(create_delete_target(&board, &actor).await?);
-    }
-    let mut pending = JoinSet::new();
-    for item in items {
-        let (board, actor) = (Arc::clone(&board), actor.clone());
-        pending.spawn(async move { (item, delete_target(&board, &actor, item).await) });
-    }
-
-    let wait = Duration::from_secs(10);
-    timeout(wait, entered.acquire_many(4)).await??.forget();
-    for _ in 0..4 {
-        let (item, answer) = timeout(wait, pending.join_next())
-            .await?
-            .ok_or("expected a delete answer")??;
-        assert_storage_refusal(answer, true, DELETE_BUSY)?;
-        assert_eq!(board.store().get_item(item).await?.value.card.id, item);
-    }
-    assert_eq!(entered.available_permits(), 0);
-
-    release.add_permits(4);
-    while let Some(answer) = timeout(wait, pending.join_next()).await? {
-        answer?.1?;
-    }
-    release.add_permits(1);
-    timeout(wait, delete_target(&board, &actor, ninth)).await??;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_delete_request_keeps_its_permit_until_the_task_ends() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let gate = Arc::new(Gate::default());
-    let armed = Arc::new(AtomicBool::new(true));
-    let (_board_home, board, actor, first) =
-        Box::pin(setup_with(local, None, Some(armed_hook(&gate, &armed)))).await?;
-    let board = Arc::new(board.as_ref().clone().with_delete_workers_for_testing(1));
-    let second = create_delete_target(&board, &actor).await?;
-    let third = create_delete_target(&board, &actor).await?;
-    let pending = tokio::spawn({
-        let (board, actor) = (Arc::clone(&board), actor.clone());
-        async move { delete_target(&board, &actor, first).await }
-    });
-    let wait = Duration::from_secs(10);
-    timeout(wait, gate.entered.notified()).await?;
-    pending.abort();
-    assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
-
-    let answer = timeout(wait, delete_target(&board, &actor, second)).await?;
-    assert_storage_refusal(answer, true, DELETE_BUSY)?;
-    assert_eq!(board.store().get_item(second).await?.value.card.id, second);
-
-    gate.release.notify_one();
-    timeout(wait, async {
-        loop {
-            match delete_target(&board, &actor, third).await {
-                Err(error)
-                    if error.code == ErrorCode::Unavailable
-                        && error.retryable
-                        && error.message == DELETE_BUSY =>
-                {
-                    sleep(Duration::from_millis(20)).await;
-                }
-                answer => return answer,
-            }
-        }
-    })
-    .await??;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delete_task_is_drained_before_the_store_closes() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let gate = Arc::new(Gate::default());
-    let armed = Arc::new(AtomicBool::new(true));
-    let (_home, board, actor, first) =
-        Box::pin(setup_with(local, None, Some(armed_hook(&gate, &armed)))).await?;
-    let board = Arc::new(board.as_ref().clone().with_delete_workers_for_testing(1));
-    let next = create_delete_target(&board, &actor).await?;
-    let pending = tokio::spawn({
-        let (board, actor) = (Arc::clone(&board), actor.clone());
-        async move { delete_target(&board, &actor, first).await }
-    });
-    let wait = Duration::from_secs(10);
-    timeout(wait, gate.entered.notified()).await?;
-    pending.abort();
-    assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
-
-    let drained_early = board.drain_delete_tasks(Duration::ZERO).await;
-    gate.release.notify_one();
-    assert!(!drained_early);
-    assert!(board.drain_delete_tasks(wait).await);
-    timeout(wait, delete_target(&board, &actor, next)).await??;
-    Ok(())
-}
-
-/// A dropped request does not stop the erase after the delete commits.
 /// The hook pauses each kind of delete between commit and erase.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delete_dropped_after_its_commit_still_erases_the_file() -> TestResult {
+async fn a_delete_dropped_after_its_commit_leaves_the_record_for_the_next_pass() -> TestResult {
     const COMMENT_FILE: &[u8] = b"file for a dropped comment delete";
     const ITEM_FILE: &[u8] = b"file for a dropped item delete";
     const BOARD_FILE: &[u8] = b"file for a dropped board delete";
@@ -3753,6 +3765,7 @@ async fn a_delete_dropped_after_its_commit_still_erases_the_file() -> TestResult
     let (gate, armed) = (Arc::new(Gate::default()), Arc::new(AtomicBool::new(false)));
     let (_board_home, board, actor, item) =
         Box::pin(setup_with(blobs, None, Some(armed_hook(&gate, &armed)))).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
 
     // Give each delete target a file that only it uses.
     let comment = erase_case_comment(&board, &actor, item).await?;
@@ -3803,6 +3816,7 @@ async fn a_delete_dropped_after_its_commit_still_erases_the_file() -> TestResult
         ),
     ] {
         let method = request["method"].clone();
+        let gate_refs = Arc::strong_count(&gate);
         armed.store(true, Ordering::Release);
         let pending = tokio::spawn({
             let (board, actor) = (Arc::clone(&board), actor.clone());
@@ -3811,18 +3825,18 @@ async fn a_delete_dropped_after_its_commit_still_erases_the_file() -> TestResult
         timeout(Duration::from_secs(10), gate.entered.notified()).await?;
         // Drop the request after the commit and before the erase.
         pending.abort();
-        let _ = pending.await;
-        gate.release.notify_one();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while holds_file(&local, file).await?
-            || !board.store().pending_blob_erasures().await?.is_empty()
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{method}: the dropped request skipped the erase"
-            );
-            sleep(Duration::from_millis(20)).await;
-        }
+        assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
+        assert_eq!(
+            Arc::strong_count(&gate),
+            gate_refs,
+            "{method}: hook stopped"
+        );
+        assert!(holds_file(&local, file).await?, "{method}: file stays");
+        assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+
+        assert_eq!(service.erase_pending_blobs().await?.erased, 1);
+        assert!(!holds_file(&local, file).await?, "{method}: file is gone");
+        assert_eq!(board.store().pending_blob_erasures().await?.len(), 0);
     }
     Ok(())
 }

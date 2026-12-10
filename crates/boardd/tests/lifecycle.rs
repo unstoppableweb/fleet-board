@@ -667,16 +667,9 @@ async fn pending_erasures(home: &Path) -> TestResult<Vec<String>> {
     Ok(pending)
 }
 
-/// A failed erase keeps its pending record after a normal stop.
-/// The next start erases the file and the record.
-/// A regular file replaces the blob shard to make the erase fail.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_next_start_erases_a_file_whose_erase_failed() -> TestResult {
+/// Leaves a file and its pending erase record in a stopped daemon's home.
+async fn prepare_failed_erase(home: &Path) -> TestResult<PathBuf> {
     const FILE: &[u8] = b"attachment bytes for the restart test";
-    let temp = tempfile::Builder::new()
-        .prefix("fb-erase-")
-        .tempdir_in("/tmp")?;
-    let home = temp.path();
     let mut child = start(home)?;
     let info = ready(home, &mut child).await?;
     let registered = rpc(
@@ -757,6 +750,16 @@ async fn the_next_start_erases_a_file_whose_erase_failed() -> TestResult {
         1,
         "the pending record stays"
     );
+    Ok(file)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_start_erases_a_file_whose_erase_failed() -> TestResult {
+    let temp = tempfile::Builder::new()
+        .prefix("fb-erase-")
+        .tempdir_in("/tmp")?;
+    let home = temp.path();
+    let file = prepare_failed_erase(home).await?;
 
     // The next normal start erases the file and its record.
     let mut child = start(home)?;
@@ -775,6 +778,25 @@ async fn the_next_start_erases_a_file_whose_erase_failed() -> TestResult {
         .map_err(|_| "restart shutdown deadline")??;
     assert_eq!(status.code(), Some(0));
     assert_eq!(pending_erasures(home).await?, Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_after_the_collector_starts_still_ends_after_its_first_erase() -> TestResult {
+    let temp = tempfile::Builder::new()
+        .prefix("fb-erase-")
+        .tempdir_in("/tmp")?;
+    let home = temp.path();
+    let file = prepare_failed_erase(home).await?;
+    std::fs::create_dir(home.join("run/daemon.json.tmp"))?;
+
+    let mut child = start(home)?;
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .map_err(|_| "failed start did not exit")??;
+    assert_eq!(status.code(), Some(1));
+    assert!(!file.exists(), "the first erase did not remove the file");
+    assert_eq!(pending_erasures(home).await?.len(), 0);
     Ok(())
 }
 

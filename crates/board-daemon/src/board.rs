@@ -4,7 +4,6 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,8 +16,8 @@ tokio::task_local! {
 use board_core::{
     ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
     AgentState, BoardRef, BoardWatchLevel, CommentKind, Cursor, DeliveryChannelRegistration,
-    DeliveryReach, Description, Fingerprint, IdempotencyKey, ItemRef, Link, LinkKind, NewAgent,
-    PageRequest, Presence, PresenceState, Priority, StatusCategory, Timestamp, TokenDigest,
+    DeliveryReach, Description, Fingerprint, ItemRef, Link, LinkKind, NewAgent, PageRequest,
+    Presence, PresenceState, Priority, StatusCategory, Timestamp, TokenDigest,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MarkDuplicate, MoveTo, NewBoard,
         NewItem, NewStatus, Position, Precondition, ReleaseItem, SetOwner, SetSubscriptionLevel,
@@ -42,18 +41,13 @@ use board_store::{
     AgentListQuery, DeliveryReader, EventFilter, Idempotency, MemberListQuery, Store, StoreError,
     StoredResult, WriteCtx, Written,
 };
-use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Serialize;
 use serde_json::Value;
-use tokio_util::task::TaskTracker;
 
 use crate::attachments::{AttachmentLimits, AttachmentService, ErasePassError};
 use crate::hub::EventHub;
 use crate::presence::{PresenceRegistry, PresenceStreamGuard};
 use board_blob::{BlobLock, BlobStore};
-
-// Four permits let one delete write while another erases.
-const DELETE_WORKERS: usize = 4;
 
 /// Metadata shared by the daemon status endpoint and discovery record.
 #[derive(Debug, Clone)]
@@ -90,12 +84,12 @@ pub struct Board {
     pub(crate) delivery_counts: Arc<crate::delivery::DeliveryCounts>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
-    delete_workers: Arc<tokio::sync::Semaphore>,
-    delete_tasks: TaskTracker,
-    replay_erases: Arc<ReplayErases>,
     /// Pauses a delete after its write and before its erase.
     #[cfg(feature = "test-support")]
     delete_committed_hook: Option<crate::attachments::HookSlot>,
+    /// Pauses the collector task before its first erase pass.
+    #[cfg(feature = "test-support")]
+    collector_start_hook: Option<crate::attachments::HookSlot>,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
@@ -104,45 +98,6 @@ pub struct Board {
     /// `test-support`.
     #[cfg(feature = "test-support")]
     hooks: Arc<crate::test_support::Hooks>,
-}
-
-type ReplayKey = (AgentId, IdempotencyKey);
-type ReplayErase = Shared<BoxFuture<'static, Result<(), ApiError>>>;
-
-#[derive(Default)]
-struct ReplayErases {
-    workers: Mutex<HashMap<ReplayKey, ReplayErase>>,
-    #[cfg(feature = "test-support")]
-    waits: std::sync::atomic::AtomicUsize,
-    #[cfg(feature = "test-support")]
-    starts: std::sync::atomic::AtomicUsize,
-}
-
-impl fmt::Debug for ReplayErases {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ReplayErases")
-            .finish_non_exhaustive()
-    }
-}
-
-impl ReplayErases {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ReplayKey, ReplayErase>> {
-        self.workers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-struct ReplayEraseGuard {
-    erases: Arc<ReplayErases>,
-    key: ReplayKey,
-}
-
-impl Drop for ReplayEraseGuard {
-    fn drop(&mut self) {
-        self.erases.lock().remove(&self.key);
-    }
 }
 
 #[derive(Debug, Default)]
@@ -474,11 +429,10 @@ impl Board {
             delivery_counts: Arc::default(),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
-            delete_workers: Arc::new(tokio::sync::Semaphore::new(DELETE_WORKERS)),
-            delete_tasks: TaskTracker::new(),
-            replay_erases: Arc::default(),
             #[cfg(feature = "test-support")]
             delete_committed_hook: None,
+            #[cfg(feature = "test-support")]
+            collector_start_hook: None,
             mcp_http: false,
             mcp_events: false,
             #[cfg(feature = "test-support")]
@@ -539,10 +493,16 @@ impl Board {
     pub fn start_attachment_collector(&self) -> tokio::task::JoinHandle<()> {
         let attachments = self.attachments.clone();
         let mut shutdown = self.shutdown_receiver();
+        #[cfg(feature = "test-support")]
+        let start_hook = self.collector_start_hook.clone();
         tokio::spawn(async move {
             let Some(attachments) = attachments else {
                 return;
             };
+            #[cfg(feature = "test-support")]
+            if let Some(crate::attachments::HookSlot(hook)) = &start_hook {
+                hook().await;
+            }
             match attachments.erase_pending_blobs().await {
                 Ok(report) if report.failed > 0 => {
                     tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
@@ -574,6 +534,28 @@ impl Board {
                 }
             }
         })
+    }
+
+    /// Stops the sources that can start an erase and waits until no erase runs.
+    /// It asks for shutdown, joins the collector (its first erase pass runs to
+    /// its end) and waits for the blob lock to be idle. There is no deadline: a
+    /// stuck unlink keeps the caller waiting. The caller keeps the returned
+    /// guard while it closes the store. By then the collector and every request
+    /// have ended, so no new holder can start.
+    pub async fn stop_erase_sources(
+        &self,
+        collector: tokio::task::JoinHandle<()>,
+    ) -> (
+        Result<(), tokio::task::JoinError>,
+        Option<board_blob::ExclusiveGuard>,
+    ) {
+        self.request_shutdown();
+        let joined = collector.await;
+        let idle = match &self.attachments {
+            Some(attachments) => Some(attachments.wait_idle().await),
+            None => None,
+        };
+        (joined, idle)
     }
 
     /// Presence window in seconds, advertised in the protocol manifest.
@@ -646,31 +628,13 @@ impl Board {
         self
     }
 
-    /// Sets the delete worker limit for tests.
+    /// Sets a hook that runs before the collector task starts its first erase pass.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     #[must_use]
-    pub fn with_delete_workers_for_testing(mut self, workers: usize) -> Self {
-        self.delete_workers = Arc::new(tokio::sync::Semaphore::new(workers));
+    pub fn with_collector_start_hook(mut self, hook: crate::attachments::UploadHook) -> Self {
+        self.collector_start_hook = Some(crate::attachments::HookSlot(hook));
         self
-    }
-
-    /// Counts requests that wait for a shared replay result.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn replay_erase_waits_for_testing(&self) -> usize {
-        self.replay_erases
-            .waits
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Counts replay erase tasks that start.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn replay_erase_starts_for_testing(&self) -> usize {
-        self.replay_erases
-            .starts
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Serves MCP over Streamable HTTP at `/mcp` (ADR 0002) and announces the
@@ -1345,7 +1309,7 @@ impl Board {
             if let Some(deleted) = deleted
                 && again.is_none()
             {
-                self.erase_after_replayed_delete(deleted, &stored.cursor, &method, &ctx)
+                self.erase_after_replayed_delete(deleted, &stored.cursor, &method)
                     .await?;
             }
             return replay_result(&method, stored);
@@ -1397,13 +1361,8 @@ impl Board {
                 match self.lookup(&ctx, false).await? {
                     Some(stored) => {
                         if let Some(deleted) = deleted {
-                            self.erase_after_replayed_delete(
-                                deleted,
-                                &stored.cursor,
-                                &method,
-                                &ctx,
-                            )
-                            .await?;
+                            self.erase_after_replayed_delete(deleted, &stored.cursor, &method)
+                                .await?;
                         }
                         replay_result(&method, stored)
                     }
@@ -1432,7 +1391,6 @@ impl Board {
         deleted: ReplayedDelete,
         cursor: &Cursor,
         method: &str,
-        ctx: &WriteCtx,
     ) -> Result<(), ApiError> {
         if self.attachments.is_none() {
             return Ok(());
@@ -1445,123 +1403,34 @@ impl Board {
                 .await
                 .map_err(map_store_error)?,
         };
-        let identity = ctx.idempotency.as_ref().ok_or_else(stored_result_gone)?;
-        let agent = ctx.actor.id().ok_or_else(stored_result_gone)?;
         let what = method.strip_prefix("delete_").unwrap_or("comment");
-        self.erase_after_delete((agent, identity.key.clone()), source, what)
-            .await
+        self.erase_after_delete(source, what).await
     }
 
-    /// Shares one erase task for each agent and retry key.
-    /// A dropped request does not stop the erase.
+    /// Runs the erase in the replay request if records can still be pending.
     async fn erase_after_delete(
         &self,
-        key: ReplayKey,
         source: Option<board_store::ErasureSource>,
         what: &str,
     ) -> Result<(), ApiError> {
-        let Some(attachments) = self.attachments.as_ref() else {
+        let Some(service) = &self.attachments else {
             return Ok(());
         };
-        let running = self.replay_erases.lock().get(&key).cloned();
-        let erase = if let Some(erase) = running {
-            erase
-        } else {
-            let pending = match source {
-                Some(source) => self.store.has_blob_erasures(source).await,
-                None => Ok(true),
-            };
-            let Some(erase) = self.start_replay_erase(key, source, what, attachments, pending)?
-            else {
-                return Ok(());
-            };
-            erase
-        };
-        #[cfg(feature = "test-support")]
-        self.replay_erases
-            .waits
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        erase.await
+        if let Some(source) = source {
+            match self.store.has_blob_erasures(source).await {
+                Ok(false) => return Ok(()),
+                Err(_) => return Err(unfinished_erase(what, true)),
+                Ok(true) => {}
+            }
+        }
+        erase_for_delete(service, self.store.as_ref(), source, what, true).await
     }
 
-    fn start_replay_erase(
-        &self,
-        key: ReplayKey,
-        source: Option<board_store::ErasureSource>,
-        what: &str,
-        attachments: &Arc<AttachmentService>,
-        pending: Result<bool, StoreError>,
-    ) -> Result<Option<ReplayErase>, ApiError> {
-        let mut replays = self.replay_erases.lock();
-        if let Some(erase) = replays.get(&key) {
-            return Ok(Some(erase.clone()));
-        }
-        if !pending.map_err(|_| unfinished_erase(what, true))? {
-            return Ok(None);
-        }
-        let permit = self.delete_permit()?;
-        let (send, started) =
-            tokio::sync::oneshot::channel::<tokio::task::JoinHandle<Result<(), ApiError>>>();
-        let owned = what.to_owned();
-        let erase = async move {
-            let worker = started.await.map_err(|_| unfinished_erase(&owned, true))?;
-            worker
-                .await
-                .unwrap_or_else(|_| Err(unfinished_erase(&owned, true)))
-        }
-        .boxed()
-        .shared();
-        replays.insert(key.clone(), erase.clone());
-        drop(replays);
-
-        let guard = ReplayEraseGuard {
-            erases: Arc::clone(&self.replay_erases),
-            key,
-        };
-        let service = Arc::clone(attachments);
-        let store = Arc::clone(&self.store);
-        let owned = what.to_owned();
-        let worker = self.delete_tasks.spawn(async move {
-            #[cfg(feature = "test-support")]
-            guard
-                .erases
-                .starts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _guard = guard;
-            let _permit = permit;
-            erase_for_delete(&service, store.as_ref(), source, &owned, true).await
-        });
-        let _ = send.send(worker);
-        Ok(Some(erase))
-    }
-
-    /// Waits for the delete tasks that are still running. It stops waiting after
-    /// `bound`. It never ends a task early.
-    pub async fn drain_delete_tasks(&self, bound: Duration) -> bool {
-        let _ = self.delete_tasks.close();
-        if tokio::time::timeout(bound, self.delete_tasks.wait())
-            .await
-            .is_ok()
-        {
-            true
-        } else {
-            tracing::warn!(class = "timeout", "delete.shutdown.tasks_unfinished");
-            false
-        }
-    }
-
-    fn delete_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
-        Arc::clone(&self.delete_workers)
-            .try_acquire_owned()
-            .map_err(|_| ApiError::unavailable("delete capacity is busy; retry later", true))
-    }
-
-    /// Runs the store write and erase in one detached task and waits for both.
-    /// It checks the root owner before the write. A dropped request does not
-    /// stop the erase if the write commits.
+    /// Checks the root owner, then runs the write and erase in the request.
+    /// A dropped request leaves any unfinished erase for the next pass.
     /// `source` identifies the delete's erasure records from the write result.
     /// For an item or board replay from the writer, `replayed` gives the kind.
-    /// The task reads the deleted id from the event at the stored cursor.
+    /// The request reads the deleted id from the event at the stored cursor.
     /// `what` and `keyed` determine whether an erase failure is retryable.
     /// The caller handles the erase result after its bookkeeping.
     async fn delete_and_erase<T, W, S>(
@@ -1577,60 +1446,31 @@ impl Board {
         W: std::future::Future<Output = Result<Written<T>, StoreError>> + Send + 'static,
         S: FnOnce(&Written<T>) -> board_store::ErasureSource + Send + 'static,
     {
-        let permit = self.delete_permit()?;
-        let attachments = self.attachments.clone();
-        let store = Arc::clone(&self.store);
-        #[cfg(feature = "test-support")]
-        let hook = self.delete_committed_hook.clone();
-        // The task has its own commit note scope. Return the note with the result.
-        let task = self.delete_tasks.spawn(async move {
-            let _permit = permit;
-            let mut note = board_store::commit_note::CommitNote::default();
-            let result = async {
-                if let Some(service) = &attachments {
-                    service.check_blob_root_owner().await?;
-                }
-                let (written, own) = board_store::commit_note::scope(write).await;
-                note = own;
-                let written = written.map_err(map_store_error)?;
-                #[cfg(feature = "test-support")]
-                if let Some(crate::attachments::HookSlot(hook)) = &hook {
-                    hook().await;
-                }
-                let Some(service) = attachments else {
-                    return Ok((written, Ok(())));
-                };
-                let source = match replayed.filter(|_| written.replayed) {
-                    Some(kind) => store
-                        .deleted_at(&written.cursor, kind)
-                        .await
-                        .map_err(map_store_error),
-                    None => Ok(Some(source(&written))),
-                };
-                let erased = match source {
-                    Ok(source) => {
-                        erase_for_delete(&service, store.as_ref(), source, what, keyed).await
-                    }
-                    Err(error) => Err(error),
-                };
-                Ok((written, erased))
-            }
-            .await;
-            (result, note)
-        });
-        let (result, note) = task.await.unwrap_or_else(|_| {
-            (
-                Err(unfinished_erase(what, keyed)),
-                board_store::commit_note::CommitNote::default(),
-            )
-        });
-        if let (Some(generation), Ok((written, _))) = (note.expected(), &result) {
-            // A first-run comment, item or board delete raises the generation.
-            // An attachment delete or a replay does not raise it.
-            let raised = what != "attachment" && !written.replayed;
-            board_store::commit_note::record(generation, raised);
+        let attachments = &self.attachments;
+        if let Some(service) = attachments {
+            service.check_blob_root_owner().await?;
         }
-        result
+        let written = write.await.map_err(map_store_error)?;
+        #[cfg(feature = "test-support")]
+        if let Some(crate::attachments::HookSlot(hook)) = &self.delete_committed_hook {
+            hook().await;
+        }
+        let Some(service) = attachments else {
+            return Ok((written, Ok(())));
+        };
+        let source = match replayed.filter(|_| written.replayed) {
+            Some(kind) => self
+                .store
+                .deleted_at(&written.cursor, kind)
+                .await
+                .map_err(map_store_error),
+            None => Ok(Some(source(&written))),
+        };
+        let erased = match source {
+            Ok(source) => erase_for_delete(service, self.store.as_ref(), source, what, keyed).await,
+            Err(error) => Err(error),
+        };
+        Ok((written, erased))
     }
 
     /// The stored result of `ctx`'s key. `again`: a replay read again, for
@@ -2301,7 +2141,6 @@ impl Board {
                     .resolve_board(&params.board)
                     .await
                     .map_err(map_store_error)?;
-                // Erase the board's files in the same task as the write.
                 // A replay from the writer gets the board id from the delete event.
                 let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
                 let (written, erased) = self
@@ -3874,7 +3713,6 @@ impl Board {
                     if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
                 };
                 let (cascade, detach) = (params.cascade, params.detach);
-                // Erase files of the deleted items in the same task as the write.
                 // A replay from the writer gets the item id from the delete event.
                 let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
                 let (written, erased) = self
@@ -4309,7 +4147,6 @@ impl Board {
                     .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
                 let attachment = params.attachment;
                 let if_owner = params.if_owner.map(|owner| owner.map(|owner| owner.id));
-                // Erase the file in the same task as the write if it has no other use.
                 let (store, owned) = (Arc::clone(&self.store), ctx.clone());
                 let (written, erased) = self
                     .delete_and_erase(
@@ -5773,7 +5610,6 @@ fn erase_retry(what: &str, keyed: bool) -> (bool, String) {
 /// Runs an erase pass before the delete or keyed replay answers.
 /// The pass tries all pending erasures. Only records this delete owns can
 /// block its answer. If `source` is `None`, run the pass without that check.
-/// The caller uses a detached task. A dropped request does not stop it.
 /// If an erasure for this delete stays pending, return `unavailable`.
 /// The daemon tries again at startup and at each collector pass.
 async fn erase_for_delete(
@@ -5798,7 +5634,8 @@ async fn erase_for_delete(
             ErasePassError::Owner(error)
             | ErasePassError::OwnerAfterRecords(error)
             | ErasePassError::Records(error)
-            | ErasePassError::Other(error),
+            | ErasePassError::Other(error)
+            | ErasePassError::GuardLost(error),
         ) => {
             tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
             None

@@ -1599,12 +1599,10 @@ Upload: `PUT /api/v1/attachments`
   blob lock (else retryable `unavailable`, the staged file discarded),
   calls `publish`, then `add_attachment`, which rechecks everything in its
   transaction. A failure before publication discards the staged bytes.
-  If the row does not commit after publication, the daemon tries to
-  record the blob in `blob_erasures` and erases it before it replies (§5,
-  comment delete). It keeps the file while another attachment uses the same
-  bytes. If it cannot record or finish the erasure, the next sweep or
-  collector pass cleans up the file. It still returns the original
-  attachment write error.
+  If the row does not commit after publication, the daemon tries to record
+  the blob in `blob_erasures`. The request tries to erase the file before
+  it returns the write error. If the client drops the request, a file with a
+  pending record waits for the next collector pass or daemon start (§5).
 - **Bounded staging.** At most 4 uploads stage at once per daemon, so staged
   bytes stay under 4 × the file cap, and at most 2 per agent (beyond that,
   retryable `rate_limited`), so one agent can't hold every slot. Once it has
@@ -2141,24 +2139,26 @@ of every deleted item (below, "What an item or board delete clears").
   transaction. SQLite reads the records and checks their references in
   one snapshot. It syncs the WAL before the attachment service unlinks a
   file. The attachment service holds the exclusive blob lock. It keeps
-  files still in use and erases unused files before the delete answers.
-  It then removes the records. The store write and the erase run in one
-  detached task. A dropped request does not stop that task. At shutdown, the
-  daemon waits for delete tasks for up to 15 seconds before it closes the store.
-  It does not end a delete task early. A file that the blob store cannot
-  delete keeps its record. Each record names the
-  deletes that own it (`blob_erasure_sources`). It stores only ids: a
+  files still in use and erases unused files in the delete request.
+  It then removes the records. If the client drops the request after the
+  commit and before the erase, the file and record stay until the next
+  collector pass or daemon start unless a retry erases them first. An unlink
+  that has started keeps the blob lock until it returns, so a new erase pass,
+  upload or backup waits for it. If an unlink task fails, the pass ends before
+  it records any result, and the records stay for the next pass. At shutdown
+  the daemon stops the collector and waits for the blob lock before it closes
+  the store and releases its home lock. Shutdown waits without a deadline for
+  an unlink already in progress. If it stays blocked, the daemon keeps its home
+  lock and `board daemon stop` reports a timeout after 10 seconds. A file that
+  the blob store cannot delete keeps its record. Each record names the deletes that own it
+  (`blob_erasure_sources`). It stores only ids: a
   comment, a deleted item or board, or a removed attachment.
-  A delete request takes one of four delete permits before it starts.
-  If none is free, the answer is a retryable `unavailable` that says the delete
-  capacity is busy. A busy answer means that this attempt made no new change.
   A keyed retry can follow a delete that already committed; retry with the
   same key to get its result.
   The `unavailable` answer of a delete is
   `retryable: true` when a retry acts on the same deleted object:
-  a keyed retry replays the result. If the delete has no pending erasure
-  records, the retry takes no permit. Concurrent retries from the same agent
-  with the same key share one erase task and one permit. An unkeyed second
+  a keyed retry replays the result. If the daemon can confirm that the delete
+  has no pending erasure records, the retry skips the erase. An unkeyed second
   comment delete (by the comment id) changes nothing and runs the erase again.
   The retry answers success once the file is gone. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
@@ -2180,12 +2180,14 @@ of every deleted item (below, "What an item or board delete clears").
   the store removes the record only if an attachment still uses it in
   the transaction.
   The daemon rechecks upload admission under the publication lock.
-  If the attachment write fails after publication,
-  the daemon tries to record and erase the unused file before it replies.
-  It keeps the file while another attachment uses the same bytes. This
-  work runs in the same task as the write. A dropped request does not
-  stop it. If recording or sweeping fails, the next sweep or collector
-  pass can clean up the file. The upload returns the original write error.
+  If the attachment write fails after publication, the daemon tries to
+  record the erasure. The upload request tries to erase the file before it
+  returns the original write error. It keeps the file while another
+  attachment uses the same bytes. If the client drops the request, the file can
+  stay until the next collector pass or daemon start. The sweep and the
+  collector retry recorded erasures. If the daemon cannot write the record,
+  the collector first finds the orphan and removes it only after the normal
+  orphan grace period.
   A standalone attachment delete also records and erases the file whose
   last use it removes. The record names the attachment and its comment.
   If the attachment has no comment, the record names the attachment and
