@@ -1643,6 +1643,8 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
         ("heartbeat_item", json!({"item":"all#1"})),
         ("release_item", json!({"item":"all#1","to_status":"Queued"})),
         ("claim_next_task", json!({"board":"all"})),
+        ("move_item", json!({"item":"all#1","to":{"status":"Backlog"}})),
+        ("claim_next_owned_task", json!({"board":"all","from":["Backlog"]})),
         ("add_comment", json!({"item":"all#1","body":"a note"})),
         ("resolve_thread", json!({"root":"$root"})),
         ("reopen_thread", json!({"root":"$root"})),
@@ -1686,6 +1688,9 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
             &actor
         };
         let mut expected = board.dispatch(req.clone(), request_actor).await?;
+        if method == "claim_next_owned_task" {
+            assert_eq!(expected["task"]["number"], 1);
+        }
         if method == "add_comment" {
             root_comment = expected["comment"]["id"].as_str().map(str::to_owned);
             if let Some(root) = &root_comment {

@@ -1467,6 +1467,78 @@ impl Board {
         })
     }
 
+    async fn claim_next(
+        &self,
+        ctx: &WriteCtx,
+        params: rpc::ClaimNextTaskParams,
+        mine: bool,
+    ) -> Result<Value, ApiError> {
+        let board = self
+            .store
+            .resolve_board(&params.board)
+            .await
+            .map_err(map_store_error)?;
+        let mut from = Vec::with_capacity(params.from.len());
+        for status in &params.from {
+            from.push(
+                self.store
+                    .resolve_status(board, ItemKind::Task, status)
+                    .await
+                    .map_err(map_store_error)?,
+            );
+        }
+        let to_status = match params.to_status.as_ref() {
+            Some(status) => Some(
+                self.store
+                    .resolve_status(board, ItemKind::Task, status)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
+            None => None,
+        };
+        let mut labels = Vec::with_capacity(params.labels.len());
+        for label in &params.labels {
+            labels.push(
+                self.store
+                    .resolve_label(board, label)
+                    .await
+                    .map_err(map_store_error)?,
+            );
+        }
+        let project = match params.project.as_ref() {
+            Some(reference) => Some(self.project_ref(reference).await?),
+            None => None,
+        };
+        let owner = if mine {
+            board_core::ClaimNextOwner::Mine
+        } else {
+            board_core::ClaimNextOwner::Unowned(
+                self.target_agent(params.owner.as_ref(), &ctx.actor)
+                    .await?
+                    .id,
+            )
+        };
+        let written = self
+            .store
+            .claim_next_task(
+                ctx,
+                ClaimNext {
+                    board,
+                    owner,
+                    from,
+                    to_status,
+                    project,
+                    labels,
+                    min_priority: params.min_priority.map(known_priority).transpose()?,
+                    message: params.message,
+                    reopen: params.reopen,
+                },
+            )
+            .await
+            .map_err(map_store_error)?;
+        claimed_written(written)
+    }
+
     async fn target_agent(
         &self,
         reference: Option<&AgentLookup>,
@@ -3501,76 +3573,9 @@ impl Board {
                     .map_err(map_store_error)?;
                 item_transition_written(written)
             }
-            RequestBody::ClaimNextTask(params) => {
-                let board = self
-                    .store
-                    .resolve_board(&params.board)
-                    .await
-                    .map_err(map_store_error)?;
-                let mut from = Vec::with_capacity(params.from.len());
-                for status in &params.from {
-                    from.push(
-                        self.store
-                            .resolve_status(board, ItemKind::Task, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    );
-                }
-                let to_status = match params.to_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(board, ItemKind::Task, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
-                let mut labels = Vec::with_capacity(params.labels.len());
-                for label in &params.labels {
-                    labels.push(
-                        self.store
-                            .resolve_label(board, label)
-                            .await
-                            .map_err(map_store_error)?,
-                    );
-                }
-                let project = match params.project.as_ref() {
-                    Some(reference) => Some(self.project_ref(reference).await?),
-                    None => None,
-                };
-                let owner = self
-                    .target_agent(params.owner.as_ref(), &ctx.actor)
-                    .await?
-                    .id;
-                let written = self
-                    .store
-                    .claim_next_task(
-                        ctx,
-                        ClaimNext {
-                            board,
-                            owner,
-                            from,
-                            to_status,
-                            project,
-                            labels,
-                            min_priority: params.min_priority.map(known_priority).transpose()?,
-                            message: params.message,
-                            reopen: params.reopen,
-                        },
-                    )
-                    .await
-                    .map_err(map_store_error)?;
-                let cleared_relation = written
-                    .value
-                    .as_ref()
-                    .and_then(|transition| transition.cleared_relation.clone());
-                value(&Claimed {
-                    task: written.value.map(|transition| transition.item),
-                    cleared_relation,
-                    cursor: written.cursor,
-                    inbox_cursor: written.inbox_cursor,
-                    replayed: written.replayed,
-                })
+            RequestBody::ClaimNextTask(params) => self.claim_next(ctx, params, false).await,
+            RequestBody::ClaimNextOwnedTask(params) => {
+                self.claim_next(ctx, params.into(), true).await
             }
             RequestBody::ReleaseItem(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
@@ -5517,6 +5522,22 @@ pub fn first_run_reply_withheld() -> ApiError {
     )
 }
 
+fn claimed_written(
+    written: Written<Option<board_store::ItemTransition>>,
+) -> Result<Value, ApiError> {
+    let cleared_relation = written
+        .value
+        .as_ref()
+        .and_then(|transition| transition.cleared_relation.clone());
+    value(&Claimed {
+        task: written.value.map(|transition| transition.item),
+        cleared_relation,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+    })
+}
+
 fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> {
     if matches!(
         method,
@@ -5672,20 +5693,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
         | "set_subscription_level"
         | "remove_subscribers"
         | "heartbeat_item" => item_written(restored(stored)?, false),
-        "claim_next_task" => {
-            let written = restored::<Option<board_store::ItemTransition>>(stored)?;
-            let cleared_relation = written
-                .value
-                .as_ref()
-                .and_then(|transition| transition.cleared_relation.clone());
-            value(&Claimed {
-                task: written.value.map(|transition| transition.item),
-                cleared_relation,
-                cursor: written.cursor,
-                inbox_cursor: written.inbox_cursor,
-                replayed: true,
-            })
-        }
+        "claim_next_task" | "claim_next_owned_task" => claimed_written(restored(stored)?),
         "mark_duplicate" => {
             let written = restored::<board_store::MarkDuplicateResult>(stored)?;
             value(&DuplicateWritten {

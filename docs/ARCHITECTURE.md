@@ -311,11 +311,13 @@ messages and enforces ownership.
   | Blocked | `blocked` | Done | `done` |
   | Done | `done` | | |
 
-- **Category defaults** are unchanged:
+- **Category defaults**:
   - a new item goes to the first `backlog` status of its kind, else the
     first;
   - claims move to the first `active` status;
-  - `claim_next_task` takes from every `queued` task status.
+  - Both next-task methods take from every `queued` task status. When none
+    exist, they use the `backlog`-category task status named `Backlog`
+    (case-insensitive). Otherwise they require explicit `from`.
 
   A missing category is `invalid_request` naming the parameter to pass.
 
@@ -380,9 +382,8 @@ that duplicate's board.
     with the current owner. Assigning the same owner is a no-op. Releasing
     an unowned item is a no-op unless `to_status` moves it.
   - Claiming an item in a `done`-category status requires `reopen: true`,
-    including a claim by its existing owner. `claim_next_task` excludes done
-    sources even when explicitly named by `from`, unless `reopen` is true;
-    its default sources remain queued statuses.
+    including a claim by its existing owner. Both next-task methods exclude
+    done sources even when explicitly named by `from`, unless `reopen` is true.
   - `add_subscribers` and `remove_subscribers` take agent refs; `subscribe` and
     `unsubscribe` are the caller's shorthand. `add_subscribers { level? }`
     defaults new subscribers to `status` and changes an existing subscriber's
@@ -1535,6 +1536,8 @@ always send it.
 The manifest feature `item.owner_guard` announces optional `steal` on
 `set_owner` and `release_item`, optional `reopen` on `claim_item` and
 `claim_next_task` (all default false), and optional `message` on `set_owner`.
+The manifest lists `claim_next_owned_task` separately from `claim_next_task`.
+Clients never fall back to an unowned claim when the owned method is absent.
 The feature `board.roles` announces board member roles, the `set_member_role`
 method and owner-only move policies. The feature
 `board.members_admin` announces the admin-only `add_member` and `remove_member`
@@ -4422,15 +4425,18 @@ source of truth; `store_id` lives in a `meta` table; the read snapshot for
   `conflict/already_owned` unless `steal` is set; the previous owner is then
   notified (`owner` topic). A done item requires `reopen`, even when already
   owned by the claimant; claiming your own non-done item is a no-op success.
-- **Claim the next task**: `claim_next_task { board, owner (default: the
-  caller), from (default: every `queued` task status), to_status, project?,
-  labels, min_priority, message?, reopen }`. It picks the unowned task with the
-  highest priority, then the lowest column position, then the lowest rank,
-  and assigns and moves it in one transaction. Returns `{"task": null}` when
-  nothing matches (the CLI exits 6). Two agents can never receive the same
-  task. Done sources are excluded, even with explicit `from`, unless
-  `reopen` is true; the default remains queued sources. Blocked tasks
-  (`open_deps > 0`) are never picked.
+- **Claim the next task**: `claim_next_task { board, owner?, from?, to_status?,
+  project?, labels?, min_priority?, message?, reopen? }` selects an unowned
+  task, assigns it to `owner` (default: the caller), and moves it in one
+  transaction. `claim_next_owned_task` accepts the same filters but no
+  `owner`: it selects only tasks owned by the authenticated caller and skips
+  the destination. It uses the normal move transition (`item_moved`), keeping
+  ownership and `claimed_at`. Both order by descending priority, then by
+  column position and rank, skip tasks with open dependencies, and exclude
+  explicitly named done sources unless `reopen` is true. With no `from`, use
+  all queued task statuses, or, if none exist, the Backlog-category task
+  status named `Backlog` (case-insensitive). If neither exists, require
+  `from`. Both return `{"task": null}` when nothing matches (CLI exit 6).
 - **Release**: `release_item { item, to_status?, message?, if_version,
   if_owner?, steal }` clears the owner. Releasing another agent's item
   requires `steal`; releasing an unowned item changes nothing unless it
@@ -4535,7 +4541,7 @@ board task show <t> | history <t> | purge-revisions <t> --yes | delete <t> [--ca
 board task wait <t> (--status S | --category C) [--timeout D]   # exit 2 when the condition holds (§8.5)
 board task move <t> <status> [--message M|-] [--top|--bottom|--before T|--after T] [--if-version V] [--if-status S]
 board task claim <t> [--to S] [--message M] [--steal] [--reopen] [--if-version V] | release <t> [--to S] [--message M] [--steal]
-board task next [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
+board task next [--mine|--owner A] [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
 board task own <t> <agent|--none> [--steal] [--message M] | subscribe <t> [--agent A]... | unsubscribe <t> [--agent A]...
 board project create|list|show|history|update|delete|move|claim|release|own|subscribe|unsubscribe ...   # same verbs
 board label create <name> [--color C] [--description D] [--group G] [--applies-to task|project|any]
