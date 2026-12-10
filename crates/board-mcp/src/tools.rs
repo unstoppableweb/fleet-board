@@ -629,6 +629,7 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         ToolSpec::rpc::<MoveItemMethod>(Core, "board_item_move", "Move an item to a status or position. Guard with `if_version`, `if_status` or `if_owner`; `message` posts a progress note."),
         ToolSpec::rpc::<ClaimItemMethod>(Core, "board_item_claim", "Claim an item atomically: you become its owner unless someone else already is (`already_owned`). `steal` takes it over.").destructive(),
         ToolSpec::rpc::<ClaimNextTaskMethod>(Core, "board_task_claim_next", "Atomically claim the next unblocked, unowned task in a board's ready statuses. Use an `idempotency_key` when retrying."),
+        ToolSpec::rpc::<board_protocol::rpc::ClaimNextOwnedTaskMethod>(Core, "board_task_claim_next_owned", "Atomically move the next unblocked task you already own, excluding the destination. Preserves owner and claim age. Use an `idempotency_key` when retrying."),
         ToolSpec::rpc::<ReleaseItemMethod>(Core, "board_item_release", "Release an item you own, optionally moving it.").destructive(),
         ToolSpec::rpc::<SetOwnerMethod>(Core, "board_item_set_owner", "Assign or clear an item's owner. `steal` replaces another owner.").destructive(),
         ToolSpec::rpc::<HeartbeatItemMethod>(Core, "board_item_heartbeat", "Record that you are still working on an item you own."),

@@ -24,6 +24,7 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_item_move` | `move_item` | Move an item to a status or position. Guard with `if_version`, `if_status` or `if_owner`; `message` posts a progress note. |
 | `board_item_claim` | `claim_item` | Claim an item atomically: you become its owner unless someone else already is (`already_owned`). `steal` takes it over. |
 | `board_task_claim_next` | `claim_next_task` | Atomically claim the next unblocked, unowned task in a board's ready statuses. Use an `idempotency_key` when retrying. |
+| `board_task_claim_next_owned` | `claim_next_owned_task` | Atomically move the next unblocked task you own, excluding the destination. Preserves owner and claim age. Use an `idempotency_key` when retrying. |
 | `board_item_release` | `release_item` | Release an item you own, optionally moving it. |
 | `board_item_set_owner` | `set_owner` | Assign or clear an item's owner. `steal` replaces another owner. |
 | `board_item_heartbeat` | `heartbeat_item` | Record that you are still working on an item you own. |
@@ -57,6 +58,10 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_inbox_after` | `inbox_after` | Your private inbox events after an inbox cursor (polling). |
 | `board_inbox_wait` | inline wait | Block until a matching message is unread or arrives (the `board inbox wait` filters), or until `timeout_secs` (default 50, at most 300). Returns {matched: true, message, cursor} or {matched: false, reason: "timeout"}. Nothing is marked read. |
 | `board_task_wait` | inline wait | Block until a task reaches a status or any status in a category (at once if it already has), or until `timeout_secs` (default 50, at most 300). Returns {matched: true, item, cursor}, or {matched: false, reason: "timeout" \| "item_deleted"}. A timeout after the wait skipped events and took a new snapshot also carries `may_have_missed: true`: check the task before you rely on it. |
+
+Both next-task tools default to all Queued-category task columns. If none
+exist, they use the Backlog-category task column named `Backlog`, ignoring
+case. Pass `from` if neither default exists or to name another source.
 
 ## `items`
 

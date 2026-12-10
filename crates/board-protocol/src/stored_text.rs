@@ -247,6 +247,7 @@ impl RequestBody {
             Self::SetOwner(params) => message(visit, params.message.as_ref()),
             Self::ClaimItem(params) => message(visit, params.message.as_ref()),
             Self::ClaimNextTask(params) => message(visit, params.message.as_ref()),
+            Self::ClaimNextOwnedTask(params) => message(visit, params.message.as_ref()),
             Self::ReleaseItem(params) => message(visit, params.message.as_ref()),
             Self::SetWaiting(params) => {
                 visit(FieldPath::new("question"), params.question.as_str());
@@ -505,6 +506,7 @@ impl RequestBody {
             | Self::SetOwner(_)
             | Self::ClaimItem(_)
             | Self::ClaimNextTask(_)
+            | Self::ClaimNextOwnedTask(_)
             | Self::ReleaseItem(_)
             | Self::AddComment(_)
             | Self::EditComment(_)

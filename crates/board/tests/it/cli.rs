@@ -3578,24 +3578,52 @@ fn next_filters_project_and_labels_and_takes_queued_only() -> Result<()> {
 
 #[test]
 fn eight_processes_as_three_agents_claim_twenty_tasks_exactly_once() -> Result<()> {
+    race_next_tasks(false)?;
+    race_next_tasks(true)
+}
+
+fn race_next_tasks(mine: bool) -> Result<()> {
     let board = Board::new()?;
     board.board()?;
+    for name in ["worker-0", "worker-1", "worker-2"] {
+        board.json(&["agent", "register", name])?;
+        board.json(&["--as", name, "board", "join", "web"])?;
+    }
     let mut expected = BTreeSet::new();
     for i in 0..20 {
-        let task = board.json(&[
+        let title = format!("work {i}");
+        let owner = format!("worker-{}", i % 3);
+        let mut args = vec![
             "-b",
             "web",
             "task",
             "create",
-            &format!("work {i}"),
+            &title,
             "--status",
-            "Queued",
-        ])?;
+            if mine { "Backlog" } else { "Queued" },
+        ];
+        if mine {
+            args.extend(["--owner", &owner]);
+        }
+        let task = board.json(&args)?;
         expected.insert(task["item"]["id"].as_str().context("task id")?.to_owned());
     }
-    for name in ["worker-0", "worker-1", "worker-2"] {
-        board.json(&["agent", "register", name])?;
-        board.json(&["--as", name, "board", "join", "web"])?;
+    if mine {
+        let conflict = board.output_as(
+            "worker-0",
+            &["-b", "web", "task", "next", "--mine", "--owner", "worker-0"],
+            64,
+        )?;
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with"));
+        board.json(&[
+            "-b",
+            "web",
+            "task",
+            "create",
+            "Unowned backlog",
+            "--status",
+            "Backlog",
+        ])?;
     }
     let mut workers = Vec::new();
     for worker in 0..8 {
@@ -3603,10 +3631,13 @@ fn eight_processes_as_three_agents_claim_twenty_tasks_exactly_once() -> Result<(
         let worker_cli = cli.clone();
         let handle = thread::spawn(move || -> Result<Vec<String>> {
             let mut claimed = Vec::new();
+            let actor = format!("worker-{}", worker % 3);
+            let mut args = vec!["--json", "--as", &actor, "-b", "web", "task", "next"];
+            if mine {
+                args.extend(["--mine", "--from", "Backlog", "--from", "In Progress"]);
+            }
             loop {
-                let actor = format!("worker-{}", worker % 3);
-                let out =
-                    worker_cli.run(&["--json", "--as", &actor, "-b", "web", "task", "next"])?;
+                let out = worker_cli.run(&args)?;
                 if out.status.code() == Some(6) {
                     break;
                 }
@@ -3615,6 +3646,10 @@ fn eight_processes_as_three_agents_claim_twenty_tasks_exactly_once() -> Result<(
                 }
                 let value: Value = serde_json::from_slice(&out.stdout)?;
                 assert_eq!(value["task"]["owner"]["name"], actor);
+                assert!(
+                    claimed.len() < 20,
+                    "worker {worker} selected too many tasks"
+                );
                 claimed.push(value["task"]["id"].as_str().context("id")?.to_owned());
             }
             Ok(claimed)

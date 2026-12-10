@@ -74,10 +74,10 @@ pub use inbox::{
     Topic, notifications, overflow_digest, overflow_digest_top,
 };
 pub use input::{
-    AddSubscribers, AnswerWait, ClaimItem, ClaimNext, ItemPatch, ItemQuery, ItemSort, LabelPatch,
-    LabelQuery, MarkDuplicate, MoveTo, NewItem, NewLabel, NewStatus, Position, Precondition,
-    ReleaseItem, RemoveSubscribers, SetOwner, SetSubscriptionLevel, SetWaiting, StatusMessage,
-    StatusPatch,
+    AddSubscribers, AnswerWait, ClaimItem, ClaimNext, ClaimNextOwner, ItemPatch, ItemQuery,
+    ItemSort, LabelPatch, LabelQuery, MarkDuplicate, MoveTo, NewItem, NewLabel, NewStatus,
+    Position, Precondition, ReleaseItem, RemoveSubscribers, SetOwner, SetSubscriptionLevel,
+    SetWaiting, StatusMessage, StatusPatch,
 };
 pub use item::{
     ClearedItemAssociations, ClearedRelation, CreatorLevel, DependencyRef, DependencyTransfer,

@@ -1990,7 +1990,7 @@ expression: listed
           "type": "string"
         },
         "from": {
-          "description": "Eligible source statuses; empty means every queued task status.",
+          "description": "Eligible sources; empty uses queued statuses or the named Backlog fallback.",
           "items": {
             "description": "A status: its id (`sts_…`) or case-insensitive name.",
             "type": "string"
@@ -2086,6 +2086,113 @@ expression: listed
       "type": "object"
     },
     "name": "board_task_claim_next",
+    "x-toolset": "core"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Atomically move the next unblocked task you already own, excluding the destination. Preserves owner and claim age. Use an `idempotency_key` when retrying.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Parameters for `claim_next_owned_task`.",
+      "properties": {
+        "board": {
+          "description": "Board id or slug.",
+          "type": "string"
+        },
+        "from": {
+          "description": "Eligible sources; empty uses queued statuses or the named Backlog fallback.",
+          "items": {
+            "description": "A status: its id (`sts_…`) or case-insensitive name.",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "idempotency_key": {
+          "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
+          "type": "string"
+        },
+        "labels": {
+          "description": "Required label refs.",
+          "items": {
+            "description": "A label: its id (`lbl_…`) or case-insensitive name.",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "message": {
+          "description": "Optional status-change explanation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_priority": {
+          "anyOf": [
+            {
+              "description": "How urgent an item is. Unknown future values sort lowest.",
+              "oneOf": [
+                {
+                  "const": "none",
+                  "description": "No priority set.",
+                  "type": "string"
+                },
+                {
+                  "const": "low",
+                  "description": "Low priority.",
+                  "type": "string"
+                },
+                {
+                  "const": "medium",
+                  "description": "Medium priority.",
+                  "type": "string"
+                },
+                {
+                  "const": "high",
+                  "description": "High priority.",
+                  "type": "string"
+                },
+                {
+                  "const": "urgent",
+                  "description": "Urgent priority.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Lowest accepted priority."
+        },
+        "project": {
+          "description": "Restrict claims to tasks in this project item.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reopen": {
+          "description": "Allow selecting a task whose source status category is done.",
+          "type": "boolean"
+        },
+        "to_status": {
+          "description": "Destination status; absent chooses the first active status.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "board"
+      ],
+      "type": "object"
+    },
+    "name": "board_task_claim_next_owned",
     "x-toolset": "core"
   },
   {

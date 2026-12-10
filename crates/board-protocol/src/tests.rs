@@ -1182,6 +1182,16 @@ fn requests() -> Vec<Request> {
             message: Some("Taking next".parse().unwrap()),
             reopen: true,
         })),
+        request(RequestBody::ClaimNextOwnedTask(ClaimNextOwnedTaskParams {
+            board: board_ref(),
+            from: vec!["Backlog".parse().unwrap()],
+            to_status: Some(status_ref()),
+            project: Some("web#7".parse().unwrap()),
+            labels: vec![label_ref()],
+            min_priority: Some(Priority::Medium),
+            message: Some("Starting assigned work".parse().unwrap()),
+            reopen: false,
+        })),
         request(RequestBody::ReleaseItem(ReleaseItemParams {
             item: item_ref(),
             kind: None,
@@ -2747,6 +2757,17 @@ fn results() -> Vec<(String, Value)> {
             .unwrap(),
         ),
         (
+            "claim_next_owned_task",
+            serde_json::to_value(Claimed {
+                task: Some(card.clone()),
+                cleared_relation: None,
+                cursor: cursor(),
+                replayed: false,
+                inbox_cursor: None,
+            })
+            .unwrap(),
+        ),
+        (
             "release_item",
             serde_json::to_value(ItemWritten {
                 item: card.clone(),
@@ -3932,6 +3953,7 @@ fn request_mutation_classification_is_consistent() {
         "remove_subscribers",
         "claim_item",
         "claim_next_task",
+        "claim_next_owned_task",
         "release_item",
         "heartbeat_item",
         "delete_item",
@@ -4085,6 +4107,14 @@ fn ownership_guard_wire_fields_preserve_absent_null_and_agent_ref() {
             .unwrap()
             .get("reopen")
             .is_none()
+    );
+    let mine: ClaimNextOwnedTaskParams = serde_json::from_value(json!({"board":"web"})).unwrap();
+    assert_eq!(serde_json::to_value(mine).unwrap(), json!({"board":"web"}));
+    assert!(
+        serde_json::from_value::<ClaimNextOwnedTaskParams>(
+            json!({"board":"web","owner":"another-agent"})
+        )
+        .is_err()
     );
 
     let release: ReleaseItemParams = serde_json::from_value(json!({"item":"web#42"})).unwrap();

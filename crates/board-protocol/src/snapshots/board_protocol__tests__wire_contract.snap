@@ -2763,6 +2763,25 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "to_status": "In Progress"
       }
     },
+    "claim_next_owned_task": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "claim_next_owned_task",
+      "params": {
+        "board": "web",
+        "from": [
+          "Backlog"
+        ],
+        "labels": [
+          "Protocol"
+        ],
+        "message": "Starting assigned work",
+        "min_priority": "medium",
+        "project": "web#7",
+        "to_status": "In Progress"
+      }
+    },
     "claim_next_task": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -4398,6 +4417,58 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "version": 5
         },
         "replayed": false
+      }
+    },
+    "claim_next_owned_task": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "replayed": false,
+        "task": {
+          "attachment_count": 2,
+          "board_id": "brd_00000000000000000000000000",
+          "child_count": 1,
+          "claimed_at": 1799999950000,
+          "comment_count": 2,
+          "created_at": 1799999900000,
+          "created_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "due": "2026-11-20",
+          "estimate": 3,
+          "fields": {
+            "brief": "docs/brief.md",
+            "fleet.session": "ses_abc123"
+          },
+          "id": "tsk_0000000000000000000000000g",
+          "key": "release/42",
+          "kind": "task",
+          "labels": [
+            "lbl_00000000000000000000000000"
+          ],
+          "number": 42,
+          "open_child_count": 1,
+          "owner": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "owner_active_at": 1799999950000,
+          "parent_id": "tsk_00000000000000000000000008",
+          "priority": "high",
+          "project_id": "prj_00000000000000000000000000",
+          "rank": "a0",
+          "status_category": "active",
+          "status_changed_at": 1800000000000,
+          "status_id": "sts_00000000000000000000000008",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_00000000000000000000000004"
+          ],
+          "title": "Ship the protocol",
+          "updated_at": 1800000000123,
+          "version": 5
+        }
       }
     },
     "claim_next_task": {
@@ -7951,6 +8022,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "remove_subscribers",
         "claim_item",
         "claim_next_task",
+        "claim_next_owned_task",
         "release_item",
         "heartbeat_item",
         "delete_item",
