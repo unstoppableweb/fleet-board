@@ -64,6 +64,10 @@ The neutral integration decision is separate. See
   a per-board policy for pushes to their own agents. The choices are
   “From anyone”, “From me or my agents” and “Never”. Inbox access and
   per-recipient wake limits still apply.
+- Without an explicit board choice that permits push, deliver notices
+  to the inbox only. A direct message needs an explicit, authorized
+  board association for push. A direct message with no board association
+  stays in the inbox. The delivery worker does not infer a board.
 - Production keeps at least two serving instances and a disruption budget.
   Staging keeps one serving instance. Set availability and recovery targets
   before the multi-workspace rollout.
@@ -103,6 +107,8 @@ The neutral integration decision is separate. See
 
 ## Staging credentials and sessions
 
+- Use a temporary staging-only sign-in client in a company-managed
+  identity tenant. Reject sign-ins from outside that tenant.
 - Issue one opaque staging token for the workspace agent. Give it explicit
   workspace and board scope and an expiry. Store only its digest. Authorized
   revocation takes effect immediately on the server.

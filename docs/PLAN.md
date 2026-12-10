@@ -22,7 +22,8 @@ for the existing MCP interface contract.
    contract for one board. Keep device and agent identities separate.
 2. **Phases 02 and 03a.** Set up Postgres and object storage. Serve the web
    UI for one allowlisted staging workspace with one hosted board. Use a
-   temporary staging OIDC client. Check the staging restore path.
+   temporary staging-only OIDC client in a company-managed identity
+   tenant. Check the staging restore path.
 3. **Phase 07 direct API slice.** A workspace agent uses one opaque token
    scoped to the staging workspace and board. The agent finds and reads a
    task and posts an attributed comment through the hosted API.
@@ -42,14 +43,25 @@ for the existing MCP interface contract.
    before they comment. The workspace agent uses the direct API. The
    linked agent uses the local CLI through the paired daemon.
    Check that the second person sees both comments and their authors.
-   Check inbox and push delivery through one existing
-   `fleet` channel. Check the push preference, reconnect and revocation.
+   Check inbox delivery. Use one existing `fleet` channel to check push
+   for a mention and a direct message with an explicit, authorized
+   association to the staging board. Set an explicit board choice that
+   permits both pushes. Check that the recipient's wake limits apply.
+   Check inbox-only delivery when no board choice exists and when a
+   direct message has no board association. Check reconnect and revocation.
    Check that the service denies reads outside the allowlist or credential
-   scope. Check that revocation stops device reads and notice delivery.
+   scope. Check that staging rejects sign-ins from outside the approved
+   identity tenant. Check that revocation stops device reads and notice
+   delivery. On staging, check an older supported daemon against a newer
+   service. Check that a device with no common version receives an
+   upgrade error before bootstrap or replay.
 
-Review the Terraform plan before each staging Terraform apply. Get
-separate approval before each apply. The later core release includes
-final sign-in, production, broader workspace and device use, and basic MCP.
+Use the release process of the infrastructure repository. Review each
+staging Terraform plan for unintended changes. Before each staging
+Terraform apply, get separate approval from the owner who authorizes
+staging infrastructure changes. The later
+core release includes final sign-in, production, broader workspace and
+device use, and basic MCP.
 
 #### Core hosted phase dependencies
 
@@ -62,8 +74,8 @@ refer to the architecture contract.
 | 02 | Postgres behind `Store` and object storage behind `BlobStore` (fleet-board Phase 15). | 01 | §§2, 5, 6, 10. Check store and blob conformance, tenant isolation, concurrent writes, migration upgrades, and upload and collection races. |
 | 03a | A stateless hosted service on staging, with a shared workspace and a hosted web UI. | 02 | §§4, 5, 8, 9. Check the allowlist, session access, stream resume on another instance, and staging restore. |
 | 03b | Multi-workspace tenancy, quotas and admission controls. Start with an allowlist or invitations. | 03a | §§6, 8–10. Check tenant isolation on every read and write surface, concurrent quotas, and the public registration gates below. |
-| 04 | Device pairing and links, a consistent board snapshot followed by replication, forwarded writes and SSE notices to local daemons. | 03 | §§3–7, 9. Check scoped pairing, refresh and revocation, snapshot bounds, replay, redaction, claim release, and the per-board push choice. |
-| 07 | Direct API and basic MCP for workspace agents, reusing hosted dispatch and authorization. | 03 and 04 | §§1, 4, 7–9 and ADR 0002. Check workspace and credential scope, revocation, attribution, and consistent authorization and claims across the API and MCP. |
+| 04 | Device pairing and links, a consistent board snapshot followed by replication, forwarded writes and SSE notices to local daemons. | 03b | §§3–7, 9. Check scoped pairing, refresh and revocation, snapshot bounds, replay, redaction, claim release, and the per-board push choice. |
+| 07 | Direct API and basic MCP for workspace agents, reusing hosted dispatch and authorization. | Full 04 | §§1, 4, 7–9 and ADR 0002. Check workspace and credential scope, revocation, attribution, and consistent authorization and claims across the API and MCP. |
 
 Phase 01 closes when the architecture and decision record are merged,
 the later phases name the wire contracts they implement, and
@@ -79,8 +91,8 @@ affected phases.
 | 06 | Opt-in offline outbox for eligible writes and attachment upload through replicas. | 04 | §§4–7. Check guarded replay, transaction boundaries, refusal and expiry notices, and cleanup when access ends. |
 | 08 | Signed hosted webhooks driven by a durable delivery queue. | 07 | §§4, 8, 9. Check outbound destination restrictions, private worker access, signatures, and delivery retries. Check that dispatch waits for reconciliation after restore. |
 | 09 | Operational hardening and scale, including key-bound access and retention. | 04 through 08, with the relay security review moved ahead of 05b | §§5, 6, 8–10. Check key proofs and replay rejection, tenant isolation through the pool, shared limits, and access and redaction after retention or restore. |
-| 10 | Transfer an existing board's home while preserving its identifiers. Warn before transfer and preserve links that span homes as unavailable references under existing read checks. Exercise the transfer on a copy first. | 05 | §§1, 4–7, 9. Check that one home accepts writes through failures and retries. Check identifier retention and access to unavailable references. |
-| 11a | Workspace directory provisioning through SCIM, including stale-directory access rules. | 03 and 04, after the core hosted MVP | §§3, 9. Check role and membership changes, access removal, stale-directory limits, and audited closure. |
+| 10 | Transfer an existing board's home while preserving its identifiers. Warn before transfer and preserve links that span homes as unavailable references under existing read checks. Exercise the transfer on a copy first. | 05b | §§1, 4–7, 9. Check that one home accepts writes through failures and retries. Check identifier retention and access to unavailable references. |
+| 11a | Workspace directory provisioning through SCIM, including stale-directory access rules. | Full 07 | §§3, 9. Check role and membership changes, access removal, stale-directory limits, and audited closure. |
 | 11b | General-purpose account webhooks and a workspace provisioning API. | 11a and 08 | §§4, 8, 9. Check scoped provisioning access, signed events, retry safety, and recovery after restore. |
 | 12 | A start, attach and pairing contract for applications that embed `boardd`. | The local-only portion is independent. Pairing depends on 04. | §§1, 4, 9. Check that two launches use one daemon. Check start and attach compatibility and preserve the pairing access checks. |
 

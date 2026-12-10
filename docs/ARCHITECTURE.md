@@ -124,7 +124,7 @@ resume an authorized stream. See the [phase index](PLAN.md#hosted-federation).
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
 | `board-client` | lib | Rust client: discovery, auto-spawn, handshake, typed calls, resumable event stream (SSE parse + cursor + snapshot fallback), streaming attachment upload and download. Used by the CLI and `board mcp`. |
 | `board-mcp` | lib | The MCP surface (§8.3, Phase 13): the tool registry (name → method, toolset, annotations), argument decoding into `RequestBody`, result and error mapping, the unread notice, manifest gating, bounded inline waits, and (later) the Events and Tasks adapters. Transport-neutral: each transport implements its `Backend` trait (`board` over `board-client`, `board-http` over `Board::dispatch`). Built on `rmcp`. |
-| `boardd` | bin | Daemon entrypoint: parses flags, opens the chosen store and blob backends, wires `board-daemon` + `board-http`. The only crate that names a concrete store or blob backend. |
+| `boardd` | bin | Local daemon entrypoint: parses flags, opens the chosen store and blob backends, wires `board-daemon` + `board-http`. |
 | `board` | bin | The CLI (§8.1), including the `board mcp` stdio server. |
 
 **Dependency rule.** `board-core` ← everything. `board-protocol` ← core.
@@ -134,8 +134,9 @@ for the canonical `StoreId`. `board-store` does not depend on `board-blob`
 blob (the traits, never a backend). `board-mcp` ← core, protocol (never the
 daemon, a store or `board-client`; transports plug in through its `Backend`
 trait). `board-http` ← daemon, protocol, ui, mcp. `board-client` ← core,
-protocol. `boardd` ← daemon, http, store-sqlite, blob (only `boardd` names a
-concrete store or blob backend). `board` ← client, protocol, core, mcp.
+protocol. `boardd` ← daemon, http, store-sqlite, blob. Only `boardd`
+selects the concrete backends for local mode. `board` ← client, protocol,
+core, mcp.
 Nothing depends on `boardd` or `board`. Review enforces this.
 The blob I/O exception to the I/O rule is in §4.
 
@@ -1739,8 +1740,8 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
 ### Hosted transport and compatibility (planned)
 
 The hosted service serves HTTPS on a public hostname. The client protocol
-stays at version 4. Replica fields such as `origin` and `replica_lag`
-are optional. Manifest entries advertise new methods, event kinds,
+stays at version 4. Replica fields such as `origin` are optional.
+Manifest entries advertise new methods, event kinds,
 conflict reasons and topics, with `federation.replica`,
 `federation.publish` and `federation.outbox` gating their respective
 features. Existing clients can read a replica as a board and submit an
@@ -2268,21 +2269,23 @@ explicitly marks the unknown kind safe for row-image apply. A home
 preserves the record chain for every device, and every image still
 passes apply bounds.
 
-For read-your-own-write, the replica waits within a bound for the home
-event and replies with the corresponding local cursor. A keyed replay
-keeps its original local cursor. If a keyed result has yet to apply,
-return retryable `unavailable` with `details.reason: replica_lag`.
-An unkeyed write can return the home result with `replica_lag: true`
-and a local head cursor that precedes the pending event. A home no-op
-returns a local head cursor after the relevant board position is reached
-or the wait expires. Home cursors stay within federation.
+The replica waits within a bound for its local state to reflect the home
+result. A successful v4 reply carries the cursor for the last local event
+that represents the change. For a no-op, it carries the corresponding
+local snapshot cursor. A keyed replay keeps its original local cursor.
+If the wait expires, return `unavailable` with
+`details.reason: replica_lag` and the known or unknown write outcome.
+Use the same key for a keyed retry. For an unkeyed write, check the
+outcome before retrying. Home cursors stay within federation.
 
 Pairing, links, following, publishing and unpublishing emit daemon-wide
 control events in the transaction that changes the state, with no
-credentials in the payload. Worker attempts and outbox progress are
-worker state. Outbox refusals and expiry are reported to the affected
-agent's inbox. Applying a board event does not generate a second inbox
-notice.
+credentials in the payload. Each durable outbox or delivery transition
+writes an event in the same store transaction. This includes attempts,
+leases, and completion when they change stored state. The phase that
+adds the transition must specify its event and visibility. Report outbox
+refusals and expiry to the affected agent's inbox. Applying a board event
+does not generate a second inbox notice.
 
 A device has one SSE connection per workspace. Board, private inbox and
 later relay and control subscriptions have separate durable positions.
@@ -2296,7 +2299,10 @@ every 15 seconds as a backstop. Batch inbox reads and stream and device
 renewals. Streams recheck current access before flushing and on
 heartbeats, end at token expiry or their bounded lifetime below the
 ingress timeout, and reconnect with jitter. A removed link ends its
-subscriptions. A revoked or suspended device loses its stream.
+subscriptions. A device that loses access stops receiving data on its
+stream. The service communicates confirmed revocation separately from a
+temporary disconnect. If the stream cannot deliver the result, the
+service returns it at the next contact, before bootstrap or replay.
 
 ### Comment deletes: the one change to a stored event
 
@@ -2815,12 +2821,15 @@ workspace redaction generation. Recheck access for every page and expire
 the token when the generation changes.
 
 An offline device may still hold deleted data until it catches up or
-replaces its snapshot. On authoritative access loss, unfollow or
-unpublish, a device that receives the change scrubs and removes the
-replica. Token expiration pauses serving affected replicas while the
-device refreshes credentials. Suspension preserves the data needed for
-re-authentication while access is paused. An offline copy that never
-reconnects cannot be recalled.
+replaces its snapshot. A temporary disconnect alone does not confirm
+revocation. A disconnected daemon cannot learn of a new revocation
+until it contacts the service. When the daemon receives confirmed
+access loss, it immediately stops affected local reads and notice delivery,
+including queued notices. It scrubs and removes replicas after confirmed
+access loss, unfollow, or unpublish. Cleanup can follow the access stop.
+Token expiry pauses access while the device refreshes credentials.
+Suspension pauses access and preserves the data needed for re-authentication.
+An offline copy that never reconnects cannot be recalled.
 
 ### What an item or board delete clears
 
@@ -4613,10 +4622,11 @@ order. A keyed write reserves `(workspace_id, agent, key)` first. A concurrent
 retry waits, then replays the committed result and cursor or reports a
 fingerprint conflict. A rollback frees the reservation.
 
-`claim_next_task` uses `FOR UPDATE SKIP LOCKED` with the existing
-eligibility and ordering rules (§7). If locked candidates can account
-for an empty result, retry the scan within a bound before reporting no
-task. A mutation checks preconditions under the item's write lock.
+`claim_next_task` uses the existing eligibility and ordering rules (§7).
+Wait or retry within a bound when a locked eligible task could outrank
+the candidate or make the scan empty. If contention remains, report it.
+Claim a lower-ranked task only after the higher-ranked task is no longer
+eligible. A mutation checks preconditions under the item's write lock.
 
 **Guards for invariants across rows.** Acquire the idempotency reservation,
 then any linked-agent authorization lock, then workspace, board and item
@@ -4630,7 +4640,7 @@ stable ID order. Take the event counter after the domain changes.
 | `create_status`, `update_status`, `reorder_statuses`, `delete_status`, and edits to board settings or aliases | Lock the board before checking or changing its status set, aliases or settings. Writes that use a board's status or settings synchronize with those edits. Unique indexes enforce slugs, status names, keys and aliases using the existing comparison rules. |
 | `create_item` and `move_item_board` when allocating an item number | Lock the board's number allocator. A board move takes source and destination board guards before item locks. |
 | `claim_item`, `claim_next_task`, ownership, move and guarded edit methods | Check eligibility, owner and preconditions under the item lock. Take any board guards needed for the policy first. |
-| Linked-agent writes, token exchange and device revocation | A linked write or exchange takes a shared lock on its link and rechecks authorization. Revocation takes the conflicting write lock. A claim sweep also guards the current board policy and item before rechecking the deadline and owner. |
+| Linked-agent writes, token exchange and device revocation | A linked write or exchange checks current device and link access under guards that order it against revocation. A claim sweep also guards the current board policy and item before rechecking the deadline and owner. |
 | Attachment row admission, reuse and collection | Coordinate by workspace and digest with the blob state row. Enforce attachment quotas and erasure under the applicable board and blob guards. |
 
 **Tenant isolation.** Every tenant-owned table uses `workspace_id` as the
@@ -4705,6 +4715,11 @@ A foreign reference can describe a link to another board at the same
 home without allowing the record to write any row there. Represent it
 with an ID and slug and no title or state. Redact the reference in
 views, events and exports if the caller cannot read the target.
+For a same-home move, the source-board replication record removes the
+task and advances the source chain. It contains no destination row image.
+The destination receives a separate arrival record after its read check.
+These records are for federation. Keep the existing v4
+`item_board_changed` event contract for authorized clients (§5).
 Resolve remote text references in their source context so a local
 alias cannot redirect them. When publication or a home transfer causes
 existing links to span homes, preserve those links as unavailable
@@ -4840,9 +4855,11 @@ record refusals and expiry in the agent's inbox. An ordinary bootstrap
 keeps queued writes for revalidation against the new snapshot.
 Authoritative access loss drops them and notifies the agent.
 
-Revocation disables the affected linked agents and cuts off their
-access. Device-wide revocation takes effect for token issuance first
-and uses durable pending work to finish revoking workspace links.
+When device revocation commits, every serving instance denies new token
+issuance and access from that device and all tokens derived from it.
+Check current device and link access on requests and streams. Stop
+affected streams and notice delivery. Only link cleanup and claim
+release can wait. Device and linked-agent identities stay separate.
 Removing a person from one workspace affects its links only. A revoked
 link's claim is due at revocation time plus the board's current
 `revoked_claim_ttl_secs`. A still-suspended device follows the same
@@ -6637,11 +6654,14 @@ push setting per board for their own agents:
 - “From me or my agents”
 - “Never”
 
-The local delivery worker checks this before pushing. The inbox follows
-the usual access rules. The initial preference for a user who has made
-no choice is deferred to the device contract. Keep a total wake budget
-per recipient across senders and channels. Existing notice framing,
-markdown sanitization and token redaction apply to remote content.
+The inbox follows the usual access rules. Without an explicit board choice
+that permits the push, deliver the notice to the inbox only. A direct message
+needs an explicit, authorized board association for push. Do not infer its
+board from a device link or subscription. A direct message without a board
+association stays in the inbox. The local delivery worker checks the choice
+before dispatch and applies the recipient's wake limits across senders and
+channels. Existing notice framing, markdown sanitization and token redaction
+apply to remote content.
 
 **Publish and relay.** Show the board home and last-sync state. Publish a
 read-only mirror first. Later relay writes require security review.

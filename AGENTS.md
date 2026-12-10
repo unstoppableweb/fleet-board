@@ -96,9 +96,10 @@ that says why, with no `Co-Authored-By` or other attribution lines.
 - Leave the workspace green: run the commands in `docs/agents/rust.md`
   (fmt, clippy `-D warnings`, tests) before declaring work done, and report
   failures honestly with their output.
-- Crate boundaries (ARCHITECTURE §2) are enforced by review: `board-daemon`
-  depends on the `Store` trait, never on a backend; only `boardd` names a
-  concrete backend; `board-core` does no I/O.
+- Review enforces the crate boundaries in ARCHITECTURE §2. `board-daemon`
+  uses the `Store` trait. `boardd` selects concrete backends for local
+  mode. The planned `board-hostd` selects them for hosted mode.
+  `board-core` does no I/O.
 - Prove every change with a red-green test, but commit a test only for a
   critical component or contract ("Test policy" below). Race-sensitive
   behavior (claims, preconditions, idempotency, event ordering) is critical:
