@@ -1,7 +1,13 @@
 # 0004 — Hosted storage contract
 
-**Status.** Phase 02 design draft. See the [architecture](../ARCHITECTURE.md#postgres-later)
-and [plan](../PLAN.md#hosted-storage).
+**Status.** Phase 02 freezes the store and blob requirements and the restore
+invariant below. The bounded I/O decision still applies. See the
+[architecture](../ARCHITECTURE.md#postgres-later) and [plan](../PLAN.md#hosted-storage).
+
+**Not frozen.** Phase 03a owns staging and invitation implementation.
+Phase 07 owns direct API credentials. Phase 04 owns pairing, replica wire
+formats, local cursor mapping, push, and recipient scope for linked boardless
+messages. Phase 03b owns wider grants.
 
 ## PostgreSQL
 
@@ -35,10 +41,14 @@ fallback to lower-ranked work.
 
 Commit the keyed outcome, mutation, and cursor together. Do not execute
 the mutation again for a matching retry. Reject different input with the
-same key. Check current access before returning a stored result. Only the
-board home confirms a forwarded write. A snapshot alone cannot confirm a
-write. Phase 04 defines the mapping to a local cursor. Test concurrent
-retries, rollback, changed input, and replay after access loss.
+same key. Before the daemon returns any stored result, it must verify
+current workspace membership and the applicable board or recipient grant.
+On SQLite and PostgreSQL, Phase 02 moves both early keyed replay and
+upload replay behind this current-access check.
+Only the board home confirms a forwarded write.
+A snapshot alone cannot confirm a write. Phase 04 defines the mapping to a
+local cursor. Test concurrent retries, rollback, changed input, and replay
+after access loss.
 
 ### Events and snapshots
 
@@ -88,8 +98,10 @@ Phase 03a owns deployment and provider configuration. Document matching
 database and blob recovery inputs and verify them together. After a
 restore, keep admission and authenticated access closed until reconciliation
 establishes current authority. Never treat a rolled-back access record as
-current authority. Verify this in staging, including direct token and device
-access.
+current authority. Never redeem any invitation recovered from backup, during
+or after reconciliation. If enrollment is still authorized, the operator
+issues a fresh one-time invitation. Verify this in staging, including direct
+token and device access.
 
 ## Bounded I/O decision
 

@@ -15,4 +15,5 @@ plan.
 Staging acceptance checks restore after Phase 03a, direct token access
 after the Phase 07 slice, and device access after the Phase 04 slice.
 After a restore, keep admission and authenticated access closed until
-reconciliation establishes current authority.
+reconciliation establishes current authority. After admission reopens,
+check that the service rejects a recovered invitation.
