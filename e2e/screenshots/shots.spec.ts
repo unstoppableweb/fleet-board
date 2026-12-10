@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { test, expect, type Page } from "@playwright/test";
-import { column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
+import { column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
 import { E2E_HUMAN, registerAgent } from "../rpc";
 
 /** How long the dependency picker's list is given to answer before its screenshot. */
@@ -486,6 +486,8 @@ test("captures the item activity feed with its values and diff, and the board ac
     await feed.scrollIntoViewIfNeeded();
     await target.screenshot({ path: join(output, `item-activity${suffix}.png`), animations: "disabled" });
     if (suffix === "") {
+      // The feed collapses runs of events into groups: open them, so the revision toggles show.
+      await openFeedGroups(target);
       await panel.locator('[data-testid="revision-toggle"]').last().click();
       await expect(panel.locator('[data-testid="diff-line"]').first()).toBeVisible();
       await panel.locator('[data-testid="revision-diff"]').scrollIntoViewIfNeeded();
