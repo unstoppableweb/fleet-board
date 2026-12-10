@@ -16,7 +16,7 @@ const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_replic
 pub const CURRENT_VERSION: i64 = 1;
 
 /// The `meta` key of the PostgreSQL schema version.
-const VERSION_KEY: &str = "postgres_schema";
+pub(crate) const VERSION_KEY: &str = "postgres_schema";
 
 /// Why a migration did not complete. The transaction rolled back, so the
 /// workspace schema did not change.
@@ -164,7 +164,7 @@ pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
 }
 
 /// A plain lowercase identifier that needs no escape inside double quotes.
-fn valid_schema_name(schema: &str) -> bool {
+pub(crate) fn valid_schema_name(schema: &str) -> bool {
     let mut chars = schema.chars();
     chars.next().is_some_and(|first| first.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')

@@ -8,7 +8,9 @@ use std::{
 };
 
 use board_core::StoreId;
-use board_store_postgres::{CURRENT_VERSION, MigrateError, migrate};
+use board_store_postgres::{
+    CURRENT_VERSION, MigrateError, RuntimeOpenError, migrate, open_runtime,
+};
 use postgres::Client;
 
 use crate::{
@@ -119,6 +121,10 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
 fn the_runtime_role_cannot_migrate() -> TestResult {
     let workspace = Workspace::new()?;
     let mut runtime = workspace.runtime()?;
+    assert_eq!(
+        open_runtime(&mut runtime, &workspace.schema),
+        Err(RuntimeOpenError::MetadataUnreadable),
+    );
     let result = migrate(&mut runtime, &workspace.schema);
     let denied = MigrateError::Database {
         sqlstate: Some("42501".to_owned()),
@@ -129,6 +135,95 @@ fn the_runtime_role_cannot_migrate() -> TestResult {
         0,
         "the workspace schema must have no tables"
     );
+    Ok(())
+}
+
+#[test]
+fn runtime_open_reads_the_explicit_workspace_without_changing_the_session() -> TestResult {
+    let workspace = migrated()?;
+    let other = migrated()?;
+    let mut runtime = workspace.runtime()?;
+    let expected: StoreId = meta(&mut workspace.migrator()?, &workspace.schema)?
+        .remove("store_id")
+        .ok_or("no store_id")?
+        .parse()
+        .map_err(|_| "store_id is not a valid store id")?;
+    runtime
+        .batch_execute("SET search_path TO pg_catalog; SET default_transaction_read_only TO on")
+        .map_err(safe("configure read-only runtime session"))?;
+    assert_eq!(open_runtime(&mut runtime, &workspace.schema), Ok(expected));
+    let path: String = runtime
+        .query_one("SHOW search_path", &[])
+        .map_err(safe("read search path after open"))?
+        .try_get(0)
+        .map_err(safe("decode search path"))?;
+    assert_eq!(path, "pg_catalog");
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, &workspace.schema),
+        Ok(expected),
+    );
+    runtime
+        .batch_execute(&format!("SET search_path TO {}", workspace.schema))
+        .map_err(safe("set search path to the runtime workspace"))?;
+    assert_eq!(
+        open_runtime(&mut runtime, &other.schema),
+        Err(RuntimeOpenError::MetadataUnreadable),
+    );
+    let nonexistent = format!("{}_missing", workspace.schema);
+    let missing =
+        open_runtime(&mut runtime, &nonexistent).expect_err("a missing schema was accepted");
+    assert_eq!(missing, RuntimeOpenError::MetadataUnreadable);
+    assert!(!format!("{missing:?} {missing}").contains(&nonexistent));
+    assert!(missing.source().is_none());
+    assert_eq!(
+        open_runtime(&mut runtime, "not_a_schema\""),
+        Err(RuntimeOpenError::InvalidSchemaName),
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_open_refuses_noncurrent_or_invalid_metadata() -> TestResult {
+    use RuntimeOpenError::{MetadataUnreadable, VersionMismatch};
+
+    let workspace = migrated()?;
+    let mut migrator = workspace.migrator()?;
+    let mut runtime = workspace.runtime()?;
+    let schema = &workspace.schema;
+    let original = meta(&mut migrator, schema)?;
+    let older = (CURRENT_VERSION - 1).to_string();
+    let newer = (CURRENT_VERSION + 1).to_string();
+    let upsert = format!(
+        "INSERT INTO {schema}.meta (key, value) VALUES ($1, $2) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+    );
+    for (key, value, error) in [
+        ("postgres_schema", Some(older.as_str()), VersionMismatch),
+        ("postgres_schema", Some(newer.as_str()), VersionMismatch),
+        ("postgres_schema", Some("not a version"), MetadataUnreadable),
+        ("postgres_schema", None, MetadataUnreadable),
+        ("store_id", Some("not a store id"), MetadataUnreadable),
+        ("store_id", None, MetadataUnreadable),
+    ] {
+        if let Some(value) = value {
+            migrator.execute(&upsert, &[&key, &value])
+        } else {
+            migrator.execute(
+                &format!("DELETE FROM {schema}.meta WHERE key = $1"),
+                &[&key],
+            )
+        }
+        .map_err(safe("alter runtime metadata fixture"))?;
+        let before = meta(&mut migrator, schema)?;
+        assert_eq!(open_runtime(&mut runtime, schema), Err(error));
+        assert!(meta(&mut migrator, schema)? == before, "open changed meta");
+        migrator
+            .execute(
+                &upsert,
+                &[&key, &original.get(key).ok_or("no metadata key")?],
+            )
+            .map_err(safe("restore runtime metadata fixture"))?;
+    }
     Ok(())
 }
 
