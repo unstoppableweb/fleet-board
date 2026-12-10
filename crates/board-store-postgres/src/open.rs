@@ -26,7 +26,7 @@ impl fmt::Display for RuntimeOpenError {
             Self::InvalidSchemaName => f.write_str("the workspace schema name is not valid"),
             Self::VersionMismatch => write!(
                 f,
-                "the workspace schema must be at PostgreSQL version {CURRENT_VERSION}"
+                "the workspace schema must be at version {CURRENT_VERSION}"
             ),
             Self::MetadataUnreadable => f.write_str("the workspace metadata is unreadable"),
         }
