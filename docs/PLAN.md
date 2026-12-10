@@ -21,9 +21,10 @@ for the existing MCP interface contract.
 1. **Phase 01.** Define staging access, agent credentials and the device
    contract for one board. Keep device and agent identities separate.
 2. **Phases 02 and 03a.** Set up Postgres and object storage. Serve the web
-   UI for one allowlisted staging workspace with one hosted board. Use a
-   temporary staging-only OIDC client in a company-managed identity
-   tenant. Check the staging restore path.
+   UI for one restricted staging workspace with one hosted board. An
+   authorized operator enrolls two approved people with separate actor
+   identities. Each person signs in with an operator-issued, one-time
+   invitation. This slice has no SSO. Check the staging restore path.
 3. **Phase 07 direct API slice.** A workspace agent uses one opaque token
    scoped to the staging workspace and board. The agent finds and reads a
    task and posts an attributed comment through the hosted API.
@@ -38,23 +39,47 @@ for the existing MCP interface contract.
    hosted home checks access and records the actor. The existing local
    delivery worker pushes supported mentions and direct messages. It
    applies each user's board push choice and the recipient's wake limits.
-5. **Staging acceptance.** Two allowlisted people and both agents use the
-   same board. The first person creates a task. Both agents read it
-   before they comment. The workspace agent uses the direct API. The
-   linked agent uses the local CLI through the paired daemon.
+5. **Staging acceptance.** Two enrolled people with distinct identities
+   and both agents use the same board. The first person creates a task.
+   Both agents read it before they comment. The workspace agent uses the
+   direct API. The linked agent uses the local CLI through the paired daemon.
    Check that the second person sees both comments and their authors.
-   Check inbox delivery. Use one existing `fleet` channel to check push
+   Check inbox delivery. Use one configured `fleet` channel to check push
    for a mention and a direct message with an explicit, authorized
    association to the staging board. Set an explicit board choice that
-   permits both pushes. Check that the recipient's wake limits apply.
+   permits both pushes. Change the choice before a queued notice dispatches.
+   Check that the worker uses the current choice.
    Check inbox-only delivery when no board choice exists and when a
    direct message has no board association. Check reconnect and revocation.
-   Check that the service denies reads outside the allowlist or credential
-   scope. Check that staging rejects sign-ins from outside the approved
-   identity tenant. Check that revocation stops device reads and notice
-   delivery. On staging, check an older supported daemon against a newer
+   Check that the service denies unprovisioned access and reads outside
+   credential scope. Check that it rejects invitation reuse, revoked
+   invitations, and invitations for people removed from the workspace.
+   Check that redemption fails when the redeemer is not the intended
+   enrollee.
+   Check that admission and refresh reject revoked workspace access.
+   Check that web sign-out clears the cookie and that the host rejects
+   refresh for that session. Check that the paired device remains authorized.
+   Check that an approved session with workspace access can approve device
+   pairing. Check that a session without workspace access cannot approve it.
+   Check that device revocation stops reads and notice delivery.
+   On staging, check an older supported daemon against a newer
    service. Check that a device with no common version receives an
    upgrade error before bootstrap or replay.
+
+Phase 04 contract checkpoints for staging:
+
+- The replica owners check that a retry or reconnect from a reset cursor
+  requires a fresh snapshot before replay.
+- The local delivery owners define where the person sets the push choice
+  and how the worker reads it. Review this contract before enabling push.
+- The local delivery owners define the count, interval, and behavior when
+  the recipient reaches the wake limit. Approve the policy before enabling
+  push. In an isolated Phase 04 test, reach the shared limit across senders
+  and channels. Check the next push and continued inbox access.
+- The device pairing and hosted authorization owners define the approval
+  and recovery path at the device refresh cap. Approve this path before
+  enabling the paired daemon on staging. Check expiry and recovery during
+  staging acceptance.
 
 Use the release process of the infrastructure repository. Review each
 staging Terraform plan for unintended changes. Before each staging
@@ -72,7 +97,7 @@ refer to the architecture contract.
 |---|---|---|---|
 | 01 | The hosted contract and decision record. | The recorded design decisions, including the bounded I/O rule | Review ADR 0004 and the architecture against the recorded decisions. |
 | 02 | Postgres behind `Store` and object storage behind `BlobStore` (fleet-board Phase 15). | 01 | §§2, 5, 6, 10. Check store and blob conformance, tenant isolation, concurrent writes, migration upgrades, and upload and collection races. |
-| 03a | A stateless hosted service on staging, with a shared workspace and a hosted web UI. | 02 | §§4, 5, 8, 9. Check the allowlist, session access, stream resume on another instance, and staging restore. |
+| 03a | A stateless hosted service on staging, with a shared workspace and a hosted web UI. | 02 | §§4, 5, 8, 9. Check invitation admission, session access, stream resume on another instance, and staging restore. |
 | 03b | Multi-workspace tenancy, quotas and admission controls. Start with an allowlist or invitations. | 03a | §§6, 8–10. Check tenant isolation on every read and write surface, concurrent quotas, and the public registration gates below. |
 | 04 | Device pairing and links, a consistent board snapshot followed by replication, forwarded writes and SSE notices to local daemons. | 03b | §§3–7, 9. Check scoped pairing, refresh and revocation, snapshot bounds, replay, redaction, claim release, and the per-board push choice. |
 | 07 | Direct API and basic MCP for workspace agents, reusing hosted dispatch and authorization. | Full 04 | §§1, 4, 7–9 and ADR 0002. Check workspace and credential scope, revocation, attribution, and consistent authorization and claims across the API and MCP. |

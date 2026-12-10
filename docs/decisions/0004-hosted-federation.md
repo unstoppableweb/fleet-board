@@ -107,17 +107,23 @@ The neutral integration decision is separate. See
 
 ## Staging credentials and sessions
 
-- Use a temporary staging-only sign-in client in a company-managed
-  identity tenant. Reject sign-ins from outside that tenant.
+- Use operator-issued invitations for the internal staging slice. An
+  authorized operator enrolls two approved people with distinct actor
+  identities. Bind each invitation to its enrolled person and workspace.
+  Redemption must establish that the redeemer is the intended enrollee.
+  Require expiry and one-time redemption. Reject revoked invitations
+  and invitations for people removed from the workspace. Keep invitation
+  secrets out of logs and events. Set the proof method, exact invite
+  lifetime, and delivery method in implementation review.
 - Issue one opaque staging token for the workspace agent. Give it explicit
   workspace and board scope and an expiry. Store only its digest. Authorized
   revocation takes effect immediately on the server.
 - The provisional staging caps are 8 hours for a web session and 7 days for
   device refresh from pairing. Refresh does not extend either cap.
-- Web sign-out closes the hosted session and clears its cookie. Revoke a
-  device separately. Check the provider account status on web refresh.
-  The limits and provider behavior remain provisional until staging verifies
-  them.
+- The host controls web sessions. Check current workspace access at
+  admission and refresh. Web sign-out closes that session and clears its
+  cookie. Device revocation stays separate. The limits remain provisional
+  until staging verifies enforcement.
 
 ## Device support and compatibility
 

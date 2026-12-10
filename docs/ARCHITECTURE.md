@@ -1506,7 +1506,8 @@ unauthenticated local-administrator Unix socket.
   together with the cursor of the same read. Read results that
   are snapshots carry the `cursor` they are consistent with. So a caller can
   always `watch --after` its own change, and the CLI's `--json` output (the
-  `result` object as is) keeps it.
+  `result` object as is) keeps it. For a forwarded write first confirmed by
+  a replica bootstrap, use the local reset boundary (§§5, 6).
 - HTTP status mirrors the code: `invalid_request` 400, `unauthorized` 401
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
@@ -2267,11 +2268,13 @@ past an unknown kind under the forward-compatibility rule. A replica
 stops that board and reports `upgrade_required` unless the protocol
 explicitly marks the unknown kind safe for row-image apply. A home
 preserves the record chain for every device, and every image still
-passes apply bounds.
+passes apply bounds. A same-home move uses board-scoped payloads and
+the existing client reset when a reader cannot see the full event (§6).
 
 The replica waits within a bound for its local state to reflect the home
 result. A successful v4 reply carries the cursor for the last local event
-that represents the change. For a no-op, it carries the corresponding
+that represents the change. If a bootstrap first confirms a committed
+write, use the local reset boundary (§6). For a no-op, use the corresponding
 local snapshot cursor. A keyed replay keeps its original local cursor.
 If the wait expires, return `unavailable` with
 `details.reason: replica_lag` and the known or unknown write outcome.
@@ -2820,6 +2823,12 @@ workers reload their buffers. Export page tokens are bound to the
 workspace redaction generation. Recheck access for every page and expire
 the token when the generation changes.
 
+Before serving reads or dispatching notices after bootstrap, reconcile
+with the home's redaction generation. Scrub or rebuild affected inbox,
+delivery, and replay copies, including buffered data. Keep them unavailable
+until reconciliation completes against the current generation, even if
+the snapshot skipped the delete or purge record.
+
 An offline device may still hold deleted data until it catches up or
 replaces its snapshot. A temporary disconnect alone does not confirm
 revocation. A disconnected daemon cannot learn of a new revocation
@@ -3047,6 +3056,8 @@ appends `comment_revisions_purged` when it removed anything.
   {"reason": "snapshot_required", "cursor": "<current>"}`) and closes; the
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
+  For a replica bootstrap reset, the cursor in the reset message also
+  requires a snapshot. See §6, "Replica export and apply".
   With `?presence=1`, board and inbox streams also carry global `event: presence` frames without `id:`; they are ephemeral, never replayed or written to either event log. A lagged presence receiver stays connected and receives `event: presence_resync`; the Rust client and web cache re-fetch presence with `get_presence`. The Rust client also emits a separate `PresenceResync` item after every successful connection, including the first, so consumers can fetch a coherent snapshot.
 - **Slow subscribers.** If a subscriber lags behind the broadcast buffer, it
   does not block anyone and is not dropped: it re-subscribes to the feed,
@@ -3309,9 +3320,9 @@ fn feed(&self) -> EventFeed;
 - Why command-shaped and not a generic transaction API: the operations that
   matter (claim the next task, compare-and-set a version, allocate a task
   number, write the event in the same transaction) need each backend's own
-  best mechanism (SQLite's single writer; Postgres's planned `FOR UPDATE SKIP
-  LOCKED` and workspace commit counter). A generic `transaction(|tx| …)` would either leak the
-  backend's types or force the lowest common denominator.
+  best mechanism, such as SQLite's single writer or the planned Postgres
+  workspace commit counter. A generic `transaction(|tx| …)` would either
+  leak the backend's types or force the lowest common denominator.
 - **No backend types cross the trait.** Arguments and results are
   `board-core` / `board-store` types; `StoreError` is `NotFound`,
   `Conflict(ConflictReason)`, typed `Forbidden(ForbiddenReason)`, `Invalid`,
@@ -4619,8 +4630,15 @@ the workspace wake-up before committing. Holding the counter lock through
 commit gives gap-free commit order for that workspace and lets different
 workspaces commit independently. The feed reads committed events in
 order. A keyed write reserves `(workspace_id, agent, key)` first. A concurrent
-retry waits, then replays the committed result and cursor or reports a
-fingerprint conflict. A rollback frees the reservation.
+retry waits for the first transaction to finish. A matching key does not
+run the write again. Before returning a stored result and cursor, check
+current access to the boards and resources that the result covers. Store
+the resource identities and authorization scope with the result so the
+check still works after a rename or deletion. Apply current grants to that
+scope and check current board membership for a target that moved. If the
+check cannot establish access,
+withhold the protected result. A different fingerprint returns a conflict.
+A rollback frees the reservation. The same replay checks apply on replicas.
 
 `claim_next_task` uses the existing eligibility and ordering rules (§7).
 Wait or retry within a bound when a locked eligible task could outrank
@@ -4695,17 +4713,37 @@ anchor. Page tokens bind access and the redaction generation (§5). A
 stateless hosted export can use an expiring object so pages can be
 served by any instance.
 
-A replication record contains the home event, the preceding event's
-`prev_seq` for that board and the full changed row images or tombstones.
+A replication record contains the board-scoped home event data, the
+preceding event's `prev_seq` for that board, and the authorized changed
+row images or tombstones.
 A board filter may skip sequence numbers belonging to another board, so
 the preceding-board chain detects gaps. The home writes images with the
-event, so they describe the event's state even if the rows later change. `apply_replicated` checks the source workspace and home, then
+event, so they describe the event's state even if the rows later change.
+`apply_replicated` checks the source workspace and home, then
 writes rows, one local event per home event and the per-board
-`replica_positions` cursor in one transaction. It applies only newer
-versioned images. Replays at or below the position are no-ops. A broken
-chain or `snapshot_required` triggers a fresh bootstrap. A bootstrap
+`replica_positions` cursor in one transaction. Apply other versioned fields
+only when their version is newer. Counters are an exception. Apply counter
+changes in validated home order even when the item version stays the same.
+Do not overwrite values from a newer home position.
+Replays at or below the position are no-ops. A broken chain or
+`snapshot_required` triggers a fresh bootstrap. A bootstrap
 replaces the replica atomically and resets affected local readers to a
 fresh snapshot using the existing reset behavior.
+
+If the home confirms a write and its position is covered by the installed
+snapshot, the replacement transaction assigns the local reset boundary as
+the cursor for a result that has no local event cursor. Store the mapping
+for keyed retries in that transaction. Preserve any cursor already assigned
+to the result. A snapshot alone cannot establish the outcome of a write.
+
+For an affected board, `watch --after` with a reset boundary cursor or an
+earlier cursor receives `event: reset` with `reason: snapshot_required`.
+The stream closes before replay. The reset message carries a cursor that
+still requires a snapshot. A keyed retry returns its stored cursor. A
+reconnect with either cursor, including in `Last-Event-ID`, gets the same
+reset. The client must read a fresh snapshot and resume from that snapshot's
+cursor. Keep that cursor distinct from the cursor in the reset message.
+`events_after` returns `snapshot_required` for a cursor that requires a reset.
 
 Bound every record and every imported snapshot row, reference and ID
 to its declared source and board. Reject native-row changes and
@@ -4715,11 +4753,17 @@ A foreign reference can describe a link to another board at the same
 home without allowing the record to write any row there. Represent it
 with an ID and slug and no title or state. Redact the reference in
 views, events and exports if the caller cannot read the target.
-For a same-home move, the source-board replication record removes the
-task and advances the source chain. It contains no destination row image.
-The destination receives a separate arrival record after its read check.
-These records are for federation. Keep the existing v4
-`item_board_changed` event contract for authorized clients (§5).
+For a same-home move, the source record carries only source-authorized
+data needed to remove the task and advance the source chain. Omit private
+destination data from both the event payload and the row images. Send
+the destination arrival separately after its read check. If a destination
+snapshot or arrival already moved the task, a later departure advances the
+source chain without removing the destination row. Reconcile by stable
+task ID and the home's ordered membership changes. An older snapshot or
+record cannot restore stale membership. Apply these rules only to the
+same authorized home. Keep the v4 `item_board_changed` behavior for readers
+authorized for all fields (§5). For source-only readers, use the existing
+reset path if the full event would disclose destination data.
 Resolve remote text references in their source context so a local
 alias cannot redirect them. When publication or a home transfer causes
 existing links to span homes, preserve those links as unavailable
@@ -6586,20 +6630,34 @@ deliveries have been reconciled.
 
 ### Hosted security and access (planned)
 
-A person signs in through a configured OIDC provider using the
-authorization code flow with PKCE. Accounts are keyed by issuer and
-subject. The hosted web UI keeps the access token in memory and confines
-its secure, HTTP-only refresh cookie to the refresh path. The API accepts
-bearer tokens. The staging workspace agent uses one opaque token with
-explicit workspace and board scope. The token expires. Store only its
-digest and support immediate server-side revocation.
+In the later hosted rollout, a person signs in through a configured OIDC
+provider using the authorization code flow with PKCE. Accounts are keyed
+by issuer and subject. The hosted web UI keeps the access token in memory.
+It confines its secure, HTTP-only refresh cookie to the refresh path.
+The API accepts bearer tokens. The staging workspace agent uses one
+opaque token with explicit workspace and board scope. The token expires.
+Store only its digest and support immediate server-side revocation.
 
-The provisional staging caps are 8 hours for a web session and 7 days for
-device refresh from pairing. Refresh does not extend either cap. Check the
-provider account status on web refresh. Web sign-out closes the hosted
-session and clears its cookie. Device revocation stays separate. Check
-duration enforcement and provider behavior on staging before finalizing
-the policy.
+The first staging slice is internal and uses operator-issued invitations
+without SSO. An authorized operator enrolls two approved people with
+separate actor identities. Each invitation binds one enrolled person to
+one workspace.
+Redemption must establish that the redeemer is the intended enrollee.
+The invitation expires and can be redeemed only once. Reject redemption
+after invite revocation or removal of that person's workspace access.
+Keep invitation secrets out of logs and events. The implementation review
+sets the proof method, exact invite lifetime, and delivery method.
+
+The host controls staging web sessions. Check current workspace access at
+admission and on refresh. Web sign-out closes that hosted session and clears
+its cookie. Device revocation stays separate. The provisional staging caps
+are 8 hours for a web session and 7 days for device refresh from pairing.
+Refresh does not extend either cap. Verify cap enforcement in staging.
+When the device reaches its cap, stop refresh and pause affected local
+reads and notice delivery. A disconnect alone does not establish that
+the cap expired. The Phase 04 contract must specify the approval and
+recovery path, including the treatment of links, replicas, queued notices,
+and claims. Keep expiry, suspension, and revocation distinct.
 
 Begin with an allowlist or invitations. Before public
 registration, verify provider hardening, publish the lifetime policy,
@@ -6615,11 +6673,11 @@ Workspace owners and admins manage workspace membership and devices.
 Board admins manage board membership, roles and policy. Guests and
 private-board readers cannot grant themselves membership. Assigning or
 subscribing an actor can auto-join it only where it already has read
-access. Apply the same authorization to RPC, event replay, each device
-subscription, snapshots, attachments and relay requests. Use tenant
-and account quotas with rate limits across instances. Instance token
-buckets operate within the shared budget. PostgreSQL accounts for
-durable quotas.
+access. Apply the same authorization to RPC, stored mutation results,
+event replay, each device subscription, snapshots, attachments and relay
+requests. Use tenant and account quotas with rate limits across instances.
+Instance token buckets operate within the shared budget. PostgreSQL
+accounts for durable quotas.
 
 **Pairing and recovery.** The local administrator alone can pair, link,
 follow, publish or unpair. The daemon pairs only with destinations
@@ -6659,9 +6717,12 @@ that permits the push, deliver the notice to the inbox only. A direct message
 needs an explicit, authorized board association for push. Do not infer its
 board from a device link or subscription. A direct message without a board
 association stays in the inbox. The local delivery worker checks the choice
-before dispatch and applies the recipient's wake limits across senders and
-channels. Existing notice framing, markdown sanitization and token redaction
-apply to remote content.
+at dispatch, including for queued notices. Phase 04 must specify how the
+person sets the choice and how the worker reads it. The worker applies
+one recipient wake limit across senders and channels. Phase 04 must set
+the count, interval, and behavior when the limit is reached. Inbox access
+continues under the usual rules. Existing notice framing, markdown
+sanitization and token redaction apply to remote content.
 
 **Publish and relay.** Show the board home and last-sync state. Publish a
 read-only mirror first. Later relay writes require security review.
