@@ -2351,7 +2351,9 @@ test("Move to board: the panel follows the task to its new board, and its old UR
   await itemPanel(page).locator('[data-testid="item-move-board"]').click();
   const dialog = page.locator('[data-testid="move-board"]');
   // The kit's Select: its trigger opens a menu whose rows carry the board id.
+  // The picker displays up to 200 rows. Type the target slug to find its row.
   await dialog.locator('[data-testid="move-board-target"]').click();
+  await page.keyboard.type(web);
   await page.locator(`.ui-menu-row[data-row-id="${webId}"]`).click();
   await expect(dialog).toHaveAttribute("data-ready", "true");
   await expect(dialog.locator('[data-testid="move-board-status-preview"]')).toHaveText("Status: Queued");
