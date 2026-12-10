@@ -2081,9 +2081,10 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   for (let start = 1; start <= 105; start += 15) {
     await Promise.all(Array.from({ length: 15 }, (_, k) => rpc(state, "add_comment", { item: ref, body: `comment ${String(start + k).padStart(3, "0")}` })));
   }
-  // The comments of the first history page (the panel's page size), in the history's order
-  // (created in parallel batches, so not by number); later comments wait for the next page.
-  const firstPage = ((await rpc(state, "item_history", { item: ref, limit: 100 })).items as Array<{ kind: string; data: { comment?: { body: string } } }>)
+  // The comments of the newest history page (the panel's page size), rendered oldest to newest;
+  // older comments wait behind "Load older" above the feed.
+  const firstPage = ((await rpc(state, "item_history", { item: ref, limit: 100, newest_first: true })).items as Array<{ kind: string; data: { comment?: { body: string } } }>)
+    .reverse()
     .filter((e) => e.kind === "comment_added")
     .map((e) => e.data.comment?.body ?? "");
   expect(firstPage.length).toBeLessThan(105);
@@ -2093,6 +2094,8 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   const panel = itemPanel(page);
   const more = panel.locator('[data-testid="feed-more"]');
   await expect(more).toBeEnabled();
+  await expect(more).toHaveText("Load older");
+  expect((await more.boundingBox())!.y).toBeLessThan((await panel.locator('[data-testid="feed"]').boundingBox())!.y);
   await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(firstPage);
 
   reload.arm();
@@ -2129,6 +2132,8 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   await expect(more).toBeEnabled();
   await more.click();
   await expect(panel.locator('[data-testid="comment"]')).toHaveCount(105);
+  // Older comments were prepended above the newest page.
+  await expect(panel.locator('[data-testid="comment-body"]').last()).toHaveText(firstPage[firstPage.length - 1] ?? "");
   await expect(more).toHaveCount(0);
   await expect(panel.locator('[data-testid="comment-post"]')).toBeEnabled();
   expect(commentWrites).toBe(0);

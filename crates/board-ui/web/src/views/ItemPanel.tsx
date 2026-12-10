@@ -1934,8 +1934,8 @@ function Links(p: { controller: ItemController; track: () => void; write: Write 
  * The activity feed: the item's history with its comments interleaved by
  * time (`mergeFeed`), each entry with its values (status, label, agent and
  * PR chips, "renamed from X to Y", "description edited" with its diff on
- * demand), and the comment form. Both lists page forward; "Later activity"
- * pages the history (the canonical feed).
+ * demand), and the comment form at the bottom. Both lists read newest first
+ * and render oldest to newest; "Load older" sits above the feed.
  */
 function Activity(p: { controller: ItemController; track: () => void; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
   const store = p.controller.store;
@@ -2226,10 +2226,82 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       return store.description;
     }} frozen={frozen} viewKind={p.props.kind} agent={p.agent} presence={p.props.presence ?? null} />
   );
+  const [loadingOlder, setLoadingOlder] = createSignal(false);
+  let headEl: HTMLHeadingElement | undefined;
+  let listEl: HTMLOListElement | undefined;
+  let moreBtn: HTMLButtonElement | undefined;
+  const pageWithFocus = async (run: () => Promise<void>, trigger: HTMLButtonElement | undefined, onError: () => string | undefined): Promise<void> => {
+    const beforeFirst = shownEntries()[0]?.key;
+    const anchor = listEl?.firstElementChild ?? null;
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    const scroller = listEl?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
+    const beforeHeight = scroller?.scrollHeight;
+    const timeline = p.controller.timeline;
+    let keepFocus = trigger !== undefined && document.activeElement === trigger;
+    const onFocusIn = (e: FocusEvent): void => {
+      if (e.target !== trigger) keepFocus = false;
+    };
+    if (keepFocus) document.addEventListener("focusin", onFocusIn, true);
+    try {
+      await run();
+    } finally {
+      document.removeEventListener("focusin", onFocusIn, true);
+    }
+    if (frozen() || p.controller.timeline !== timeline || !section?.isConnected) return;
+    if (scroller && anchorTop !== undefined) {
+      const delta = anchor?.isConnected ? anchor.getBoundingClientRect().top - anchorTop : beforeHeight !== undefined ? scroller.scrollHeight - beforeHeight : 0;
+      if (delta !== 0) scroller.scrollTop += delta;
+    }
+    if (!keepFocus) return;
+    const retryId = onError();
+    if (retryId !== undefined) section.querySelector<HTMLElement>(`[data-testid="${retryId}"]`)?.focus({ preventScroll: true });
+    else if (more()) moreBtn?.focus({ preventScroll: true });
+    else if (shownEntries()[0]?.key !== beforeFirst && listEl?.isConnected && listEl.firstElementChild instanceof HTMLElement) {
+      const row = listEl.firstElementChild;
+      if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+    } else headEl?.focus({ preventScroll: true });
+  };
+  const loadOlder = (): void => {
+    if (loadingOlder() || paging()) return;
+    setLoadingOlder(true);
+    void pageWithFocus(
+      () => p.controller.loadOlder().finally(() => setLoadingOlder(false)),
+      moreBtn,
+      () => (historyFailed() ? "history-error-retry" : undefined),
+    );
+  };
   const feed = (
     <>
+      <Show
+        when={historyFailed()}
+        fallback={
+          <Show when={more()}>
+            <Button variant="secondary" size="sm" class="more" testid="feed-more" disabled={frozen()} busy={paging() || loadingOlder()} ref={(el) => (moreBtn = el)} onClick={loadOlder}>
+              {paging() || loadingOlder() ? "Loading…" : "Load older"}
+            </Button>
+          </Show>
+        }
+      >
+        <PageError
+          what="history"
+          testid="history-error"
+          retry={(el) => void pageWithFocus(() => p.controller.loadMoreHistory(), el, () => (historyFailed() ? "history-error-retry" : undefined))}
+          busy={paging()}
+          disabled={frozen()}
+        />
+      </Show>
+      <Show when={commentsFailed()}>
+        <PageError
+          what="comments"
+          testid="comments-error"
+          retry={(el) => void pageWithFocus(() => p.controller.loadMoreComments(), el, () => (commentsFailed() ? "comments-error-retry" : historyFailed() ? "history-error-retry" : undefined))}
+          busy={commentsPaging()}
+          disabled={frozen()}
+        />
+      </Show>
       <Show when={entries().length > 0} fallback={<Show when={!historyFailed()}><p class="muted">{loaded() ? "No activity yet." : "Loading…"}</p></Show>}>
-        <ol class="history feed" data-testid="feed">
+        <ol class="history feed" data-testid="feed" ref={listEl}>
           <For each={rows()}>
             {(entry) =>
               entry.type === "slot" ? (
@@ -2250,21 +2322,6 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
             }
           </For>
         </ol>
-      </Show>
-      <Show
-        when={historyFailed()}
-        fallback={
-          <Show when={more()}>
-            <Button variant="secondary" size="sm" class="more" testid="feed-more" disabled={paging() || frozen()} onClick={() => void p.controller.loadMoreHistory()}>
-              {paging() ? "Loading…" : "Later activity"}
-            </Button>
-          </Show>
-        }
-      >
-        <PageError what="history" testid="history-error" retry={() => void p.controller.loadMoreHistory()} busy={paging() || frozen()} />
-      </Show>
-      <Show when={commentsFailed()}>
-        <PageError what="comments" testid="comments-error" retry={() => void p.controller.loadMoreComments()} busy={commentsPaging() || frozen()} />
       </Show>
     </>
   );
@@ -2309,14 +2366,15 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   return (
     <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
       <div class="section-head">
-        <h3 id="item-activity-head">
+        <h3 id="item-activity-head" tabindex="-1" ref={headEl}>
           {projectPage() ? "Project activity" : "Activity"}{" "}
           <span class="muted">
             <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
           </span>
         </h3>
       </div>
-      {projectPage() ? [composer, feed] : [feed, composer]}
+      {feed}
+      {composer}
     </section>
   );
 }
@@ -2388,11 +2446,12 @@ function HistoryEntry(p: {
 }
 
 /** A failed page request, with a Retry. */
-function PageError(props: { what: string; testid: string; retry: () => void; busy: boolean }): JSX.Element {
+function PageError(props: { what: string; testid: string; retry: (button?: HTMLButtonElement) => void; busy: boolean; disabled?: boolean }): JSX.Element {
+  let button: HTMLButtonElement | undefined;
   return (
     <p class="notice error page-error" role="alert" data-testid={props.testid}>
       <span>Could not load the {props.what}.</span>
-      <Button variant="secondary" size="sm" testid={`${props.testid}-retry`} disabled={props.busy} onClick={() => props.retry()}>
+      <Button variant="secondary" size="sm" testid={`${props.testid}-retry`} ref={(el) => (button = el)} disabled={props.disabled} busy={props.busy} onClick={() => props.retry(button)}>
         {props.busy ? "Loading…" : "Retry"}
       </Button>
     </p>

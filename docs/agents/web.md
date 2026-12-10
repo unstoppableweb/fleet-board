@@ -1250,18 +1250,18 @@ activity feed (history with values and comments interleaved by time; see
   obligation stays until a read that started after the overflow succeeds:
   any read that fails meanwhile (the recovering one included) schedules a
   retry with backoff (1 s doubling to 30 s).
-- **Live entries held while a list pages.** Comments and history events
-  arriving before a list's last page is in are held (at most 1,000) and
-  merged when it completes. None is ever evicted: past that limit the held
-  ones are dropped, and the page that would complete the list is read again
-  from the same position (it now includes them) before the list completes.
+- **Live entries held before the first page.** Each list buffers up to 1,000
+  live entries until its first page arrives. If the buffer overflows, the
+  list drops the buffered entries and requests the first page again without a
+  page token. After the first page loads, the list shows incoming entries as
+  they arrive while older pages remain available.
 - **A failed first load** shows "Could not load this item." (or "There is
   no item #n") with a Retry (`item-retry`). The error is the controller's
   `loadError`: any later successful load (Retry, or the board's reload)
   clears it and shows the item.
 - **Reload pending.** While a reload's `get_item` is in flight
   (`data-reloading`, "Refreshing…"), nothing starts from the old timeline:
-  no page request (Newer comments, Later events, Retry are disabled and the
+  no page request ("Load older", Retry are disabled and the
   controller ignores them), no re-pull, and no write (the controls are
   disabled; the controller refuses with `reload_pending`). A description
   save started then waits for the reload to settle: adopted, the user
@@ -1279,15 +1279,20 @@ activity feed (history with values and comments interleaved by time; see
   and reload and on every status event; only the latest answer applies.
 - **Failed pages.** A failed comment or history page shows "Could not load
   the …" with a Retry (`comments-error`, `history-error`), never a
-  Loading that does not end. "Later activity" (`feed-more`) pages the
-  history.
+  Loading that does not end. "Load older" (`feed-more`, above the feed)
+  pages older history and comments (tasks: 100 events / 50 comments;
+  projects: 200 events / 100 comments; the project page's "Task Activity"
+  list uses 200 and renders oldest to newest with "Load older" above).
 - Rules (`store/item.ts`): the card applies by strictly newer version
   (`owner_active_at` by seq, see Owner activity); the description and links are versioned separately (events do not carry them:
   an `item_updated` naming them re-pulls `get_item`, adopted only when
   newer); the comment count by `seq`; comments are deduplicated by id in
-  creation order, history by `seq`. Both page forward (oldest first), so a
-  live comment or event is held until the last page is in. `item_deleted`
-  closes the panel with a toast.
+  creation order, history by `seq`. The client always sends
+  `newest_first: true` with no feature check (the UI ships with its
+  daemon) and pages backward to older items while rendering oldest to
+  newest (chat order), so a live comment or event is held until the first
+  page lands and inserts at once thereafter.
+  `item_deleted` closes the panel with a toast.
 - Description edit: the editor starts from the held text and **that text's
   own version** (`editBase`), never the card's: an `item_updated` naming the
   description advances the card before the re-pull brings the text, and an
@@ -1364,8 +1369,8 @@ results).
   event's `at` is not monotonic in seq under concurrent writes, so time never
   reorders them. An entry without a seq (a list-only comment) is placed by
   time, after the last sequenced entry whose `at` is at or before its
-  `created_at` (several in one place by `(created_at, id)`). While the history is still paging, list comments newer
-  than its last loaded event are held back; with no history page in (loading
+  `created_at` (several in one place by `(created_at, id)`). While the history is still paging (newest first), list comments older
+  than its oldest loaded event (`min at`) are held back; with no history page in (loading
   or failed) the comments show alone. `item_counters` and `owner_activity`
   (liveness) are not shown, and neither is an `item_updated` whose `changes` are only a subscribers set
   (it echoes the `subscribers_changed` of the same change, which shows it
