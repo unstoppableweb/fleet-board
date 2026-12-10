@@ -105,6 +105,47 @@ jobs:
       - run: cargo build -p boardd
       - run: cargo test --workspace --no-fail-fast
 
+  # The PostgreSQL backend's checks against a disposable server in a service
+  # container. Only this job enables `pg-tests`, so the `rust` job and a
+  # local `cargo test --workspace` need no server. The connection is CI-only:
+  # trust authentication on this job's own container, so there is no
+  # password.
+  postgres:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    name: postgres (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        # The official image, tag 17.12, pinned by its index digest
+        # (Docker Hub, 2026-12-10).
+        image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        # Loopback only: the trust-only server is not reachable from outside
+        # the runner. The runner passes this value to `docker create -p`.
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      BOARD_TEST_POSTGRES_URL: postgresql://postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - run: cargo clippy --locked -p board-store-postgres --all-targets --features pg-tests
+      - run: cargo test --locked -p board-store-postgres --features pg-tests --test it
+
   web:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -153,7 +194,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [changes, rust, web]
+    needs: [changes, rust, postgres, web]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

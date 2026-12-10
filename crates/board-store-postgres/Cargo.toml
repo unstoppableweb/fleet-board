@@ -1,0 +1,32 @@
+[package]
+name = "board-store-postgres"
+description = "fleet-board PostgreSQL store backend (not connected to boardd yet)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The library has no code yet: no unit tests and no doc examples, so
+# `cargo test` links no library test binary (docs/agents/rust.md,
+# "Test binaries").
+[lib]
+test = false
+doctest = false
+
+# `pg-tests` builds the integration test binary, which needs a disposable
+# PostgreSQL server. Only the `postgres` CI job enables it, so
+# `cargo test --workspace` needs no server.
+[features]
+pg-tests = []
+
+[dev-dependencies]
+postgres.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+required-features = ["pg-tests"]
+
+[lints]
+workspace = true
