@@ -2,8 +2,8 @@
 // part opens it; the list shows the waits on the viewer newest first, the
 // first one selected and open in the main panel; J, K and the arrows move the
 // selection, Enter goes into the panel and Esc back to the list; an answer
-// ends the wait, its row leaves the list and the next row takes the
-// selection, with the list's scroll kept; the entry's chevron
+// ends the wait, its row stays, dimmed and marked "Answered", and the next row
+// takes the selection, with the list's scroll kept; the entry's chevron
 // still opens the quick view.
 import { test, expect } from "../backstop";
 import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, readState, rpc } from "../helpers";
@@ -87,7 +87,7 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   const form = panel.locator('[data-testid="waiting-questions-form"]');
   await form.getByLabel("SQLite").check();
   await form.locator('[data-testid="question-form-submit"]').click();
-  await expect(page.locator(`[data-testid="waiting-row"][data-ref="${middle}"]`)).toHaveCount(0);
+  await expect(page.locator(`[data-testid="waiting-row"][data-ref="${middle}"]`)).toHaveAttribute("data-mark", "Answered");
   await expect(selected).toHaveAttribute("data-ref", oldest);
   await expect(panel).toHaveAttribute("data-item", number(oldest));
   await expect(panel).toBeFocused();
@@ -95,7 +95,8 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   expect(answers[0]?.params?.wait).toMatch(/^wqt_/);
   expect(await list.evaluate((el) => el.scrollTop)).toBe(scrolled);
   await expect.poll(async () => ((await rpc(state, "get_item", { item: middle })).item as { waiting_on?: unknown }).waiting_on).toBeUndefined();
-  await expect(rows).toHaveCount(4);
+  // The answered row stays, marked, until Refresh.
+  await expect(rows).toHaveCount(5);
 
   // The chevron opens the quick view, and the address stays.
   const before = page.url();

@@ -156,15 +156,15 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total ≤ 300,903 B** (about 293.9 KB; `UI_TOTAL_BUDGET_KB` overrides it in whole KB): all JS and CSS in
+- **Total ≤ 301,231 B** (about 294.2 KB; `UI_TOTAL_BUDGET_KB` overrides it in whole KB): all JS and CSS in
   `dist/`, lazy chunks included. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). It is
-  300,903 B from 2026-12-08, for the "Waiting on you" view: the measured main
-  total (292,406 B) plus this change's measured increase (8,397 B) and 100 B
-  of room. Before it, the UI budget plan (agreed by the
+  301,231 B from 2026-12-09, for the "Waiting on you" view and its marks:
+  the measured main total (292,406 B) plus this change's measured increase
+  (8,725 B) and 100 B of room. Before it, the UI budget plan (agreed by the
   orchestrator 2026-11-15) set
   it to 288 KB in one step for Linear Visual Parity's phases 2 and 3, with
   main at 231,132 B (first load 69,487 B, a typical task open 154,751 B).
@@ -243,7 +243,9 @@ no automatic advance after an external change, so an item whose wait ends
 elsewhere or that is deleted stays open with its note, while the viewer's
 own answer, reply, comment or Clear advances to the next visible row only
 on proof from the item's history that it ended that exact wait, once its
-writes and uploads settle and a list read that started after them lands. During an inbox reset before a paged
+writes and uploads settle and a list read that started after them lands. A row whose exact wait
+ended stays, dimmed and marked "Answered" (that proof) or "Cleared" (another actor's ending event),
+until Refresh, a reset's reread or leaving the view; a list read alone never marks a row. During an inbox reset before a paged
 read has completed, the list drops its feed fallback and shows its loading
 state until a post-reset paged read lands (pre-reset feed reads never publish).
 The route and the header's split entry stay in the entry, and the feed keeps one page), the Members panel (`Members.tsx` with `store/members.ts`; the

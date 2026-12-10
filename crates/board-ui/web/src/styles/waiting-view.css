@@ -71,6 +71,11 @@
   background: var(--overlay-selected);
 }
 
+/* An ended wait stays in place until Refresh: dimmed, with its mark. */
+.waiting-row-ended {
+  opacity: 0.6;
+}
+
 .waiting-row-line {
   display: flex;
   align-items: baseline;
