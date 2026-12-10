@@ -101,7 +101,17 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [picker, setPicker] = createSignal<PickerModule | undefined>(pickerModule);
   const [pickerFailed, setPickerFailed] = createSignal(false);
   let alive = true;
-  onCleanup(() => (alive = false));
+  /** The section, for the outside press and the focus that leaves it while an open waits for the picker. */
+  let section: HTMLElement | undefined;
+  /** The two buttons that open a form, to give the focus back to one when its open is cancelled. */
+  let relateButton: HTMLElement | undefined;
+  let markButton: HTMLElement | undefined;
+  /** Ends the open that waits for the picker, if one does. */
+  let stopWaiting: (() => void) | undefined;
+  onCleanup(() => {
+    alive = false;
+    stopWaiting?.();
+  });
   const preload = (): void => {
     if (picker() === undefined) loadPicker().then((module) => alive && setPicker(() => module), () => undefined);
   };
@@ -111,26 +121,76 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
    * viewer asked, so a form opened late does not take the focus from where the
    * viewer moved on to (as `addForm.openPolitely`).
    */
-  const withPicker = (open: (focused: boolean) => void): void => {
+  const withPicker = (open: (focused: boolean) => void, opener: HTMLElement | undefined): void => {
     setPickerFailed(false);
     if (picker() !== undefined) return open(true);
     const asked = document.activeElement;
+    // Until the picker is there, Escape, a press outside the section or focus leaving it cancels the open
+    // (as the due date's does), and a cancelled open never shows its form when the picker arrives.
+    stopWaiting?.();
+    let waiting = true;
+    let blurTimer = 0;
+    const inSection = (target: EventTarget | null): boolean => target instanceof Node && section?.contains(target) === true;
+    const restoreFocus = (): void => {
+      const at = document.activeElement;
+      if (at === null || at === document.body) opener?.focus();
+    };
+    const done = (): void => {
+      waiting = false;
+      clearTimeout(blurTimer);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPress, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+      if (stopWaiting === done) stopWaiting = undefined;
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      done();
+      restoreFocus();
+    };
+    const onPress = (e: PointerEvent): void => {
+      if (inSection(e.target)) return;
+      done();
+      setTimeout(restoreFocus, 0);
+    };
+    const onFocusOut = (e: FocusEvent): void => {
+      if (e.relatedTarget instanceof Node && !inSection(e.relatedTarget)) done();
+      if (e.relatedTarget !== null || !inSection(e.target)) return;
+      clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!waiting || inSection(document.activeElement)) return;
+        done();
+        restoreFocus();
+      }, 0);
+    };
+    stopWaiting = done;
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPress, true);
+    document.addEventListener("focusout", onFocusOut, true);
     loadPicker().then(
       (module) => {
         if (!alive) return;
         setPicker(() => module);
+        if (!waiting) return;
+        done();
         open(document.activeElement === asked);
       },
-      () => alive && setPickerFailed(true),
+      () => {
+        // An open that was cancelled meanwhile shows no failure.
+        const live = waiting;
+        done();
+        if (alive && live) setPickerFailed(true);
+      },
     );
   };
   const toggleRelate = (): void => {
     if (adder.open()) return adder.toggle();
-    withPicker((focused) => (focused ? adder.toggle() : adder.openPolitely()));
+    withPicker((focused) => (focused ? adder.toggle() : adder.openPolitely()), relateButton);
   };
   const toggleMark = (): void => {
     if (marking()) return void setMarking(false);
-    withPicker(() => setMarking(true));
+    withPicker(() => setMarking(true), markButton);
   };
   const preloadOn = (el: HTMLElement): void => {
     el.addEventListener("pointerenter", preload);
@@ -362,7 +422,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   );
 
   return (
-    <section class="item-section" aria-labelledby="item-rel-head" data-testid="relations-section">
+    <section class="item-section" aria-labelledby="item-rel-head" data-testid="relations-section" ref={section}>
       <div class="section-head">
         <h3 id="item-rel-head">Relations</h3>
         <span class="spacer" />
@@ -371,6 +431,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
           size="sm"
           testid="relate-open"
           ref={(el) => {
+            relateButton = el;
             adder.button(el);
             preloadOn(el);
           }}
@@ -379,7 +440,17 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         >
           Relate…
         </Button>
-        <Button size="sm" testid="mark-duplicate" ref={preloadOn} aria-expanded={marking()} disabled={frozen()} onClick={toggleMark}>
+        <Button
+          size="sm"
+          testid="mark-duplicate"
+          ref={(el) => {
+            markButton = el;
+            preloadOn(el);
+          }}
+          aria-expanded={marking()}
+          disabled={frozen()}
+          onClick={toggleMark}
+        >
           Mark as duplicate of…
         </Button>
       </div>
