@@ -127,7 +127,7 @@ fn the_disposable_server_answers_a_read_only_query() -> TestResult {
         Ok((one, read_only))
     })?;
     assert_eq!(one, 1);
-    assert_eq!(read_only, "on");
+    assert!(read_only == "on", "the probe transaction is not read only");
     Ok(())
 }
 
