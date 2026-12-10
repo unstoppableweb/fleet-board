@@ -14,8 +14,7 @@ option that keeps per-event cost O(1) (or O(log n)) and makes races
 impossible rather than unlikely.
 
 This file is the design contract. A change that contradicts it updates it in
-the same change, with the reason. Sections marked as planned describe future
-behavior under the hosted federation contract.
+the same change, with the reason.
 Research behind the decisions: `docs/research/` (agent-kanban) and
 `fleet-rs`, whose daemon-plus-layered-interfaces pattern this copies.
 
@@ -69,47 +68,6 @@ departs from it.
   `board daemon stop` starts the daemon if it is not running (detached,
   logging to `$BOARD_HOME/logs/boardd.log`), then retries the call.
 
-### Hosted topology (planned)
-
-The [hosted federation decision](decisions/0004-hosted-federation.md)
-introduces two node types. A local `boardd` remains the authority for its
-local boards. A hosted deployment is one node regardless of how many
-instances serve it. Each hosted workspace is a tenant and one logical
-store. Every board has exactly one home, the only node that assigns
-order, checks preconditions and grants claims. Replicas are rebuildable
-copies of that home's log. Each applies the home order for its own board.
-
-| Board | Home | Copies |
-|---|---|---|
-| Local-only (default) | Local `boardd` | Local only |
-| Hosted | Hosted workspace | Devices may follow an authorized board |
-| Published | Local `boardd` | The workspace holds a read-only mirror first. Authorized devices may follow it through the workspace. |
-
-A device sends requests over HTTPS and opens the SSE stream itself.
-Pairing requires no inbound listener or tunnel. A node
-can publish only boards it homes, and hosted deployments serve their own
-workspaces. A published board keeps its identifiers and history. Its
-workspace replica passes through the original home records and chain to
-other devices. If relay writes are enabled later, they go through the
-workspace and run at the laptop home.
-
-The hosted side supports three planned client roles.
-
-1. Local `boardd` subscribes on behalf of its linked agents. The workspace
-   supplies board records and private inbox notices, and the local daemon
-   handles delivery to eligible local agents.
-2. Workspace agents use direct general-purpose API and basic MCP access
-   with a hosted credential, including access to their own hosted inbox.
-3. The hosted delivery worker sends signed webhooks.
-
-The first two roles are part of the core hosted MVP. On staging, the
-direct API slice precedes the paired daemon slice. The roles share the
-dispatcher, authorization rules, token service and per-recipient inbox
-log. A device acknowledgement only advances that
-device's subscription. Hosted serving instances are stateless, with
-Postgres and object storage for durable state. Any serving instance can
-resume an authorized stream. See the [phase index](PLAN.md#hosted-federation).
-
 ## 2. Workspace layout (crates)
 
 | Crate | Kind | Owns |
@@ -124,8 +82,10 @@ resume an authorized stream. See the [phase index](PLAN.md#hosted-federation).
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
 | `board-client` | lib | Rust client: discovery, auto-spawn, handshake, typed calls, resumable event stream (SSE parse + cursor + snapshot fallback), streaming attachment upload and download. Used by the CLI and `board mcp`. |
 | `board-mcp` | lib | The MCP surface (§8.3, Phase 13): the tool registry (name → method, toolset, annotations), argument decoding into `RequestBody`, result and error mapping, the unread notice, manifest gating, bounded inline waits, and (later) the Events and Tasks adapters. Transport-neutral: each transport implements its `Backend` trait (`board` over `board-client`, `board-http` over `Board::dispatch`). Built on `rmcp`. |
-| `boardd` | bin | Local daemon entrypoint: parses flags, opens the chosen store and blob backends, wires `board-daemon` + `board-http`. |
+| `boardd` | bin | Daemon entrypoint: parses flags, opens the chosen store and blob backends, wires `board-daemon` + `board-http`. The only crate that names a concrete store or blob backend. |
 | `board` | bin | The CLI (§8.1), including the `board mcp` stdio server. |
+
+Later, additive crates: `board-store-postgres`.
 
 **Dependency rule.** `board-core` ← everything. `board-protocol` ← core.
 `board-store` ← core. `board-store-sqlite` ← store, core. `board-blob` ← core
@@ -134,21 +94,12 @@ for the canonical `StoreId`. `board-store` does not depend on `board-blob`
 blob (the traits, never a backend). `board-mcp` ← core, protocol (never the
 daemon, a store or `board-client`; transports plug in through its `Backend`
 trait). `board-http` ← daemon, protocol, ui, mcp. `board-client` ← core,
-protocol. `boardd` ← daemon, http, store-sqlite, blob. Only `boardd`
-selects the concrete backends for local mode. `board` ← client, protocol,
-core, mcp.
+protocol. `boardd` ← daemon, http, store-sqlite, blob (only `boardd` names a
+concrete store or blob backend). `board` ← client, protocol, core, mcp.
 Nothing depends on `boardd` or `board`. Review enforces this.
-The blob I/O exception to the I/O rule is in §4.
-
-**Hosted composition (planned).** `board-store-postgres` implements
-`Store` and runs its existing conformance suite. A separate control store
-crate defines `ControlStore` for accounts, sessions, devices, workspace
-membership, tokens, audit and subscription or relay state. Its Postgres
-implementation has its own test suite. Object storage implements
-`BlobStore`. `board-daemon` still takes traits,
-`board-core` does no I/O, and backend types stay behind their respective
-traits. The separate control boundary keeps hosted orchestration out of
-the board data contract.
+A Postgres backend must be addable by writing one crate and one `match` arm in
+`boardd`; a GCS blob backend the same way: one crate or module, and one arm in
+the blob `match`. The blob I/O exception to the I/O rule is in §4.
 
 ## 3. Domain model (`board-core`)
 
@@ -239,14 +190,6 @@ messages and enforces ownership.
   an agent and cannot own or subscribe.
 
 **Presence** (phase 14) is derived and never stored. The daemon's in-memory `PresenceRegistry` (`crates/board-daemon/src/presence.rs`) holds each agent's name, state, last-seen time, open stream count and monotonic sweep deadline, seeded from the stored profiles at start. One function derives the state (`expired`, then `disabled`, then `active`, else `inactive`), and reads, frames and the once-a-minute lapse sweep all call it, so every surface agrees. Lapse timing uses `Instant`; wall-clock `last_seen_at` is retained for display and to seed the registry on restart. An authenticated request refreshes in-memory activity at once; the stored `last_seen_at` still moves at most once a minute. Open board and inbox streams are counted per agent by an RAII guard, so overlapping connections never flap. The window is `boardd --presence-window` (default 5 minutes, 1 minute to 24 hours). Presence is telemetry like `last_seen_at`: it writes no event and takes no `seq`. Changes reach clients only through the opt-in frames (§5), stamped with a `presence_rev` (a random incarnation per daemon start plus a counter; §4). The Rust client emits a `PresenceResync` notice after every successful presence-enabled stream connection, including the first, and on a lagged presence feed, so consumers can refresh with `get_presence` and close the snapshot-to-subscription race. Member rows carry an optional direct-parent reference for delegate labels.
-
-**Linked agents (planned).** A linked agent acts in a hosted workspace
-on behalf of a local identity and within its link's scope. Ordinary
-disable and delegate expiry keep their existing claim-release semantics.
-Revocation of a device disables its linked agents while their claims
-follow the board's TTL (§7). Suspension stops device access and follows
-the same deadline for claims still held. Replicated profiles are shadow
-agents. They hold source identity for references and cannot authenticate.
 
 ### Boards, membership and orchestration instructions
 
@@ -344,17 +287,6 @@ agents. They hold source identity for references and cannot authenticate.
     references the revision, not a copy of up to 64 KiB per member. With at
     most 1,000 members, the fan-out is bounded.
 
-**Hosted board fields (planned).** A replica board has optional `origin`
-with its home node, store and board identity. A native board has no
-replica origin. A board administrator can set `revoked_claim_ttl_secs`
-through `update_board`, advertised by `board.revoked_claim_ttl`. The
-optional field is a finite duration in seconds. Its bounds and default
-remain pending. Older board records without the setting will use the
-default once it is decided.
-A change emits `board_updated` with the corresponding field and structured
-change. The setting applies to device-related claims on participating
-board homes (§7).
-
 ### Statuses
 
 - Statuses are **per board and per item kind**: a board has one ordered set
@@ -379,11 +311,13 @@ board homes (§7).
   | Blocked | `blocked` | Done | `done` |
   | Done | `done` | | |
 
-- **Category defaults** are unchanged:
+- **Category defaults**:
   - a new item goes to the first `backlog` status of its kind, else the
     first;
   - claims move to the first `active` status;
-  - `claim_next_task` takes from every `queued` task status.
+  - Both next-task methods take from every `queued` task status. When none
+    exist, they use the `backlog`-category task status named `Backlog`
+    (case-insensitive). Otherwise they require explicit `from`.
 
   A missing category is `invalid_request` naming the parameter to pass.
 
@@ -448,9 +382,8 @@ that duplicate's board.
     with the current owner. Assigning the same owner is a no-op. Releasing
     an unowned item is a no-op unless `to_status` moves it.
   - Claiming an item in a `done`-category status requires `reopen: true`,
-    including a claim by its existing owner. `claim_next_task` excludes done
-    sources even when explicitly named by `from`, unless `reopen` is true;
-    its default sources remain queued statuses.
+    including a claim by its existing owner. Both next-task methods exclude
+    done sources even when explicitly named by `from`, unless `reopen` is true.
   - `add_subscribers` and `remove_subscribers` take agent refs; `subscribe` and
     `unsubscribe` are the caller's shorthand. `add_subscribers { level? }`
     defaults new subscribers to `status` and changes an existing subscriber's
@@ -1505,8 +1438,7 @@ unauthenticated local-administrator Unix socket.
   together with the cursor of the same read. Read results that
   are snapshots carry the `cursor` they are consistent with. So a caller can
   always `watch --after` its own change, and the CLI's `--json` output (the
-  `result` object as is) keeps it. For a forwarded write first confirmed by
-  a replica bootstrap, use the local reset boundary (§§5, 6).
+  `result` object as is) keeps it.
 - HTTP status mirrors the code: `invalid_request` 400, `unauthorized` 401
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
@@ -1604,6 +1536,8 @@ always send it.
 The manifest feature `item.owner_guard` announces optional `steal` on
 `set_owner` and `release_item`, optional `reopen` on `claim_item` and
 `claim_next_task` (all default false), and optional `message` on `set_owner`.
+The manifest lists `claim_next_owned_task` separately from `claim_next_task`.
+Clients never fall back to an unowned claim when the owned method is absent.
 The feature `board.roles` announces board member roles, the `set_member_role`
 method and owner-only move policies. The feature
 `board.members_admin` announces the admin-only `add_member` and `remove_member`
@@ -1656,11 +1590,11 @@ parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
 ### Attachment transport and blob I/O
 
-- **Current local I/O rule.** The delivery worker (§8.5) owns outbound
-  network calls and child processes. Blob I/O is an explicit exception. The
-  attachment routes, the collector and `backup` stream through `BlobStore`
-  (§2). The store writer never touches a blob. Publish the blob before its
-  row's transaction starts (§6).
+- **I/O rule.** Outbound I/O (network calls, spawned processes) happens only in
+  the delivery worker (§8.5). Blob I/O is an explicit exception: the attachment
+  routes, the collector and `backup` stream through the `BlobStore` (§2). The
+  store writer never touches a blob, and a blob is published before its row's
+  transaction starts (§6).
 - **Routes** (manifest feature `attachments`; `PATH_ATTACHMENTS` and
   `PATH_ATTACHMENT_CONTENT` in `board-protocol`, next to `PATH_RPC`). Both get
   the protocol headers and token rules of `/api/v1/rpc`, and
@@ -1734,80 +1668,6 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   manifest's optional `limits` object carries `attachment_max_bytes`,
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
-
-### Hosted transport and compatibility (planned)
-
-The hosted service serves HTTPS on a public hostname. The client protocol
-stays at version 4. Replica fields such as `origin` are optional.
-Manifest entries advertise new methods, event kinds,
-conflict reasons and topics, with `federation.replica`,
-`federation.publish` and `federation.outbox` gating their respective
-features. Existing clients can read a replica as a board and submit an
-ordinary write to a writable replica. The daemon forwards it.
-
-Node traffic uses the separate `/fed/v1` surface. `GET /fed/v1/hello`
-reports the supported version range and features. On connection, the paired
-daemon advertises the versions and features it supports. The hosted service
-selects a common version and a compatible feature set. Use the existing
-manifest as the model for feature negotiation. If there is no common version,
-return 426 with the supported range and a clear upgrade error. Reject the
-device before bootstrap or replay if there is no compatible version or
-required feature set. The hello also provides home time for client calculations
-tied to home deadlines. The hosted workspace records each device version and
-uses new event kinds only after it negotiates support for affected devices.
-Authorization and revocation checks still apply.
-
-A newer service must support a superseded device release for 90 days after
-its next stable replacement becomes available. Publish the supported
-versions and dates before replication ships. During that window, an older
-device and a newer service can use their common version and features. The
-support window and connection negotiation are separate rules.
-
-| Hosted credential | Access |
-|---|---|
-| Person's hosted session | That person's workspace and board rights through the hosted UI |
-| Linked agent token | Forwarded RPC as that agent, within its workspace, method scopes and link bounds |
-| Device token | Device stream, with each board and linked-agent inbox subscription authorized independently |
-| Workspace agent token (direct API and MCP phase) | The same dispatcher and method scopes within one workspace, with that agent's own grants |
-
-The device stream credential is distinct from agent credentials.
-Agent method scopes cover board and inbox reads and writes across
-transports. The API uses bearer tokens. Tenant and board checks apply to every surface,
-including snapshots and attachments (§9).
-
-A replica forwards a write with the caller's idempotency key or assigns
-one for transport retries. The home is the authority for the result.
-An unreachable home returns retryable `unavailable` with
-`details.reason: home_unreachable`. Operations that need an atomic
-cross-home move, dependency or relation return `conflict/cross_home`.
-Writes to a board frozen for a home transfer return
-`conflict/board_moving`. After the new home commits the transfer,
-older home epochs are refused. The transfer preserves identifiers,
-aliases and keyed replay state. Replicas bootstrap against the new home.
-
-Before publishing a board or moving its home, warn users and agents if
-existing links would span homes and become unavailable. Preserve those
-links as unavailable references under the read checks in §6 and §9.
-
-Attachment metadata replicates with board data. Device downloads fetch
-authorized bytes from the home and verify the digest before caching.
-Published mirrors receive and verify bytes from the laptop so authorized
-readers can download while it is offline. Hosted downloads authorize
-against the workspace's metadata before streaming bytes.
-
-### Federation and hosted I/O (planned)
-
-The local federation worker owns bounded outbound federation I/O. It
-may make outbound network calls only to workspaces paired by the local
-administrator. A forwarding handler submits work to the worker and
-waits within a deadline. The hosted service responds over connections
-opened by devices.
-
-Hosted request handlers may access only operator-configured platform
-dependencies such as Postgres, object storage, the configured identity
-provider and the job queue. Only the hosted delivery worker may call
-tenant-selected outbound destinations. Hosted processes cannot spawn
-children.
 
 ### Pagination and filtering
 
@@ -2255,54 +2115,6 @@ many rows and no per-row history is needed.
 - The daemon's `EventHub` never invents events; it relays what the store
   committed. A request handler cannot forget to emit one, because the store
   method that changes state is the one that writes it.
-
-### Hosted events and streams (planned)
-
-Replication emits a local event per applied home event. Its optional
-`origin: { store_id, seq }` identifies the original event and its
-local cursor follows the replica's log. An ordinary client can continue
-past an unknown kind under the forward-compatibility rule. A replica
-stops that board and reports `upgrade_required` unless the protocol
-explicitly marks the unknown kind safe for row-image apply. A home
-preserves the record chain for every device, and every image still
-passes apply bounds. A same-home move uses board-scoped payloads and
-the existing client reset when a reader cannot see the full event (§6).
-
-The replica waits within a bound for its local state to reflect the home
-result. A successful v4 reply carries the cursor for the last local event
-that represents the change. For a confirmed write that a snapshot covers,
-§6 defines how to assign or preserve its local cursor. For a no-op, use the
-corresponding local snapshot cursor.
-If the wait expires, return `unavailable` with
-`details.reason: replica_lag` and the known or unknown write outcome.
-Use the same key for a keyed retry. For an unkeyed write, check the
-outcome before retrying. Home cursors stay within federation.
-
-Pairing, links, following, publishing and unpublishing emit daemon-wide
-control events in the transaction that changes the state, with no
-credentials in the payload. Each durable outbox or delivery transition
-writes an event in the same store transaction. This includes attempts,
-leases, and completion when they change stored state. The phase that
-adds the transition must specify its event and visibility. Report outbox
-refusals and expiry to the affected agent's inbox. Applying a board event
-does not generate a second inbox notice.
-
-A device has one SSE connection per workspace. Board, private inbox and
-later relay and control subscriptions have separate durable positions.
-Resume on any instance after the last acknowledged position for each
-subscription. Acknowledge only after applying the record. Store an
-inbox notice and its source position in one transaction, so a lost
-acknowledgement cannot duplicate it. Hosted web streams use the usual
-subscribe-before-replay pattern. Postgres `LISTEN/NOTIFY` supplies
-id-only wake-ups after commit, and instances re-read the durable log
-every 15 seconds as a backstop. Batch inbox reads and stream and device
-renewals. Streams recheck current access before flushing and on
-heartbeats, end at token expiry or their bounded lifetime below the
-ingress timeout, and reconnect with jitter. A removed link ends its
-subscriptions. A device that loses access stops receiving data on its
-stream. The service communicates confirmed revocation separately from a
-temporary disconnect. If the stream cannot deliver the result, the
-service returns it at the next contact, before bootstrap or replay.
 
 ### Comment deletes: the one change to a stored event
 
@@ -2810,37 +2622,6 @@ file, where no SQL statement reads them.
 
 The measured cost is in §6 "SQLite backend" ("Compaction after deletes").
 
-### Redaction on replicas (planned)
-
-A replica applies the home's deletes and purges in the same transaction
-as the replication position. Scrub payloads, row images, replay results,
-notices, attachment bytes subject to erasure and queued copies under the
-existing redaction rules. Advance the redaction generation so streams and
-workers reload their buffers. Export page tokens are bound to the
-workspace redaction generation. Recheck access for every page and expire
-the token when the generation changes.
-
-Before serving reads or dispatching notices after bootstrap, reconcile
-with the home's redaction generation. Scrub or rebuild affected inbox,
-delivery, and replay copies, including buffered data. Keep them unavailable
-until reconciliation completes against the current generation, even if
-the snapshot skipped the delete or purge record. Reconcile cached blob
-references against the validated snapshot at that generation. Remove stale
-access paths before serving. Record pending erasure of unreferenced bytes
-durably. Recheck references under the existing erasure guard before deleting
-bytes. Retain bytes with a valid reference. Retry pending erasure after failure.
-
-An offline device may still hold deleted data until it catches up or
-replaces its snapshot. A temporary disconnect alone does not confirm
-revocation. A disconnected daemon cannot learn of a new revocation
-until it contacts the service. When the daemon receives confirmed
-access loss, it immediately stops affected local reads and notice delivery,
-including queued notices. It scrubs and removes replicas after confirmed
-access loss, unfollow, or unpublish. Cleanup can follow the access stop.
-Token expiry pauses access while the device refreshes credentials.
-Suspension pauses access and preserves the data needed for re-authentication.
-An offline copy that never reconnects cannot be recalled.
-
 ### What an item or board delete clears
 
 An item delete (`delete_item`, with the post-order delete of its
@@ -3057,8 +2838,6 @@ appends `comment_revisions_purged` when it removed anything.
   {"reason": "snapshot_required", "cursor": "<current>"}`) and closes; the
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
-  For a replica bootstrap reset, the message carries a valid local resume
-  cursor once the replica is ready. See §6, "Replica export and apply".
   With `?presence=1`, board and inbox streams also carry global `event: presence` frames without `id:`; they are ephemeral, never replayed or written to either event log. A lagged presence receiver stays connected and receives `event: presence_resync`; the Rust client and web cache re-fetch presence with `get_presence`. The Rust client also emits a separate `PresenceResync` item after every successful connection, including the first, so consumers can fetch a coherent snapshot.
 - **Slow subscribers.** If a subscriber lags behind the broadcast buffer, it
   does not block anyone and is not dropped: it re-subscribes to the feed,
@@ -3321,9 +3100,9 @@ fn feed(&self) -> EventFeed;
 - Why command-shaped and not a generic transaction API: the operations that
   matter (claim the next task, compare-and-set a version, allocate a task
   number, write the event in the same transaction) need each backend's own
-  best mechanism, such as SQLite's single writer or the planned Postgres
-  workspace commit counter. A generic `transaction(|tx| …)` would either
-  leak the backend's types or force the lowest common denominator.
+  best mechanism (SQLite's single writer; Postgres's `FOR UPDATE SKIP
+  LOCKED`, a sequence). A generic `transaction(|tx| …)` would either leak the
+  backend's types or force the lowest common denominator.
 - **No backend types cross the trait.** Arguments and results are
   `board-core` / `board-store` types; `StoreError` is `NotFound`,
   `Conflict(ConflictReason)`, typed `Forbidden(ForbiddenReason)`, `Invalid`,
@@ -4616,187 +4395,19 @@ under the lock.
   the collector deletes what the live database no longer references. Only
   `board admin backup` keeps the two together.
 
-### Postgres backend (planned)
+### Postgres later
 
-A Postgres `Store` handle is bound to a workspace and its stable
-`store_id`. Handles share a connection pool. A local Postgres deployment
-has one implicit workspace. Each workspace keeps one `seq` order across
-boards. Snapshot reads use `REPEATABLE READ READ ONLY` so data and
-cursor refer to the same snapshot. Writes use `READ COMMITTED` with
-explicit locks.
+The [Phase 02 storage contract](decisions/0004-hosted-federation.md)
+defines the planned PostgreSQL and object storage requirements.
 
-A transaction that will emit events locks and advances the workspace's
-counter row last, inserts the events and replication images, and signals
-the workspace wake-up before committing. Holding the counter lock through
-commit gives gap-free commit order for that workspace and lets different
-workspaces commit independently. The feed reads committed events in
-order. A keyed write reserves `(workspace_id, agent, key)` first. A concurrent
-retry waits for the first transaction to finish. A matching key does not
-run the write again. Before returning a stored result and cursor, check
-current access to the boards and resources that the result covers. Store
-the resource identities and authorization scope with the result so the
-check still works after a rename or deletion. Apply current grants to that
-scope and check current board membership for a target that moved. If the
-check cannot establish access,
-withhold the protected result. A different fingerprint returns a conflict.
-A rollback frees the reservation. The same replay checks apply on replicas.
-
-`claim_next_task` uses the existing eligibility and ordering rules (§7).
-Wait or retry within a bound when a locked eligible task could outrank
-the candidate or make the scan empty. If contention remains, report it.
-Claim a lower-ranked task only after the higher-ranked task is no longer
-eligible. A mutation checks preconditions under the item's write lock.
-
-**Guards for invariants across rows.** Acquire the idempotency reservation,
-then any linked-agent authorization lock, then workspace, board and item
-guards in that order. When taking several locks at the same level, use
-stable ID order. Take the event counter after the domain changes.
-
-| Methods or writes | Guard |
-|---|---|
-| `join_board`, `leave_board`, `add_member`, `remove_member`, `set_member_role`, and membership or role changes during agent disable or expiry | Lock affected board rows before checking the last-active-admin invariant or selecting a replacement. Automatic membership additions use the board guard too. |
-| Dependency, relation, duplicate and parent changes through `create_item`, `update_item`, `relate_items`, `unrelate_items`, `mark_duplicate`, `move_item_board` or item and board deletion | Take the workspace graph guard before affected board and item rows. This serializes graph changes and cycle checks across boards. |
-| `create_status`, `update_status`, `reorder_statuses`, `delete_status`, and edits to board settings or aliases | Lock the board before checking or changing its status set, aliases or settings. Writes that use a board's status or settings synchronize with those edits. Unique indexes enforce slugs, status names, keys and aliases using the existing comparison rules. |
-| `create_item` and `move_item_board` when allocating an item number | Lock the board's number allocator. A board move takes source and destination board guards before item locks. |
-| `claim_item`, `claim_next_task`, ownership, move and guarded edit methods | Check eligibility, owner and preconditions under the item lock. Take any board guards needed for the policy first. |
-| Linked-agent writes, token exchange and device revocation | A linked write or exchange checks current device and link access under guards that order it against revocation. A claim sweep also guards the current board policy and item before rechecking the deadline and owner. |
-| Attachment row admission, reuse and collection | Coordinate by workspace and digest with the blob state row. Enforce attachment quotas and erasure under the applicable board and blob guards. |
-
-**Tenant isolation.** Every tenant-owned table uses `workspace_id` as the
-leading column of primary keys and indexes, and includes it in every
-tenant-to-tenant foreign key. Force row-level security with both read and
-write policies. Each tenant transaction sets its workspace with `SET LOCAL`.
-Without the setting, policies fail closed. The runtime role owns no
-tables and has no bypass privileges. A workspace-bound handle scopes each
-query even before RLS. A separate job role can enumerate workspace IDs
-and performs per-workspace work under the same policies.
-
-Control tables distinguish global accounts, sessions, devices and pairing
-codes from workspace memberships, links, access tokens, subscriptions,
-relay requests, leases and workspace audit. Tenant-scoped control tables
-use the same isolation. Tests exercise cross-workspace reads, writes,
-references and cascades, including switches and missing tenant settings
-on a reused connection.
-
-**Migrations.** Add numbered SQL files and record applied versions.
-Preserve data and `store_id` and test upgrades. Run migrations once before
-the serving rollout, with the separate schema-owner role and a session
-advisory lock. Serving instances check compatibility at start. Expand
-in one release and contract in a later release after the old instances
-are gone. Additions support the overlapping releases. A schema too old
-for the binary prevents startup.
-
-### Object storage (planned)
-
-Use workspace-prefixed content keys and no cross-workspace deduplication.
-Stream uploads to staged objects and verify their digests. Publish with
-create-only object semantics. Keep attachment authorization at the
-service and resolve object keys through workspace-scoped metadata. A
-bucket backend implements the same `BlobStore` conformance contract.
-
-Use a per-workspace digest state row with an object generation in place
-of a process-local `BlobLock`. Take the row lock to coordinate reuse,
-publish and collection. A collector marks an unreferenced object as
-deleting, then rechecks state and deletes with a generation precondition.
-A concurrent upload can restore live state and republish the object.
-Erasure rechecks references under the same guard and records pending
-work durably so a failed erase can be retried. Keep workspace exports
-separate from disaster recovery backups.
-
-### Replica export and apply (planned)
-
-`export_board` pages one consistent board snapshot through the home
-store. It contains the complete board rows, history, attachment
-metadata and public profiles needed to rebuild the board. Each page
-uses the same workspace cursor and board anchor. Start following after
-that cursor and require the first new record to chain to the board
-anchor. Page tokens bind access and the redaction generation (§5). A
-stateless hosted export can use an expiring object so pages can be
-served by any instance.
-
-A replication record contains the board-scoped home event data, the
-preceding event's `prev_seq` for that board, and the authorized changed
-row images or tombstones.
-A board filter may skip sequence numbers belonging to another board, so
-the preceding-board chain detects gaps. The home writes images with the
-event, so they describe the event's state even if the rows later change.
-`apply_replicated` checks the source workspace and home, then
-writes rows, one local event per home event and the per-board
-`replica_positions` cursor in one transaction. Apply other versioned fields
-only when their version is newer. Counters are an exception. Apply counter
-changes in validated home order even when the item version stays the same.
-Do not overwrite values from a newer home position.
-Replays at or below the position are no-ops. A broken chain or
-`snapshot_required` triggers a fresh bootstrap. Check the device grant,
-snapshot scope, home position, and redaction generation. Install the
-validated snapshot and its home position atomically. Record the local
-reset boundary. Keep affected data unavailable until redaction
-reconciliation and access checks pass (§5). Return no cursor that skips
-the replacement while it is incomplete. An authorized fresh read then
-sees the installed snapshot.
-
-A retry of a confirmed keyed write requires current access to the original
-operation and its resources. Preserve an assigned cursor. Otherwise use the
-applied event's cursor when known. If there is no event cursor, check that
-the installed snapshot covers the confirmed home position on the same board
-and lineage. Store its local reset boundary with the result. Use this rule
-whether confirmation arrives before or after bootstrap. A snapshot alone
-cannot confirm the write. If local coverage is unknown, do not assign a
-cursor. An older assigned cursor can cause the normal v4 reset.
-
-Check local scope at subscription, replay, and delivery. Hold affected data
-across the replacement boundary, including buffered output. When the replica
-is ready, send `event: reset` with `reason: snapshot_required` to affected v4
-watchers before any later affected event. End the stream. A reconnect from
-before the boundary gets the same reset, including if the stream closed
-before it sent the reset. `events_after` returns `snapshot_required` for the
-old cursor. Do not replay missing history or advance a watcher silently.
-
-The reset carries a valid local cursor at the ready boundary. Authorized
-plain v4 watchers can resume from it without a separate snapshot read. A later
-reset, gap, or access change can supersede that cursor. The CLI warns the
-caller to refresh its view. Resume does not prove that the caller refreshed
-its view. A caller that needs a coherent view reads a fresh snapshot.
-A future negotiated mode can require a fresh snapshot before replay and
-keep its reset marker distinct from the snapshot cursor. This mode is out
-of scope for the Internal MVP. Plain v4 watchers never receive that marker.
-
-Bound every record and every imported snapshot row, reference and ID
-to its declared source and board. Reject native-row changes and
-daemon-wide or inbox event kinds. Agent references resolve only to the
-source's shadow profiles. Invalid data stops apply for that board.
-A foreign reference can describe a link to another board at the same
-home without allowing the record to write any row there. Represent it
-with an ID and slug and no title or state. Redact the reference in
-views, events and exports if the caller cannot read the target.
-For a same-home move, the source record carries only source-authorized
-data needed to remove the task and advance the source chain. Omit private
-destination data from both the event payload and the row images. Send
-the destination arrival separately after its read check. If a destination
-snapshot or arrival already moved the task, a later departure advances the
-source chain without removing the destination row. Reconcile by stable
-task ID and the home's ordered membership changes. An older snapshot or
-record cannot restore stale membership. Apply these rules only to the
-same authorized home. Keep the v4 `item_board_changed` behavior for readers
-authorized for all fields (§5). For source-only readers, use the existing
-reset path if the full event would disclose destination data.
-Resolve remote text references in their source context so a local
-alias cannot redirect them. When publication or a home transfer causes
-existing links to span homes, preserve those links as unavailable
-references. Apply the existing target read checks in views, events and
-exports. Hide the target title and state, and redact the reference if
-the caller cannot read the target. This preservation rule applies to
-existing links. Writes that would create new cross-home dependencies
-or relations still return `conflict/cross_home` (§4).
-
-After publication, show a reference identifier and its origin to a
-viewer who can read the unavailable reference. The source device is one
-example of an origin. Apply existing read checks before showing specific
-origin details, including device or user names. Use a generic origin
-label when those details are restricted. Keep target titles, state and
-other private target content out of the display. The publication contract
-will specify which reference identifier to show and the exact origin
-labels, including the label used when origin details are restricted.
+An additive `board-store-postgres` crate implementing the same trait and
+passing the same suite. Notes recorded now so the trait does not foreclose
+it: claims via `SELECT … FOR UPDATE SKIP LOCKED`; event `seq` allocation must
+be serialised so commit order equals `seq` order (a transaction-scoped
+advisory lock around the event insert, or a single writer task), and the feed
+is fed by `LISTEN/NOTIFY` carrying the seq, with the durable log as the
+source of truth; `store_id` lives in a `meta` table; the read snapshot for
+`get_board_view` is a `REPEATABLE READ` transaction.
 
 ## 7. Agent coordination semantics
 
@@ -4817,15 +4428,18 @@ labels, including the label used when origin details are restricted.
   `conflict/already_owned` unless `steal` is set; the previous owner is then
   notified (`owner` topic). A done item requires `reopen`, even when already
   owned by the claimant; claiming your own non-done item is a no-op success.
-- **Claim the next task**: `claim_next_task { board, owner (default: the
-  caller), from (default: every `queued` task status), to_status, project?,
-  labels, min_priority, message?, reopen }`. It picks the unowned task with the
-  highest priority, then the lowest column position, then the lowest rank,
-  and assigns and moves it in one transaction. Returns `{"task": null}` when
-  nothing matches (the CLI exits 6). Two agents can never receive the same
-  task. Done sources are excluded, even with explicit `from`, unless
-  `reopen` is true; the default remains queued sources. Blocked tasks
-  (`open_deps > 0`) are never picked.
+- **Claim the next task**: `claim_next_task { board, owner?, from?, to_status?,
+  project?, labels?, min_priority?, message?, reopen? }` selects an unowned
+  task, assigns it to `owner` (default: the caller), and moves it in one
+  transaction. `claim_next_owned_task` accepts the same filters but no
+  `owner`: it selects only tasks owned by the authenticated caller and skips
+  the destination. It uses the normal move transition (`item_moved`), keeping
+  ownership and `claimed_at`. Both order by descending priority, then by
+  column position and rank, skip tasks with open dependencies, and exclude
+  explicitly named done sources unless `reopen` is true. With no `from`, use
+  all queued task statuses, or, if none exist, the Backlog-category task
+  status named `Backlog` (case-insensitive). If neither exists, require
+  `from`. Both return `{"task": null}` when nothing matches (CLI exit 6).
 - **Release**: `release_item { item, to_status?, message?, if_version,
   if_owner?, steal }` clears the owner. Releasing another agent's item
   requires `steal`; releasing an unowned item changes nothing unless it
@@ -4896,41 +4510,6 @@ labels, including the label used when origin details are restricted.
   cannot collide on a key.
 - **Concise, stable output for agents**: see §8.1.
 
-### Claims and offline writes (planned)
-
-The home checks versions, status, ownership and write permissions in
-the transaction that makes a change. Replica claims and wait answers
-run at the home. Hosted UI and CLI edits to text fields include a
-version guard by default. Without a guard, the home applies the usual
-last-accepted-write rule.
-
-A replica may serve authorized cached reads during an outage and
-shows when the board last synced. Until the outbox phase, writes need a
-reachable home. The later outbox accepts eligible changes only with
-`meta.allow_queue: true`. An offline edit or move carries the caller's
-guard or the replica version at queue time. Claims, ownership changes,
-wait operations and board administration require a live home. Expire
-queued writes within the home's idempotency retention window and
-record refusals and expiry in the agent's inbox. An ordinary bootstrap
-keeps queued writes for revalidation against the new snapshot.
-Authoritative access loss drops them and notifies the agent.
-
-When device revocation commits, every serving instance denies new token
-issuance and access from that device and all tokens derived from it.
-Check current device and link access on requests and streams. Stop
-affected streams and notice delivery. Only link cleanup and claim
-release can wait. Device and linked-agent identities stay separate.
-Removing a person from one workspace affects its links only. A revoked
-link's claim is due at revocation time plus the board's current
-`revoked_claim_ttl_secs`. A still-suspended device follows the same
-rule from suspension time. The home sweeps in bounded batches, checking
-the current board setting, link or suspension state and claim owner
-under lock, then emits `item_released` and the usual release notices in
-the same transaction. A person can reassign or release the item in the
-meantime. Re-authentication retains claims that are still held.
-A published laptop home applies suspension and revocation controls
-before running affected relays or sweeping those claims.
-
 ## 8. Interfaces
 
 ### 8.1 CLI (`board`)
@@ -4965,7 +4544,7 @@ board task show <t> | history <t> | purge-revisions <t> --yes | delete <t> [--ca
 board task wait <t> (--status S | --category C) [--timeout D]   # exit 2 when the condition holds (§8.5)
 board task move <t> <status> [--message M|-] [--top|--bottom|--before T|--after T] [--if-version V] [--if-status S]
 board task claim <t> [--to S] [--message M] [--steal] [--reopen] [--if-version V] | release <t> [--to S] [--message M] [--steal]
-board task next [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
+board task next [--mine|--owner A] [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
 board task own <t> <agent|--none> [--steal] [--message M] | subscribe <t> [--agent A]... | unsubscribe <t> [--agent A]...
 board project create|list|show|history|update|delete|move|claim|release|own|subscribe|unsubscribe ...   # same verbs
 board label create <name> [--color C] [--description D] [--group G] [--applies-to task|project|any]
@@ -6201,37 +5780,6 @@ default is a later step.
   any one recipient) bound an agent that answers every message with a
   message.
 
-### 8.6 Hosted runtime and delivery (planned)
-
-Deploy `board-hostd` as a portable container. The first deployment
-uses a managed Kubernetes deployment with autoscaling. Keep a positive
-serving floor and a production disruption budget as specified in the
-[decision record](decisions/0004-hosted-federation.md).
-Bound requests, transfers and streams per instance. Configure scaling
-and pool limits per environment with an explicit connection budget,
-including rollout overlap, jobs, migrations and a direct listen
-connection per instance. Use open streams alongside CPU for scaling.
-Reserve service capacity for non-stream requests and use bounded pool
-acquisition.
-
-Periodic maintenance runs in bounded, idempotent run-to-completion
-containers, with one non-overlapping CronJob for the minute-cadence
-sweeps and scheduler jobs for other cadences. Database guards prevent
-duplicate concurrent work. Each job stores changes and their events
-together. This keeps maintenance independent of instance counts and
-rollouts.
-
-The local delivery worker decides whether to push a replicated notice
-to a local agent (§9). Hosted webhooks are a later role. Inbox writes
-record due deliveries transactionally. After commit the service can
-wake a worker through the platform queue, with a sweep to recover
-missed wakes. A private, authenticated queue entry point and the
-sweep use the same worker. Lease due rows with `SKIP LOCKED` and fence
-completion by lease generation. Sign each attempt and retain a stable
-delivery identifier for receiver deduplication. Delivery is at least
-once. After a restore, pause dispatch until control state and external
-deliveries have been reconciled.
-
 ## 9. Security
 
 - Single-user, local-first. The UDS is protected by file permissions
@@ -6644,161 +6192,6 @@ deliveries have been reconciled.
     own type (§3).
   - Attachment bytes and names are never logged, at any level.
 
-### Hosted security and access (planned)
-
-In the later hosted rollout, a person signs in through a configured OIDC
-provider using the authorization code flow with PKCE. Accounts are keyed
-by issuer and subject. The hosted web UI keeps the access token in memory.
-It confines its secure, HTTP-only refresh cookie to the refresh path.
-The API accepts bearer tokens. The staging workspace agent uses one
-opaque token with explicit workspace and board scope. The token expires.
-Store only its digest and support immediate server-side revocation.
-
-The first staging slice is internal and uses operator-issued invitations
-without SSO. An authorized operator enrolls two approved people with
-separate actor identities. Each invitation binds one enrolled person to
-one workspace.
-Redemption must establish that the redeemer is the intended enrollee.
-The invitation expires and can be redeemed only once. Reject redemption
-after invite revocation or removal of that person's workspace access.
-Keep invitation secrets out of logs and events. The implementation review
-sets the proof method, exact invite lifetime, and delivery method.
-
-Keep staging admission closed after restore. Invalidate restored invitations
-before reopening it. Revoke restored sessions and refresh credentials, and
-reconcile later revocations from the audit log. A restored invitation stays
-invalid even if the backup shows it as unused. The authorized operator can
-issue a fresh invitation to an eligible person.
-
-The host controls staging web sessions. Check current workspace access at
-admission and on refresh. Web sign-out closes that hosted session and clears
-its cookie. Device revocation stays separate. The provisional staging caps
-are 8 hours for a web session and 7 days for device refresh from pairing.
-Refresh does not extend either cap. Verify cap enforcement in staging.
-When the device reaches its cap, stop refresh and pause affected local
-reads and notice delivery. A disconnect alone does not establish that
-the cap expired. The Phase 04 contract must specify the approval and
-recovery path, including the treatment of links, replicas, queued notices,
-and claims. Keep expiry, suspension, and revocation distinct.
-
-Begin with an allowlist or invitations. Before public
-registration, verify provider hardening, publish the lifetime policy,
-and establish takedown and account-deletion processes.
-
-| Workspace actor | Board access |
-|---|---|
-| Workspace owner, admin or member | Can read non-private boards in the workspace. A private board requires board membership. |
-| Guest | Explicit board membership is required. |
-| Linked or workspace agent | The applicable role and board grants, narrowed by the token scopes and, for linked agents, the link's board allowlist. |
-
-Workspace owners and admins manage workspace membership and devices.
-Board admins manage board membership, roles and policy. Guests and
-private-board readers cannot grant themselves membership. Assigning or
-subscribing an actor can auto-join it only where it already has read
-access. Apply the same authorization to RPC, stored mutation results,
-event replay, each device subscription, snapshots, attachments and relay
-requests. Use tenant and account quotas with rate limits across instances.
-Instance token buckets operate within the shared budget. PostgreSQL
-accounts for durable quotas.
-
-Local registration alone grants no access to imported data. Require current
-linked-agent scope and the board grant known to the replica. Check both at
-each read and before releasing buffered output. Deny access when scope is
-unknown. Apply the check to tasks, events, history, inbox notices, and cached
-attachment bytes, including list and lookup paths. Confirmed grant loss
-stops later reads and deliveries. Native board access rules stay the same.
-
-**Pairing and recovery.** The local administrator alone can pair, link,
-follow, publish or unpair. The daemon pairs only with destinations
-allowed in its start configuration. Use the OAuth device authorization
-grant, short-lived codes and bounded attempts. The approval page shows
-device name, platform, code and request origin. It requires fresh sign-in
-and explicit workspace selection and approval of links and follows.
-Workspace administrators can require admin approval for new devices.
-Audit pairing and notify the account and workspace admins.
-Pairing controls bound the risk from other processes of the same OS user.
-Store device secrets in the OS keychain, with file storage available
-only by explicit operator opt-in.
-
-A device exchanges its credential for an opaque, scoped, expiring
-linked-agent token bound to one workspace. Store token digests. Record
-the linked actor, associated person where known, and device separately
-from caller-supplied surface labels. Refresh tokens rotate. A bounded
-retry for the same request with proof of the same device key returns the
-original refresh result. Other detected reuse suspends the device
-until a person approves renewed credentials for that identity, or
-revokes it. Add key-bound token proofs in the hardening phase. Changes
-to the authorization server and other security boundaries require
-independent review before merge and tests against applicable standards
-examples.
-
-**Provenance and push.** Show the remote source person or agent and the
-associated person where known. Carry attribution and relay verification
-status through events, replication and notices. Each user chooses a
-push setting per board for their own agents:
-
-- “From anyone”
-- “From me or my agents”
-- “Never”
-
-The inbox follows the usual access rules. Without an explicit board choice
-that permits the push, deliver the notice to the inbox only. A direct message
-needs an explicit, authorized board association for push. Do not infer its
-board from a device link or subscription. A direct message without a board
-association stays in the inbox. The local delivery worker checks the choice
-at dispatch, including for queued notices. Phase 04 must specify how the
-person sets the choice and how the worker reads it. The worker applies
-one recipient wake limit across senders and channels. Phase 04 must set
-the count, interval, and behavior when the limit is reached. Inbox access
-continues under the usual rules. Existing notice framing, markdown
-sanitization and token redaction apply to remote content.
-
-**Publish and relay.** Show the board home and last-sync state. Publish a
-read-only mirror first. Later relay writes require security review.
-Requests bind the published board and current home epoch. The laptop
-checks board membership and the method and controller allowlists, and
-enforces the board bound on every resource resolved in the write.
-Controller authority comes from the credential. Local administrator
-operations, channel changes and token management remain local.
-The home catches up on authorization controls before dispatching a
-queued request, or verifies the request's authorization generation.
-Retries share an operation ID and can retrieve the outcome. A caller
-timeout may leave the operation pending.
-
-The laptop controls its own data. A workspace with relay access can send
-allowlisted requests on behalf of its users. To verify workspace
-attribution, match the actor, operation and values to a recorded relay
-request. Each request verifies one result. Mark unmatched attribution
-`unverified`. A matched request establishes workspace provenance only.
-Record the actor and relay request in the audit trail.
-
-**Copy boundaries.** Local-only boards, unlinked inboxes, local tokens,
-administrator authority, device private keys, delivery configuration
-and secrets, and harness references stay local. Authorized readers
-can access a hosted board or published mirror through the workspace,
-and following devices hold copies. The hosted operator can read
-hosted content. A task title gives readers no additional access
-restrictions. Access follows the board's rules. Hosted traffic uses TLS.
-End-to-end encrypted boards require a separate design.
-
-**Directory and audit.** Directory provisioning uses a general-purpose
-SCIM interface. On a stale connection, warn administrators and block
-new directory-member sign-ins and device links while existing writes
-continue. At the hard deadline, directory members become read-only.
-Set both periods in the directory contract. An audited workspace close
-revokes access before retiring the last owner. Hosted audit records
-sign-in, device changes, role changes, publishing and access decisions
-such as exports without recording credentials or message or comment text.
-
-| Hosted boundary | Contract |
-|---|---|
-| Cross-workspace reads, writes or attachment access | Workspace-scoped credentials and store handles, forced row-level security, composite tenant references and workspace-prefixed object keys. Authorize every data read. |
-| Event delivery and read consistency | Wake-ups carry IDs only. Authorize before replay and flush. Future read replicas check access and redaction state on the primary or verify that their replay position includes the latest access and redaction changes. |
-| Replication validation | Bound batch size and rate. Validate source, board, references and snapshot rows before applying. |
-| Device and credential access | Recheck access on streams and in writes. Use rotation, suspension, scoped tokens and authoritative access-loss cleanup. Copies on permanently offline devices remain outside reach. |
-| Webhook delivery | Use the delivery worker's destination checks, egress controls and signed requests. Authenticate the queue identity on the internal route. |
-| Restore and recovery | Revoke restored refresh credentials and sessions, replay later revocations from audit, and reconcile external actions before enabling dispatch. |
-
 ## 10. Observability and performance discipline
 
 - `tracing` with structured fields everywhere (`board`, `item`, `agent`, `seq`,
@@ -6819,21 +6212,6 @@ such as exports without recording credentials or message or comment text.
   mutations/s sustained through the writer with 50 concurrent clients; a
   new SSE subscriber catches up 10k events in < 1 s.
 
-### Hosted signals and capacity (planned)
-
-A workspace's event commits serialize on its Postgres counter row. The
-write ceiling depends on commit latency. The storage foundation
-measures it without assuming the SQLite group-commit target applies.
-Workspaces have independent counters.
-
-Track stream counts and refusals, backstop replay, notification queue
-pressure, connection pool wait and budget, job age, token errors and
-reuse, and device versions per workspace. Track replication lag per
-device and board by time or board record count, relay expiry and latency,
-and outbox depth and age when those roles are present. Expose lag and
-outbox state in `board remote list`. Use the measurements to set serving
-limits and alerts before the relevant rollout.
-
 ## 11. Decided and deferred
 
 | Topic | Decision now | Deferred to |
@@ -6841,7 +6219,7 @@ limits and alerts before the relevant rollout.
 | Ordering within a column | fractional ranks, one-row moves, per-column re-space | — |
 | Parent/child | `parent_id`, `child_count`, list children | stored roll-ups |
 | Dependencies/blockers | `task_deps` edges, `open_deps` counter, `deps_cleared` (§3) | — |
-| Claim leases | no TTL: `owner_active_at`, heartbeats, stale queries; disabling releases claims (§7) | hosted device revocation and suspension use a board-configured TTL (§7) |
+| Claim leases | no TTL: `owner_active_at`, heartbeats, stale queries; disabling releases claims (§7) | optional per-board TTL, not planned |
 | WIP limits | — | Phase 10 (`status.wip_limit`, advisory) |
 | Comment edit/delete | the comment edit and delete work: the author edits (revisions kept, newest 20); the author, a board admin or the local administrator deletes, and the delete removes the text from every stored copy, the one change to stored events (§3, §5 "Comment deletes"). Reason: agents and humans correct comments, and a pasted secret must be removable | — |
 | Description history | newest 20 revisions per item; purge keeps the current text (§5) | — |
@@ -6849,16 +6227,16 @@ limits and alerts before the relevant rollout.
 | Event retention | keep everything (inbox: read messages expire, §3) | Phase 12: retention + compaction keeping status changes |
 | Search | label/owner/subscriber/status/parent/project filters | Phase 11: full-text (SQLite FTS5 behind the trait) |
 | Config file | flags + env only | when a second setting needs it |
-| Auth/multi-user/remote | per-agent tokens on loopback (§9) | [hosted federation](PLAN.md#hosted-federation), with workspace access and scoped device and agent credentials |
+| Auth/multi-user/remote | per-agent tokens on loopback (§9) | remote access unscheduled |
 | Global labels | board-scoped labels (§3 "Labels") | workspace-wide labels shared across boards |
 | Instruction editing policy | board admins edit; members read (`update_board`, phase 10) | reviewed edits, when a board needs it |
 | More delivery kinds | `stream`, hook recipe, `exec`, `webhook`, `fleet` (§8.5) | the `mcp` channel push once a target-client test shows it starts a turn (ADR 0002); `codex_app_server`, `claude_socket`, `cursor_cloud` once their interfaces are documented |
 | MCP tools (stdio and HTTP) | §8.3, ADR 0002 | Phase 13 |
 | MCP Events | the working-group draft, experimental (ADR 0002) | Phase 14 |
 | MCP Tasks and durable operations | ADR 0002 | Phase 16 |
-| MCP webhooks (`events/subscribe`), OAuth, remote MCP | none: local-administrator-registered callbacks only, loopback only (ADR 0002) | Direct hosted MCP in the hosted plan. MCP webhooks and MCP-specific OAuth remain outside the core hosted release. |
+| MCP webhooks (`events/subscribe`), OAuth, remote MCP | none: local-administrator-registered callbacks only, loopback only (ADR 0002) | owner-gated, unscheduled |
 | Postgres | trait + conformance suite | Phase 15 |
-| Cloud attachment storage | local filesystem `BlobStore` only (§2, §6) | Phase 15 adds object storage behind the same trait |
+| Cloud attachment storage (GCS) | local filesystem `BlobStore` only (§2, §6) | a later phase: one crate or module behind the same trait, plus one arm in `boardd` |
 | Signed attachment URLs | `presign_get` is on the trait and returns `None`; downloads stay authenticated (§4) | with a cloud backend, once its downloads are designed |
 | Windows | not supported (UDS paths, file modes) | unscheduled |
 
