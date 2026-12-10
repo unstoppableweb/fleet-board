@@ -4397,14 +4397,22 @@ under the lock.
 
 ### Postgres later
 
+The [Phase 02 storage contract](decisions/0004-hosted-federation.md)
+defines the planned PostgreSQL and object storage requirements.
+
 An additive `board-store-postgres` crate implementing the same trait and
-passing the same suite. Notes recorded now so the trait does not foreclose
-it: claims via `SELECT … FOR UPDATE SKIP LOCKED`; event `seq` allocation must
-be serialised so commit order equals `seq` order (a transaction-scoped
-advisory lock around the event insert, or a single writer task), and the feed
-is fed by `LISTEN/NOTIFY` carrying the seq, with the durable log as the
-source of truth; `store_id` lives in a `meta` table; the read snapshot for
-`get_board_view` is a `REPEATABLE READ` transaction.
+passing the same suite. If claims use `SELECT … FOR UPDATE SKIP LOCKED`,
+a lock on the highest-ranked eligible row must not by itself permit a
+lower-ranked claim. See the
+[Phase 02 write guards](decisions/0004-hosted-federation.md#write-guards)
+and their conformance case.
+
+Other notes recorded now so the trait does not foreclose the backend:
+event `seq` allocation must be serialised so commit order equals `seq` order
+(a transaction-scoped advisory lock around the event insert, or a single
+writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
+the durable log as the source of truth; `store_id` lives in a `meta` table;
+the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
 ## 7. Agent coordination semantics
 
