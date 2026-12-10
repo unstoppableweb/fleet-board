@@ -332,9 +332,15 @@ fn norm(text: &str) -> String {
             chars.next();
             while chars
                 .peek()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '[' | ']'))
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
             {
                 chars.next();
+            }
+            // An array type ends in `[]`. A lone `]` closes an ARRAY literal,
+            // so it stays.
+            let mut rest = chars.clone();
+            if rest.next() == Some('[') && rest.next() == Some(']') {
+                chars = rest;
             }
         } else if !c.is_whitespace() && !matches!(c, '(' | ')' | '"') {
             out.push(c);
