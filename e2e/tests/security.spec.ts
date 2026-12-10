@@ -2057,3 +2057,21 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
   expect(tokenBackstop.every((where) => where === "text" || where === "text joined across elements"), "the backstop's hits are the composer's text").toBe(true);
   tokenBackstop.splice(0);
 });
+
+test("the Waiting on you view hides sensitive text in row labels", async ({ page, tokenBackstop }) => {
+  const state = readState();
+  const slug = BOARD_TAIL.slice(12);
+  await rpc(state, "create_board", { slug, name: "E2E split row" }).catch(() => undefined);
+  const viewer = await newAgent(state, "split-row-viewer", "human");
+  const asker = await newAgent(state, "split-row-asker");
+  await joinBoard(state, slug, asker);
+  await joinBoard(state, slug, viewer);
+  const created = await createTask(state, slug, `Rotate bat_${BOARD_TAIL.slice(0, 12)}`);
+  await rpc(state, "set_waiting", { item: `${slug}#${created.item.number}`, agent: viewer.agent.name, question: "Done?" }, asker);
+  await authorize(page, state, viewer);
+  await page.goto(`${state.httpUrl}/#/waiting`);
+  await expect(page.getByTestId("waiting-row")).toHaveCount(1);
+  await expect(page.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]')).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
+  expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);
+});

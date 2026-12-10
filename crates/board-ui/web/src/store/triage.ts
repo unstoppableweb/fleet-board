@@ -7,7 +7,7 @@
 // The session feed (`store/waiting.ts`) holds one page, for the header and
 // the quick view. The view reads every page here (`WaitingPages`, up to a
 // cap), so the entry carries no paging code.
-import type { ItemCard, PageToken, Rpc } from "../api/types";
+import type { ItemCard, ItemKind, PageToken, Rpc } from "../api/types";
 import { WAITING_PAGE } from "./waiting";
 
 export interface TriageRow {
@@ -44,14 +44,16 @@ export const boardsToDrop = (open: Iterable<string>, rows: readonly TriageRow[],
   return [...open].filter((board) => !used.has(board));
 };
 
-/** Pages the view reads at once (500 waits): `find_items` pages come in board order, so newest first and the filter need them all. */
+/** Pages the view reads at once, of each kind: the newest 500 waits. */
 export const PAGE_CAP = 10;
+const KINDS: readonly ItemKind[] = ["task", "project"];
 
 /**
- * The view's pages of `find_items { waiting_on }`: every page up to
- * `PAGE_CAP`. Each read re-reads every kept page, so the list stays whole and
- * lists each item once (one read at a time; a call meanwhile is one read
- * after it). Null until the first read: the feed's page shows meanwhile.
+ * The view's pages of `query_items` (`waiting:@me`, newest wait first across
+ * boards), up to `PAGE_CAP` of each kind: the newest 500 waits of both kinds
+ * hold the newest 500 overall. Each read re-reads every kept page, so the list
+ * stays whole and lists each item once (one read at a time; a call meanwhile
+ * is one read after it). Null until the first read: the feed's page shows meanwhile.
  * shortcut: a re-read costs one request per kept page; read only the changed pages, or ask the daemon for waiting_since order, if lists reach the cap often.
  */
 export class WaitingPages {
@@ -63,7 +65,7 @@ export class WaitingPages {
   gen = 0;
   /** Reads started so far: a read numbered above this value at some moment started after that moment. */
   started = 0;
-  /** Bumped by `clear` and `onInboxReset`: a read that started before it never publishes. */
+  /** Bumped by `clear` (each stream reset): a read that started before it never publishes. */
   private epoch = 0;
   /** Deleted item ids mapped to `started` when deleted: reads started at or before that number cannot bring them back. */
   private readonly deleted = new Map<string, number>();
@@ -72,29 +74,19 @@ export class WaitingPages {
 
   constructor(
     private readonly rpc: Rpc,
-    private readonly self: string,
     /** Told after each read (not after `dispose`): `ok` is false when it failed (the items stay as they were). */
     private readonly changed: (ok: boolean) => void,
   ) {}
 
-  /** Every available page up to the cap is already covered by refresh. */
-  loadMore(): Promise<void> {
-    return Promise.resolve();
-  }
-
   onInboxReset = (): void => {
-    this.epoch++;
+    this.clear();
     this.refresh();
   };
 
   /** Records that `id` was deleted: removes it now and hides it from any read that started before this delete. */
-  noteDeleted(id: string): boolean {
+  noteDeleted(id: string): void {
     this.deleted.set(id, this.started);
-    if (this.items === null) return false;
-    const next = this.items.filter((card) => card.id !== id);
-    if (next.length === this.items.length) return false;
-    this.items = next;
-    return true;
+    if (this.items !== null) this.items = this.items.filter((card) => card.id !== id);
   }
 
   /** Whether `id` has an active deletion tombstone (no post-delete read has published yet). */
@@ -102,12 +94,9 @@ export class WaitingPages {
     return this.deleted.has(id);
   }
 
-  /** A stream reset: the list read so far, and any read in flight, belong to the old timeline. */
+  /** A stream reset: a read in flight belongs to the old timeline and never publishes; the rows stay until the next read. */
   clear(): void {
     this.epoch++;
-    this.items = null;
-    this.more = false;
-    this.deleted.clear();
   }
 
   /** Reads the kept pages (again): the view opened, or the feed read again (a notice, a board event, Refresh). */
@@ -136,20 +125,25 @@ export class WaitingPages {
     try {
       // By id: a card that moved across a page boundary between two requests is listed once.
       const items = new Map<string, ItemCard>();
-      let after: PageToken | undefined;
-      let read = 0;
-      do {
-        const page = await this.rpc("find_items", { waiting_on: this.self, limit: WAITING_PAGE, ...(after === undefined ? {} : { after }) }, this.abort.signal);
-        for (const item of page.items) items.set(item.id, item);
-        after = page.next;
-      } while (after !== undefined && epoch === this.epoch && ++read < PAGE_CAP);
-      if (epoch !== this.epoch) return;
+      let more = false;
+      for (const kind of KINDS) {
+        let after: PageToken | undefined;
+        let read = 0;
+        do {
+          const page = await this.rpc("query_items", { all_boards: true, kind, filter: "waiting:@me", order: "waiting_desc", limit: WAITING_PAGE, ...(after === undefined ? {} : { after }) }, this.abort.signal);
+          for (const item of page.items) items.set(item.id, item);
+          after = page.next;
+        } while (after !== undefined && epoch === this.epoch && ++read < PAGE_CAP);
+        if (epoch !== this.epoch) return;
+        more ||= after !== undefined;
+      }
       for (const [id, at] of this.deleted) {
         if (at >= mine) items.delete(id);
         else this.deleted.delete(id);
       }
-      this.items = [...items.values()].sort(newest);
-      this.more = after !== undefined;
+      const all = [...items.values()].sort(newest);
+      this.items = all.slice(0, PAGE_CAP * WAITING_PAGE);
+      this.more = more || all.length > this.items.length;
       this.gen = mine;
       ok = true;
     } catch {

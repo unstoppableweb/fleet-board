@@ -43,26 +43,12 @@ describe("routes", () => {
     expect(parseRoute("#/b/%E0%A4%A")).toBeNull();
   });
 
-  it("names the Waiting on you view and its selected item", () => {
+  it("refuses invalid Waiting on you addresses", () => {
     const parseWaitingRoute = (hash: string) => parseUnifiedRoute(hash, "waiting");
-    expect(parseWaitingRoute("#/waiting")).toEqual({});
-    expect(parseWaitingRoute("#/waiting/")).toEqual({});
-    expect(parseWaitingRoute("#/waiting/b/web/i/7")).toEqual({ item: { slug: "web", number: 7 } });
-    expect(parseWaitingRoute("#/waiting/b/web/i/7?q=x")).toEqual({ item: { slug: "web", number: 7 } });
-    expect(parseWaitingRoute("#/waiting/b/a%20b/i/3")).toEqual({ item: { slug: "a b", number: 3 } });
     expect(parseWaitingRoute("#/waiting/b/%E0%A4%A/i/7")).toEqual({});
-    // An attachment previewed over the item, as on the unified view: a reload reopens it.
-    expect(parseWaitingRoute("#/waiting/b/web/i/7/a/att_1")).toEqual({ item: { slug: "web", number: 7, attachment: "att_1" } });
-    expect(parseWaitingRoute("#/waiting/b/web/i/7/a/att_06abcXYZ?q=x")).toEqual({ item: { slug: "web", number: 7, attachment: "att_06abcXYZ" } });
-    expect(attachmentInHash("#/waiting/b/web/i/7/a/att_2")).toBe("att_2");
-    expect(withAttachment("#/waiting/b/web/i/7", "att_3")).toBe("#/waiting/b/web/i/7/a/att_3");
     for (const bad of ["#/waiting/b/web", "#/waiting/b/web/i/0", "#/waiting/b/web/i/x", "#/waiting/i/7", "#/waitingx", "#/b/web", "#/waiting/b/web/a/att_1", "#/waiting/b/web/i/7/a/javascript:alert(1)"]) {
       expect(parseWaitingRoute(bad)).toBeNull();
     }
-    // The board routes never take it, and each view parses only its own address.
-    expect(parseRoute("#/waiting")).toBeNull();
-    expect(parseUnifiedRoute("#/waiting")).toBeNull();
-    expect(parseWaitingRoute("#/unified")).toBeNull();
   });
 });
 

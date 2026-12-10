@@ -155,8 +155,8 @@ export interface ItemPanelProps {
    * which places it and keeps the focus where it is on mount.
    */
   layout?: "page" | "peek" | "pane";
-  /** Gets the panel's upload count (a view that waits for uploads to end before it moves on). */
-  uploads?: (count: () => number) => void;
+  /** Gets the panel's count of writes and uploads in flight (a view that waits for them to end before it moves on). */
+  busy?: (count: () => number) => void;
   /** The view the page came from, walked by previous and next ("3 / 89"). */
   walk?: PageWalk;
   /** Opens this item as the full page (the peek's expand button). */
@@ -284,9 +284,11 @@ function itemNotice(item: string, text: string): void {
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const ref = `${props.boardId}#${props.number}`;
   const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
-  props.uploads?.(() => controller.uploadCount);
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
+  /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
+  const [writing, setWriting] = createSignal(0);
+  props.busy?.(() => writing() + controller.uploadCount);
   const [now, setNow] = createSignal(Date.now());
   const [notice, setNotice] = createSignal<string | null>(null);
   const [retrying, setRetrying] = createSignal(false);
@@ -521,17 +523,19 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     const mark = props.membershipMark();
     setNotice(null);
     busy(true);
-    return run().then(
-      () => {
+    setWriting((n) => n + 1);
+    return run()
+      .then(
+        () => true,
+        (error: unknown) => {
+          fail(what, mark)(error);
+          return false;
+        },
+      )
+      .finally(() => {
         busy(false);
-        return true;
-      },
-      (error: unknown) => {
-        busy(false);
-        fail(what, mark)(error);
-        return false;
-      },
-    );
+        setWriting((n) => n - 1);
+      });
   };
 
   /**

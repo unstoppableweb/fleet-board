@@ -1377,6 +1377,8 @@ export interface Methods {
   list_items: { params: ListItemsParams; result: Paged<ItemCard> };
   /** Items across every board, ordered by `(board_id, number)`. */
   find_items: { params: FindItemsParams; result: Paged<ItemCard> };
+  /** Cards matching a filter across boards, in one order (manifest feature `query`); the web UI reads only waits with it. */
+  query_items: { params: { all_boards: true; kind: ItemKind; filter: string; order: string; limit?: number; after?: PageToken }; result: Paged<ItemCard> };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
   get_unified_column: {
     params: { category: Exclude<StatusCategory, "unknown">; boards?: string[]; limit?: number; after?: PageToken };
@@ -1417,7 +1419,7 @@ export interface Methods {
   set_subscription_level: { params: { item: string; agent?: string; level: SubscriptionLevel; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   remove_subscribers: { params: { item: string; agents: string[]; if_version?: number }; result: ItemWritten };
   /** The item's events in sequence order (oldest first), paged forward. */
-  item_history: { params: { item: string; limit?: number; after?: PageToken; since?: Cursor | Timestamp }; result: Paged<EventEnvelope> };
+  item_history: { params: { item: string; limit?: number; after?: PageToken; since?: Cursor | Timestamp; newest_first?: boolean }; result: Paged<EventEnvelope> };
   /** Item-scoped events of a board, project or item, newest first (manifest feature `activity`). */
   activity: { params: ActivityParams; result: Paged<EventEnvelope> };
   get_description_revision: { params: { item: string; revision: number }; result: DescriptionRevisionResult };

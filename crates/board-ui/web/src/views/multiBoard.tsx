@@ -220,7 +220,7 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
   relocate: (board: string, number: number, slug?: string) => void;
   close: () => void;
   layout?: "page" | "peek" | "pane";
-  uploads?: (count: () => number) => void;
+  busy?: (count: () => number) => void;
   walk?: PageWalk;
   shown?: (up: boolean) => void;
   expand?: () => void;
@@ -303,7 +303,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       onReload={(fn) => props.stream.onReload(props.entry, fn)}
       close={props.close}
       layout={props.layout}
-      uploads={props.uploads}
+      busy={props.busy}
       walk={props.walk}
       shown={props.shown}
       expand={props.expand}

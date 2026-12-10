@@ -86,18 +86,26 @@ before.
 
 - **Rows** show the title (one line, with an ellipsis), the ID in mono, who
   asked, the age of the wait and, for a structured wait, "N questions". The
-  newest wait is first, up to 500 waits ("Showing the first 500." past the
-  cap). A new wait comes in at the top.
+  newest wait is first across all boards, up to the newest 500 waits
+  ("Showing the first 500." past the cap). A new wait comes in at the top.
+  The view hides sensitive text in the list and item panel.
 - **The selection opens the item at once** (Linear's Inbox). Stream events,
-  resets and list reads update the list only; the open pane stays mounted
-  by item id so unsaved text, files and uploads are never dropped. When the
-  viewer answers, replies to, comments on or clears the open item, once its
-  requests and uploads settle, the next visible row opens at the same
-  scroll (else `#/waiting`). When another client ends the wait or deletes
-  or moves the item, the open item stays in place with a note rather than
-  advancing automatically.
+  resets and list reads update the list only; a reset keeps the last rows,
+  the selection and the focus until the reread replaces them. The open pane
+  stays mounted so unsaved text, files and uploads are never dropped. When
+  the viewer answers, replies to, comments on or clears the open item, the
+  next visible row opens at the same scroll (else `#/waiting`) only when the
+  item's history shows that this action ended that exact wait, the whole
+  submission (its files too) has settled, and a list read that started after
+  it no longer lists the item. When another client ends or replaces the wait
+  or deletes the item, the open item stays in place with a note rather than
+  advancing automatically. A move to another board rebinds the pane to the
+  item there once nothing is unsaved; a restored store remounts it.
+- **The item's properties** fold under its title when the pane is 900 px
+  wide or less, as the task page does on a window of that width.
 - **Below 768 px** there is one column: the list, or the selected item.
-  Back or Esc returns to the list.
+  Back or Esc returns to the list, also while the address shows an item the
+  pane cannot open (loading, failed, or not waiting on the viewer).
 - **Departs from Linear:** the list holds waits on the viewer, not all
   notifications (the inbox stays separate), and the panel header has no
   Accept, Decline or Snooze: the wait's own form answers it.

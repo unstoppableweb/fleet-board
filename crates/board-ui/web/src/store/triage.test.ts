@@ -7,22 +7,26 @@ import { describe, expect, it } from "vitest";
 import { onCleanup } from "solid-js";
 import type { ItemCard, Rpc } from "../api/types";
 import { Entries } from "../views/entries";
-import { boardsToDrop, nextAfter, PAGE_CAP, rowsOf, WaitingPages } from "./triage";
+import { boardsToDrop, PAGE_CAP, rowsOf, WaitingPages } from "./triage";
 
 const card = (i: number, since = i, version = 1): ItemCard =>
   ({ id: `itm_${i}`, board_id: "brd_a", number: i + 1, title: `t${i}`, version, waiting_since: since }) as unknown as ItemCard;
 const ids = (cards: readonly { card: ItemCard }[]): string[] => cards.map((row) => row.card.id);
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** A `find_items` of `all`, one page of 50 per call; each answer waits until `release` while `hold` is on. */
+/**
+ * A `query_items` of `all` (tasks; no projects), newest wait first as the daemon's `waiting_desc`, one page of 50
+ * per call; each task answer waits until `release` while `hold` is on. `reads` counts the task pages.
+ */
 const pagedRpc = (all: () => ItemCard[]) => {
   const pending: Array<() => void> = [];
   let hold = false;
   let reads = 0;
-  const rpc = ((_method: string, params: { after?: string; limit: number }) => {
+  const rpc = ((_method: string, params: { after?: string; limit: number; kind: string }) => {
+    if (params.kind === "project") return Promise.resolve({ items: [], cursor: "c" });
     reads++;
     const from = params.after === undefined ? 0 : Number(params.after);
-    const items = all();
+    const items = [...all()].sort((a, b) => (b.waiting_since ?? 0) - (a.waiting_since ?? 0));
     const next = from + params.limit < items.length ? String(from + params.limit) : undefined;
     const page = { items: items.slice(from, from + params.limit), cursor: "c", ...(next === undefined ? {} : { next }) };
     return hold ? new Promise((resolve) => pending.push(() => resolve(page))) : Promise.resolve(page);
@@ -31,16 +35,17 @@ const pagedRpc = (all: () => ItemCard[]) => {
 };
 
 describe("WaitingPages", () => {
-  it("reads every page up to the cap, newest wait first, and says more wait past it", async () => {
+  it("reads the newest waits up to the cap across boards, newest first, and says more wait past it", async () => {
     const fake = pagedRpc(() => Array.from({ length: 520 }, (_, i) => card(i)));
     let ok: boolean | null = null;
-    const pages = new WaitingPages(fake.rpc, "me", (r) => (ok = r));
+    const pages = new WaitingPages(fake.rpc, (r) => (ok = r));
     pages.refresh();
     await expect.poll(() => ok).toBe(true);
     expect(pages.items).toHaveLength(PAGE_CAP * 50);
     expect(pages.more).toBe(true);
-    expect(pages.items?.[0]?.id).toBe("itm_499");
-    await pages.loadMore();
+    // The newest 500 of all 520: the cap cuts the oldest, not the last boards' pages.
+    expect(pages.items?.[0]?.id).toBe("itm_519");
+    expect(pages.items?.at(-1)?.id).toBe("itm_20");
     expect(fake.reads()).toBe(PAGE_CAP);
     expect(pages.items).toHaveLength(500);
     pages.dispose();
@@ -50,7 +55,7 @@ describe("WaitingPages", () => {
     let list = [card(1), card(2)];
     const fake = pagedRpc(() => list);
     const told: boolean[] = [];
-    const pages = new WaitingPages(fake.rpc, "me", (ok) => told.push(ok));
+    const pages = new WaitingPages(fake.rpc, (ok) => told.push(ok));
     fake.setHold(true);
     pages.refresh();
     await flush();
@@ -76,7 +81,7 @@ describe("WaitingPages", () => {
     let list = [card(1, 10), card(2, 20)];
     const fake = pagedRpc(() => list);
     const told: boolean[] = [];
-    const pages = new WaitingPages(fake.rpc, "me", (ok) => told.push(ok));
+    const pages = new WaitingPages(fake.rpc, (ok) => told.push(ok));
     fake.setHold(true);
     pages.refresh();
     await flush();
@@ -108,18 +113,6 @@ describe("rows", () => {
     // An older address card does not replace the listed one; a newer one does.
     expect(rowsOf(listed, card(1, 5, 0)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(10);
     expect(rowsOf(listed, card(1, 40, 2)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(40);
-  });
-});
-
-describe("the selection when its row leaves", () => {
-  it("the next row takes it, else the one above, else none", () => {
-    expect(nextAfter(["a", "b", "c"], "b", ["a", "c"])).toBe("c");
-    expect(nextAfter(["selected", "filtered-out", "visible"], "selected", ["visible"])).toBe("visible");
-    expect(nextAfter(["a", "b", "c"], "c", ["a", "b"])).toBe("b");
-    expect(nextAfter(["a", "b", "c"], "b", ["a"])).toBe("a");
-    expect(nextAfter(["a"], "a", [])).toBeNull();
-    // A row that was never listed moves nothing.
-    expect(nextAfter(["a", "b"], "z", ["a"])).toBeNull();
   });
 });
 

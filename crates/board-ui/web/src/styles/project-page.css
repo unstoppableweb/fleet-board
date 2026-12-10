@@ -4,7 +4,7 @@
    the Activity and Tasks tabs at the lane's width. Colors are tokens; the
    burndown's geometry is its SVG attributes. */
 
-@media (max-width: 900px) {
+@container (max-width: 900px) {
   .item-page .project-page .page-grid {
     grid-template-areas:
       "top"
