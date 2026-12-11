@@ -133,6 +133,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
         // Drop the unguarded feed fallback on an inbox reset so pre-reset feed reads never publish.
         feedFallback = false;
         pages.onInboxReset();
+        dropRead();
+        readFor = null;
         setPagesTick(0);
       }),
     );
