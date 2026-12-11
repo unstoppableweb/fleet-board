@@ -1,5 +1,5 @@
 //! The PostgreSQL store backend (ADR 0004, ARCHITECTURE §6 "Postgres
-//! later"). So far it has workspace migrations and runtime metadata validation.
+//! later"). So far it has workspace migrations and runtime schema validation.
 //! `boardd` does not depend on it.
 
 mod migrate;
