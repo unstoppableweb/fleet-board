@@ -1,7 +1,8 @@
 # PostgreSQL workspace schema
 
 This crate migrates and validates the PostgreSQL workspace schema for the
-store. It does not connect the PostgreSQL backend to `boardd`. It requires
+store, and has the first part of the PostgreSQL `Store` (`PgStore`). It does
+not connect the PostgreSQL backend to `boardd`. It requires
 PostgreSQL 17 and a UTF8 database. Version 4 has 19 tables and four board slug
 triggers that match SQLite schema 43. An upgrade from version 1, 2, or 3 checks
 the existing schema and preserves its store ID and rows. An upgrade refuses a
@@ -34,3 +35,12 @@ workspace with another `store_id` is refused. Each refusal has its own
 `RuntimeOpenError` variant (for example `Older`, `Newer`, `SchemaCorrupt`,
 `PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
 does not run migrations or require access to either private lock table.
+
+`PgStore::open` validates one workspace with `open_runtime`, then opens one
+writer connection and five read connections as the runtime role. Each
+connection uses the search path `pg_catalog, pg_temp`, and each statement
+names its tables with the workspace schema. Besides read access, the store
+needs `INSERT`, `UPDATE` and `DELETE` on `agents`, `events`, `idempotency`,
+`boards`, `board_aliases`, `board_members`, `statuses` and
+`instruction_revisions`. Grant them by name. Run `open` off Tokio worker
+threads. Store errors hold the SQLSTATE only, never server text.

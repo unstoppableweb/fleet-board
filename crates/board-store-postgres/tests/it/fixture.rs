@@ -123,6 +123,20 @@ impl Workspace {
             .map_err(safe("grant runtime access"))
     }
 
+    /// Grants the runtime role the table writes that `PgStore` makes so far.
+    pub(crate) fn grant_store_access(&self) -> Result<(), String> {
+        self.grant_runtime_access()?;
+        self.migrator()?
+            .batch_execute(&format!(
+                "GRANT INSERT, UPDATE, DELETE ON {schema}.idempotency, \
+                     {schema}.board_members, {schema}.statuses, {schema}.instruction_revisions \
+                     TO {runtime};",
+                schema = self.schema,
+                runtime = self.runtime,
+            ))
+            .map_err(safe("grant store access"))
+    }
+
     /// A connection as the server's administrator user.
     pub(crate) fn admin(&self) -> Result<Client, String> {
         connect(&self.config, "connect as administrator")

@@ -397,11 +397,17 @@ dependencies = [
 name = "board-store-postgres"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "board-core",
+ "board-store",
  "board-store-sqlite",
  "postgres",
+ "rand",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

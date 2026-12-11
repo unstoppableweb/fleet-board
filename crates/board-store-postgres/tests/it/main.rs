@@ -5,3 +5,4 @@
 mod fixture;
 mod harness;
 mod schema;
+mod store;
