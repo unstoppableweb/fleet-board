@@ -272,6 +272,69 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   let actHead: HTMLHeadingElement | undefined;
   let actList: HTMLOListElement | undefined;
   let actMore: HTMLButtonElement | undefined;
+  const [actListEl, setActListEl] = createSignal<HTMLOListElement>();
+  const [newestInView, setNewestInView] = createSignal(true);
+  const [jumpBtn, setJumpBtn] = createSignal<HTMLButtonElement>();
+  const [jumpFocused, setJumpFocused] = createSignal(false);
+  const showJumpNewest = createMemo(() => tab() === "activity" && activityItems().length > 0 && (!newestInView() || jumpFocused()));
+  const jumpToNewest = (): void => {
+    const row = actList?.lastElementChild;
+    if (!(row instanceof HTMLElement) || !row.isConnected) return;
+    if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+    row.scrollIntoView({ block: "nearest" });
+    row.focus({ preventScroll: true });
+    setJumpFocused(false);
+    setNewestInView(isEntryInView(row, actList?.closest<HTMLElement>(".panel-body") ?? null));
+  };
+  createEffect(() => {
+    if (!showJumpNewest()) {
+      setJumpFocused(false);
+      return;
+    }
+    const btn = jumpBtn();
+    if (btn === undefined || !btn.isConnected) return;
+    const onFocus = (): void => void setJumpFocused(true);
+    const onBlur = (): void => void setJumpFocused(false);
+    btn.addEventListener("focus", onFocus);
+    btn.addEventListener("blur", onBlur);
+    setJumpFocused(document.activeElement === btn);
+    onCleanup(() => {
+      btn.removeEventListener("focus", onFocus);
+      btn.removeEventListener("blur", onBlur);
+    });
+  });
+  createEffect(() => {
+    const items = activityItems();
+    const list = actListEl();
+    if (tab() !== "activity" || items.length === 0 || list === undefined || !list.isConnected) {
+      setNewestInView(true);
+      return;
+    }
+    const last = list.lastElementChild;
+    if (last === null) {
+      setNewestInView(true);
+      return;
+    }
+    const scroller = list.closest<HTMLElement>(".panel-body");
+    const update = (): void => {
+      if (!last.isConnected) return;
+      setNewestInView(isEntryInView(last, scroller));
+    };
+    update();
+    const target: EventTarget = scroller ?? window;
+    target.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update, { passive: true });
+    const observer =
+      typeof IntersectionObserver === "undefined"
+        ? undefined
+        : new IntersectionObserver(update, { root: scroller, threshold: [0, 0.95, 1] });
+    observer?.observe(last);
+    onCleanup(() => {
+      target.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+      observer?.disconnect();
+    });
+  });
   const loadOlderActivity = async (from?: HTMLButtonElement): Promise<void> => {
     const beforeFirst = activityItems()[0]?.seq;
     const anchor = actList?.firstElementChild ?? null;
@@ -318,6 +381,11 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         <Button size="sm" busy={loadingActivity()} onClick={() => void tasksFeed.reload()}>
           Refresh
         </Button>
+        <Show when={showJumpNewest()}>
+          <Button size="sm" testid="project-activity-jump-newest" ref={setJumpBtn} onClick={jumpToNewest}>
+            Jump to newest
+          </Button>
+        </Show>
       </div>
       <Show
         when={(track(), tasksFeed.error !== null)}
@@ -339,7 +407,13 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           </Show>
         }
       >
-        <ol class="history activity-list" ref={actList}>
+        <ol
+          class="history activity-list"
+          ref={(el) => {
+            actList = el;
+            setActListEl(el);
+          }}
+        >
           <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} addressBoard={props.addressBoard} />}</For>
         </ol>
       </Show>
@@ -424,6 +498,15 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       )}
     </div>
   );
+}
+
+function isEntryInView(entry: Element, scroller: HTMLElement | null): boolean {
+  const er = entry.getBoundingClientRect();
+  if (er.height === 0 && er.width === 0) return true;
+  const top = scroller ? scroller.getBoundingClientRect().top : 0;
+  const bottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
+  if (er.height > bottom - top) return er.top <= top + 1 && er.bottom >= bottom - 1;
+  return er.top >= top - 1 && er.bottom <= bottom + 1;
 }
 
 function activityVerb(kind: string): string {
