@@ -1,10 +1,10 @@
 //! Backend-neutral checks for the [`BlobStore`](crate::BlobStore) contract.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use board_core::StoreId;
 use sha2::Digest as _;
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, sync::oneshot};
 
 use crate::{
     BlobError, BlobKey, BlobRef, BlobStore, DeleteOutcome, Generation, PublishOutcome, Staged,
@@ -154,7 +154,7 @@ pub async fn stale_generation_delete_contract(store: &dyn BlobStore) -> Result<(
     );
     let (second_blob, second_generation) = publish_created(store, bytes).await?;
     assert_eq!(second_blob, first_blob);
-    assert!(second_generation > first_generation);
+    assert_ne!(second_generation, first_generation);
     assert_eq!(
         store.delete_if_generation(key, first_generation).await?,
         DeleteOutcome::GenerationChanged
@@ -162,6 +162,46 @@ pub async fn stale_generation_delete_contract(store: &dyn BlobStore) -> Result<(
     assert_eq!(store.stat_generation(key).await?.1, second_generation);
     assert_eq!(read_bytes(store, key).await?, bytes);
     Ok(())
+}
+
+/// Verifies that an in-flight delete cannot remove a concurrent replacement.
+///
+/// The harness must give both handles the same empty workspace. The deleting
+/// handle must signal `observed` after it sees the matching generation but
+/// before it submits the atomic mutation. It must then wait for `resume`.
+pub async fn concurrent_replacement_delete_contract(
+    deleting: &dyn BlobStore,
+    replacing: &dyn BlobStore,
+    observed: oneshot::Receiver<()>,
+    resume: oneshot::Sender<()>,
+) -> Result<(), BlobError> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let bytes = b"replacement during a fenced delete";
+        let (original, generation) = publish_created(deleting, bytes).await?;
+        let key = &original.key;
+        let delete = deleting.delete_if_generation(key, generation);
+        tokio::pin!(delete);
+        tokio::select! {
+            result = &mut delete => panic!("delete finished before the pause: {result:?}"),
+            observation = observed => assert!(observation.is_ok(), "delete did not signal the pause"),
+        }
+
+        assert_eq!(
+            replacing.delete_if_generation(key, generation).await?,
+            DeleteOutcome::Deleted
+        );
+        let (replacement, replacement_generation) = publish_created(replacing, bytes).await?;
+        assert_eq!(replacement, original);
+        assert_ne!(replacement_generation, generation);
+
+        assert!(resume.send(()).is_ok(), "delete did not wait for resume");
+        assert_eq!(delete.await?, DeleteOutcome::GenerationChanged);
+        assert_eq!(replacing.stat_generation(key).await?.1, replacement_generation);
+        assert_eq!(read_bytes(replacing, key).await?, bytes);
+        Ok(())
+    })
+    .await
+    .map_err(|_| BlobError::Internal("concurrent delete contract timed out".to_owned()))?
 }
 
 async fn stage_bytes(store: &dyn BlobStore, bytes: &[u8]) -> Result<Staged, BlobError> {
@@ -208,7 +248,7 @@ async fn read_bytes(store: &dyn BlobStore, key: &BlobKey) -> Result<Vec<u8>, Blo
 
 #[cfg(test)]
 mod generations {
-    use std::{collections::BTreeMap, fmt, io::Cursor, sync::Mutex, time::Duration};
+    use std::{collections::BTreeMap, fmt, io::Cursor, sync::Mutex};
 
     use async_trait::async_trait;
     use sha2::Sha256;
@@ -224,13 +264,23 @@ mod generations {
         fn open(&mut self, id: &str) -> MemoryStore {
             let id: WorkspaceId = id.parse().expect("valid test workspace identifier");
             let workspace = Arc::clone(self.0.entry(id.clone()).or_default());
-            MemoryStore { id, workspace }
+            MemoryStore {
+                id,
+                workspace,
+                delete_pause: Mutex::new(None),
+            }
         }
     }
 
     struct MemoryStore {
         id: WorkspaceId,
         workspace: Arc<Mutex<Workspace>>,
+        delete_pause: Mutex<Option<DeletePause>>,
+    }
+
+    struct DeletePause {
+        observed: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
     }
 
     impl fmt::Debug for MemoryStore {
@@ -245,7 +295,7 @@ mod generations {
     #[derive(Default)]
     struct Workspace {
         objects: BTreeMap<BlobKey, (Vec<u8>, Generation)>,
-        last_generation: u64,
+        publish_count: u64,
         next_fault: Option<PublishFault>,
     }
 
@@ -307,11 +357,11 @@ mod generations {
                     generation: *generation,
                 });
             }
-            workspace.last_generation = workspace
-                .last_generation
+            workspace.publish_count = workspace
+                .publish_count
                 .checked_add(1)
                 .expect("generation overflow");
-            let generation = Generation::new(workspace.last_generation);
+            let generation = Generation::new(u64::MAX - workspace.publish_count);
             let fault = workspace.next_fault.take();
             if let Some(PublishFault::CorruptThenTimeout(corrupt)) = fault {
                 bytes = corrupt.to_vec();
@@ -371,6 +421,13 @@ mod generations {
             key: &BlobKey,
             generation: Generation,
         ) -> Result<DeleteOutcome, BlobError> {
+            let pause = self.delete_pause.lock().expect("pause lock").take();
+            if let Some(pause) = pause {
+                let (_, observed) = self.stat_generation(key).await?;
+                assert_eq!(observed, generation);
+                pause.observed.send(()).expect("signal delete observation");
+                pause.resume.await.expect("resume delete");
+            }
             let mut workspace = self.workspace.lock().expect("workspace lock");
             let Some((_, current)) = workspace.objects.get(key) else {
                 return Ok(DeleteOutcome::Gone);
@@ -437,6 +494,21 @@ mod generations {
     #[tokio::test]
     async fn stale_generation_delete() -> Result<(), BlobError> {
         stale_generation_delete_contract(&MemoryBackend::default().open("first")).await
+    }
+
+    #[tokio::test]
+    async fn concurrent_replacement_delete() -> Result<(), BlobError> {
+        let mut backend = MemoryBackend::default();
+        let deleting = backend.open("first");
+        let replacing = backend.open("first");
+        let (observed, wait_for_observation) = oneshot::channel();
+        let (resume, wait_for_resume) = oneshot::channel();
+        *deleting.delete_pause.lock().expect("pause lock") = Some(DeletePause {
+            observed,
+            resume: wait_for_resume,
+        });
+        concurrent_replacement_delete_contract(&deleting, &replacing, wait_for_observation, resume)
+            .await
     }
 }
 

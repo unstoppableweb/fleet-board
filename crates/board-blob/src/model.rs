@@ -151,8 +151,9 @@ impl fmt::Display for WorkspaceId {
 
 /// A backend-issued version of a blob at one key in one workspace.
 ///
-/// Compare generations only for the same key in the same workspace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Use equality only for the same key in the same workspace. The numeric
+/// value does not indicate which generation is newer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Generation(u64);
 
 impl Generation {
@@ -390,10 +391,11 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
 
     /// Validates staged bytes and creates an object without replacing existing bytes.
     ///
-    /// The handle binds to one workspace. A new object at the same key must
-    /// have a higher generation than its predecessor. If the key already
-    /// exists, verify that its bytes match before returning `Existed` with the
-    /// existing generation. Return `Corrupt` on a mismatch and keep the object.
+    /// The handle binds to one workspace. A new object must receive a
+    /// generation never used for that key in the workspace. If the key
+    /// already exists, verify that its bytes match before returning `Existed`
+    /// with the existing generation. Return `Corrupt` on a mismatch and keep
+    /// the object.
     /// An `Unavailable` result may mean the write succeeded. The caller can
     /// stage the same bytes again and retry without creating a new generation
     /// while the matching object still exists.
