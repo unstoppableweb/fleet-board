@@ -690,7 +690,7 @@ trigger|boards|boards_slug_not_alias_insert|7||O|guard_board_slug|true|true
 trigger|boards|boards_slug_not_alias_update|19|2|O|guard_board_slug|true|true
 ";
 
-const SCHEMA_FACTS: [&str; 4] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS];
+pub(crate) const SCHEMA_FACTS: [&str; 4] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS];
 
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
@@ -882,7 +882,7 @@ where
         if !layout.try_get::<_, bool>(0)? {
             return Err(MigrateError::SchemaCorrupt);
         }
-        read_version(&mut transaction, &meta)?
+        read_version(&mut transaction, &meta, None)?
     } else {
         let has_other_objects: bool = transaction
             .query_one(FRESH_SCHEMA_OBJECTS, &[&schema])?
@@ -971,13 +971,15 @@ pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result
     Ok(())
 }
 
+/// Takes `ACCESS SHARE` locks on the tables named in `facts`.
 pub(crate) fn lock_runtime_tables(
     transaction: &mut Transaction<'_>,
     schema: &str,
+    facts: &[&str],
 ) -> Result<(), MigrateError> {
-    let tables = SCHEMA_FACTS
+    let tables = facts
         .iter()
-        .flat_map(|facts| facts.lines())
+        .flat_map(|set| set.lines())
         .filter_map(|fact| fact.strip_prefix("table|")?.split_once('|'))
         .filter(|&(table, _)| table != "board_slug_locks")
         .map(|(table, _)| format!("ONLY \"{schema}\".\"{table}\""))
@@ -987,17 +989,20 @@ pub(crate) fn lock_runtime_tables(
     Ok(())
 }
 
-/// The stored schema version in `meta`, which is at least 1.
+/// The stored schema version in `meta`, which is at least 1. With
+/// `meta_oid`, only a row of that relation counts.
 pub(crate) fn read_version(
     transaction: &mut Transaction<'_>,
     meta: &str,
+    meta_oid: Option<u32>,
 ) -> Result<i64, MigrateError> {
     let rows = transaction.query(
         &format!(
             "SELECT value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
-                 OPERATOR(pg_catalog.=) $1::pg_catalog.text"
+                 OPERATOR(pg_catalog.=) $1::pg_catalog.text \
+             AND ($2::pg_catalog.oid IS NULL OR tableoid OPERATOR(pg_catalog.=) $2::pg_catalog.oid)"
         ),
-        &[&VERSION_KEY],
+        &[&VERSION_KEY, &meta_oid],
     )?;
     let [row] = rows.as_slice() else {
         return Err(MigrateError::VersionUnreadable);

@@ -1289,46 +1289,59 @@ fn store_id(workspace: &Workspace) -> Result<StoreId, Box<dyn Error>> {
         .map_err(|_| "store_id is not valid")?)
 }
 
-#[test]
-fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
-    let workspace = migrated()?;
-    let replacement = Workspace::new()?;
+/// The SQL that gives the name of `workspace` to `replacement`, and the SQL
+/// that gives both names back.
+fn swap_names(workspace: &str, replacement: &str) -> (String, String) {
+    let moved = format!("{workspace}_moved");
+    (
+        format!(
+            "ALTER SCHEMA {workspace} RENAME TO {moved}; \
+             ALTER SCHEMA {replacement} RENAME TO {workspace}"
+        ),
+        format!(
+            "ALTER SCHEMA {workspace} RENAME TO {replacement}; \
+             ALTER SCHEMA {moved} RENAME TO {workspace}"
+        ),
+    )
+}
+
+/// Lets the runtime role of `workspace` read `replacement`, except its
+/// `private` tables. Then runs `open_runtime` on `workspace` while another
+/// session holds `table` and gives the workspace name to `replacement`. Returns
+/// whether the open waited for `table`, and its result.
+fn open_while_name_moves(
+    workspace: &Workspace,
+    replacement: &Workspace,
+    table: &str,
+    private: &[&str],
+) -> Result<(bool, Result<StoreId, RuntimeOpenError>), Box<dyn Error>> {
     let (schema, other) = (workspace.schema.as_str(), replacement.schema.as_str());
-    let moved = format!("{schema}_moved");
-    let swap =
-        format!("ALTER SCHEMA {schema} RENAME TO {moved}; ALTER SCHEMA {other} RENAME TO {schema}");
-    let restore =
-        format!("ALTER SCHEMA {schema} RENAME TO {other}; ALTER SCHEMA {moved} RENAME TO {schema}");
+    let (swap, restore) = swap_names(schema, other);
+    let private = private
+        .iter()
+        .map(|table| format!("{other}.{table}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut admin = workspace.admin()?;
-    // Migrate the replacement under the workspace name: the slug guard SQL
-    // holds that name, so the replacement passes the catalog checks there.
-    admin
-        .batch_execute(&swap)
-        .map_err(safe("give the replacement the workspace name"))?;
-    let migrated_replacement = migrate(&replacement.migrator_config(), NoTls, schema);
-    admin
-        .batch_execute(&restore)
-        .map_err(safe("restore the workspace names"))?;
-    migrated_replacement?;
-    // The replacement is readable and valid, so only the relation check can refuse it.
+    // The replacement is readable, so only the relation checks can refuse it.
     admin
         .batch_execute(&format!(
             "GRANT USAGE ON SCHEMA {other} TO {schema}_rt; \
              GRANT SELECT ON ALL TABLES IN SCHEMA {other} TO {schema}_rt; \
-             REVOKE SELECT ON {other}.migration_lock, {other}.board_slug_locks FROM {schema}_rt"
+             REVOKE SELECT ON {private} FROM {schema}_rt"
         ))
         .map_err(safe("let the runtime role read the replacement"))?;
-    let statuses: u32 = admin
-        .query_one(&format!("SELECT '{schema}.statuses'::regclass::oid"), &[])
-        .map_err(safe("find the last locked table"))?
+    let held: u32 = admin
+        .query_one(&format!("SELECT '{schema}.{table}'::regclass::oid"), &[])
+        .map_err(safe("find the held table"))?
         .try_get(0)
-        .map_err(safe("read the last locked table"))?;
+        .map_err(safe("read the held table"))?;
     let mut runtime = workspace.runtime()?;
     let result = thread::scope(|scope| -> Result<_, Box<dyn Error>> {
         let mut rename = admin.transaction().map_err(safe("start the rename"))?;
         rename
             .batch_execute(&format!(
-                "LOCK TABLE {schema}.statuses IN ACCESS EXCLUSIVE MODE; {swap}"
+                "LOCK TABLE {schema}.{table} IN ACCESS EXCLUSIVE MODE; {swap}"
             ))
             .map_err(safe("move the workspace name"))?;
         let open = scope.spawn(move || open_runtime(&mut runtime, schema, None));
@@ -1339,7 +1352,7 @@ fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
                     "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
                      WHERE relation = $1 AND locktype = 'relation' \
                        AND mode = 'AccessShareLock' AND NOT granted)",
-                    &[&statuses],
+                    &[&held],
                 )
                 .map_err(safe("check whether runtime open is waiting"))?
                 .try_get(0)
@@ -1357,13 +1370,75 @@ fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
     admin
         .batch_execute(&restore)
         .map_err(safe("restore the workspace names"))?;
-    let (waited, result) = result?;
+    result
+}
+
+#[test]
+fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
+    let workspace = migrated()?;
+    let replacement = Workspace::new()?;
+    let (swap, restore) = swap_names(&workspace.schema, &replacement.schema);
+    let mut admin = workspace.admin()?;
+    // Migrate the replacement under the workspace name: the slug guard SQL
+    // holds that name, so the replacement passes the catalog checks there.
+    admin
+        .batch_execute(&swap)
+        .map_err(safe("give the replacement the workspace name"))?;
+    let migrated_replacement = migrate(&replacement.migrator_config(), NoTls, &workspace.schema);
+    admin
+        .batch_execute(&restore)
+        .map_err(safe("restore the workspace names"))?;
+    migrated_replacement?;
+    let (waited, result) = open_while_name_moves(
+        &workspace,
+        &replacement,
+        "statuses",
+        &["migration_lock", "board_slug_locks"],
+    )?;
     assert!(waited, "runtime open did not wait for the rename");
     assert_eq!(
         result,
         Err(RuntimeOpenError::SchemaCorrupt),
         "runtime open read metadata from a relation it did not lock"
     );
+    Ok(())
+}
+
+#[test]
+fn runtime_open_rejects_an_older_workspace_swapped_in_while_it_waits() -> TestResult {
+    let workspace = migrated()?;
+    let replacement = version_one_workspace()?;
+    // `messages` is locked before the version read; `meta` is locked after it.
+    let (waited, result) =
+        open_while_name_moves(&workspace, &replacement, "messages", &["migration_lock"])?;
+    assert!(waited, "runtime open did not wait for the rename");
+    assert_eq!(
+        result,
+        Err(RuntimeOpenError::SchemaCorrupt),
+        "runtime open read the version of a relation it did not lock"
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_open_refuses_a_malformed_meta_table() -> TestResult {
+    for change in [
+        "ALTER TABLE {schema}.meta RENAME COLUMN value TO stored",
+        "ALTER TABLE {schema}.meta RENAME COLUMN key TO name",
+        "ALTER TABLE {schema}.meta ALTER COLUMN value TYPE pg_catalog.varchar",
+    ] {
+        let workspace = migrated()?;
+        let schema = &workspace.schema;
+        workspace
+            .migrator()?
+            .batch_execute(&change.replace("{schema}", schema))
+            .map_err(safe("change the meta layout"))?;
+        assert_eq!(
+            open_runtime(&mut workspace.runtime()?, schema, None),
+            Err(RuntimeOpenError::SchemaCorrupt),
+            "runtime open did not refuse a malformed meta table"
+        );
+    }
     Ok(())
 }
 
@@ -1380,19 +1455,25 @@ fn runtime_open_lock_waits_time_out_and_can_retry() -> TestResult {
             "LOCK TABLE {schema}.statuses IN ACCESS EXCLUSIVE MODE"
         ))
         .map_err(safe("hold an exclusive table lock"))?;
+    // An independent deadline: without the 5 s lock timeout, the open fails
+    // at 10 s with another error instead of waiting without limit.
+    let mut runtime = workspace.runtime()?;
+    runtime
+        .batch_execute("SET statement_timeout = '10s'")
+        .map_err(safe("set the runtime statement timeout"))?;
     let started = Instant::now();
     assert_eq!(
-        open_runtime(&mut workspace.runtime()?, schema, None),
+        open_runtime(&mut runtime, schema, None),
         Err(RuntimeOpenError::LockTimeout)
     );
     let waited = started.elapsed();
     assert!(
-        (Duration::from_millis(4500)..Duration::from_secs(30)).contains(&waited),
+        (Duration::from_millis(4500)..Duration::from_secs(10)).contains(&waited),
         "runtime open did not wait about 5 s"
     );
     guard.rollback().map_err(safe("release the table lock"))?;
     assert_eq!(
-        open_runtime(&mut workspace.runtime()?, schema, None),
+        open_runtime(&mut runtime, schema, None),
         Ok(store_id(&workspace)?)
     );
     Ok(())
