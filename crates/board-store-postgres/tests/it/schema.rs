@@ -429,6 +429,34 @@ fn a_corrupt_version_two_workspace_is_not_upgraded() -> TestResult {
 }
 
 #[test]
+fn a_version_two_workspace_with_a_noncanonical_marker_is_not_upgraded() -> TestResult {
+    let workspace = version_two_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "UPDATE {schema}.meta SET value = '02' WHERE key = 'postgres_schema'"
+        ))
+        .map_err(safe("set a noncanonical version 2 marker"))?;
+    let before_meta = meta(&mut migrator, schema)?;
+    let before_tables = tables(&mut migrator, schema)?;
+    let result = migrate(&workspace.migrator_config(), NoTls, schema);
+    assert!(
+        meta(&mut migrator, schema)? == before_meta,
+        "the version 2 migration changed metadata with a noncanonical marker"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == before_tables,
+        "the version 2 migration changed tables with a noncanonical marker"
+    );
+    assert!(
+        result == Err(MigrateError::SchemaCorrupt),
+        "the version 2 migration did not reject a noncanonical marker"
+    );
+    Ok(())
+}
+
+#[test]
 fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
     for definition in [
         "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"",
