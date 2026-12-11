@@ -1027,6 +1027,8 @@ test("a structured wait's questions, options and context show no token, to the w
       context: `${state.httpUrl}/#/b/${board}&token=${shown.seed(`bat_${WAIT.context}`)}`,
     },
   ];
+  const viewTitle = `<img src=x onerror=alert(1)> ${state.httpUrl}/#token=`;
+  const viewSecret = shown.seed(SECRET);
   await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "One question", questions }, asker);
 
   // Another viewer: the read-only summary and the feed's history row.
@@ -1077,14 +1079,15 @@ test("a structured wait's questions, options and context show no token, to the w
   // The Waiting on you view, with a title that holds markup:
   // its row shows the title as text, and the asker, the questions and the context
   // in its row and its panel stay redacted. (Back to the board's panel after, with the pick kept.)
-  await rpc(state, "update_item", { item: ref, title: "<img src=x onerror=alert(1)> Answer the wait" });
+  await rpc(state, "update_item", { item: ref, title: viewTitle + viewSecret });
   await page.goto(`${state.httpUrl}/#/waiting/b/${board}/i/${created.item.number}`);
   const viewRow = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
-  await showsText(viewRow.locator(".waiting-row-title"), "<img src=x onerror=alert(1)> Answer the wait", "equals", "the view's row: the title as text");
+  await showsText(viewRow.locator(".waiting-row-title"), `${viewTitle}…`, "equals", "the view's row: the redacted title as text");
+  await showsText(viewRow.locator(".waiting-row-slug"), board, "equals", "the view's row: the board slug stays separate from the title");
   await showsText(viewRow.locator(".waiting-row-asker"), "@bat_…", "equals", "the view's row: the asker redacted");
   await expect(page.locator('[data-testid="waiting-view"] img')).toHaveCount(0);
   await expect(page.locator('[data-testid="waiting-pane"] [data-testid="waiting-questions-form"] [data-testid="question"]')).toHaveCount(1);
-  expect(await tokenOnPage(page, secrets), "the Waiting on you view").toEqual({ text: false, html: false, values: false, copied: false });
+  expect(await tokenOnPage(page, [...secrets, SECRET]), "the Waiting on you view").toEqual({ text: false, html: false, values: false, copied: false });
   await page.goto(`${boardUrl(state, board)}/i/${created.item.number}`);
   await expect(form.locator('[data-testid="question-option"]').first().locator("input")).toBeChecked();
 

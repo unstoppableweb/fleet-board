@@ -713,12 +713,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                     let last = rowById().get(id) as TriageRow;
                     const row = (): TriageRow => (last = rowById().get(id) ?? last);
                     const questions = (): number => row().card.waiting_questions?.length ?? 0;
-                    // Apply redaction before displaying the row labels.
-                    const line = (): [string, string] => {
-                      const slug = slugOf(row().card);
-                      const all = redactText(row().card.title + slug);
-                      return all.endsWith(slug) ? [all.slice(0, all.length - slug.length), slug] : [all, ""];
-                    };
+                    const slug = createMemo(() => redactText(slugOf(row().card)));
                     return (
                       <li
                         id={`waiting-row-${row().card.id}`}
@@ -726,14 +721,16 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                         class="waiting-row"
                         aria-selected={selectedId() === row().card.id}
                         data-testid="waiting-row"
-                        data-ref={`${slugOf(row().card)}#${row().card.number}`}
+                        data-ref={`${slug()}#${row().card.number}`}
                         onClick={() => select(row(), false)}
                       >
                         {/* Line 1: the title takes the width; the board's slug gives way first, "#n" never. */}
                         <span class="waiting-row-line">
-                          <span class="waiting-row-title">{line()[0]}</span>
+                          <span class="waiting-row-title">{redactText(row().card.title)}</span>
+                          {/* Preserve the field boundary in the row's text. */}
+                          {" "}
                           <span class="find-ref waiting-row-ref">
-                            <span class="waiting-row-slug">{line()[1]}</span>
+                            <span class="waiting-row-slug">{slug()}</span>
                             <span class="waiting-row-number">#{row().card.number}</span>
                           </span>
                         </span>
