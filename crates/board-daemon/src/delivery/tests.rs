@@ -3555,11 +3555,12 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 }
             }
             DeleteAt::PurgeAfterTheFleetStart => {
+                let current = format!("{}\nAdditional context", comment.body.as_str());
                 store
                     .edit_comment(
                         &author,
                         comment.id,
-                        board_core::CommentBody::parse("current text")?,
+                        board_core::CommentBody::parse(&current)?,
                         None,
                     )
                     .await?;
