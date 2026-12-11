@@ -4896,7 +4896,13 @@ its 250 ms budget is left out of that reply).
   (`meta.on_behalf_of` is never settable). Schemas are derived from the
   `board-protocol` types (`schemars`, feature `json-schema`) and pinned by a
   `tools/list` golden. A tool is listed only when the manifest lists its
-  method; `tools/list` is deterministic.
+  method; `tools/list` is deterministic for a connection. The stdio server
+  lists a method or an argument only when both its startup manifest and the
+  manifest of its current connection announce it. So the list cannot exceed
+  the startup manifest. A reconnect to an older daemon narrows the list, and
+  a later reconnect can restore a tool that the startup manifest allowed. A
+  client sees the change on its next list request (`listChanged` stays
+  false).
 - **Toolsets.** `core` by default (boards, items, claims, owners,
   subscribers, waiting, comments, inbox, cursors, inline waits); `items`,
   `board_admin` and `agents` are opt-in (`board mcp --toolsets`,
