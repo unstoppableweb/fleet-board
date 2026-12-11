@@ -1952,6 +1952,7 @@ loaded on the first hover or focus of a badge, so a task opens without it.
 | `settings_changed` | `key`, `value` | payload (daemon-wide) |
 | `board_created`, `board_updated` | `board` (without the instructions text), `fields`, `changes?`, `instructions_version` | payload; instruction changes say so in `fields`, and `board_updated` changes carry structured values; renames also carry optional `previous_slug` (the new slug is `board.slug`); alias release carries `fields: ["aliases"]` and optional `released_alias` (with `changes` omitted) |
 | `board_deleted` | `board_id` | payload |
+| `wiki_page_created`, `wiki_page_updated` | `page_id`, `revision`; the envelope identifies the board | payload; no Markdown, path or page name |
 | `member_joined`, `member_left` | `board_id`, `agent`, `auto` (joined by being made owner or subscriber), optional `admin` (admin-made membership change) | payload; the event envelope identifies the acting admin |
 | `member_role_changed` | `board_id`, `agent`, `role`, `previous_role`, `auto` | payload; `auto: true` marks a promotion during disable or expiry |
 | `board_watch_changed` | `board_id`, `agent`, `level` (`new`, `all`, `none`, or `null` on removal) | payload |
@@ -2624,6 +2625,11 @@ The measured cost is in §6 "SQLite backend" ("Compaction after deletes").
 
 ### What an item or board delete clears
 
+For the local wiki, `delete_board` first refuses a nonempty paired vault in
+the same write transaction, after authorizing the caller. The conflict names
+the board identifying the vault and its page count. Board deletion never
+purges wiki pages or their revisions; it can proceed once the vault is empty.
+
 An item delete (`delete_item`, with the post-order delete of its
 descendants, `--cascade`) and a board delete (`delete_board`) remove the
 text of every deleted item **with the comment-delete rules above**
@@ -3123,16 +3129,23 @@ fn feed(&self) -> EventFeed;
      comparisons on strings are bytewise (no locale collation); slug and
      status-name uniqueness is ASCII case-insensitive and enforced by the
      backend;
-  7. timestamps are integer milliseconds supplied by `WriteCtx.now` (the
-     backend never reads the clock, so tests are deterministic);
+  7. ordinary mutation timestamps are integer milliseconds supplied by
+     `WriteCtx.now`. For wiki reads, sample trusted time after acquiring the
+     reader. For wiki writes and board deletes, sample it after acquiring the
+     writer. Check expiry against the later of that time and the request
+     timestamp. This prevents a request that waited for a connection from
+     returning wiki text or counts, applying an edit, or replaying after expiry;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with.
-- **Conformance suite.** `board_store::conformance::run_all(factory)` is a
-  set of async test functions that take a fresh store from a factory. Each
-  backend has one integration test that calls it. It covers every method,
-  every conflict reason, the semantics above, and a concurrency test
+- **Conformance suite.** `board_store::conformance::run_all(factory)` and
+  `conformance_tests!` run the common cases on fresh stores, including wiki
+  limits, keyed replay and the nonempty vault guard. The macro generates
+  independent tests in the backend integration binary. The suite also
+  checks the semantics above and includes a concurrency test
   (N tasks, M concurrent claimers, every task claimed exactly once).
-  One agreed exception: the `query_items` time budget (`QueryBudget`) and
+  Wiki expiry and rollback cases use shared assertions but run separately.
+  They need backend fixtures for a deterministic transaction clock and an
+  event append failure. The `query_items` time budget (`QueryBudget`) and
   capacity wait (`QueryBusy`) have backend tests, not conformance cases,
   because no backend-neutral case can force them. §4 "Query items" gives
   the reason and names the tests.
@@ -3595,7 +3608,14 @@ One database file `$BOARD_HOME/board.db`.
     and while a `role_changed` notice is unread. It releases the pending
     digest rows at once, closes the retry interval of the retrying and
     in-flight rows and drops the column: see "43 → 42" below.
-    `CURRENT_SCHEMA_VERSION = 43` (exported as
+  - `0044` (local wiki) adds `wiki_pages`, `wiki_revisions` and
+    `wiki_vault_usage`. The migration preserves data, the `store_id` and
+    cursors. Each accepted page create or update records one metadata-only
+    event (§5). A keyed result uses the existing `idempotency` table.
+    The Store binds the fingerprint to the operation and its page arguments.
+    It checks the credential and board access in the same transaction before
+    replay. The downgrade refuses any wiki data, events or retry results.
+    `CURRENT_SCHEMA_VERSION = 44` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -3683,6 +3703,44 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **44 → 43 downgrade (local wiki).** Stop the daemon and every agent that
+  can start it. Keep the backup from before the upgrade. Use the file-based
+  procedure above. This step does not purge wiki data. If the step refuses,
+  fix forward or restore the backup from that upgrade with its matching
+  attachments. The number in `board.db.pre-N.bak` is the starting schema
+  version plus one. A direct 42 → 44 upgrade creates `board.db.pre-43.bak`.
+  Use `board.db.pre-44.bak` only if the upgrade started at schema 43.
+  Restoring that backup loses all writes after the backup, on every board.
+  A refusal does not change the database. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 44 → 43: remove the empty wiki tables.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 44" CHECK (v=44));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_wiki_guard (
+    data_empty INTEGER NOT NULL CONSTRAINT "wiki data must be absent" CHECK (data_empty=1),
+    events_empty INTEGER NOT NULL CONSTRAINT "wiki events must be absent" CHECK (events_empty=1),
+    keys_empty INTEGER NOT NULL CONSTRAINT "wiki retry results must be absent" CHECK (keys_empty=1));
+  INSERT INTO downgrade_wiki_guard SELECT
+    NOT EXISTS (SELECT 1 FROM wiki_pages)
+      AND NOT EXISTS (SELECT 1 FROM wiki_revisions)
+      AND NOT EXISTS (SELECT 1 FROM wiki_vault_usage),
+    NOT EXISTS (SELECT 1 FROM events WHERE kind GLOB 'wiki_*'),
+    NOT EXISTS (SELECT 1 FROM idempotency WHERE method GLOB 'wiki.*');
+  DROP TABLE wiki_revisions;
+  DROP TABLE wiki_pages;
+  DROP TABLE wiki_vault_usage;
+  PRAGMA user_version=43;
+  DROP TABLE downgrade_wiki_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -3973,8 +4031,8 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 43 → 42, 42 → 41, 41 → 40,
-  40 → 39 and 39 → 38 (above), then 38 → 37. For an older
+  above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
+  41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
   SQLite 3.35 or later, run each step as a file as described above, and
@@ -6152,6 +6210,9 @@ default is a later step.
       agent reference (an object with an agent id and its name): a copy of
       the agent name, counted in place 18 as `items.created_by_name` and
       `comments.author_name`.
+      The count includes wiki paths and current and retained Markdown
+      (place 27). It does not require wiki tables in copies from before
+      schema 44.
     - *What is counted.* For each place: the rows read, the rows that hold
       a token and their bytes. JSON is parsed, and each string value and
       object key is read on its own. Then a scan of the bytes of the
@@ -6170,7 +6231,8 @@ default is a later step.
       opened descriptor before any byte is read, and the byte scan reads
       through that descriptor); and a file that is not a board database
       of a schema version that it knows (no `store_id` in `meta`, an
-      unknown `user_version`, or a table that `COLUMNS` names is missing).
+      unknown `user_version`, or a table that `COLUMNS` requires for
+      that version is missing).
       A usage error prints a fixed usage text that holds no argument.
     - *How the copy is opened.* After the refusals, read-only and immutable
       (`immutable=1`: no lock, and no `-wal` or `-shm` file is made, also

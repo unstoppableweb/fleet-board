@@ -365,6 +365,25 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       },
       "message": "the wait was already answered, cleared or replaced",
       "retryable": false
+    },
+    "wiki_revision_mismatch": {
+      "code": "conflict",
+      "details": {
+        "current_revision": 3,
+        "reason": "wiki_revision_mismatch"
+      },
+      "message": "revision mismatch: the wiki page is at revision 3",
+      "retryable": false
+    },
+    "wiki_vault_not_empty": {
+      "code": "conflict",
+      "details": {
+        "board": "brd_00000000000000000000000000",
+        "pages": 2,
+        "reason": "wiki_vault_not_empty"
+      },
+      "message": "wiki vault for board brd_00000000000000000000000000 contains 2 pages",
+      "retryable": false
     }
   },
   "daemon_info": {
@@ -2555,6 +2574,34 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "item": "tsk_0000000000000000000000000g",
       "kind": "thread_resolved",
       "seq": 38
+    },
+    "wiki_page_created": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.45.0000002d",
+      "data": {
+        "page_id": "wpg_00000000000000000000000000",
+        "revision": 1
+      },
+      "kind": "wiki_page_created",
+      "seq": 45
+    },
+    "wiki_page_updated": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.46.0000002e",
+      "data": {
+        "page_id": "wpg_00000000000000000000000000",
+        "revision": 2
+      },
+      "kind": "wiki_page_updated",
+      "seq": 46
     }
   },
   "handoff_reasons": [
@@ -7817,7 +7864,9 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "storage_full",
         "wait_cleared",
         "comment_deleted",
-        "revision_mismatch"
+        "revision_mismatch",
+        "wiki_revision_mismatch",
+        "wiki_vault_not_empty"
       ],
       "events": [
         "board_created",
@@ -7861,6 +7910,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment_revisions_purged",
         "reaction_added",
         "reaction_removed",
+        "wiki_page_created",
+        "wiki_page_updated",
         "message_received",
         "messages_read",
         "messages_removed",
