@@ -20,8 +20,8 @@ use board_mcp::{
 };
 use board_protocol::inbox::ListInboxParams;
 use board_protocol::rpc::{
-    DaemonStatusMethod, DaemonStatusParams, EventsAfterMethod, EventsAfterParams, GetItemMethod,
-    GetItemParams, ListInboxMethod, WhoamiMethod, WhoamiParams,
+    DaemonStatusMethod, DaemonStatusParams, EventBatch, EventsAfterMethod, EventsAfterParams,
+    GetItemMethod, GetItemParams, ListInboxMethod, WhoamiMethod, WhoamiParams,
 };
 use board_protocol::{ApiError, ErrorCode, Manifest, RequestBody};
 use futures::StreamExt as _;
@@ -754,7 +754,7 @@ impl Backend for StdioBackend {
                         })
                         .await;
                     match waiting {
-                        Ok(batch) if batch.events.is_empty() => {}
+                        Ok(batch) if !board_page_moved(&batch, after) => {}
                         // An entry waits, or the page read reports the gap
                         // or the budget stop (the daemon logs the stop).
                         Ok(_) => return Ok(()),
@@ -854,6 +854,13 @@ where
             Err(other) => return Err(other.into()),
         }
     }
+}
+
+fn board_page_moved(batch: &EventBatch, after: board_core::Cursor) -> bool {
+    !batch.events.is_empty()
+        || batch.has_more == Some(true)
+        || batch.snapshot_required == Some(true)
+        || batch.cursor != after
 }
 
 fn options(
@@ -1237,6 +1244,26 @@ mod tests {
             method: "add_comment",
             source: io::Error::other("connection closed before message completed"),
         }
+    }
+
+    #[test]
+    fn filtered_board_pages_wake_stdio() {
+        let after = board_core::Cursor::start(board_core::StoreId::new());
+        let mut batch = board_protocol::rpc::EventBatch {
+            events: Vec::new(),
+            cursor: after,
+            has_more: None,
+            snapshot_required: None,
+        };
+        assert!(!super::board_page_moved(&batch, after));
+        batch.has_more = Some(true);
+        assert!(super::board_page_moved(&batch, after));
+        batch.has_more = Some(false);
+        batch.cursor.seq = board_core::Seq(1);
+        assert!(super::board_page_moved(&batch, after));
+        batch.cursor = after;
+        batch.snapshot_required = Some(true);
+        assert!(super::board_page_moved(&batch, after));
     }
 
     fn timeout() -> ClientError {

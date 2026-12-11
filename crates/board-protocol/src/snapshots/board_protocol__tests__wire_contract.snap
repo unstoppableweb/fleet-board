@@ -5017,7 +5017,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "kind": "board_created",
             "seq": 1
           }
-        ]
+        ],
+        "snapshot_required": true
       }
     },
     "facet_counts": {

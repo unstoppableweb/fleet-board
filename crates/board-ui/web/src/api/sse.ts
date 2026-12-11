@@ -105,7 +105,7 @@ export interface StreamOptions<E = EventEnvelope> {
    */
   presence?: boolean;
   handlers: StreamHandlers<E>;
-  poll?(after: string, limit: number, signal: AbortSignal): Promise<{ events: E[]; cursor: string }>;
+  poll?(after: string, limit: number, signal: AbortSignal): Promise<{ events: E[]; cursor: string; has_more?: boolean; snapshot_required?: boolean }>;
   /** Backoff bounds in ms. */
   minDelay?: number;
   maxDelay?: number;
@@ -196,6 +196,10 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     try {
       const batch = await poll(this.lastId, POLL_LIMIT, abort.signal);
       if (this.closed) return;
+      if (batch.snapshot_required) {
+        this.finish("reset", this.step);
+        return;
+      }
       const now = Date.now();
       if (!this.polled || this.attempt > 0 || (presence && now >= this.presAt)) {
         this.presAt = now + PRESENCE_POLL_MS;
@@ -210,7 +214,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
         handlers.event(event);
       }
       this.lastId = batch.cursor;
-      if (!this.closed) this.timer = setTimeout(this.step, batch.events.length >= POLL_LIMIT ? 0 : 1_000 + Math.random() * 500);
+      if (!this.closed) this.timer = setTimeout(this.step, (batch.has_more ?? batch.events.length >= POLL_LIMIT) ? 0 : 1_000 + Math.random() * 500);
     } catch (error) {
       const code = errorCode(error);
       const reason = errorReason(error);

@@ -32,7 +32,7 @@ use board_store::{
 use rusqlite::{OptionalExtension, params, types::Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 struct MemberPageRow {
@@ -2456,16 +2456,11 @@ fn board_with_statuses(conn: &rusqlite::Connection, board: BoardId) -> Result<Bo
 fn join(m: &mut Mutation<'_>, board: BoardId, agent: AgentId, auto: bool) -> Result<()> {
     let identity = db::active_agent(m.conn, agent)?;
     let _: Board = db::one(m.conn, "boards", board, "board")?;
-    let exists: bool = m
-        .conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=?)",
-            params![board.to_string(), agent.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(db::error)?;
-    if exists {
+    if db::is_board_member(m.conn, board, agent)? {
         return Ok(());
+    }
+    if auto && m.admin_grants_only {
+        db::require_admin(m.conn, m.ctx, board)?;
     }
     let count: u64 = m
         .conn
@@ -3483,6 +3478,14 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    fn admin_grants_only(&self) -> bool {
+        self.admin_grants_only.load(Ordering::Relaxed)
+    }
+
+    fn set_admin_grants_only(&self, enabled: bool) {
+        self.admin_grants_only.store(enabled, Ordering::Relaxed);
+    }
+
     async fn claim_delivery(
         &self,
         now: Timestamp,
@@ -3915,7 +3918,17 @@ impl Store for SqliteStore {
         .await
     }
     async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<board_core::Agent>> {
+        self.list_agents_filtered_scoped(query, None).await
+    }
+    async fn list_agents_filtered_scoped(
+        &self,
+        query: AgentListQuery,
+        member: Option<AgentId>,
+    ) -> Result<Page<board_core::Agent>> {
         self.read(move |c, store| {
+            if let (Some(board), Some(member)) = (query.board, member) {
+                db::require_board_member(c, board, member)?;
+            }
             let presence = query
                 .presence
                 .map(distinct_presence_states)
@@ -4235,6 +4248,10 @@ impl Store for SqliteStore {
     fn redaction_generation(&self) -> board_store::RedactionGeneration {
         self.redaction.read()
     }
+
+    fn membership_revocation_generation(&self) -> board_store::RedactionGeneration {
+        self.membership_revocation.read()
+    }
     async fn delivery_batch(&self, key: &str) -> Result<Option<board_store::DeliveryBatch>> {
         let key = key.to_owned();
         self.read(move |conn, _| {
@@ -4286,6 +4303,21 @@ impl Store for SqliteStore {
     async fn resolve_board(&self, r: &BoardRef) -> Result<BoardId> {
         let r = r.clone();
         self.read(move |c, _| queries::resolve_board(c, &r)).await
+    }
+    async fn resolve_board_for_member(
+        &self,
+        reference: &BoardRef,
+        member: AgentId,
+    ) -> Result<BoardId> {
+        let reference = reference.clone();
+        self.read(move |conn, _| {
+            let board = queries::resolve_board(conn, &reference)?;
+            if !db::is_board_member(conn, board, member)? {
+                return Err(StoreError::NotFound { what: "board" });
+            }
+            Ok(board)
+        })
+        .await
     }
     async fn resolve_status(&self, p: BoardId, kind: ItemKind, r: &StatusRef) -> Result<StatusId> {
         let r = r.clone();
@@ -5282,6 +5314,18 @@ impl Store for SqliteStore {
         self.read(move |c, s| queries::labels(c, s, board, &page))
             .await
     }
+    async fn list_labels_for_member(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Label>> {
+        self.read(move |conn, store| {
+            db::require_board_member(conn, board, member)?;
+            queries::labels(conn, store, board, &page)
+        })
+        .await
+    }
     async fn create_label(
         &self,
         ctx: &WriteCtx,
@@ -5471,11 +5515,19 @@ impl Store for SqliteStore {
     }
     async fn get_wait_for_member(
         &self,
-        id: ItemId,
+        item: &ItemRef,
+        kind: Option<ItemKind>,
         member: AgentId,
     ) -> Result<board_core::WaitRead> {
-        self.read(move |c, b| queries::wait_read(c, b, id, Some(member)))
-            .await
+        let item = item.clone();
+        self.read(move |conn, store| {
+            let id = queries::item_for_member(conn, &item, member)?;
+            if let Some(kind) = kind.filter(|kind| *kind != id.kind()) {
+                return Err(db::invalid(format!("expected a {} item", kind.as_str())));
+            }
+            queries::wait_read(conn, store, id, Some(member))
+        })
+        .await
     }
     async fn answer_wait(
         &self,
@@ -5801,18 +5853,31 @@ impl Store for SqliteStore {
     }
     async fn get_item_for_member(
         &self,
-        id: ItemId,
+        item: &ItemRef,
         member: AgentId,
     ) -> Result<Snapshot<ItemDetail>> {
-        self.read(move |conn, store| queries::item_snapshot(conn, store, id, Some(member)))
-            .await
+        let item = item.clone();
+        self.read(move |conn, store| {
+            let id = queries::item_for_member(conn, &item, member)?;
+            queries::item_snapshot(conn, store, id, Some(member))
+        })
+        .await
     }
     async fn find_items(
         &self,
         query: board_store::FindItemsQuery,
         page: PageRequest,
     ) -> Result<Page<ItemCard>> {
-        self.read(move |c, b| queries::find_items(c, b, &query, &page))
+        self.read(move |c, b| queries::find_items(c, b, &query, &page, None))
+            .await
+    }
+    async fn find_items_for_member(
+        &self,
+        query: board_store::FindItemsQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<ItemCard>> {
+        self.read(move |c, b| queries::find_items(c, b, &query, &page, Some(member)))
             .await
     }
     async fn query_items(
@@ -5903,31 +5968,54 @@ impl Store for SqliteStore {
         agent: AgentId,
         page: PageRequest,
     ) -> Result<Page<MentionListItem>> {
-        self.read(move |c, b| queries::mentions_of(c, b, agent, &page))
+        self.read(move |c, b| queries::mentions_of(c, b, agent, &page, None))
+            .await
+    }
+    async fn mentions_of_for_member(
+        &self,
+        agent: AgentId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<MentionListItem>> {
+        self.read(move |c, b| queries::mentions_of(c, b, agent, &page, Some(member)))
             .await
     }
     async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> {
-        self.read(move |c, b| queries::items(c, b, &query, &page))
+        self.read(move |c, b| queries::items(c, b, &query, &page, None))
             .await
     }
     async fn list_items_for_member(
         &self,
-        query: ItemQuery,
+        mut query: ItemQuery,
+        references: board_store::ItemListRefs,
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<ItemCard>> {
         self.read(move |conn, store| {
             db::require_board_member(conn, query.board, member)?;
-            for item in [
-                query.parent.map(ItemId::from),
-                query.project.map(ItemId::from),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                queries::item_for_member(conn, &ItemRef::Id(item), member)?;
+            if let Some(reference) = references.status {
+                query.status = Some(queries::status(conn, query.board, query.kind, &reference)?);
             }
-            let mut page = queries::items(conn, store, &query, &page)?;
+            if let Some(reference) = references
+                .parent
+                .or(query.parent.map(ItemId::from).map(ItemRef::Id))
+            {
+                let ItemId::Task(id) = queries::item_for_member(conn, &reference, member)? else {
+                    return Err(db::invalid("expected a task reference"));
+                };
+                query.parent = Some(id);
+            }
+            if let Some(reference) = references
+                .project
+                .or(query.project.map(ItemId::from).map(ItemRef::Id))
+            {
+                let ItemId::Project(id) = queries::item_for_member(conn, &reference, member)?
+                else {
+                    return Err(db::invalid("expected a project item reference"));
+                };
+                query.project = Some(id);
+            }
+            let mut page = queries::items(conn, store, &query, &page, Some(member))?;
             queries::redact_card_links(conn, &mut page.items, member)?;
             Ok(page)
         })
@@ -6670,6 +6758,19 @@ impl Store for SqliteStore {
         self.read(move |c, b| queries::description_revision(c, b, id, revision))
             .await
     }
+    async fn get_description_revision_for_member(
+        &self,
+        item: &ItemRef,
+        revision: u64,
+        member: AgentId,
+    ) -> Result<Snapshot<board_core::DescriptionRevision>> {
+        let item = item.clone();
+        self.read(move |conn, store| {
+            let item = queries::item_for_member(conn, &item, member)?;
+            queries::description_revision(conn, store, item, revision)
+        })
+        .await
+    }
     async fn purge_description_revisions(&self, ctx: &WriteCtx, id: ItemId) -> Result<Written<()>> {
         self.write(ctx, move |m| {
             let item: ItemDetail = db::one(m.conn, "items", id, "item")?;
@@ -6893,12 +6994,14 @@ impl Store for SqliteStore {
     }
     async fn list_comments_for_member(
         &self,
-        id: ItemId,
+        item: &ItemRef,
         page: PageRequest,
         newest_first: bool,
         member: AgentId,
     ) -> Result<Page<Comment>> {
+        let item = item.clone();
         self.read(move |conn, store| {
+            let id = queries::item_for_member(conn, &item, member)?;
             if newest_first {
                 queries::comments_newest_first(conn, store, id, &page, Some(member))
             } else {
@@ -6925,6 +7028,18 @@ impl Store for SqliteStore {
     ) -> Result<Snapshot<Vec<board_core::CommentRevision>>> {
         self.read(move |conn, store_id| {
             crate::comment_edits::list_revisions(conn, store_id, comment)
+        })
+        .await
+    }
+    async fn list_comment_revisions_for_member(
+        &self,
+        comment: CommentId,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<board_core::CommentRevision>>> {
+        self.read(move |conn, store| {
+            let row: Comment = db::one(conn, "comments", comment, "comment")?;
+            queries::item_for_member(conn, &ItemRef::Id(row.item_id), member)?;
+            crate::comment_edits::list_revisions(conn, store, comment)
         })
         .await
     }
@@ -6974,6 +7089,23 @@ impl Store for SqliteStore {
     ) -> Result<Snapshot<Vec<board_core::ReactionSummary>>> {
         self.read(move |conn, store_id| {
             crate::comment_edits::list_reactions(conn, store_id, target)
+        })
+        .await
+    }
+    async fn list_reactions_for_member(
+        &self,
+        item: &ItemRef,
+        comment: Option<CommentId>,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<board_core::ReactionSummary>>> {
+        let item = item.clone();
+        self.read(move |conn, store| {
+            let item = queries::item_for_member(conn, &item, member)?;
+            crate::comment_edits::list_reactions(
+                conn,
+                store,
+                board_store::ReactionTarget { item, comment },
+            )
         })
         .await
     }
@@ -7117,12 +7249,14 @@ impl Store for SqliteStore {
     }
     async fn list_attachments_for_member(
         &self,
-        item: ItemId,
+        item: &ItemRef,
         comment: Option<CommentId>,
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<board_core::Attachment>> {
+        let item = item.clone();
         self.read(move |conn, store_id| {
+            let item = queries::item_for_member(conn, &item, member)?;
             attachments::list(conn, store_id, item, comment, &page, Some(member))
         })
         .await

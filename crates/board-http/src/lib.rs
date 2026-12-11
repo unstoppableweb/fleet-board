@@ -883,7 +883,10 @@ enum LastCheck {
     Download {
         generation: u64,
         attachment: AttachmentId,
+        membership: Option<u64>,
     },
+    /// A hosted event page, before its membership snapshot and serialization.
+    HostedEvents { generation: u64, membership: u64 },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
     /// waits: a pending or unknown credential change is the retryable
@@ -891,6 +894,7 @@ enum LastCheck {
     /// checks met one (`pending`) and the change has ended since.
     Mcp {
         generation: Option<u64>,
+        membership: Option<u64>,
         replay: bool,
         pending: bool,
     },
@@ -925,9 +929,8 @@ const fn first_run_unchecked(body: &RequestBody) -> bool {
 
 /// Runs `check`: an error when a delete or purge began after its generation
 /// was noted, when the downloaded attachment is gone, or when the caller's
-/// credential was revoked. A download reads its row first and checks the
-/// credential after that read; then the synchronous revocation and
-/// generation checks come last, with no await after them.
+/// credential was revoked. For hosted downloads, the row read follows the
+/// credential lookup. The synchronous checks come last in both modes.
 async fn last_check(
     state: &HttpState,
     identity: Option<&Authenticated>,
@@ -938,24 +941,29 @@ async fn last_check(
         LastCheck::Download {
             generation,
             attachment,
+            membership,
         } => {
             let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
-            let hosted = state.board.hosted_read_member(&actor).is_some();
-            if !hosted {
+            if membership.is_none() {
                 state.board.read_attachment(attachment, &actor).await?;
-            }
-            if let Some(gate) = &state.egress {
-                gate.row_held().await;
+                if let Some(gate) = &state.egress {
+                    gate.row_held().await;
+                }
             }
             if let Some(authentication) = identity {
                 state.board.still_valid(authentication).await?;
             }
-            if hosted {
+            if membership.is_some() {
                 state.board.read_attachment(attachment, &actor).await?;
+                if let Some(gate) = &state.egress {
+                    gate.row_held().await;
+                }
             }
             Some(generation)
         }
-        LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
+        LastCheck::Reply(generation)
+        | LastCheck::Replay(generation)
+        | LastCheck::HostedEvents { generation, .. } => Some(generation),
         LastCheck::Credential => None,
         LastCheck::Mcp { generation, .. } => {
             identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
@@ -997,6 +1005,26 @@ async fn last_check(
     }
     if let Some(pending) = pending {
         return Err(pending);
+    }
+    if let LastCheck::Download {
+        membership: Some(expected),
+        ..
+    } = check
+        && store.membership_revocation_generation().started != expected
+    {
+        return Err(ApiError::not_found("attachment not found"));
+    }
+    let event_membership = match check {
+        LastCheck::HostedEvents { membership, .. } => Some(membership),
+        LastCheck::Mcp { membership, .. } => membership,
+        _ => None,
+    };
+    if event_membership
+        .is_some_and(|expected| store.membership_revocation_generation().started != expected)
+    {
+        return Err(ApiError::snapshot_required(
+            "board access changed; read a new snapshot",
+        ));
     }
     if overtaken {
         return Err(ApiError::unavailable(
@@ -1044,6 +1072,13 @@ fn credential_answers(
 /// each run, before the reply is an `unavailable` error that the client
 /// can retry.
 const RPC_REDACTION_RUNS: u32 = 3;
+
+const fn reads_board_events(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::EventsAfter(_) | RequestBody::Activity(_) | RequestBody::ItemHistory(_)
+    )
+}
 
 async fn rpc(
     State(state): State<Arc<HttpState>>,
@@ -1108,6 +1143,9 @@ async fn rpc(
     let (result, last) = loop {
         let generation = store.redaction_generation().finished;
         let actor = identity.actor();
+        let membership = (reads_board_events(&request.body)
+            && state.board.hosted_read_member(&actor).is_some())
+        .then(|| store.membership_revocation_generation().finished);
         let surface = Some(client_surface(&headers));
         // The scope notes the generation at the request's own commits.
         let (result, note) = board_store::commit_note::scope(async {
@@ -1138,7 +1176,13 @@ async fn rpc(
             Ok(_) if shutdown => None,
             Ok(_) if probe => Some(LastCheck::Credential),
             Ok(_) if reread && mutates => Some(LastCheck::Replay(generation)),
-            Ok(_) if reread => Some(LastCheck::Reply(generation)),
+            Ok(_) if reread => Some(membership.map_or(
+                LastCheck::Reply(generation),
+                |membership| LastCheck::HostedEvents {
+                    generation,
+                    membership,
+                },
+            )),
             Ok(_) if mutates && !first_run_unchecked(&request.body) => Some(LastCheck::Committed {
                 expected: note.expected().unwrap_or(generation),
                 method: request.body.name(),
@@ -1271,7 +1315,7 @@ async fn upload_attachment(
             }
             response
         }
-        Err(error) => attachment_upload_error(error),
+        Err(error) => attachment_upload_error(state.board.membership_error(&actor, error)),
     }
 }
 
@@ -1288,9 +1332,11 @@ async fn download_attachment(
     };
     let actor = identity.actor();
     let store = state.board.store();
+    let hosted = state.board.hosted_read_member(&actor).is_some();
     let mut runs = 0;
-    let (attachment, object, generation) = loop {
+    let (attachment, object, generation, membership) = loop {
         let generation = store.redaction_generation().finished;
+        let membership = hosted.then(|| store.membership_revocation_generation().finished);
         let (attachment, object) = match state.board.download_attachment(id, &actor).await {
             Ok(download) => download,
             Err(error) => return api_error(error),
@@ -1303,10 +1349,15 @@ async fn download_attachment(
         {
             return api_error(error);
         }
+        if membership
+            .is_some_and(|expected| store.membership_revocation_generation().started != expected)
+        {
+            return api_error(ApiError::not_found("attachment not found"));
+        }
         // A delete or purge since the open opens the download again. The
         // guard checks the row and the generation last, after its awaits.
         if store.redaction_generation().started == generation {
-            break (attachment, object, generation);
+            break (attachment, object, generation, membership);
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {
@@ -1324,21 +1375,31 @@ async fn download_attachment(
     );
     // A lost grant, delete or purge ends the body before the next chunk.
     let chunks = {
-        let state = Arc::clone(&state);
-        let hosted = state.board.hosted_read_member(&actor).is_some();
+        let store = Arc::clone(store);
+        let gate = state.egress.clone();
+        let authentication = identity.0.filter(|_| hosted).map(Arc::new);
         ReaderStream::new(object.reader).take_while(move |_| {
-            let state = Arc::clone(&state);
-            let actor = actor.clone();
+            let store = Arc::clone(&store);
+            let gate = gate.clone();
+            let authentication = authentication.clone();
             async move {
-                if hosted {
-                    if let Some(gate) = &state.egress {
+                if let Some(authentication) = authentication {
+                    if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    if state.board.read_attachment(id, &actor).await.is_err() {
+                    if authentication.refusal().is_some()
+                        || authentication
+                            .agent
+                            .expires_at
+                            .is_some_and(|at| at <= board_core::Timestamp::now())
+                    {
                         return false;
                     }
                 }
-                state.board.store().redaction_generation().started == generation
+                store.redaction_generation().started == generation
+                    && membership.is_none_or(|expected| {
+                        store.membership_revocation_generation().started == expected
+                    })
             }
         })
     };
@@ -1376,6 +1437,7 @@ async fn download_attachment(
     response.extensions_mut().insert(LastCheck::Download {
         generation,
         attachment: id,
+        membership,
     });
     response
 }
@@ -1640,9 +1702,22 @@ async fn events(
     let mut boards = Vec::new();
     let mut local_item = None;
     let mut hosted_items = Vec::new();
+    let hosted_boards = if hosted {
+        match params
+            .iter()
+            .filter(|(key, _)| key == "board")
+            .map(|(_, value)| value.parse::<BoardRef>())
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(boards) => boards,
+            Err(_) => return api_error(ApiError::malformed_request(Some("board"))),
+        }
+    } else {
+        Vec::new()
+    };
     for (key, value) in params {
         let result = match key.as_str() {
-            "board" => match value.parse::<BoardRef>() {
+            "board" if !hosted => match value.parse::<BoardRef>() {
                 Ok(BoardRef::Id(id)) => {
                     boards.push(id);
                     Ok(())
@@ -1669,7 +1744,12 @@ async fn events(
             return api_error(error);
         }
     }
-    let mut filter = match state.board.event_filter(boards, &actor).await {
+    let filter = if hosted {
+        state.board.event_filter_refs(&hosted_boards, &actor).await
+    } else {
+        state.board.event_filter(boards, &actor).await
+    };
+    let mut filter = match filter {
         Ok(filter) => filter,
         Err(error) => return api_error(error),
     };
@@ -1722,11 +1802,8 @@ async fn events(
                         let access = if hosted {
                             let boards = event.board_scope();
                             if boards.is_empty() { continue; }
-                            let reconcile = match event.body {
-                                board_core::EventBody::ItemBoardChanged { .. } => event.board.map(|board| (board, envelope.cursor)),
-                                _ => None,
-                            };
-                            Some(HostedEvent { boards, reconcile })
+                            let reconcile = event.board.map(|board| (board, envelope.cursor));
+                            Some(HostedEvent { boards, reconcile, withheld: event.has_unscoped_dependency_counts() })
                         } else {
                             None
                         };
@@ -1918,6 +1995,7 @@ struct EgressChunk {
 struct HostedEvent {
     boards: Vec<BoardId>,
     reconcile: Option<(BoardId, Cursor)>,
+    withheld: bool,
 }
 
 struct HostedSse {
@@ -1929,6 +2007,7 @@ async fn hosted_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
     chunk: EgressChunk,
+    gate: Option<&test_support::Hold>,
 ) -> Result<Option<EgressChunk>, ()> {
     let auth = &hosted.auth;
     let boards = chunk
@@ -1942,6 +2021,7 @@ async fn hosted_egress(
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
+        let membership = store.membership_revocation_generation().finished;
         let reset = if required.is_empty() {
             None
         } else {
@@ -1949,9 +2029,14 @@ async fn hosted_egress(
                 .board_memberships(auth.agent.id, &required)
                 .await
                 .map_err(|_| ())?;
+            if let Some(gate) = gate {
+                gate.row_held().await;
+            }
             if !hosted.selected.iter().all(|board| granted.contains(board)) {
                 Some(store.head().await.map_err(|_| ())?)
-            } else if !boards.iter().all(|board| granted.contains(board)) {
+            } else if !boards.iter().all(|board| granted.contains(board))
+                || chunk.access.as_ref().is_some_and(|event| event.withheld)
+            {
                 let Some((_, cursor)) = chunk
                     .access
                     .as_ref()
@@ -1967,7 +2052,11 @@ async fn hosted_egress(
         };
         if let Some(_decision) = auth.credential.try_decide() {
             let (refused, pending) = mcp::credential_answers(auth);
-            return if refused.is_none() && pending.is_none() {
+            return if refused.is_none()
+                && pending.is_none()
+                && (required.is_empty()
+                    || store.membership_revocation_generation().started == membership)
+            {
                 Ok(Some(match reset {
                     Some(cursor) => EgressChunk {
                         generation: None,
@@ -2015,11 +2104,13 @@ fn egress(
                     gate.wait_open().await;
                 }
                 let chunk = match &hosted {
-                    Some(hosted) => match hosted_egress(store.as_ref(), hosted, chunk).await {
-                        Ok(Some(chunk)) => chunk,
-                        Ok(None) => continue,
-                        Err(()) => return None,
-                    },
+                    Some(hosted) => {
+                        match hosted_egress(store.as_ref(), hosted, chunk, gate.as_ref()).await {
+                            Ok(Some(chunk)) => chunk,
+                            Ok(None) => continue,
+                            Err(()) => return None,
+                        }
+                    }
                     None => chunk,
                 };
                 if chunk
@@ -2482,7 +2573,7 @@ pub mod test_support {
         }
 
         /// Holds the next download in the request guard's last check, once,
-        /// before its credential check and after the local attachment-row read.
+        /// after its attachment-row read and before the response handoff.
         /// As [`Self::hold_next_reply`].
         #[must_use]
         pub fn hold_next_row(

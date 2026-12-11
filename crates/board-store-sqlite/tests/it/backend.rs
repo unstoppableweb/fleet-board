@@ -13575,6 +13575,95 @@ fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 42 → 41: only version-41 inbox kinds; set the version back.")
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_legacy_channels_remain_readable() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy-channel.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let mut ctx = WriteCtx {
+        actor,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let sent = store
+        .send_message(
+            &ctx,
+            board_store::SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: board_core::MessageBody::parse("stored message")?,
+                reference: Some(board_core::MessageRef {
+                    channel: Some("chn_123".into()),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let [id] = sent.value.ids.as_slice() else {
+        return Err("expected one sent message".into());
+    };
+    store.close().await?;
+
+    let channel = "chn_\0\nbad";
+    let json = serde_json::to_string(channel)?;
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(
+            conn.execute(
+                "UPDATE messages SET data=json_set(data,'$.ref.channel',json(?1)) WHERE id=?2",
+                params![json, id.to_string()],
+            )?,
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE inbox_events SET data=json_set(data,'$.data.message.ref.channel',json(?1)) \
+                 WHERE recipient=?2 AND kind='message_received'",
+                params![json, agent.to_string()],
+            )?,
+            1
+        );
+    }
+
+    let store = SqliteStore::open(&path)?;
+    let page = store
+        .list_inbox(
+            agent,
+            board_store::InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?;
+    let [listed] = page.items.as_slice() else {
+        return Err("expected one listed message".into());
+    };
+    let has_legacy_channel = |reference: Option<&board_core::MessageRef>| {
+        reference.and_then(|reference| reference.channel.as_deref()) == Some(channel)
+    };
+    assert!(listed.id == *id && has_legacy_channel(listed.reference.as_ref()));
+
+    ctx.now = Timestamp(11);
+    let read = store.read_messages(&ctx, vec![*id]).await?;
+    let [message] = read.value.as_slice() else {
+        return Err("expected one read message".into());
+    };
+    assert!(message.id == *id && has_legacy_channel(message.reference.as_ref()));
+
+    let replay = store
+        .inbox_after(agent, &Cursor::start(store.store_id()), 10)
+        .await?;
+    assert!(replay.iter().any(|event| matches!(
+        &event.body,
+        board_core::InboxEventBody::MessageReceived { message }
+            if message.id == *id && has_legacy_channel(message.reference.as_ref())
+    )));
+    store.close().await?;
+    Ok(())
+}
+
 /// Version 41 to 42 changes only the version, and keeps the data, the store
 /// id and the cursor. The documented 42 → 41 step only sets the version
 /// back; its guard refuses a database that is not at version 42, or that

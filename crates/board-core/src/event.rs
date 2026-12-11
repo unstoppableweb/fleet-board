@@ -153,22 +153,7 @@ impl Event {
                 _ => {}
             }
         }
-        let card = match &self.body {
-            EventBody::ItemBoardChanged { item, .. }
-            | EventBody::ItemCreated { item, .. }
-            | EventBody::ItemUpdated { item, .. }
-            | EventBody::ItemMoved { item, .. }
-            | EventBody::ItemClaimed { item, .. }
-            | EventBody::ItemReleased { item, .. }
-            | EventBody::OwnerChanged { item, .. }
-            | EventBody::SubscribersChanged { item, .. }
-            | EventBody::DescriptionRevisionsPurged { item }
-            | EventBody::AttachmentAdded { item, .. }
-            | EventBody::AttachmentRemoved { item, .. } => Some(item),
-            EventBody::RelationsChanged { item, .. } => item.as_ref(),
-            _ => None,
-        };
-        if let Some(card) = card {
+        if let Some(card) = self.card() {
             boards.push(card.board_id);
             boards.extend(card.duplicate_of.iter().map(|item| item.board_id));
         }
@@ -191,6 +176,36 @@ impl Event {
         boards.sort_unstable();
         boards.dedup();
         boards
+    }
+
+    /// Historical events record raw dependency totals, not the per-member
+    /// counts a current snapshot can compute. A counter-only change can also
+    /// disclose the removal of the last dependency even with no totals set.
+    #[must_use]
+    pub fn has_unscoped_dependency_counts(&self) -> bool {
+        self.card()
+            .is_some_and(|card| card.dep_count.is_some() || card.open_deps.is_some())
+            || matches!(&self.body,
+                EventBody::ItemCreated { fields, .. } | EventBody::ItemUpdated { fields, .. }
+                if fields.iter().any(|field| matches!(field.as_str(), "open_deps" | "dep_count")))
+    }
+
+    fn card(&self) -> Option<&ItemCard> {
+        match &self.body {
+            EventBody::ItemBoardChanged { item, .. }
+            | EventBody::ItemCreated { item, .. }
+            | EventBody::ItemUpdated { item, .. }
+            | EventBody::ItemMoved { item, .. }
+            | EventBody::ItemClaimed { item, .. }
+            | EventBody::ItemReleased { item, .. }
+            | EventBody::OwnerChanged { item, .. }
+            | EventBody::SubscribersChanged { item, .. }
+            | EventBody::DescriptionRevisionsPurged { item }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => Some(item),
+            EventBody::RelationsChanged { item, .. } => item.as_ref(),
+            _ => None,
+        }
     }
 }
 

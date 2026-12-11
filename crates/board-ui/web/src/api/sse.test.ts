@@ -34,6 +34,29 @@ describe("SseParser", () => {
 });
 
 describe("EventStream", () => {
+  it("continues a filtered page, then reloads before applying a reset batch", async () => {
+    vi.useFakeTimers();
+    const request = vi.fn(async (_name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => use(null));
+    vi.stubGlobal("navigator", { locks: { request } });
+    const after = "dbs_a.3.t";
+    const next = "dbs_a.4.t";
+    const poll = vi.fn<(cursor: string) => Promise<{ events: { cursor: string }[]; cursor: string; has_more?: boolean; snapshot_required?: boolean }>>()
+      .mockResolvedValueOnce({ events: [], cursor: next, has_more: true })
+      .mockResolvedValueOnce({ events: [{ cursor: "dbs_a.5.t" }], cursor: "dbs_a.5.t", snapshot_required: true });
+    const handlers = { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() };
+    const stream = new EventStream({ token: "test", after, poll, handlers });
+    try {
+      await vi.advanceTimersByTimeAsync(20);
+      expect(poll.mock.calls.map(([cursor]) => cursor)).toEqual([after, next]);
+      expect(handlers.reset).toHaveBeenCalledTimes(1);
+      expect(handlers.event).not.toHaveBeenCalled();
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("releases its stream slot and polls from the last event after SSE stops", async () => {
     let held = false;
     const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => {

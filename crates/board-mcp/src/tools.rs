@@ -144,6 +144,9 @@ impl ToolSpec {
         match self.kind {
             Kind::Rpc { method, .. } => {
                 manifest.has_method(method)
+                    && (method != JoinBoardMethod::NAME
+                        || !manifest
+                            .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT))
                     && (!matches!(method, "list_thread" | "resolve_thread" | "reopen_thread")
                         || manifest.has_feature(board_protocol::feature::COMMENT_THREADS))
             }

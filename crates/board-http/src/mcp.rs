@@ -336,9 +336,19 @@ async fn serve_request(
     // nothing.
     let mut cancels = None;
     let mut events_stream = false;
+    let mut board_events = false;
     if let Ok(Value::Object(message)) = serde_json::from_slice::<Value>(&bytes) {
-        events_stream = message.get("method").and_then(Value::as_str) == Some("events/stream");
-        match message.get("method").and_then(Value::as_str) {
+        let method = message.get("method").and_then(Value::as_str);
+        events_stream = method == Some("events/stream");
+        board_events = matches!(method, Some("events/stream" | "events/poll"))
+            && matches!(
+                message
+                    .get("params")
+                    .and_then(|params| params.get("name"))
+                    .and_then(Value::as_str),
+                Some("fleet_board.board_event" | "fleet_board.item_status")
+            );
+        match method {
             // A poll is cancellable too (ADR 0002, "M2 Events").
             Some("tools/call" | "events/poll") => {
                 // The typed id, as rmcp reads it (`1.0` is `1`), so the
@@ -393,6 +403,9 @@ async fn serve_request(
     // What the calls did, for the reply's last check (ARCHITECTURE §5, the
     // `/mcp` JSON reply).
     let calls = Arc::new(Calls::default());
+    if board_events && board.hosted_read_member(&auth.actor()).is_some() {
+        calls.note_event_membership(board.store().membership_revocation_generation().finished);
+    }
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -466,6 +479,7 @@ async fn serve_request(
     if response.status() == StatusCode::OK && json && !calls.wrote.load(Ordering::Relaxed) {
         response.extensions_mut().insert(LastCheck::Mcp {
             generation: calls.generation(),
+            membership: calls.event_membership(),
             replay: calls.replayed.load(Ordering::Relaxed),
             pending: calls.pending.load(Ordering::Relaxed),
         });
@@ -476,7 +490,7 @@ async fn serve_request(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if streamed && events_stream {
-        response.map(|body| gate.wrap(Body::new(body)))
+        response.map(|body| gate.with_calls(calls).wrap(Body::new(body)))
     } else {
         response.map(Body::new)
     }
@@ -684,6 +698,7 @@ pub(crate) struct EgressGate {
     wait: std::time::Duration,
     /// The redaction generation's `finished` count before the handler ran.
     noted: u64,
+    calls: Option<Arc<Calls>>,
     store: Arc<dyn board_store::Store>,
     /// A test's hold on the frames before the checks below; `None` in
     /// production.
@@ -711,9 +726,15 @@ impl EgressGate {
             credential,
             wait,
             noted: store.redaction_generation().finished,
+            calls: None,
             store,
             hold,
         }
+    }
+
+    fn with_calls(mut self, calls: Arc<Calls>) -> Self {
+        self.calls = Some(calls);
+        self
     }
 
     pub(crate) fn wrap(self, body: Body) -> Body {
@@ -724,6 +745,7 @@ impl EgressGate {
             unknowns,
             wait,
             noted,
+            calls,
             store,
             hold,
         } = self;
@@ -742,6 +764,7 @@ impl EgressGate {
                 let checkpoint = checkpoint.clone();
                 let revoked = revoked.clone();
                 let store = Arc::clone(&store);
+                let calls = calls.clone();
                 async move {
                     // One decision while this frame holds the lock alone; the
                     // guard drops at the end of this block, before the frame
@@ -765,6 +788,15 @@ impl EgressGate {
                     if store.redaction_generation().started != noted {
                         #[cfg(feature = "test-support")]
                         ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return (frame, Verdict::End);
+                    }
+                    if calls
+                        .as_ref()
+                        .and_then(|calls| calls.event_membership())
+                        .is_some_and(|expected| {
+                            store.membership_revocation_generation().started != expected
+                        })
+                    {
                         return (frame, Verdict::End);
                     }
                     let keep = match &frame {
@@ -1013,6 +1045,7 @@ pub(crate) struct Calls {
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
+    event_membership_floor: AtomicU64,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
     /// when the change has ended since.
@@ -1025,6 +1058,7 @@ impl Default for Calls {
             replayed: std::sync::atomic::AtomicBool::default(),
             wrote: std::sync::atomic::AtomicBool::default(),
             floor: AtomicU64::new(u64::MAX),
+            event_membership_floor: AtomicU64::new(u64::MAX),
             pending: std::sync::atomic::AtomicBool::default(),
         }
     }
@@ -1058,6 +1092,16 @@ impl Calls {
             u64::MAX => None,
             noted => Some(noted),
         }
+    }
+
+    fn event_membership(&self) -> Option<u64> {
+        let noted = self.event_membership_floor.load(Ordering::Relaxed);
+        (noted != u64::MAX).then_some(noted)
+    }
+
+    fn note_event_membership(&self, finished: u64) {
+        self.event_membership_floor
+            .fetch_min(finished, Ordering::Relaxed);
     }
 }
 
@@ -1892,6 +1936,16 @@ impl Backend for HttpBackend {
         let body: RequestBody =
             serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
+        if crate::reads_board_events(&body)
+            && self.board.hosted_read_member(&self.auth.actor()).is_some()
+        {
+            self.calls.note_event_membership(
+                self.board
+                    .store()
+                    .membership_revocation_generation()
+                    .finished,
+            );
+        }
         self.calls
             .note(self.board.store().redaction_generation().finished);
         let request = Request {
@@ -1946,6 +2000,7 @@ impl Backend for HttpBackend {
         target: TaskWaitTarget,
         missed: MissedFlag,
     ) -> Result<TaskWaitEnd, ApiError> {
+        self.board.require_unscoped_read(&self.auth.actor())?;
         self.while_valid(self.task_match(target, missed)).await
     }
 
@@ -1964,11 +2019,8 @@ impl Backend for HttpBackend {
                 // that commits after that read is in the feed (R3-D03). A
                 // lagged feed wakes the stream, and its budgeted page read
                 // catches up.
-                let filter = EventFilter {
-                    boards,
-                    item,
-                    member: self.board.hosted_read_member(&self.auth.actor()),
-                };
+                let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
+                filter.item = item;
                 let mut feed = self.board.store().feed();
                 match self
                     .board

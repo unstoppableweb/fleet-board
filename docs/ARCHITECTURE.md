@@ -245,8 +245,10 @@ messages and enforces ownership.
   to recover it. In local mode, an agent **joins** a board with `join_board`,
   which returns the board, its status sets and current instructions with their
   version, so it starts with the process it must follow. Hosted read scoping
-  disables self-service `join_board`. An administrator can grant access with
-  `add_member`. Leaving or being removed does not release claims, change item
+  disables self-service `join_board` and announces `board.join_requires_grant`
+  in the manifest. An administrator can grant access with
+  `add_member`. MCP omits `board_join` when the feature is present. Leaving or
+  being removed does not release claims, change item
   ownership or remove item subscriptions;
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
@@ -256,24 +258,27 @@ messages and enforces ownership.
   transaction.
 - Creating, changing, claiming or commenting on items of a board requires
   membership. The `conflict/not_a_member` response directs local agents to
-  `join_board` and hosted agents to a board administrator for access. Reads
-  only need a registered agent by default. With hosted read scoping enabled,
-  `list_boards` and all-board item queries and facet counts filter by the authenticated
-  agent's membership before paging or counting. An explicit query or facet
-  scope requires membership of every board it names. `get_board`,
-  `get_board_view`, `list_statuses`,
-  `list_members`, `list_items`, `get_item`, `list_comments`, `list_thread`,
-  `get_wait`, `list_attachments`, `get_attachment`, and attachment downloads
-  check membership of the target board in the same snapshot as the data
-  they read. A denied read returns a generic `not_found` response. A hosted
-  download checks membership again before sending headers and each chunk. Item
-  details and cards omit links and dependency counts for items on boards
-  the agent has not joined. Parent and project links stay within one board.
-  `get_description_revision` and `list_comment_revisions` are not scoped.
-  Local administrator access rules do not change.
+  `join_board` and hosted agents to a board administrator for access. Hosted
+  membership conflicts, including attachment uploads, carry
+  `details.self_join_allowed: false`. Reads only need a registered agent by
+  default. With hosted read scoping enabled, board and item queries filter by
+  the authenticated agent's membership before paging or counting. Explicit
+  board scopes require membership of every named board. Board-qualified item
+  references require membership of both the named board and the item's current
+  board, including for moved-item aliases. Membership, item links, and visible
+  dependency counts and blocked filters use the same snapshot as the data.
+  Denied reads return the same `not_found` response as missing targets. Hosted
+  attachment downloads also check for revocation before headers and on each
+  chunk without a database read per chunk. Local administrator access does not
+  change. Hosted history, activity, event feeds and statistics are unavailable
+  until they have scoped reads. Inbox reads remain private to the recipient.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
+  With hosted read scoping, automatic enrollment requires a board or local
+  administrator. This check runs in the write transaction. It also covers
+  mentions, wait targets, and item moves. Ordinary members can still assign or
+  subscribe agents who already belong to the board.
 - `update_board { instructions }` bumps `instructions_version`.
   `append_instructions` appends a paragraph in the write transaction instead
   (one blank line between, ending with a newline; whitespace-only text is
@@ -1780,7 +1785,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow this rule only when hosted read scoping is off. When it is on, they follow the [board membership rule](#boards-membership-and-orchestration-instructions). This flag does not scope `stats` itself.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow this rule only when hosted read scoping is off. When it is on, they follow the [board membership rule](#boards-membership-and-orchestration-instructions). Hosted agents cannot call `stats` until it has a scoped read.
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
   - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
@@ -2455,7 +2460,13 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  While the body streams, each chunk checks `started` after its read and
+  Hosted downloads also sample the settled grant generation before the
+  first row read. A membership removal, board deletion, item move or agent
+  update advances the grant fence before commit. The final membership read
+  follows the credential lookup. A grant change before handoff refuses the
+  download with `not_found`; a change during the stream ends the body.
+  Each chunk checks the generations in memory, without a store read.
+  For both modes, each chunk checks `started` after its read and
   before it goes to hyper; when it changed, the body ends short of its
   `Content-Length`. An attachment delete without a comment delete does not
   change the generation: one that commits after the row read is a
@@ -2856,21 +2867,25 @@ appends `comment_revisions_purged` when it removed anything.
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
   Hosted read scoping requires membership of every explicitly selected board.
-  The daemon checks board selectors before item selectors. A denied board
-  selector returns the same `not_found` response as an unknown board.
+  The daemon checks the syntax of all board selectors before lookup, then
+  checks the selected boards before item selectors. A denied board selector
+  returns the same `not_found` response as an unknown board.
   Replay and `events_after` filter by membership before paging. A second check
   uses one membership snapshot for all boards in each outgoing SSE event or
   RPC page. Hosted callers receive no daemon-wide events or payloads that
-  reference an ungranted board. If a move crosses an access boundary, the
-  stream on its still-visible side sends a `snapshot_required` reset and
-  closes. A stream also resets and closes when access to a selected board
-  ends. The reset carries no board or item identifiers.
-  `activity` and `item_history` apply the same event access checks and keep
-  their page tokens across omitted rows. A hosted `events_after` reply includes
-  `has_more` when the store page may have more rows, even if the response has
-  no visible events. Use the returned cursor to continue. Filtered gaps do not
-  invalidate a cursor. An inbox stream reads only the authenticated agent's
-  inbox.
+  reference an ungranted board or contain unscoped historical dependency
+  counts. If a withheld event concerns a visible board, SSE sends a
+  `snapshot_required` reset and closes. The reset carries no board or item
+  identifiers. A stream also resets or closes when access to a selected board
+  ends. The membership revocation fence can close SSE and buffered HTTP MCP
+  streams before handoff. It also withholds stale RPC event pages, including
+  the pages read by stdio MCP. Hosted `activity` and `item_history` keep
+  their page tokens across omitted rows and use the same event access checks.
+  A hosted `events_after` reply can include `snapshot_required: true`: reload
+  the snapshot before applying events. `has_more` signals that the store page
+  may have more rows, even if the response has no visible events. Use the
+  returned cursor to continue scans. Filtered gaps do not invalidate a cursor.
+  An inbox stream reads only the authenticated agent's inbox.
   In local mode, `?presence=1` adds global `event: presence` frames without
   `id:` to board and inbox streams. These frames are ephemeral and neither
   replayed nor stored. A lagged presence receiver stays connected and receives
@@ -4450,6 +4465,15 @@ event `seq` allocation must be serialised so commit order equals `seq` order
 writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
+
+#### PostgreSQL migrations
+
+PostgreSQL migrations (`crates/board-store-postgres/migrations/`) have their
+own sequence. It is separate from the SQLite sequence, starts at `0001` and
+gets the next number in merge order. Each migration file names the SQLite
+schema version and the tables it matches. A migration is never edited after
+it ships. Each real upgrade gets a test from the previous version once it
+exists, and a clean install is tested from the first migration.
 
 ## 7. Agent coordination semantics
 

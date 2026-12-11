@@ -7,9 +7,9 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | Tool | Method | What it does |
 |---|---|---|
 | `board_whoami` | `whoami` | Show the calling agent: its id, name, kind and boards. Never returns a token. |
-| `board_list` | `list_boards` | List boards, optionally only those the caller is a member of. |
-| `board_get` | `get_board` | Get one board, including its orchestration instructions. Read them before working on its items. |
-| `board_join` | `join_board` | Join a board as a member, so you can create, claim and change its items. |
+| `board_list` | `list_boards` | In local mode, list boards, optionally filtered by membership. With `board.join_requires_grant`, list only boards the caller belongs to. |
+| `board_get` | `get_board` | Get one board, including its instructions. With `board.join_requires_grant`, ask a board administrator to grant membership (for example, with `add_member`) before this call. |
+| `board_join` | `join_board` | Join a local board as a member, so you can create, claim and change its items. This tool is not listed when the manifest advertises `board.join_requires_grant`. If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. |
 | `board_leave` | `leave_board` | Leave a board. |
 | `board_view` | `get_board_view` | The board's columns: statuses with their first items (per_status at most 200), for one item kind. |
 | `board_statuses` | `list_statuses` | List a board's statuses (columns) and their categories. |
@@ -28,7 +28,7 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_item_release` | `release_item` | Release an item you own, optionally moving it. |
 | `board_item_set_owner` | `set_owner` | Assign or clear an item's owner. `steal` replaces another owner. |
 | `board_item_heartbeat` | `heartbeat_item` | Record that you are still working on an item you own. |
-| `board_item_subscribe` | `add_subscribers` | Subscribe agents to an item's notifications. |
+| `board_item_subscribe` | `add_subscribers` | Subscribe agents to an item's notifications. With `board.join_requires_grant`, only a board administrator can enroll a non-member through this tool. |
 | `board_item_unsubscribe` | `remove_subscribers` | Unsubscribe agents from an item. |
 | `board_item_subscription_level` | `set_subscription_level` | Set which notifications a subscriber gets for an item. |
 | `board_item_set_waiting` | `set_waiting` | Mark an item as waiting on an active, unexpired agent or a question. |

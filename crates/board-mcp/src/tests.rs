@@ -1318,6 +1318,7 @@ mod served {
                     .collect::<Result<_, _>>()?;
                 let cursor = events.last().map_or(after, |event| event.cursor);
                 serde_json::to_value(EventBatch {
+                    snapshot_required: None,
                     events,
                     cursor,
                     has_more: None,

@@ -44,6 +44,18 @@ An item can wait on an active agent with a question. The waited-on agent is auto
 
 ## Join and follow a board's instructions
 
+With hosted board read scoping enabled, do not run `board board join`.
+Ask a board administrator to grant membership, then read the board's instructions.
+Hosted item searches return only items on your boards. Item and board reads
+return `not_found` for both missing targets and targets outside your grants.
+Board history, activity, event streams and statistics are not available in hosted mode.
+Use the join command in the example only in local mode.
+The automatic enrollment described in this skill also needs an administrator
+in hosted mode. Before you assign, subscribe, mention, or wait on a non-member,
+ask a board administrator to grant access. An item move can also need a grant
+on the destination board. A refused write returns `forbidden/admin_required`
+when the caller is a member but cannot grant access.
+
 ```bash
 board agent register builder --harness codex
 export BOARD_AGENT=builder
@@ -546,11 +558,11 @@ board task claim web/phase-6/client --idempotency-key "orch-$RUN-client-claim" -
 
 ## Gotchas
 
-- Membership is required for changes. Exit **8** with `conflict/not_a_member` means join with `board board join <board>` and read its instructions, then retry; exit 8 with `conflict/too_many_aliases` means release one of the board's former slugs (`board board alias release`) before renaming. Check `details.reason`.
+- Membership is required for changes. Exit **8** with `conflict/not_a_member` means ask a board administrator for access when `details.self_join_allowed` is `false`; otherwise join with `board board join <board>`. Read the instructions, then retry. Exit 8 with `conflict/too_many_aliases` means release one of the board's former slugs (`board board alias release`) before renaming. Check `details.reason`.
 - A board has two status sets. `board status list --projects` selects project statuses. A task cannot move into a project-only status.
 - `tsk_…` and `prj_…` identify items; `brd_…` identifies a board. Other item refs are `web#42`, `web/phase-6/client` and `'#42'` against `-b web`.
 - Owner, subscriber, project and label filters run on the daemon. `--mine` means the authenticated agent is the owner; `--subscribed` means that agent subscribes to the item.
-- Leaving a board retains ownership. Reads require registration but do not require membership.
+- Leaving a board retains ownership. Local reads require registration but not membership. Hosted read scoping limits the board list and requires membership to read boards, items and comments by reference.
 - The daemon is local. `board web --as <human>` prints a credential-bearing link for a registered human; handle it privately and let the human open it.
 
 See [commands](references/commands.md) for the complete command surface, [harness setup](references/harnesses.md) for push delivery and per-harness hook recipes, and [JSON](references/json.md) for result shapes and exit codes, and the [filter language](references/filters.md) for filters (check one with `board filter parse`).

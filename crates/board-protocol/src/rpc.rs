@@ -2761,6 +2761,10 @@ pub struct EventBatch {
     /// The scan may have more rows, even if none on this page were visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_more: Option<bool>,
+    /// Some rows concerned a visible board but could not be sent. Read a new
+    /// snapshot before applying further events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_required: Option<bool>,
 }
 
 method!(

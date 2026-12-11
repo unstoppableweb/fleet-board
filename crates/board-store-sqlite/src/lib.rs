@@ -50,7 +50,7 @@ const QUERY_READERS: usize = 2;
 const STATS_READERS: usize = 1;
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
-type Work = Box<dyn FnOnce(&Connection) -> Result<Outcome> + Send>;
+type Work = Box<dyn FnOnce(&Connection, bool) -> Result<Outcome> + Send>;
 struct Job {
     work: Work,
     now: i64,
@@ -214,6 +214,7 @@ struct Outcome {
 pub struct SqliteStore {
     store_id: StoreId,
     path: PathBuf,
+    admin_grants_only: Arc<AtomicBool>,
     sender: Option<mpsc::Sender<Job>>,
     writer: Option<thread::JoinHandle<()>>,
     feed: broadcast::Sender<Arc<Event>>,
@@ -250,6 +251,7 @@ pub struct SqliteStore {
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
+    pub(crate) membership_revocation: Arc<RedactionCounters>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
@@ -325,6 +327,8 @@ impl SqliteStore {
         let commit_probe = writer_probe.clone();
         let redaction = Arc::new(RedactionCounters::default());
         let writer_redaction = Arc::clone(&redaction);
+        let membership_revocation = Arc::new(RedactionCounters::default());
+        let writer_membership_revocation = Arc::clone(&membership_revocation);
         let mut writer_compaction = Compaction {
             path: path.to_owned(),
             hooks: Arc::clone(&compaction),
@@ -345,6 +349,8 @@ impl SqliteStore {
             vacuum == db::PendingVacuum::Truncate,
             Arc::clone(&compaction),
         );
+        let admin_grants_only = Arc::new(AtomicBool::new(false));
+        let writer_grants = Arc::clone(&admin_grants_only);
         let writer = thread::Builder::new()
             .name("board-sqlite-writer".into())
             .spawn(move || {
@@ -355,6 +361,8 @@ impl SqliteStore {
                     &inbox_publisher,
                     &writer_probe,
                     &writer_redaction,
+                    &writer_membership_revocation,
+                    &writer_grants,
                     writer_truncate,
                     writer_compaction,
                 );
@@ -367,6 +375,7 @@ impl SqliteStore {
             writer: Some(writer),
             feed,
             inbox_feed,
+            admin_grants_only,
             readers: Arc::new(Mutex::new(readers)),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
@@ -383,6 +392,7 @@ impl SqliteStore {
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
             redaction,
+            membership_revocation,
             #[cfg(feature = "test-support")]
             compaction,
         })
@@ -544,7 +554,7 @@ impl SqliteStore {
         let store_id = self.store_id;
         let writer_clock = self.writer_clock.clone();
         let (reply, receive) = oneshot::channel();
-        let work = Box::new(move |conn: &Connection| {
+        let work = Box::new(move |conn: &Connection, admin_grants_only| {
             db::authorize_write(conn, &ctx)?;
             if let Some(outcome) = db::replay(conn, &ctx)? {
                 return Ok(outcome);
@@ -553,6 +563,7 @@ impl SqliteStore {
             let mut mutation = db::Mutation {
                 conn,
                 ctx: &ctx,
+                admin_grants_only,
                 now_at_write,
                 events: Vec::new(),
                 inbox_events: Vec::new(),
@@ -645,6 +656,8 @@ fn writer_loop(
     inbox_feed: &broadcast::Sender<Arc<board_core::InboxEvent>>,
     commit_probe: &CommitProbeSlot,
     redaction: &RedactionCounters,
+    membership_revocation: &RedactionCounters,
+    admin_grants_only: &AtomicBool,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
 ) {
@@ -684,6 +697,7 @@ fn writer_loop(
             }
             continue;
         }
+        let grants_require_admin = admin_grants_only.load(Ordering::Relaxed);
         let batch_now = batch.iter().map(|job| job.now).max();
         // Retention uses caller-supplied time, never wall-clock time, and
         // precedes replay lookup so an expired key can be used afresh.
@@ -704,7 +718,7 @@ fn writer_loop(
             continue;
         }
         let pruning = if let Some(now) = prune_at {
-            inbox::prune(conn, Timestamp(now))
+            inbox::prune(conn, Timestamp(now), grants_require_admin)
         } else {
             Ok(Vec::new())
         };
@@ -727,7 +741,7 @@ fn writer_loop(
                 fatal = Some(error.to_string());
                 Err(db::error(error))
             } else {
-                let result = (job.work)(conn);
+                let result = (job.work)(conn, grants_require_admin);
                 let cleanup = if result.is_ok() {
                     "RELEASE job"
                 } else {
@@ -762,7 +776,29 @@ fn writer_loop(
                 .started
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        let revoking = replies.iter().any(|(_, result)| {
+            result.as_ref().is_ok_and(|outcome| {
+                outcome.events.iter().any(|event| {
+                    matches!(
+                        event.body,
+                        board_core::EventBody::MemberLeft { .. }
+                            | board_core::EventBody::BoardDeleted { .. }
+                            | board_core::EventBody::ItemBoardChanged { .. }
+                            | board_core::EventBody::AgentUpdated { .. }
+                    )
+                })
+            })
+        });
+        if revoking {
+            membership_revocation.started.fetch_add(1, Ordering::SeqCst);
+        }
         let committed = conn.execute_batch("COMMIT");
+        if revoking {
+            membership_revocation.finished.store(
+                membership_revocation.started.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
         if redacting {
             redaction.finished.store(
                 redaction.started.load(std::sync::atomic::Ordering::SeqCst),
@@ -1642,10 +1678,7 @@ pub mod test_support {
         store: &crate::SqliteStore,
         mut f: impl FnMut(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Vec<T>, StoreError> {
-        let permits = Arc::clone(&store.permits)
-            .acquire_many_owned(u32::try_from(crate::READERS).unwrap_or(u32::MAX))
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let permits = hold_read_permits(store).await?;
         let readers = Arc::clone(&store.readers);
         tokio::task::spawn_blocking(move || {
             let _permits = permits;
@@ -1663,5 +1696,15 @@ pub mod test_support {
         })
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?
+    }
+
+    /// Holds all permits of the regular reader pool until the guard drops.
+    pub async fn hold_read_permits(
+        store: &crate::SqliteStore,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
+        Arc::clone(&store.permits)
+            .acquire_many_owned(u32::try_from(crate::READERS).unwrap_or(u32::MAX))
+            .await
+            .map_err(|error| StoreError::Unavailable(error.to_string()))
     }
 }

@@ -3065,6 +3065,7 @@ fn results() -> Vec<(String, Value)> {
                 events: vec![event],
                 cursor: cursor(),
                 has_more: None,
+                snapshot_required: Some(true),
             })
             .unwrap(),
         ),
@@ -3324,6 +3325,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
     let old_batch = json!({"events":[],"cursor":cursor()});
     let mut batch: EventBatch = serde_json::from_value(old_batch.clone()).unwrap();
     assert_eq!(batch.has_more, None);
+    assert_eq!(batch.snapshot_required, None);
     assert_eq!(serde_json::to_value(&batch).unwrap(), old_batch);
     for has_more in [true, false] {
         batch.has_more = Some(has_more);

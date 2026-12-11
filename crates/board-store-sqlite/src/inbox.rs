@@ -244,6 +244,9 @@ pub(crate) fn list(
 }
 
 pub(crate) fn send(m: &mut Mutation<'_>, mut command: SendMessage) -> Result<MessageSent> {
+    if let Some(reference) = &command.reference {
+        reference.validate()?;
+    }
     command.recipients.sort_unstable();
     command.recipients.dedup();
     if command.recipients.is_empty() || command.recipients.len() > 100 {
@@ -658,7 +661,11 @@ pub(crate) fn admit_notification(m: &mut Mutation<'_>, mut message: Message) -> 
     insert(m, &mut message)
 }
 
-pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEvent>>> {
+pub(crate) fn prune(
+    conn: &Connection,
+    now: Timestamp,
+    admin_grants_only: bool,
+) -> Result<Vec<Arc<InboxEvent>>> {
     let retention = settings(conn)?.inbox.read_retention;
     let retention_ms = i64::try_from(retention)
         .map_err(db::invalid)?
@@ -672,6 +679,7 @@ pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEv
     let mut m = Mutation {
         conn,
         ctx: &ctx,
+        admin_grants_only,
         now_at_write: now,
         events: Vec::new(),
         inbox_events: Vec::new(),
