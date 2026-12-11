@@ -3,11 +3,11 @@
 use std::fmt;
 
 use board_core::StoreId;
-use postgres::{Client, IsolationLevel, error::SqlState};
+use postgres::{Client, IsolationLevel, Transaction, error::SqlState};
 
 use crate::migrate::{
-    CURRENT_VERSION, MigrateError, check_server_settings, lock_runtime_tables, read_version,
-    set_verifier_settings, valid_schema_name, verify_schema,
+    CURRENT_VERSION, MigrateError, SCHEMA_FACTS, check_server_settings, lock_runtime_tables,
+    read_version, set_verifier_settings, valid_schema_name, verify_schema,
 };
 
 /// Why a runtime session could not read a current workspace's identity.
@@ -147,32 +147,28 @@ pub fn open_runtime(
             Some(&SqlState::UNDEFINED_TABLE) => RuntimeOpenError::Older { found: 0 },
             _ => redact(error),
         })?;
-    // The `meta` relation this transaction locked, if the name still finds it.
-    let meta_oid: u32 = transaction
-        .query_opt(
-            "SELECT c.oid FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
-             WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name \
-               AND c.relname OPERATOR(pg_catalog.=) 'meta'::pg_catalog.name \
-               AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
-                   WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'::pg_catalog.text \
-                     AND l.relation OPERATOR(pg_catalog.=) c.oid \
-                     AND l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() \
-                     AND l.granted)",
-            &[&schema],
-        )
-        .map_err(redact)?
-        .ok_or(RuntimeOpenError::SchemaCorrupt)?
-        .try_get(0)
-        .map_err(redact)?;
-    let version = read_version(&mut transaction, &meta).map_err(redact)?;
+    let (meta_oid, layout_valid) =
+        locked_meta(&mut transaction, schema)?.ok_or(RuntimeOpenError::SchemaCorrupt)?;
+    if !layout_valid {
+        return Err(RuntimeOpenError::SchemaCorrupt);
+    }
+    // Every version has the first migration's tables.
+    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[..1]).map_err(redact)?;
+    let version = match read_version(&mut transaction, &meta, Some(meta_oid)) {
+        Err(MigrateError::VersionUnreadable)
+            if locked_meta(&mut transaction, schema)?.map(|(oid, _)| oid) != Some(meta_oid) =>
+        {
+            return Err(RuntimeOpenError::SchemaCorrupt);
+        }
+        version => version.map_err(redact)?,
+    };
     if version > CURRENT_VERSION {
         return Err(RuntimeOpenError::Newer { found: version });
     }
     if version < CURRENT_VERSION {
         return Err(RuntimeOpenError::Older { found: version });
     }
-    lock_runtime_tables(&mut transaction, schema).map_err(redact)?;
+    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[1..]).map_err(redact)?;
     let store_id = verify_schema(
         &mut transaction,
         schema,
@@ -186,4 +182,38 @@ pub fn open_runtime(
     }
     transaction.commit().map_err(redact)?;
     Ok(store_id)
+}
+
+/// The OID of the `meta` relation that `schema` names, if this transaction
+/// holds a lock on it, and whether it has text `key` and `value` columns.
+fn locked_meta(
+    transaction: &mut Transaction<'_>,
+    schema: &str,
+) -> Result<Option<(u32, bool)>, RuntimeOpenError> {
+    let Some(row) = transaction
+        .query_opt(
+            "SELECT c.oid, (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.=) 2 \
+                 FROM pg_catalog.pg_attribute a \
+                 WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid AND NOT a.attisdropped \
+                   AND a.attname OPERATOR(pg_catalog.=) ANY (ARRAY['key', 'value']::pg_catalog.name[]) \
+                   AND a.atttypid OPERATOR(pg_catalog.=) 'pg_catalog.text'::pg_catalog.regtype) \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+             WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name \
+               AND c.relname OPERATOR(pg_catalog.=) 'meta'::pg_catalog.name \
+               AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
+                   WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'::pg_catalog.text \
+                     AND l.relation OPERATOR(pg_catalog.=) c.oid \
+                     AND l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() \
+                     AND l.granted)",
+            &[&schema],
+        )
+        .map_err(redact)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.try_get(0).map_err(redact)?,
+        row.try_get(1).map_err(redact)?,
+    )))
 }
