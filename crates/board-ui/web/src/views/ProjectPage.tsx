@@ -20,7 +20,7 @@ import { hashQuery, panelItemHash, parseRoute, parseUnifiedRoute, withQuery } fr
 import { redactText } from "../safeLinks";
 import { ActivityFeed, actorLabel, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
-import { projectTasksDirty } from "../store/projectTasks";
+import { inProjectScope, projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
@@ -166,8 +166,10 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         return;
       }
       // Task Activity grows live: only this project's tasks (the feed itself ignores older seqs).
+      // By the event's own project scope too (the daemon's rule), not only the loaded list: a task
+      // added or moved in after the list was read, or past its cap, still shows.
       const itemId = eventItemId(event);
-      if (activityOpened && itemId !== undefined && taskIds().has(itemId)) tasksFeed.applyEvent(event);
+      if (activityOpened && itemId !== undefined && (taskIds().has(itemId) || inProjectScope(event, projectId()))) tasksFeed.applyEvent(event);
       if (!projectTasksDirty(event, props.boardId, projectId(), taskIds())) return;
       if (!dirty) soon = setTimeout(() => void read(), 250);
       dirty = true;
@@ -273,8 +275,14 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const loadOlderActivity = async (from?: HTMLButtonElement): Promise<void> => {
     const beforeFirst = activityItems()[0]?.seq;
     const anchor = actList?.firstElementChild ?? null;
-    const anchorTop = anchor?.getBoundingClientRect().top;
+    let anchorTop = anchor?.getBoundingClientRect().top;
     const scroller = actList?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
+    // The viewer may scroll while the request runs: measure again, so that scroll is kept.
+    const scrollTarget: EventTarget | null = scroller === document.scrollingElement ? document : scroller;
+    const onScroll = (): void => {
+      anchorTop = anchor?.getBoundingClientRect().top;
+    };
+    scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
     const trigger = from ?? actMore;
     let keepFocus = trigger !== undefined && document.activeElement === trigger;
     const onFocusIn = (e: FocusEvent): void => {
@@ -284,6 +292,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     try {
       await (tasksFeed.error !== null ? tasksFeed.retry() : tasksFeed.loadMore());
     } finally {
+      scrollTarget?.removeEventListener("scroll", onScroll);
       document.removeEventListener("focusin", onFocusIn, true);
     }
     if (abort.signal.aborted || tab() !== "activity" || !actSection?.isConnected) return;

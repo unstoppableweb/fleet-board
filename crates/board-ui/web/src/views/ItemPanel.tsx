@@ -1995,9 +1995,12 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
     const all = entries();
     if (!threaded()) return all;
     const rows: FeedEntry[] = [];
+    const roots = new Set<string>();
+    for (const entry of all) if (entry.type === "comment" && replyRoot(entry.comment, entry.event) === undefined) roots.add(entry.comment.id);
     for (const entry of all) {
       if (entry.type !== "comment") rows.push(entry);
-      else if (replyRoot(entry.comment, entry.event) === undefined) {
+      // A reply whose root is not loaded yet (an older page) stays a row of its own, marked as a reply.
+      else if (replyRoot(entry.comment, entry.event) === undefined || !roots.has(replyRoot(entry.comment, entry.event) as string)) {
         let held = rootRows.get(entry.comment.id);
         if (held === undefined) {
           held = entry;
@@ -2094,6 +2097,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   // A row the viewer is using stays a row (`groupFeed`'s `pinned`): a row shown on its own with its
   // revision diff open keeps its place, and the diff its state, when a later event would fold it.
   let shownAlone = new Set<string>();
+  /** The row that was first when the last older page was asked for (`pageWithFocus`). */
+  let anchorKey: string | undefined;
   /** The entries whose revision diff is open (one revision at most). */
   const usingRevision = (): Set<string> => {
     const revision = openRevision();
@@ -2106,7 +2111,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const rows = stableRows(
     (): FeedRow[] => {
-      const pinned = new Set([...usingRevision()].filter((key) => shownAlone.has(key)));
+      // Also the row that was first before an older page came: a new edit above it must not fold it away.
+      const pinned = new Set([...usingRevision(), ...(anchorKey === undefined ? [] : [anchorKey])].filter((key) => shownAlone.has(key)));
       const list = groupFeed(shownEntries(), groups, pinned);
       shownAlone = new Set(list.flatMap((row) => (row.type === "group" ? [] : [row.key])));
       return list;
@@ -2232,6 +2238,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   let moreBtn: HTMLButtonElement | undefined;
   const pageWithFocus = async (run: () => Promise<void>, trigger: HTMLButtonElement | undefined, onError: () => string | undefined): Promise<void> => {
     const beforeFirst = shownEntries()[0]?.key;
+    anchorKey = beforeFirst;
     // The first rows, not only the first: an older page can fold the former first row into a
     // collapsed edit group (its element goes), and the next row still anchors the view.
     const anchors = Array.from(listEl?.children ?? []).slice(0, 8);
@@ -2317,10 +2324,13 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
               entry.type === "slot" ? (
                 <FeedGroup slot={entry} item={store.card?.id ?? ""} render={(member) => (member.type === "event" ? eventRow(member.event) : null)} />
               ) : entry.type === "comment" ? (
-                threaded() ? (
+                threaded() && replyRoot(entry.comment, entry.event) === undefined ? (
                   <ThreadEntry env={threadEnv} root={entry.comment} seq={() => commentSeqs().get(entry.comment.id)} />
                 ) : (
                   <li class="comment" data-testid="comment" data-id={entry.comment.id} data-seq={entry.event?.seq}>
+                    <Show when={replyRoot(entry.comment, entry.event) !== undefined}>
+                      <p class="muted" data-testid="orphan-reply">Reply to an earlier comment</p>
+                    </Show>
                     {/* The same meta row as a thread's root, with no actions. */}
                     <Meta env={threadEnv} author={entry.comment.author} at={entry.at} surface={entry.comment.surface} />
                     {commentBody(entry.comment)}
