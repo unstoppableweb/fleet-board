@@ -29,6 +29,8 @@ const VERSION_KEY: &str = "postgres_schema";
 pub enum MigrateError {
     /// The workspace schema name is not a plain lowercase identifier.
     InvalidSchemaName,
+    /// The caller already has an open transaction.
+    TransactionActive,
     /// The database server encoding is not UTF8.
     UnsupportedEncoding,
     /// The workspace schema does not exist.
@@ -60,6 +62,9 @@ impl fmt::Display for MigrateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSchemaName => f.write_str("the workspace schema name is not valid"),
+            Self::TransactionActive => {
+                f.write_str("cannot run migrations inside an open transaction")
+            }
             Self::UnsupportedEncoding => f.write_str("the database encoding must be UTF8"),
             Self::SchemaMissing => f.write_str("the workspace schema does not exist"),
             Self::SchemaNotCurrent => {
@@ -118,13 +123,24 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 /// transaction. A fresh schema also gets its `store_id`. A schema at the
 /// current version is left unchanged.
 ///
-/// The database must use UTF8 encoding. Provision the schema with an empty
-/// `migration_lock` table owned by the migrator. Do not grant any privileges
-/// on that table to runtime roles or `PUBLIC`. A lock wait can return
-/// [`MigrateError::LockTimeout`].
+/// The client must not have an open transaction. The database must use UTF8
+/// encoding. Provision the schema with an empty `migration_lock` table owned
+/// by the migrator. Do not grant any privileges on that table to runtime roles
+/// or `PUBLIC`. A lock wait can return [`MigrateError::LockTimeout`].
 pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
     if !valid_schema_name(schema) {
         return Err(MigrateError::InvalidSchemaName);
+    }
+    match client.batch_execute("SAVEPOINT _fb_migrate_tx_check") {
+        Ok(()) => {
+            client.batch_execute("RELEASE SAVEPOINT _fb_migrate_tx_check")?;
+            return Err(MigrateError::TransactionActive);
+        }
+        Err(error) if error.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) => (),
+        Err(error) if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
+            return Err(MigrateError::TransactionActive);
+        }
+        Err(error) => return Err(error.into()),
     }
     let mut transaction = client
         .build_transaction()

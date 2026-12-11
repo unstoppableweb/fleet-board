@@ -124,7 +124,7 @@ CREATE INDEX inbox_events_retention ON inbox_events (at);
 -- `data` stays text (jsonb would change the stored bytes). Only the index
 -- expression reads it as JSON.
 CREATE INDEX inbox_events_message_item
-    ON inbox_events ((data::jsonb #>> '{data,message,ref,item}'))
+    ON inbox_events ((data::jsonb #>> '{data,message,ref,item}') COLLATE "C")
     WHERE kind = 'message_received';
 
 INSERT INTO meta (key, value) VALUES ('sqlite_schema', '43');
