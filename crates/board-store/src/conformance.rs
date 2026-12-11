@@ -189,8 +189,8 @@ pub use relations::{
 };
 mod wiki;
 pub use wiki::{
-    wiki_board_delete_contract, wiki_revision_keyed_replay_contract,
-    wiki_revision_rollback_contract,
+    wiki_board_delete_contract, wiki_revision_byte_limits_contract, wiki_revision_expiry_contract,
+    wiki_revision_keyed_replay_contract, wiki_revision_rollback_contract,
 };
 
 type CaseResult<T = ()> = Result<T, StoreError>;

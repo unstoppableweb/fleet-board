@@ -1855,13 +1855,15 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Replaces Markdown at the required revision, retaining the page's id and path.
     /// Revalidate the credential and board write access in the transaction,
     /// before resolving or disclosing a current revision or a cached result.
+    /// Check expiry against trusted time sampled after acquiring the writer.
     /// Agent writes require membership; local administration uses explicit authority.
     /// A page id addressed through another board is not found.
     ///
     /// An authorized keyed replay returns the original value and cursor, even when
     /// the original expected revision is now stale. It writes and publishes nothing.
-    /// Match the method and fingerprint (covering board, target, expected revision
-    /// and exact Markdown) in the existing caller/key namespace. Reject a mismatch.
+    /// Bind the fingerprint to the actual operation, board, target, expected
+    /// revision and exact Markdown in the existing caller/key namespace.
+    /// Reject a mismatch, even if the caller supplies the original fingerprint.
     /// Only a fresh write checks `expected_revision`; a mismatch returns
     /// `Conflict(WikiRevisionMismatch)` without changing anything.
     ///
@@ -1888,8 +1890,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Reads current Markdown by exact path in one board vault. Check the
     /// credential and current board read access in the same snapshot before
-    /// returning the page. Local task reads do not require membership. `now`
-    /// is the caller's timestamp for credential expiry.
+    /// returning the page. Local task reads do not require membership. Check
+    /// expiry against trusted time sampled after acquiring the reader, no
+    /// earlier than the request timestamp `now`.
     async fn read_wiki_page(
         &self,
         actor: &ActorRef,

@@ -13580,7 +13580,9 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         .board;
     let head = store.head().await?;
     store.close().await?;
-    fixture_at_v43(&path)?;
+    let downgrade = runbook_44_to_43()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 44", 43)?;
     let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
     assert_eq!(count.schema_version, 43);
 
@@ -13611,6 +13613,115 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
             .join("wiki-upgrade.db.pre-44.bak")
             .is_file()
     );
+    Ok(())
+}
+
+fn runbook_44_to_43() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 44 → 43: remove the empty wiki tables.")
+}
+
+fn refused_44_to_43(
+    path: &std::path::Path,
+    step: &str,
+    constraint: &str,
+    version: i64,
+) -> TestResult {
+    for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
+        let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
+            .err()
+            .ok_or_else(|| format!("constraint={constraint}: refused=false"))?;
+        assert!(
+            error.to_string().contains(constraint),
+            "expected {constraint}: {error}"
+        );
+        let connection = Connection::open(path)?;
+        assert_eq!(
+            connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            version
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-downgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let mut ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-downgrade")?,
+                name: "Wiki downgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board
+        .id;
+    let limits = board_core::WikiLimits::default();
+    let page = store
+        .create_wiki_page(
+            &ctx,
+            board,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            limits,
+        )
+        .await?
+        .value;
+    ctx.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("wiki-downgrade-edit")?,
+        method: "wiki.update".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([23; 32]),
+    });
+    store
+        .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
+        .await?;
+    store.close().await?;
+
+    let step = runbook_44_to_43()?;
+    let connection = Connection::open(&path)?;
+    let counts = || {
+        connection.query_row(
+            "SELECT (SELECT count(*) FROM wiki_pages),
+                (SELECT count(*) FROM wiki_revisions),
+                (SELECT count(*) FROM wiki_vault_usage),
+                (SELECT count(*) FROM events WHERE kind GLOB 'wiki_*'),
+                (SELECT count(*) FROM idempotency WHERE method GLOB 'wiki.*')",
+            [],
+            |row| {
+                Ok([
+                    row.get::<_, i64>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+    };
+    refused_44_to_43(&path, &step, "wiki data must be absent", 44)?;
+    assert_eq!(counts()?, [1, 1, 1, 2, 1]);
+    connection.execute_batch(
+        "DELETE FROM wiki_revisions; DELETE FROM wiki_pages; DELETE FROM wiki_vault_usage;",
+    )?;
+    refused_44_to_43(&path, &step, "wiki events must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 2, 1]);
+    connection.execute("DELETE FROM events WHERE kind GLOB 'wiki_*'", [])?;
+    refused_44_to_43(&path, &step, "wiki retry results must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 0, 1]);
     Ok(())
 }
 

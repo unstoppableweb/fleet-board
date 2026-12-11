@@ -1673,7 +1673,17 @@ pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
 /// observes credential revocation and applies the mutation, so a request cannot
 /// outlive the authority of the token it originally authenticated with.
 pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
-    authorize_actor(conn, &ctx.actor, ctx.now)
+    authorize_actor(conn, &ctx.actor, ctx.now)?;
+    if ctx
+        .idempotency
+        .as_ref()
+        .is_some_and(|key| crate::wiki::is_write_method(&key.method))
+    {
+        return Err(StoreError::Invalid(
+            "wiki idempotency requires a wiki write".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn authorize_actor(

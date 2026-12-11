@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use board_core::{
-    ActorRef, AgentLookup, BoardId, ConflictReason, Cursor, Fingerprint, IdempotencyKey, Timestamp,
-    TokenDigest, WikiLimits, WikiPath,
+    ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, BoardId, ConflictReason, Cursor,
+    Fingerprint, IdempotencyKey, NewAgent, Timestamp, TokenDigest, WikiLimits, WikiPath,
+    id::WikiPageId,
 };
 
 use super::{CaseResult, context, context_as, make_board};
@@ -35,10 +36,10 @@ async fn fixture(store: &Arc<dyn Store>, slug: &str, limits: WikiLimits) -> Case
     })
 }
 
-fn keyed(mut ctx: WriteCtx, key: &str, fingerprint: u8) -> CaseResult<WriteCtx> {
+fn keyed(mut ctx: WriteCtx, method: &str, key: &str, fingerprint: u8) -> CaseResult<WriteCtx> {
     ctx.idempotency = Some(Idempotency {
         key: IdempotencyKey::parse(key)?,
-        method: "wiki.update".into(),
+        method: method.into(),
         fingerprint: Fingerprint::from_bytes([fingerprint; 32]),
     });
     Ok(ctx)
@@ -130,8 +131,8 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
     let second = context_as(store.as_ref(), "wiki-second-writer", 3).await?;
     store.join_board(&first, board).await?;
     store.join_board(&second, board).await?;
-    let first = keyed(first, "first-edit", 11)?;
-    let second = keyed(second, "second-edit", 12)?;
+    let first = keyed(first, "wiki.update", "first-edit", 11)?;
+    let second = keyed(second, "wiki.update", "second-edit", 12)?;
     let before = store.head().await?;
     let (first_result, second_result) = tokio::join!(
         store.update_wiki_page(&first, board, page, 1, "first writer body".into(), limits),
@@ -304,7 +305,66 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
     );
     assert_eq!(store.head().await?, after_removal);
 
+    store.join_board(&unkeyed, other_board).await?;
+    let before_cross_vault = store.head().await?;
+    assert!(
+        matches!(
+            store
+                .update_wiki_page(&retry, other_board, page, 1, winning_text.into(), limits)
+                .await,
+            Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+        ),
+        "a key from a board where the caller lost write access must not replay through another board"
+    );
+    assert_eq!(store.head().await?, before_cross_vault);
+
     store.join_board(&unkeyed, board).await?;
+    let before_changed_args = store.head().await?;
+    for (target, expected, markdown) in [
+        (WikiPageId::new(), 1, winning_text),
+        (page, 3, winning_text),
+        (page, 1, "different body"),
+    ] {
+        assert!(matches!(
+            store
+                .update_wiki_page(&retry, board, target, expected, markdown.into(), limits)
+                .await,
+            Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+        ));
+    }
+    assert_eq!(store.head().await?, before_changed_args);
+
+    let create = keyed(unkeyed, "wiki.create", "keyed-create", 14)?;
+    let path = WikiPath::parse("another.md")?;
+    let first_create = store
+        .create_wiki_page(&create, board, path.clone(), "new".into(), limits)
+        .await?;
+    let create_replay = store
+        .create_wiki_page(&create, board, path.clone(), "new".into(), limits)
+        .await?;
+    assert!(create_replay.replayed);
+    assert_eq!(create_replay.value, first_create.value);
+    assert_eq!(create_replay.cursor, first_create.cursor);
+    for (vault, target, markdown) in [
+        (other_board, path.clone(), "new"),
+        (board, WikiPath::parse("changed.md")?, "new"),
+        (board, path, "changed"),
+    ] {
+        assert!(matches!(
+            store
+                .create_wiki_page(&create, vault, target, markdown.into(), limits)
+                .await,
+            Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+        ));
+    }
+    assert!(matches!(
+        store
+            .update_wiki_page(&create, board, page, 3, "new".into(), limits)
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.head().await?, first_create.cursor);
+
     let local_admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
         now: Timestamp(9),
@@ -338,6 +398,158 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
     Ok(())
 }
 
+/// Requests stamped before expiry must fail if the transaction starts at expiry.
+#[doc(hidden)]
+pub async fn wiki_revision_expiry_contract(
+    store: Arc<dyn Store>,
+    mut set_transaction_time: impl FnMut(Timestamp),
+) -> CaseResult {
+    let request_time = Timestamp(5);
+    set_transaction_time(request_time);
+    let limits = WikiLimits::default();
+    let fixture = fixture(&store, "wiki-expiry-contract", limits).await?;
+    let Fixture {
+        board,
+        admin,
+        created,
+    } = &fixture;
+    let (board, page) = (*board, created.id);
+    let digest = TokenDigest::new([92; 32]);
+    let editor = store
+        .register_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: request_time,
+                ..admin.clone()
+            },
+            NewAgent {
+                name: AgentName::parse("wiki-expiring-writer")?,
+                parent: None,
+                ttl_secs: Some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            digest,
+        )
+        .await?
+        .value;
+    let expires = editor
+        .expires_at
+        .ok_or_else(|| StoreError::Internal("wiki test agent has no expiry".into()))?;
+    let fresh = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&editor),
+            token_digest: digest,
+        },
+        now: request_time,
+        idempotency: None,
+        surface: None,
+    };
+    store.join_board(&fresh, board).await?;
+    let retry = keyed(fresh.clone(), "wiki.update", "expiry-edit", 22)?;
+    let committed = store
+        .update_wiki_page(&retry, board, page, 1, "second".into(), limits)
+        .await?;
+    let replay = store
+        .update_wiki_page(&retry, board, page, 1, "second".into(), limits)
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.cursor, committed.cursor);
+    assert_eq!(
+        store
+            .read_wiki_page(&fresh.actor, board, &created.path, request_time)
+            .await?
+            .value
+            .markdown,
+        "second"
+    );
+    assert_eq!(
+        store
+            .list_wiki_revisions(&fresh.actor, board, page, request_time)
+            .await?
+            .value
+            .len(),
+        1
+    );
+
+    set_transaction_time(expires);
+    let read = store
+        .read_wiki_page(&fresh.actor, board, &created.path, request_time)
+        .await;
+    let history = store
+        .list_wiki_revisions(&fresh.actor, board, page, request_time)
+        .await;
+    let replay = store
+        .update_wiki_page(&retry, board, page, 1, "second".into(), limits)
+        .await;
+    let edit = store
+        .update_wiki_page(&fresh, board, page, 2, "third".into(), limits)
+        .await;
+    let refused = [
+        ("read", matches!(read, Err(StoreError::Unauthorized))),
+        ("history", matches!(history, Err(StoreError::Unauthorized))),
+        ("replay", matches!(replay, Err(StoreError::Unauthorized))),
+        ("fresh edit", matches!(edit, Err(StoreError::Unauthorized))),
+    ];
+    assert!(
+        refused.iter().all(|(_, denied)| *denied),
+        "expiry refusals: {refused:?}"
+    );
+    assert_eq!(store.head().await?, committed.cursor);
+    assert_state(
+        store.as_ref(),
+        &fixture,
+        (&committed.value, "second"),
+        &[(1, "alpha")],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Checks each byte cap independently and checks that refusal preserves state.
+#[doc(hidden)]
+pub async fn wiki_revision_byte_limits_contract(store: Arc<dyn Store>) -> CaseResult {
+    let page_limits = WikiLimits::new(8, 1, 24, 1)?;
+    let vault_limits = WikiLimits::new(8, 1, 12, 1)?;
+    let fixture = fixture(&store, "wiki-byte-limits", page_limits).await?;
+    let Fixture {
+        board,
+        admin,
+        created,
+    } = &fixture;
+    let second = store
+        .update_wiki_page(admin, *board, created.id, 1, "second".into(), page_limits)
+        .await?;
+    for (limits, markdown, reason) in [
+        (page_limits, "ééééa", "wiki page exceeds 8 Markdown bytes"),
+        (
+            vault_limits,
+            "1234567",
+            "wiki vault exceeds 12 Markdown bytes",
+        ),
+    ] {
+        assert!(
+            matches!(
+                store.update_wiki_page(admin, *board, created.id, 2, markdown.into(), limits).await,
+                Err(StoreError::Invalid(message)) if message == reason
+            ),
+            "expected {reason}"
+        );
+        assert_eq!(store.head().await?, second.cursor);
+        assert_state(
+            store.as_ref(),
+            &fixture,
+            (&second.value, "second"),
+            &[(1, "alpha")],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Faults the event append of a valid keyed edit and proves the whole edit rolls back.
 /// The backend fixture arms/disarms the failure and identifies its exact error.
 #[doc(hidden)]
@@ -359,27 +571,10 @@ pub async fn wiki_revision_rollback_contract(
         .await?;
     assert_eq!(second.value.revision, 2);
     let before = second.cursor;
-    for oversized in ["ééééa", "12345678"] {
-        assert!(
-            store
-                .update_wiki_page(admin, board, page, 2, oversized.into(), limits)
-                .await
-                .is_err()
-        );
-    }
-    assert_eq!(store.head().await?, before);
-    assert_state(
-        store.as_ref(),
-        &fixture,
-        (&second.value, "second"),
-        &[(1, "alpha")],
-    )
-    .await?;
-
-    let retry = keyed(admin.clone(), "rollback-edit", 21)?;
+    let retry = keyed(admin.clone(), "wiki.update", "rollback-edit", 21)?;
     set_event_failure(true)?;
     let failed = store
-        .update_wiki_page(&retry, board, page, 2, "third".into(), limits)
+        .update_wiki_page(&retry, board, page, 2, "third!".into(), limits)
         .await;
     set_event_failure(false)?;
     assert!(
@@ -403,7 +598,7 @@ pub async fn wiki_revision_rollback_contract(
     .await?;
 
     let committed = store
-        .update_wiki_page(&retry, board, page, 2, "third".into(), limits)
+        .update_wiki_page(&retry, board, page, 2, "third!".into(), limits)
         .await?;
     assert_eq!(committed.value.revision, 3);
     assert_eq!(committed.value.id, page);
@@ -413,13 +608,13 @@ pub async fn wiki_revision_rollback_contract(
         &committed,
         board,
         &retry,
-        ["second", "third"],
+        ["second", "third!"],
     )
     .await?;
     assert_state(
         store.as_ref(),
         &fixture,
-        (&committed.value, "third"),
+        (&committed.value, "third!"),
         &[(2, "second")],
     )
     .await?;

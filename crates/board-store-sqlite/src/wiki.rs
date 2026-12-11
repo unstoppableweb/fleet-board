@@ -1,9 +1,10 @@
 use board_core::{
-    ActorRef, Board, BoardId, ConflictReason, EventBody, Timestamp, WikiLimits, WikiPath,
-    id::WikiPageId,
+    ActorRef, Board, BoardId, ConflictReason, EventBody, Fingerprint, Timestamp, WikiLimits,
+    WikiPath, id::WikiPageId,
 };
 use board_store::{StoreError, WikiPage, WikiPageHead, WikiRevision, WriteCtx};
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Result,
@@ -16,12 +17,50 @@ pub(crate) fn is_write_method(method: &str) -> bool {
     matches!(method, "wiki.create" | "wiki.update")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReplayTarget<'a> {
+    Create(&'a WikiPath),
+    Update(WikiPageId, u64),
+}
+
+pub(crate) fn bind_key(
+    ctx: &WriteCtx,
+    board: BoardId,
+    target: ReplayTarget<'_>,
+    markdown: &str,
+) -> WriteCtx {
+    let mut ctx = ctx.clone();
+    if let Some(key) = &mut ctx.idempotency {
+        let mut digest = Sha256::new();
+        digest.update(b"fleet-board/wiki-replay/v1\0");
+        digest.update(key.fingerprint.as_bytes());
+        digest.update(board.as_uuid().as_bytes());
+        match target {
+            ReplayTarget::Create(path) => {
+                digest.update([0]);
+                digest.update(path.as_str().as_bytes());
+                digest.update([0]);
+            }
+            ReplayTarget::Update(page, expected_revision) => {
+                digest.update([1]);
+                digest.update(page.as_uuid().as_bytes());
+                digest.update(expected_revision.to_be_bytes());
+            }
+        }
+        digest.update(markdown.as_bytes());
+        key.fingerprint = Fingerprint::from_bytes(digest.finalize().into());
+    }
+    ctx
+}
+
 pub(crate) fn authorize(
     conn: &Connection,
     ctx: &WriteCtx,
     board: BoardId,
     method: &str,
+    now: Timestamp,
 ) -> Result<()> {
+    db::authorize_actor(conn, &ctx.actor, now)?;
     if ctx.actor.is_local_admin() {
         db::one::<Board>(conn, "boards", board, "board")?;
     } else {

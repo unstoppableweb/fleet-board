@@ -7149,10 +7149,16 @@ impl Store for SqliteStore {
         markdown: String,
         limits: board_core::WikiLimits,
     ) -> Result<Written<board_store::WikiPageHead>> {
+        let ctx = crate::wiki::bind_key(
+            ctx,
+            board,
+            crate::wiki::ReplayTarget::Create(&path),
+            &markdown,
+        );
         self.write_job(
             ctx,
             false,
-            move |conn, ctx| crate::wiki::authorize(conn, ctx, board, "wiki.create"),
+            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.create", now),
             move |m| crate::wiki::create(m, board, path, &markdown, limits),
         )
         .await
@@ -7166,10 +7172,16 @@ impl Store for SqliteStore {
         markdown: String,
         limits: board_core::WikiLimits,
     ) -> Result<Written<board_store::WikiPageHead>> {
+        let ctx = crate::wiki::bind_key(
+            ctx,
+            board,
+            crate::wiki::ReplayTarget::Update(page, expected_revision),
+            &markdown,
+        );
         self.write_job(
             ctx,
             false,
-            move |conn, ctx| crate::wiki::authorize(conn, ctx, board, "wiki.update"),
+            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.update", now),
             move |m| crate::wiki::update(m, board, page, expected_revision, &markdown, limits),
         )
         .await
@@ -7182,8 +7194,9 @@ impl Store for SqliteStore {
         now: Timestamp,
     ) -> Result<Snapshot<board_store::WikiPage>> {
         let (actor, path) = (actor.clone(), path.clone());
+        let clock = self.writer_clock.clone();
         self.read(move |conn, store| {
-            crate::wiki::authorize_read(conn, &actor, board, now)?;
+            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
             Ok(Snapshot {
                 value: crate::wiki::read(conn, board, path)?,
                 cursor: db::head(conn, store)?,
@@ -7199,8 +7212,9 @@ impl Store for SqliteStore {
         now: Timestamp,
     ) -> Result<Snapshot<Vec<board_store::WikiRevision>>> {
         let actor = actor.clone();
+        let clock = self.writer_clock.clone();
         self.read(move |conn, store| {
-            crate::wiki::authorize_read(conn, &actor, board, now)?;
+            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
             Ok(Snapshot {
                 value: crate::wiki::history(conn, board, page)?,
                 cursor: db::head(conn, store)?,

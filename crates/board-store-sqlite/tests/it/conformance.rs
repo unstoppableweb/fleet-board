@@ -6,12 +6,20 @@
 //! On a loaded machine, those writes can use more than the production
 //! budget (500 ms). The budget tests in `backend.rs` set their own budgets.
 
-use std::{error::Error, path::Path, sync::Arc};
+use std::{
+    error::Error,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+};
 
 use board_store::{
     StoreError,
     conformance::{
-        wiki_board_delete_contract, wiki_revision_keyed_replay_contract,
+        wiki_board_delete_contract, wiki_revision_byte_limits_contract,
+        wiki_revision_expiry_contract, wiki_revision_keyed_replay_contract,
         wiki_revision_rollback_contract,
     },
 };
@@ -41,6 +49,28 @@ async fn wiki_revision_keyed_replay() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
     wiki_revision_keyed_replay_contract(store).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_revision_expiry() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    let now = Arc::new(AtomicI64::new(0));
+    let clock = Arc::clone(&now);
+    board_store_sqlite::test_support::set_writer_clock(
+        &store,
+        Arc::new(move || board_core::Timestamp(clock.load(Ordering::SeqCst))),
+    );
+    wiki_revision_expiry_contract(store, |at| now.store(at.0, Ordering::SeqCst)).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_revision_byte_limits() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    wiki_revision_byte_limits_contract(store).await?;
     Ok(())
 }
 
