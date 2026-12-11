@@ -2000,7 +2000,9 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
     for (const entry of all) {
       if (entry.type !== "comment") rows.push(entry);
       // A reply whose root is not loaded yet (an older page) stays a row of its own, marked as a reply.
-      else if (replyRoot(entry.comment, entry.event) === undefined || !roots.has(replyRoot(entry.comment, entry.event) as string)) {
+      // Never cached in `rootRows`: a deleted reply must show its current (redacted) text.
+      else if (replyRoot(entry.comment, entry.event) !== undefined && !roots.has(replyRoot(entry.comment, entry.event) as string)) rows.push(entry);
+      else if (replyRoot(entry.comment, entry.event) === undefined) {
         let held = rootRows.get(entry.comment.id);
         if (held === undefined) {
           held = entry;
@@ -2129,7 +2131,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const more = (): boolean => {
     p.track();
-    return store.history.loaded && !store.history.complete;
+    // Either list has an older page: history and comments page on their own cursors and sizes.
+    return (store.history.loaded && !store.history.complete) || (store.comments.loaded && !store.comments.complete);
   };
   const paging = (): boolean => {
     p.track();
