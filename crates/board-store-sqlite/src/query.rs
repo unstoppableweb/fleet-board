@@ -896,11 +896,16 @@ pub(crate) fn cards(
     small_set_cap: usize,
 ) -> Result<CardPage> {
     let driver = page_driver(conn, query, small_set_cap, deadline)?;
-    match (key_columns(query.order), &driver) {
+    let (mut items, next) = match (key_columns(query.order), &driver) {
         (Some(keys), _) => keyed(conn, query, boards, &keys, page, deadline, driver.as_ref()),
         (None, Some(driver)) => small_segments(conn, query, boards, page, deadline, driver),
         (None, None) => segments(conn, query, boards, page, deadline),
+    }?;
+    if let Some(member) = boards.member {
+        crate::queries::redact_card_links(conn, &mut items, member)?;
+        deadline.check(Step::Segment, conn)?;
     }
+    Ok((items, next))
 }
 
 /// The driver of a page: the small set ([`small_set`]), else, for the
@@ -2280,6 +2285,26 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
                     }
                     catalog.boards.push(board);
                 }
+            }
+        }
+    }
+    if let Some(member) = query.member {
+        let default_board = match catalog.boards.as_slice() {
+            [board] => Some(board_core::BoardRef::Id(board.id)),
+            _ => None,
+        };
+        for name in &query.item_names {
+            let Ok(reference) =
+                board_core::ItemRef::parse_with_default(name, default_board.as_ref())
+            else {
+                continue;
+            };
+            match crate::queries::item_for_member(conn, &reference, member) {
+                Ok(item) => {
+                    catalog.items.insert(name.clone(), item);
+                }
+                Err(StoreError::NotFound { .. } | StoreError::Invalid(_)) => {}
+                Err(error) => return Err(error),
             }
         }
     }

@@ -255,18 +255,22 @@ messages and enforces ownership.
   membership removal also deletes the member's board watch in the same
   transaction.
 - Creating, changing, claiming or commenting on items of a board requires
-  membership (`conflict/not_a_member`, naming `join_board`). Reads only need
-  a registered agent by default. With hosted read scoping enabled, `list_boards`
-  and all-board item queries and facet counts filter by the authenticated
+  membership. The `conflict/not_a_member` response directs local agents to
+  `join_board` and hosted agents to a board administrator for access. Reads
+  only need a registered agent by default. With hosted read scoping enabled,
+  `list_boards` and all-board item queries and facet counts filter by the authenticated
   agent's membership before paging or counting. An explicit query or facet
   scope requires membership of every board it names. `get_board`,
   `get_board_view`, `list_statuses`,
   `list_members`, `list_items`, `get_item`, `list_comments`, `list_thread`,
   `get_wait`, `list_attachments`, `get_attachment`, and attachment downloads
   check membership of the target board in the same snapshot as the data
-  they read. `get_item` omits links to items on
-  boards the agent has not joined. Parent and project links stay within one
-  board. Local administrator access rules do not change.
+  they read. A denied read returns a generic `not_found` response. A hosted
+  download checks membership again before sending headers and each chunk. Item
+  details and cards omit links and dependency counts for items on boards
+  the agent has not joined. Parent and project links stay within one board.
+  `get_description_revision` and `list_comment_revisions` are not scoped.
+  Local administrator access rules do not change.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
@@ -1776,7 +1780,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. These statistics do not require board membership. `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow the same rule.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow this rule only when hosted read scoping is off. When it is on, they follow the [board membership rule](#boards-membership-and-orchestration-instructions). This flag does not scope `stats` itself.
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
   - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
@@ -1787,7 +1791,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - A page never lists a card twice. The store lists a card whose sort key did not change exactly once, in order, while a client pages. A card that moved can be skipped or listed again. The event stream reconciles it: one `events_after` from the first page's cursor names every card that a write changed. The committed concurrency test forces one batch of writes between each two pages and checks this for `updated_desc`, `unified` and `rank`. It runs each walk on the usual read and on the small set of the SQLite store. It also runs each walk with changes between the two at each page, in both directions. A batch has a status move, a priority change, a board transfer, an insert and a deletion. A conformance case checks it for a group whose members change between pages.
   - One page reads one snapshot. The daemon's catalog read, the name resolution and the page run in one store read transaction (`Store::query_items_in_scope`). So a board, status or label change after the catalog read is also after the page's cursor. The events after the cursor name the change. The committed conformance case `query_items_scope_snapshot_contract` forces two changes between the catalog read and the page. One is a new board with a matching status. The other is a new name for the status that the filter names.
   - A grouped result and a facet count are one snapshot: the totals, the pages and the `cursor` agree. The catalog read and the name resolution of the request are in the same snapshot, as for a page (`Store::query_groups_in_scope`, `Store::facet_counts_in_scope`). The committed conformance case `grouped_scope_snapshot_contract` forces catalog changes between the catalog read and the work: a new board with a card, and two status renames. Each result must equal the result of the same request before the changes.
-  - The daemon looks up the agents and the items that the filter names (`owner:@name`, `project:#12`) before that read transaction. Between the lookup and the page, an agent can get a new name or an item can move. That can give the name a different meaning for that page.
+  - The daemon looks up agents named by a filter before the read transaction. For hosted agents, the transaction resolves named projects and parents and checks their board membership. Local reads resolve these item names before the transaction.
   - Some changes move cards that no item event names. The `unified` order sorts by board slug, and `rank` and `unified` sort by status position. The names in the filter resolve again on each page. So the client restarts the walk from the first page when the events show one of these changes in the scope:
     - `board_updated` with a new slug.
     - `statuses_reordered`.

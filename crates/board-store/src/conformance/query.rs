@@ -1961,6 +1961,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
                 member: None,
                 statuses,
                 labels,
+                item_names: BTreeSet::new(),
             })
             .await?;
         assert_eq!(
@@ -1983,6 +1984,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
             member: None,
             statuses: true,
             labels: true,
+            item_names: BTreeSet::new(),
         })
         .await?;
     let mut slugs: Vec<String> = all.boards.iter().map(|board| board.slug.clone()).collect();
@@ -2008,6 +2010,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
             member: None,
             statuses: false,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await?;
     assert_eq!(bare.boards, all.boards);
@@ -2020,6 +2023,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
         member,
         statuses: true,
         labels: true,
+        item_names: BTreeSet::new(),
     };
     assert_eq!(
         store.filter_catalog(scoped.clone()).await?,
@@ -2050,6 +2054,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
             member: None,
             statuses: false,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await;
     assert!(
@@ -2062,6 +2067,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
             member: None,
             statuses: true,
             labels: true,
+            item_names: BTreeSet::new(),
         })
         .await;
     assert!(
@@ -2075,6 +2081,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
             member: None,
             statuses: false,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await;
     assert!(matches!(many, Err(StoreError::Invalid(_))), "{many:?}");
@@ -2097,10 +2104,151 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
             member: None,
             statuses: true,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await?;
     let renamed = expected(&[1], true, false).await?;
     assert_eq!(renamed.boards[0].slug, "cat-bravo");
     assert_eq!(former, renamed, "a former slug and the id are one board");
+
+    member_scoped_queries(store.as_ref(), &ctx, zulu, boards[2].board.id).await
+}
+
+async fn member_scoped_queries(
+    store: &dyn Store,
+    admin: &crate::WriteCtx,
+    visible_board: BoardId,
+    hidden_board: BoardId,
+) -> CaseResult {
+    use crate::{CatalogQuery, FacetQuery, GroupQuery, ScopeCatalog};
+    use board_core::filter::Grouping;
+
+    let reader = context_as(store, "query-scope-reader", 3).await?;
+    let hidden = store
+        .create_item(
+            admin,
+            item_input(
+                hidden_board,
+                None,
+                "Hidden task",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let mut input = item_input(
+        visible_board,
+        None,
+        "Visible task",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    input.dependencies.push(task_id(hidden.id)?);
+    let visible = store.create_item(admin, input, None).await?.value.item;
+    store
+        .mark_duplicate(
+            admin,
+            visible.id,
+            hidden.id,
+            board_core::input::MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    let full = store.get_item(visible.id).await?.value.card;
+    assert!(full.duplicate_of.is_some());
+    assert_eq!(full.dep_count, Some(1));
+    assert_eq!(full.open_deps, Some(1));
+
+    let scope = CatalogQuery {
+        boards: None,
+        member: reader.actor.id(),
+        statuses: false,
+        labels: false,
+        item_names: [
+            visible.id.to_string(),
+            hidden.id.to_string(),
+            "cat-mike#1".into(),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    for granted in [false, true] {
+        if granted {
+            store.join_board(&reader, visible_board).await?;
+        }
+        let resolve = move |catalog: ScopeCatalog| {
+            assert_eq!(catalog.boards.len(), usize::from(granted));
+            assert_eq!(catalog.items.len(), usize::from(granted));
+            if granted {
+                assert_eq!(catalog.boards[0].id, visible_board);
+                assert_eq!(catalog.items[&visible.id.to_string()], visible.id);
+            }
+            FilterQuery {
+                boards: vec![],
+                kind: ItemKind::Task,
+                filter: ResolvedFilter::default(),
+                order: QueryOrder::Unified,
+                now: Timestamp(0),
+            }
+        };
+        let flat = store
+            .query_items_in_scope(
+                scope.clone(),
+                Box::new(move |catalog| Ok(resolve(catalog))),
+                PageRequest::first(),
+            )
+            .await
+            .map_err(internal)?;
+        let grouped = store
+            .query_groups_in_scope(
+                scope.clone(),
+                Box::new(move |catalog| {
+                    Ok(GroupQuery {
+                        query: resolve(catalog),
+                        group_by: Grouping::Board,
+                        sub_group_by: None,
+                    })
+                }),
+                PageRequest::first(),
+            )
+            .await
+            .map_err(internal)?;
+        let facets = store
+            .facet_counts_in_scope(
+                scope.clone(),
+                Box::new(move |catalog| {
+                    Ok(FacetQuery {
+                        query: resolve(catalog),
+                        property: Grouping::Board,
+                    })
+                }),
+            )
+            .await
+            .map_err(internal)?;
+        assert_eq!(flat.items.len(), usize::from(granted));
+        assert_eq!(grouped.groups.len(), usize::from(granted));
+        assert_eq!(facets.values.len(), usize::from(granted));
+        assert_eq!(facets.total, u64::from(granted));
+        assert_eq!(facets.hidden_by_filters, 0);
+        if granted {
+            assert_eq!(grouped.groups[0].total, 1);
+            assert_eq!(grouped.groups[0].items, flat.items);
+            assert_eq!(facets.values[0].key, visible_board.to_string());
+            assert_eq!(facets.values[0].count, 1);
+            let card = &flat.items[0];
+            assert_eq!(card.id, visible.id);
+            assert!(card.duplicate_of.is_none());
+            assert!(card.dep_count.is_none());
+            assert!(card.open_deps.is_none());
+        }
+    }
     Ok(())
 }

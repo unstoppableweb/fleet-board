@@ -4527,6 +4527,7 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
                 member: None,
                 statuses: false,
                 labels: false,
+                item_names: std::collections::BTreeSet::new(),
             },
             Box::new(move |scope| {
                 Ok(board_store::FilterQuery {
@@ -5390,6 +5391,7 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
         member: None,
         statuses: false,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let (seen, probe) = watch(Step::Catalog, 1, PAUSE);
     test_support::set_query_probe(&store, Some(probe));
@@ -5899,6 +5901,7 @@ async fn query_items_scope_reads_no_board_record() -> TestResult {
         member: None,
         statuses: true,
         labels: true,
+        item_names: std::collections::BTreeSet::new(),
     };
     let resolve = || -> board_store::ScopeResolver {
         Box::new(|scope| {

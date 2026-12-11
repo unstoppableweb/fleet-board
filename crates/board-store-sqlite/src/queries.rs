@@ -112,12 +112,22 @@ pub(crate) fn item_for_member(
     reference: &ItemRef,
     member: AgentId,
 ) -> Result<ItemId> {
-    let id = item(conn, reference).map_err(|error| match error {
-        StoreError::NotFound { .. } => StoreError::NotFound { what: "item" },
-        error => error,
-    })?;
-    let detail: ItemDetail = db::one(conn, "items", id, "item")?;
-    if db::is_board_member(conn, detail.card.board_id, member)? {
+    let id = match reference {
+        ItemRef::Id(id) => *id,
+        reference => item(conn, reference).map_err(|error| match error {
+            StoreError::NotFound { .. } => StoreError::NotFound { what: "item" },
+            error => error,
+        })?,
+    };
+    if conn
+        .prepare_cached(
+            "SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id
+             WHERE i.id=?1 AND m.agent_id=?2",
+        )
+        .map_err(db::error)?
+        .exists([id.to_string(), member.to_string()])
+        .map_err(db::error)?
+    {
         Ok(id)
     } else {
         Err(StoreError::NotFound { what: "item" })
@@ -779,6 +789,41 @@ fn redact_item_links(conn: &Connection, detail: &mut ItemDetail, member: AgentId
                 .filter(|dependency| !dependency.done)
                 .count() as u64
         });
+    }
+    Ok(())
+}
+
+pub(crate) fn redact_card_links(
+    conn: &Connection,
+    cards: &mut [ItemCard],
+    member: AgentId,
+) -> Result<()> {
+    for card in cards {
+        if let Some(duplicate) = card.duplicate_of
+            && duplicate.board_id != card.board_id
+            && !db::is_board_member(conn, duplicate.board_id, member)?
+        {
+            card.duplicate_of = None;
+        }
+        if card.dep_count.is_none() {
+            continue;
+        }
+        let (count, open) = conn
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(s.category != 'done'),0)
+                 FROM task_deps d
+                 JOIN items i ON i.id=d.depends_on
+                 JOIN statuses s ON s.id=i.status_id
+                 JOIN board_members m ON m.board_id=i.board_id AND m.agent_id=?2
+                 WHERE d.task=?1",
+            )
+            .map_err(db::error)?
+            .query_row([card.id.to_string(), member.to_string()], |row| {
+                Ok((db::unsigned(row, 0)?, db::unsigned(row, 1)?))
+            })
+            .map_err(db::error)?;
+        card.dep_count = (count != 0).then_some(count);
+        card.open_deps = (count != 0).then_some(open);
     }
     Ok(())
 }

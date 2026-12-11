@@ -1406,6 +1406,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     ///   `scope`.
     /// - `scope.member` restricts both the catalog and all rows and counts.
     ///   It is independent of the resolver's filter and explicit board list.
+    ///   Named items in `scope.item_names` are only resolved for this member.
     /// - The names in the filter resolve against the snapshot that the page
     ///   reads. So the page is consistent with its `cursor`: a board, status
     ///   or label change after the catalog read is also after the cursor.
@@ -2281,6 +2282,9 @@ pub struct CatalogQuery {
     pub statuses: bool,
     /// Also read the labels of the boards.
     pub labels: bool,
+    /// Item references to resolve for `member`, in the same snapshot as the catalog.
+    /// Unqualified references use the only board in scope, if there is one.
+    pub item_names: std::collections::BTreeSet<String>,
 }
 
 impl CatalogQuery {
@@ -2309,6 +2313,8 @@ pub struct ScopeCatalog {
     pub statuses: Vec<board_core::filter::CatalogStatus>,
     /// Their labels, when the query asks for them. Else empty.
     pub labels: Vec<board_core::filter::CatalogLabel>,
+    /// Requested item references visible to the member, keyed by the original name.
+    pub items: std::collections::BTreeMap<String, ItemId>,
 }
 
 /// Makes the [`FilterQuery`] of a page from the catalog of the page's own

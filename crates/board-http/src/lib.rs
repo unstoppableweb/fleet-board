@@ -941,12 +941,18 @@ async fn last_check(
             attachment,
         } => {
             let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
-            state.board.read_attachment(attachment, &actor).await?;
+            let hosted = state.board.hosted_read_member(&actor).is_some();
+            if !hosted {
+                state.board.read_attachment(attachment, &actor).await?;
+            }
             if let Some(gate) = &state.egress {
                 gate.row_held().await;
             }
             if let Some(authentication) = identity {
                 state.board.still_valid(authentication).await?;
+            }
+            if hosted {
+                state.board.read_attachment(attachment, &actor).await?;
             }
             Some(generation)
         }
@@ -1317,13 +1323,24 @@ async fn download_attachment(
         "attachment; filename*=UTF-8''{}",
         encode_rfc5987_filename(attachment.name.as_str())
     );
-    // Each chunk checks the generation after its read and before it goes to
-    // hyper: when a delete or purge began, the body ends short (the client
-    // sees less than `Content-Length`), and no later chunk leaves.
+    // A lost grant, delete or purge ends the body before the next chunk.
     let chunks = {
-        let store = Arc::clone(store);
+        let state = Arc::clone(&state);
+        let hosted = state.board.hosted_read_member(&actor).is_some();
         ReaderStream::new(object.reader).take_while(move |_| {
-            std::future::ready(store.redaction_generation().started == generation)
+            let state = Arc::clone(&state);
+            let actor = actor.clone();
+            async move {
+                if hosted {
+                    if let Some(gate) = &state.egress {
+                        gate.at_body_read().await;
+                    }
+                    if state.board.read_attachment(id, &actor).await.is_err() {
+                        return false;
+                    }
+                }
+                state.board.store().redaction_generation().started == generation
+            }
         })
     };
     let mut response = Body::from_stream(chunks).into_response();
@@ -2331,7 +2348,7 @@ pub mod test_support {
         }
 
         /// Holds the next download in the request guard's last check, once,
-        /// after its attachment-row read and before its credential check.
+        /// before its credential check and after the local attachment-row read.
         /// As [`Self::hold_next_reply`].
         #[must_use]
         pub fn hold_next_row(
@@ -2428,7 +2445,7 @@ pub mod test_support {
             Self::held(&self.credential_read).await;
         }
 
-        /// Holds the next authenticated `/mcp` body read before it can end.
+        /// Holds the next authenticated `/mcp` body read or hosted download chunk.
         #[must_use]
         pub fn hold_next_body_read(
             &self,

@@ -1320,6 +1320,7 @@ pub async fn grouped_scope_snapshot_contract(store: Arc<dyn Store>) -> CaseResul
         member: None,
         statuses: false,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let query = |boards: Vec<BoardId>, filter: ResolvedFilter, order| FilterQuery {
         boards,
@@ -1394,6 +1395,7 @@ pub async fn grouped_scope_snapshot_contract(store: Arc<dyn Store>) -> CaseResul
         member: None,
         statuses: true,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let make = move |catalog: Catalog| -> CaseResult<GroupQuery> {
         Ok(GroupQuery {

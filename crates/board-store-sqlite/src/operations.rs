@@ -5894,7 +5894,18 @@ impl Store for SqliteStore {
     ) -> Result<Page<ItemCard>> {
         self.read(move |conn, store| {
             db::require_board_member(conn, query.board, member)?;
-            queries::items(conn, store, &query, &page)
+            for item in [
+                query.parent.map(ItemId::from),
+                query.project.map(ItemId::from),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                queries::item_for_member(conn, &ItemRef::Id(item), member)?;
+            }
+            let mut page = queries::items(conn, store, &query, &page)?;
+            queries::redact_card_links(conn, &mut page.items, member)?;
+            Ok(page)
         })
         .await
     }
@@ -5916,7 +5927,11 @@ impl Store for SqliteStore {
     ) -> Result<BoardView> {
         self.read(move |conn, store| {
             db::require_board_member(conn, board, member)?;
-            queries::board_view(conn, store, board, kind, per_status)
+            let mut view = queries::board_view(conn, store, board, kind, per_status)?;
+            for column in &mut view.columns {
+                queries::redact_card_links(conn, &mut column.items, member)?;
+            }
+            Ok(view)
         })
         .await
     }

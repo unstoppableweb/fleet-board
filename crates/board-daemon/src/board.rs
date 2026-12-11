@@ -551,6 +551,8 @@ impl Board {
 
     /// Enables board membership checks for hosted agent reads of boards,
     /// members, statuses, items, comments, waits and attachments.
+    /// This does not scope `get_description_revision` or
+    /// `list_comment_revisions`.
     /// Disallows hosted agent self-joins.
     /// Disabled by default. Local administrator access rules do not change.
     #[must_use]
@@ -559,7 +561,9 @@ impl Board {
         self
     }
 
-    fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
+    /// Returns the actor whose board membership limits a hosted read.
+    #[must_use]
+    pub fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
         match actor {
             ActorRef::Agent { agent, .. } if self.hosted_read_scope => Some(agent.id),
             ActorRef::Agent { .. }
@@ -575,11 +579,13 @@ impl Board {
         actor: &ActorRef,
     ) -> Result<board_store::Snapshot<Attachment>, ApiError> {
         if let Some(member) = self.hosted_read_member(actor) {
-            self.store.get_attachment_for_member(id, member).await
+            self.store
+                .get_attachment_for_member(id, member)
+                .await
+                .map_err(|error| map_hosted_read_error(error, "attachment"))
         } else {
-            self.store.get_attachment(id).await
+            self.store.get_attachment(id).await.map_err(map_store_error)
         }
-        .map_err(map_store_error)
     }
 
     /// Checks access to the attachment before opening its stored content.
@@ -593,13 +599,32 @@ impl Board {
             .as_ref()
             .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
         let (attachment, key) = if let Some(member) = self.hosted_read_member(actor) {
-            self.store.attachment_blob_for_member(id, member).await
+            self.store
+                .attachment_blob_for_member(id, member)
+                .await
+                .map_err(|error| map_hosted_read_error(error, "attachment"))?
         } else {
-            self.store.attachment_blob(id).await
+            self.store
+                .attachment_blob(id)
+                .await
+                .map_err(map_store_error)?
         }
-        .map_err(map_store_error)?
         .value;
         attachments.download(attachment, &key).await
+    }
+
+    async fn resolve_hosted_read_item(
+        &self,
+        item: &ItemRef,
+        member: AgentId,
+    ) -> Result<ItemId, ApiError> {
+        self.store
+            .resolve_item_for_member(item, member)
+            .await
+            .map_err(|error| match error {
+                StoreError::Invalid(_) => map_store_error(StoreError::NotFound { what: "item" }),
+                error => map_hosted_read_error(error, "item"),
+            })
     }
 
     /// Whether `/mcp` is served.
@@ -1286,6 +1311,20 @@ impl Board {
         // Boxed: the method match is the largest state in this future, and
         // every transport awaits `dispatch` (clippy::large_futures).
         let result = Box::pin(self.dispatch_body(body, &ctx, key_fingerprint)).await;
+        let result = result.map_err(|mut error| {
+            if is_mutating
+                && self.hosted_read_member(&ctx.actor).is_some()
+                && matches!(
+                    error.conflict_reason(),
+                    Some(board_core::ConflictReason::NotAMember { .. })
+                )
+            {
+                error.message =
+                    "agent is not a member of the board; ask a board administrator for access"
+                        .into();
+            }
+            error
+        });
         let result = result.map(|mut value| {
             if matches!(
                 method.as_str(),
@@ -2112,11 +2151,13 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
-                    self.store.get_board_for_member(board, member).await
+                    self.store
+                        .get_board_for_member(board, member)
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "board"))?
                 } else {
-                    self.store.get_board(board).await
-                }
-                .map_err(map_store_error)?;
+                    self.store.get_board(board).await.map_err(map_store_error)?
+                };
                 value(&rpc::BoardInfo {
                     board: snapshot.value.board,
                     task_statuses: snapshot.value.task_statuses,
@@ -2360,6 +2401,7 @@ impl Board {
                 // The store decides in the page read which members' `delivery`
                 // the caller may read: no second filter here.
                 let delivery_reader = Self::delivery_reader(&ctx.actor);
+                let member = self.hosted_read_member(&ctx.actor);
                 let mut page = self
                     .store
                     .list_members_with_presence_scoped(
@@ -2371,10 +2413,10 @@ impl Board {
                             now,
                             delivery_reader,
                         },
-                        self.hosted_read_member(&ctx.actor),
+                        member,
                     )
                     .await
-                    .map_err(map_store_error)?;
+                    .map_err(|error| map_read_error(member, error, "board"))?;
                 debug_assert!(
                     delivery_reader != DeliveryReader::Nobody
                         || page.items.iter().all(|member| member.delivery.is_none()),
@@ -2600,12 +2642,18 @@ impl Board {
                 )
             }
             RequestBody::GetWait(params) => {
-                let item = self.item_of_kind(&params.item, params.kind).await?;
-                let read = match self.hosted_read_member(&ctx.actor) {
+                let member = self.hosted_read_member(&ctx.actor);
+                let item = if let Some(member) = member {
+                    let item = self.resolve_hosted_read_item(&params.item, member).await?;
+                    check_item_kind(item, params.kind)?
+                } else {
+                    self.item_of_kind(&params.item, params.kind).await?
+                };
+                let read = match member {
                     Some(member) => self.store.get_wait_for_member(item, member).await,
                     None => self.store.get_wait(item).await,
                 }
-                .map_err(map_store_error)?;
+                .map_err(|error| map_read_error(member, error, "item"))?;
                 value(&read)
             }
             RequestBody::AnswerWait(params) => {
@@ -2721,14 +2769,15 @@ impl Board {
                     .resolve_board(&params.board)
                     .await
                     .map_err(map_store_error)?;
-                let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                let member = self.hosted_read_member(&ctx.actor);
+                let snapshot = if let Some(member) = member {
                     self.store
                         .list_statuses_for_member(board, params.kind, member)
                         .await
                 } else {
                     self.store.list_statuses(board, params.kind).await
                 }
-                .map_err(map_store_error)?;
+                .map_err(|error| map_read_error(member, error, "board"))?;
                 value(&StatusList {
                     statuses: snapshot.value,
                     cursor: snapshot.cursor,
@@ -3045,17 +3094,20 @@ impl Board {
                 }
             }
             RequestBody::GetItem(params) => {
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
                 let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
-                    self.store.get_item_for_member(item, member).await
+                    let item = self.resolve_hosted_read_item(&params.item, member).await?;
+                    self.store
+                        .get_item_for_member(item, member)
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "item"))?
                 } else {
-                    self.store.get_item(item).await
-                }
-                .map_err(map_store_error)?;
+                    let item = self
+                        .store
+                        .resolve_item(&params.item)
+                        .await
+                        .map_err(map_store_error)?;
+                    self.store.get_item(item).await.map_err(map_store_error)?
+                };
                 value(&ItemInfo {
                     item: snapshot.value,
                     cursor: snapshot.cursor,
@@ -3087,7 +3139,7 @@ impl Board {
                         self.store
                             .list_statuses_for_member(board, params.kind, member)
                             .await
-                            .map_err(map_store_error)?
+                            .map_err(|error| map_hosted_read_error(error, "board"))?
                             .value
                             .into_iter()
                             .find(|status| match reference {
@@ -3110,7 +3162,7 @@ impl Board {
                     (None, _) => None,
                 };
                 let parent = match params.parent.as_ref() {
-                    Some(item) => Some(self.task_ref(item).await?),
+                    Some(item) => Some(self.read_task_ref(item, member).await?),
                     None => None,
                 };
                 let active_before = stale_cutoff(ctx.now, params.stale_for_secs)?;
@@ -3130,7 +3182,7 @@ impl Board {
                     board,
                     kind: params.kind,
                     project: match params.project.as_ref() {
-                        Some(reference) => Some(self.project_ref(reference).await?),
+                        Some(reference) => Some(self.read_project_ref(reference, member).await?),
                         None => None,
                     },
                     subscriber: match params.subscriber.as_ref() {
@@ -3161,7 +3213,10 @@ impl Board {
                 } else {
                     self.store.list_items(query, page).await
                 }
-                .map_err(map_store_error)?;
+                .map_err(|error| match error {
+                    StoreError::NotFound { what: "item" } => map_store_error(error),
+                    error => map_read_error(member, error, "board"),
+                })?;
                 value(&page)
             }
             RequestBody::FindItems(params) => {
@@ -3344,7 +3399,8 @@ impl Board {
                         limits::MAX_BOARD_PER_STATUS
                     )));
                 }
-                let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                let member = self.hosted_read_member(&ctx.actor);
+                let snapshot = if let Some(member) = member {
                     self.store
                         .get_board_view_for_member(board, params.kind, per_status, member)
                         .await
@@ -3353,7 +3409,7 @@ impl Board {
                         .get_board_view(board, params.kind, per_status)
                         .await
                 }
-                .map_err(map_store_error)?;
+                .map_err(|error| map_read_error(member, error, "board"))?;
                 value(&BoardView {
                     board: snapshot.board,
                     labels: snapshot.labels,
@@ -3953,28 +4009,33 @@ impl Board {
                 })
             }
             RequestBody::ListComments(params) => {
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
-                let page = page_request(params.limit, params.after)?;
-                value(
-                    &if let Some(member) = self.hosted_read_member(&ctx.actor) {
-                        self.store
-                            .list_comments_for_member(item, page, params.newest_first, member)
-                            .await
-                    } else if params.newest_first {
+                let comments = if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                    let page = page_request(params.limit, params.after)?;
+                    let item = self.resolve_hosted_read_item(&params.item, member).await?;
+                    self.store
+                        .list_comments_for_member(item, page, params.newest_first, member)
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "item"))?
+                } else {
+                    let item = self
+                        .store
+                        .resolve_item(&params.item)
+                        .await
+                        .map_err(map_store_error)?;
+                    let page = page_request(params.limit, params.after)?;
+                    if params.newest_first {
                         self.store.list_comments_newest_first(item, page).await
                     } else {
                         self.store.list_comments(item, page).await
                     }
-                    .map_err(map_store_error)?,
-                )
+                    .map_err(map_store_error)?
+                };
+                value(&comments)
             }
             RequestBody::ListThread(params) => {
                 let page = page_request(params.limit, params.after)?;
-                let read = match self.hosted_read_member(&ctx.actor) {
+                let member = self.hosted_read_member(&ctx.actor);
+                let read = match member {
                     Some(member) => {
                         self.store
                             .list_thread_for_member(params.root, page, member)
@@ -3982,7 +4043,7 @@ impl Board {
                     }
                     None => self.store.list_thread(params.root, page).await,
                 }
-                .map_err(map_store_error)?;
+                .map_err(|error| map_read_error(member, error, "comment"))?;
                 value(&read)
             }
             RequestBody::ResolveThread(params) => {
@@ -4169,13 +4230,17 @@ impl Board {
                 self.attachments
                     .as_ref()
                     .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
+                let member = self.hosted_read_member(&ctx.actor);
+                let item = if let Some(member) = member {
+                    self.resolve_hosted_read_item(&params.item, member).await?
+                } else {
+                    self.store
+                        .resolve_item(&params.item)
+                        .await
+                        .map_err(map_store_error)?
+                };
                 let page = page_request(params.limit, params.after)?;
-                let read = match self.hosted_read_member(&ctx.actor) {
+                let read = match member {
                     Some(member) => {
                         self.store
                             .list_attachments_for_member(item, params.comment, page, member)
@@ -4187,7 +4252,7 @@ impl Board {
                             .await
                     }
                 }
-                .map_err(map_store_error)?;
+                .map_err(|error| map_read_error(member, error, "item"))?;
                 value(&read)
             }
             RequestBody::GetAttachment(params) => {
@@ -4283,9 +4348,10 @@ impl Board {
             all_boards: params.all_boards,
             filter: QueryShape::filter(&expr),
         };
+        let member = self.hosted_read_member(&ctx.actor);
         let stopped = |error: board_store::ScopedQueryError| {
             shape.log_scoped_stop(&error);
-            map_scoped_error(error)
+            map_scoped_read_error(member, error)
         };
         let label_group = |g: &Option<GroupBy>| matches!(g, Some(GroupBy::LabelGroup(_)));
         let mut scope = catalog_query(
@@ -4294,8 +4360,8 @@ impl Board {
             &expr,
             label_group(&params.group_by) || label_group(&params.sub_group_by),
         );
-        scope.member = self.hosted_read_member(&ctx.actor);
-        let named = self.scope_names(&scope, &expr).await?;
+        scope.member = member;
+        let named = self.scope_names(&mut scope, &expr).await?;
         let now = board_core::Timestamp::now();
         // A later page keeps the first page's `today`: its
         // token carries the date, so a walk that crosses the daemon's UTC
@@ -4360,12 +4426,9 @@ impl Board {
         };
         // One group's page: the query with the group's condition added.
         let sub_key = params.sub_group.take();
-        // A group that does not exist is refused, not an empty page. Agents
-        // and items are checked here; statuses and boards in the snapshot.
-        self.check_group_exists(&group_by, &key, scope.member)
-            .await?;
+        self.check_group_exists(&mut scope, &group_by, &key).await?;
         if let (Some(sub_group_by), Some(sub_key)) = (&sub_group_by, &sub_key) {
-            self.check_group_exists(sub_group_by, sub_key, scope.member)
+            self.check_group_exists(&mut scope, sub_group_by, sub_key)
                 .await?;
         }
         if matches!(group_by, GroupBy::Status) || matches!(sub_group_by, Some(GroupBy::Status)) {
@@ -4389,14 +4452,14 @@ impl Board {
                     "rank order needs a grouping by status only: manual order exists only within one status column".into(),
                 )));
             }
-            group_in_scope(&group_by, &group_key, &catalog)?;
+            group_in_scope(&group_by, &group_key, &catalog, member.is_some())?;
             query
                 .filter
                 .all
                 .push(ResolvedTerm::Condition(group_by.key_condition(&group_key)?));
             if let (Some(sub_group_by), Some(sub_key)) = (&sub_group_by, &sub_group_key) {
                 let sub_group_by = board_core::filter::resolve_group_by(sub_group_by, &catalog)?;
-                group_in_scope(&sub_group_by, sub_key, &catalog)?;
+                group_in_scope(&sub_group_by, sub_key, &catalog, member.is_some())?;
                 query.filter.all.push(ResolvedTerm::Condition(
                     sub_group_by.key_condition(sub_key)?,
                 ));
@@ -4423,9 +4486,9 @@ impl Board {
     /// parse is left to [`board_core::filter::Grouping::key_condition`].
     async fn check_group_exists(
         &self,
+        scope: &mut board_store::CatalogQuery,
         group_by: &board_core::filter::GroupBy,
         key: &str,
-        member: Option<AgentId>,
     ) -> Result<(), ApiError> {
         use board_core::filter::GroupBy;
         if key == board_core::filter::NONE_KEY {
@@ -4443,10 +4506,11 @@ impl Board {
             GroupBy::Project | GroupBy::Parent => match key.parse::<ItemId>() {
                 // Only the item record: `get_item` would also load its
                 // dependency graph on each grouped page.
-                Ok(id) => self
-                    .resolve_filter_item(&ItemRef::Id(id), member)
-                    .await
-                    .map(|_| ()),
+                Ok(_) if scope.member.is_some() => {
+                    scope.item_names.insert(key.to_owned());
+                    return Ok(());
+                }
+                Ok(id) => self.store.resolve_item(&ItemRef::Id(id)).await.map(|_| ()),
                 Err(_) => return Ok(()),
             },
             _ => return Ok(()),
@@ -4492,8 +4556,9 @@ impl Board {
             &expr,
             matches!(params.property, board_core::filter::GroupBy::LabelGroup(_)),
         );
-        scope.member = self.hosted_read_member(&ctx.actor);
-        let named = self.scope_names(&scope, &expr).await?;
+        let member = self.hosted_read_member(&ctx.actor);
+        scope.member = member;
+        let named = self.scope_names(&mut scope, &expr).await?;
         let now = board_core::Timestamp::now();
         let filter = ScopedFilter {
             named,
@@ -4522,7 +4587,7 @@ impl Board {
                 .await
                 .map_err(|error| {
                     shape.log_scoped_stop(&error);
-                    map_scoped_error(error)
+                    map_scoped_read_error(member, error)
                 })?,
         )
     }
@@ -4578,17 +4643,19 @@ impl Board {
         )
     }
 
-    /// Checks the scope's size, then looks up the agents and the items that
-    /// a filter names, before the scoped read. `#12` is relative to the one
-    /// board in scope. Only a filter that names an item reads the scope
-    /// first.
+    /// Looks up named agents before the scoped read. Hosted item names are
+    /// resolved in that read; local item names are resolved here.
     async fn scope_names(
         &self,
-        scope: &board_store::CatalogQuery,
+        scope: &mut board_store::CatalogQuery,
         expr: &board_core::filter::FilterExpr,
     ) -> Result<FilterNames, ApiError> {
         use board_core::filter::FilterField;
         scope.validate().map_err(map_store_error)?;
+        if scope.member.is_some() {
+            scope.item_names = hosted_filter_item_names(expr);
+            return self.filter_names(expr, None, false).await;
+        }
         let names_items = expr.conditions().any(|c| {
             matches!(c.field, FilterField::Project | FilterField::Parent) && !c.values.is_empty()
         });
@@ -4606,8 +4673,7 @@ impl Board {
         } else {
             None
         };
-        self.filter_names(expr, default_board.as_ref(), scope.member)
-            .await
+        self.filter_names(expr, default_board.as_ref(), true).await
     }
 
     /// `parse_filter`: the filter language's one parser.
@@ -4659,13 +4725,16 @@ impl Board {
         let mut query = catalog_query(boards, all_boards, expr, false);
         query.member = self.hosted_read_member(&ctx.actor);
         let member = query.member;
+        if member.is_some() {
+            query.item_names = hosted_filter_item_names(expr);
+        }
         let scope = self
             .store
             .filter_catalog(query)
             .await
-            .map_err(map_store_error)?;
+            .map_err(|error| map_read_error(member, error, "board"))?;
         let named = self
-            .filter_names(expr, only_board(&scope).as_ref(), member)
+            .filter_names(expr, only_board(&scope).as_ref(), member.is_none())
             .await?;
         Ok(named.catalog(ctx.actor.id(), board_core::Timestamp::now(), scope))
     }
@@ -4676,7 +4745,7 @@ impl Board {
         &self,
         expr: &board_core::filter::FilterExpr,
         default_board: Option<&board_core::BoardRef>,
-        member: Option<AgentId>,
+        resolve_items: bool,
     ) -> Result<FilterNames, ApiError> {
         use board_core::filter::FilterField;
         let mut named = FilterNames::default();
@@ -4702,7 +4771,7 @@ impl Board {
                             Err(error) => return Err(map_store_error(error)),
                         }
                     }
-                    FilterField::Project | FilterField::Parent => {
+                    FilterField::Project | FilterField::Parent if resolve_items => {
                         if named.items.contains_key(value) {
                             continue;
                         }
@@ -4711,7 +4780,7 @@ impl Board {
                         else {
                             continue;
                         };
-                        match self.resolve_filter_item(&reference, member).await {
+                        match self.store.resolve_item(&reference).await {
                             Ok(item) => {
                                 named.items.insert(value.clone(), item);
                             }
@@ -4724,18 +4793,6 @@ impl Board {
             }
         }
         Ok(named)
-    }
-
-    async fn resolve_filter_item(
-        &self,
-        reference: &ItemRef,
-        member: Option<AgentId>,
-    ) -> Result<ItemId, StoreError> {
-        if let Some(member) = member {
-            self.store.resolve_item_for_member(reference, member).await
-        } else {
-            self.store.resolve_item(reference).await
-        }
     }
 
     async fn daemon_status(&self) -> Result<Value, ApiError> {
@@ -4768,34 +4825,50 @@ impl Board {
             .resolve_item(reference)
             .await
             .map_err(map_store_error)?;
-        match expected {
-            Some(kind) if item.kind() != kind => Err(ApiError::invalid_request(format!(
-                "expected a {} item",
-                kind.as_str()
-            ))),
-            _ => Ok(item),
-        }
+        check_item_kind(item, expected)
     }
 
     async fn task_ref(&self, reference: &board_core::ItemRef) -> Result<TaskId, ApiError> {
-        match self
-            .store
-            .resolve_item(reference)
-            .await
-            .map_err(map_store_error)?
-        {
+        self.read_task_ref(reference, None).await
+    }
+
+    async fn read_task_ref(
+        &self,
+        reference: &ItemRef,
+        member: Option<AgentId>,
+    ) -> Result<TaskId, ApiError> {
+        let item = if let Some(member) = member {
+            self.resolve_hosted_read_item(reference, member).await?
+        } else {
+            self.store
+                .resolve_item(reference)
+                .await
+                .map_err(map_store_error)?
+        };
+        match item {
             ItemId::Task(id) => Ok(id),
             ItemId::Project(_) => Err(ApiError::invalid_request("expected a task reference")),
         }
     }
 
     async fn project_ref(&self, reference: &board_core::ItemRef) -> Result<ProjectId, ApiError> {
-        match self
-            .store
-            .resolve_item(reference)
-            .await
-            .map_err(map_store_error)?
-        {
+        self.read_project_ref(reference, None).await
+    }
+
+    async fn read_project_ref(
+        &self,
+        reference: &ItemRef,
+        member: Option<AgentId>,
+    ) -> Result<ProjectId, ApiError> {
+        let item = if let Some(member) = member {
+            self.resolve_hosted_read_item(reference, member).await?
+        } else {
+            self.store
+                .resolve_item(reference)
+                .await
+                .map_err(map_store_error)?
+        };
+        match item {
             ItemId::Project(id) => Ok(id),
             ItemId::Task(_) => Err(ApiError::invalid_request(
                 "expected a project item reference",
@@ -4837,8 +4910,7 @@ impl Board {
     }
 }
 
-/// The agents and the items that a filter names, looked up before the
-/// catalog read.
+/// Names resolved before the catalog read: agents and local item references.
 #[derive(Debug, Default)]
 struct FilterNames {
     agents: std::collections::BTreeMap<String, board_core::AgentId>,
@@ -4859,6 +4931,7 @@ impl FilterNames {
         catalog.labels = scope.labels;
         catalog.agents = self.agents;
         catalog.items = self.items;
+        catalog.items.extend(scope.items);
         catalog
     }
 }
@@ -4884,7 +4957,7 @@ fn query_today(
 /// The part of a `query_items` or `facet_counts` request that resolves
 /// inside the scoped read, against the catalog of the read's own snapshot.
 struct ScopedFilter {
-    /// The agents and items that the filter names, looked up before the read.
+    /// The names resolved before the read.
     named: FilterNames,
     me: Option<board_core::AgentId>,
     now: board_core::Timestamp,
@@ -4940,12 +5013,12 @@ impl ScopedFilter {
     }
 }
 
-/// A status or board group key must be a status or board of the scope's
-/// catalog (the snapshot of the page). Other keys pass here.
+/// Checks group keys whose existence depends on the page's snapshot.
 fn group_in_scope(
     grouping: &board_core::filter::Grouping,
     key: &str,
     catalog: &board_core::filter::Catalog,
+    hosted: bool,
 ) -> Result<(), board_store::ScopedQueryError> {
     use board_core::filter::Grouping;
     let known = match grouping {
@@ -4957,6 +5030,9 @@ fn group_in_scope(
             .boards
             .iter()
             .any(|board| board.id.to_string() == key),
+        Grouping::Project | Grouping::Parent if hosted => {
+            key == board_core::filter::NONE_KEY || catalog.items.contains_key(key)
+        }
         _ => true,
     };
     if known {
@@ -5134,6 +5210,26 @@ fn map_scoped_error(error: board_store::ScopedQueryError) -> ApiError {
     }
 }
 
+fn map_scoped_read_error(
+    member: Option<AgentId>,
+    error: board_store::ScopedQueryError,
+) -> ApiError {
+    match error {
+        board_store::ScopedQueryError::Store(error) => map_read_error(member, error, "board"),
+        error => map_scoped_error(error),
+    }
+}
+
+fn hosted_filter_item_names(
+    expr: &board_core::filter::FilterExpr,
+) -> std::collections::BTreeSet<String> {
+    use board_core::filter::FilterField;
+    expr.conditions()
+        .filter(|condition| matches!(condition.field, FilterField::Project | FilterField::Parent))
+        .flat_map(|condition| condition.values.iter().cloned())
+        .collect()
+}
+
 /// The catalog read of a filter's scope: the statuses and the labels only
 /// when the filter names some. A grouping on a label group (`group_labels`)
 /// also reads the labels.
@@ -5153,6 +5249,7 @@ fn catalog_query(
         member: None,
         statuses: wants(FilterField::Status),
         labels: group_labels || wants(FilterField::Label),
+        item_names: std::collections::BTreeSet::new(),
     }
 }
 
@@ -5196,6 +5293,34 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
         StoreError::Internal(_) => "internal",
+    }
+}
+
+fn map_hosted_read_error(error: StoreError, what: &'static str) -> ApiError {
+    match error {
+        StoreError::NotFound { .. }
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            map_store_error(StoreError::NotFound { what })
+        }
+        error => map_store_error(error),
+    }
+}
+
+fn map_read_error(member: Option<AgentId>, error: StoreError, what: &'static str) -> ApiError {
+    if member.is_some() {
+        map_hosted_read_error(error, what)
+    } else {
+        map_store_error(error)
+    }
+}
+
+fn check_item_kind(item: ItemId, expected: Option<ItemKind>) -> Result<ItemId, ApiError> {
+    match expected {
+        Some(kind) if item.kind() != kind => Err(ApiError::invalid_request(format!(
+            "expected a {} item",
+            kind.as_str()
+        ))),
+        _ => Ok(item),
     }
 }
 
