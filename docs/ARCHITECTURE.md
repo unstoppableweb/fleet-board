@@ -3709,7 +3709,10 @@ One database file `$BOARD_HOME/board.db`.
   **44 → 43 downgrade (local wiki).** Stop the daemon and every agent that
   can start it. Keep the backup from before the upgrade. Use the file-based
   procedure above. This step does not purge wiki data. If the step refuses,
-  fix forward or restore `board.db.pre-44.bak` with its matching attachments.
+  fix forward or restore the backup from that upgrade with its matching
+  attachments. The number in `board.db.pre-N.bak` is the starting schema
+  version plus one. A direct 42 → 44 upgrade creates `board.db.pre-43.bak`.
+  Use `board.db.pre-44.bak` only if the upgrade started at schema 43.
   Restoring that backup loses all writes after the backup, on every board.
   A refusal does not change the database. Rehearse the procedure on a copy.
 
