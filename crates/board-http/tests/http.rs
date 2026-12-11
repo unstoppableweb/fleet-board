@@ -2757,6 +2757,15 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
                 .await?;
             assert_eq!(status, StatusCode::OK);
         }
+        let (status, denied) = h
+            .rpc_as(
+                true,
+                Some(token),
+                json!({"method":"join_board","params":{"board":slug}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(denied["error"]["code"], "forbidden");
         for request in reads(slug).into_iter().chain([write(&format!("{slug}#1"))]) {
             let (status, denied) = h.rpc_as(true, Some(token), request).await?;
             assert_eq!(status, StatusCode::CONFLICT);
@@ -2849,6 +2858,35 @@ async fn direct_read_scope_preserves_local_authority_and_default_reads() -> Test
             on_behalf["meta"] = json!({"on_behalf_of":agent});
             let (status, _) = h.rpc_as(false, None, on_behalf).await?;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        if !scoped {
+            let (status, before) = h
+                .rpc_as(
+                    true,
+                    Some(token),
+                    json!({"method":"list_boards","params":{"member":true}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(before["result"]["items"], json!([]));
+
+            let (status, _) = h
+                .rpc_as(
+                    true,
+                    Some(token),
+                    json!({"method":"join_board","params":{"board":"local-reads"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+            let (status, listed) = h
+                .rpc_as(
+                    true,
+                    Some(token),
+                    json!({"method":"list_boards","params":{"member":true}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(listed["result"]["items"][0]["slug"], "local-reads");
         }
         let (status, result) = h
             .rpc_as(

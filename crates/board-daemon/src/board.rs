@@ -25,7 +25,7 @@ use board_core::{
     },
     limits,
 };
-use board_core::{BoardId, ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
+use board_core::{ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
 use board_protocol::{
     ApiError, Manifest, ManifestLimits,
     event::EventEnvelope,
@@ -549,7 +549,8 @@ impl Board {
     }
 
     /// Scopes agent calls to `list_boards`, `get_board`, `get_item` and
-    /// `list_comments` by board membership. This does not scope other reads.
+    /// `list_comments` by board membership and disallows agent self-joins.
+    /// This does not scope other reads.
     /// Disabled by default.
     #[must_use]
     pub fn with_hosted_read_scope(mut self, enabled: bool) -> Self {
@@ -564,25 +565,6 @@ impl Board {
             | ActorRef::LocalAdmin
             | ActorRef::LocalAdminOnBehalfOf { .. } => None,
         }
-    }
-
-    async fn require_hosted_read_membership(
-        &self,
-        board: BoardId,
-        actor: &ActorRef,
-    ) -> Result<(), ApiError> {
-        if let Some(member) = self.hosted_read_member(actor)
-            && !self
-                .store
-                .is_board_member(board, member)
-                .await
-                .map_err(map_store_error)?
-        {
-            return Err(map_store_error(StoreError::Conflict(
-                board_core::ConflictReason::NotAMember { board },
-            )));
-        }
-        Ok(())
     }
 
     /// Whether `/mcp` is served.
@@ -1675,6 +1657,9 @@ impl Board {
             }
         }
         match body {
+            RequestBody::JoinBoard(_) if self.hosted_read_member(actor).is_some() => Err(
+                ApiError::forbidden("an administrator must grant board membership"),
+            ),
             RequestBody::Backup(_) => Err(ApiError::forbidden(
                 "backup requires the local administrator",
             )),
@@ -2091,9 +2076,12 @@ impl Board {
                     .resolve_board(&params.board)
                     .await
                     .map_err(map_store_error)?;
-                let snapshot = self.store.get_board(board).await.map_err(map_store_error)?;
-                self.require_hosted_read_membership(board, &ctx.actor)
-                    .await?;
+                let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                    self.store.get_board_for_member(board, member).await
+                } else {
+                    self.store.get_board(board).await
+                }
+                .map_err(map_store_error)?;
                 value(&rpc::BoardInfo {
                     board: snapshot.value.board,
                     task_statuses: snapshot.value.task_statuses,
@@ -3016,9 +3004,12 @@ impl Board {
                     .resolve_item(&params.item)
                     .await
                     .map_err(map_store_error)?;
-                let snapshot = self.store.get_item(item).await.map_err(map_store_error)?;
-                self.require_hosted_read_membership(snapshot.value.card.board_id, &ctx.actor)
-                    .await?;
+                let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                    self.store.get_item_for_member(item, member).await
+                } else {
+                    self.store.get_item(item).await
+                }
+                .map_err(map_store_error)?;
                 value(&ItemInfo {
                     item: snapshot.value,
                     cursor: snapshot.cursor,

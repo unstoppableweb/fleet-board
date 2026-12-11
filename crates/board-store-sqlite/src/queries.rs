@@ -108,17 +108,22 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
 }
 pub(crate) fn board_snapshot(
     conn: &Connection,
-    board: StoreId,
+    store: StoreId,
     id: BoardId,
+    member: Option<AgentId>,
 ) -> Result<Snapshot<BoardWithStatuses>> {
+    let board = db::one(conn, "boards", id, "board")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, id, member)?;
+    }
     Ok(Snapshot {
         value: BoardWithStatuses {
-            board: db::one(conn, "boards", id, "board")?,
+            board,
             task_statuses: db::statuses(conn, id, ItemKind::Task)?,
             project_statuses: db::statuses(conn, id, ItemKind::Project)?,
             aliases: db::board_aliases(conn, id)?,
         },
-        cursor: db::head(conn, board)?,
+        cursor: db::head(conn, store)?,
     })
 }
 pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>> {
@@ -562,8 +567,27 @@ fn stale_rank_items(
     )
 }
 
-pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
+pub(crate) fn item_snapshot(
+    conn: &Connection,
+    store: StoreId,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<Snapshot<ItemDetail>> {
+    Ok(Snapshot {
+        value: item_detail(conn, id, member)?,
+        cursor: db::head(conn, store)?,
+    })
+}
+
+pub(crate) fn item_detail(
+    conn: &Connection,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<ItemDetail> {
     let mut detail: ItemDetail = db::one(conn, "items", id, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, detail.card.board_id, member)?;
+    }
     db::project_item_detail(conn, &mut detail)?;
     detail.mentions = db::item_mentions(conn, id)?;
     detail.subscribers = db::item_subscribers(conn, id)?;

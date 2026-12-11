@@ -8,8 +8,8 @@ use super::{
 use crate::InboxFilter;
 use board_core::input::{LabelPatch, MarkDuplicate, NewLabel, NewStatus};
 use board_core::{
-    BoardRole, BoardWatchLevel, Instructions, ItemKind, LabelAppliesTo, LabelName, LabelRef,
-    StatusMessage, Topic,
+    AgentLookup, BoardId, BoardRole, BoardWatchLevel, Instructions, ItemId, ItemKind,
+    LabelAppliesTo, LabelName, LabelRef, StatusMessage, TaskId, Topic,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -267,6 +267,133 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
             .await,
         Err(StoreError::Invalid(_))
     ));
+    member_scoped_reads(&store).await
+}
+
+fn assert_not_a_member<T>(result: &CaseResult<T>, board: BoardId) {
+    assert!(matches!(
+        result,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { board: denied })) if *denied == board
+    ));
+}
+
+async fn assert_scoped_reads_denied(
+    store: &dyn Store,
+    board: BoardId,
+    item: ItemId,
+    member: AgentId,
+) {
+    assert_not_a_member(&store.get_board_for_member(board, member).await, board);
+    assert_not_a_member(&store.get_item_for_member(item, member).await, board);
+    for newest_first in [false, true] {
+        assert_not_a_member(
+            &store
+                .list_comments_for_member(item, PageRequest::first(), newest_first, member)
+                .await,
+            board,
+        );
+    }
+}
+
+async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
+    let source = make_board(store, "scoped-source", 10).await?.board.id;
+    let target = make_board(store, "scoped-target", 11).await?.board.id;
+    let item = make_item(store, source, None, "Scoped task", 12)
+        .await?
+        .item;
+    let admin = context(store.as_ref(), 13).await?;
+    let member = id(&context_as(store.as_ref(), "scoped-reader", 13).await?)?;
+    assert_scoped_reads_denied(store.as_ref(), source, item.id, member).await;
+    store
+        .add_member(&admin, source, AgentLookup::Id(member), None)
+        .await?;
+
+    let board = store.get_board_for_member(source, member).await?;
+    assert_eq!(board.value.board.id, source);
+    let detail = store.get_item_for_member(item.id, member).await?;
+    assert_eq!(detail.value.card.id, item.id);
+    assert_eq!(detail.value.card.board_id, source);
+
+    let mut comments = Vec::new();
+    for (text, time) in [("First comment", 14), ("Second comment", 15)] {
+        let ctx = context(store.as_ref(), time).await?;
+        let comment = store
+            .add_comment(
+                &ctx,
+                item.id,
+                CommentBody::parse(text)?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        comments.push(comment.value.comment.id);
+    }
+    let missing_item = ItemId::from(TaskId::new());
+    assert!(matches!(
+        store.get_item_for_member(missing_item, member).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.get_board_for_member(BoardId::new(), member).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    for (newest_first, order) in [(false, [0, 1]), (true, [1, 0])] {
+        let first = store
+            .list_comments_for_member(
+                item.id,
+                PageRequest::new(Some(1), None)?,
+                newest_first,
+                member,
+            )
+            .await?;
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, comments[order[0]]);
+        assert!(first.next.is_some());
+        let second = store
+            .list_comments_for_member(
+                item.id,
+                PageRequest::new(Some(1), first.next)?,
+                newest_first,
+                member,
+            )
+            .await?;
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, comments[order[1]]);
+        assert!(second.next.is_none());
+        assert!(matches!(
+            store
+                .list_comments_for_member(missing_item, PageRequest::first(), newest_first, member)
+                .await,
+            Err(StoreError::NotFound { .. })
+        ));
+    }
+
+    let admin = context(store.as_ref(), 16).await?;
+    store
+        .remove_member(&admin, source, AgentLookup::Id(member), false)
+        .await?;
+    assert_scoped_reads_denied(store.as_ref(), source, item.id, member).await;
+
+    let admin = context(store.as_ref(), 17).await?;
+    store
+        .add_member(&admin, source, AgentLookup::Id(member), None)
+        .await?;
+    store.get_item_for_member(item.id, member).await?;
+    let admin = context(store.as_ref(), 18).await?;
+    store
+        .move_item_board(
+            &admin,
+            item.id,
+            target,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    assert_scoped_reads_denied(store.as_ref(), target, item.id, member).await;
     Ok(())
 }
 

@@ -903,6 +903,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Reads a board and its statuses from one consistent snapshot.
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError>;
 
+    /// Reads a board and checks the agent's membership in the same snapshot.
+    async fn get_board_for_member(
+        &self,
+        board: BoardId,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
+        let _ = (board, member);
+        Err(StoreError::Unavailable(
+            "scoped board reads are not supported by this store".into(),
+        ))
+    }
+
     /// Lists boards by slug, optionally restricted to one member before paging.
     /// `None` lists all boards.
     async fn list_boards(
@@ -1209,6 +1221,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Reads an item and its detail from one consistent snapshot.
     async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>, StoreError>;
+
+    /// Reads an item and checks membership of its board in the same snapshot.
+    async fn get_item_for_member(
+        &self,
+        item: ItemId,
+        member: AgentId,
+    ) -> Result<Snapshot<ItemDetail>, StoreError> {
+        let _ = (item, member);
+        Err(StoreError::Unavailable(
+            "scoped item reads are not supported by this store".into(),
+        ))
+    }
 
     /// Finds tasks across boards ordered by `(board_id, number)`.
     async fn find_items(

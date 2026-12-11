@@ -1479,7 +1479,7 @@ fn copy_duplicate_subscribers(
             .sort_by_key(|subscription| subscription.agent.id);
         canonical.card.subscriber_count =
             u64::try_from(canonical.card.subscriber_ids.len()).map_err(db::invalid)?;
-        let before = queries::item_detail(m.conn, canonical.card.id)?;
+        let before = queries::item_detail(m.conn, canonical.card.id, None)?;
         let changes = subscriber_changes(m.conn, &before, canonical)?;
         changed_without_activity(m, canonical)?;
         m.emit_with_before(
@@ -1996,7 +1996,7 @@ fn mark_duplicate(
 
     if duplicate.card.parent_id.map(ItemId::from) == Some(canonical_id) {
         // Relocation updated this parent's counters after the initial canonical read.
-        canonical = queries::item_detail(m.conn, canonical_id)?;
+        canonical = queries::item_detail(m.conn, canonical_id, None)?;
     }
     let (subscribed, not_subscribed) =
         copy_duplicate_subscribers(m, &duplicate, &mut canonical, old_owner.as_ref())?;
@@ -4296,7 +4296,15 @@ impl Store for SqliteStore {
         self.read(move |c, _| queries::item(c, &r)).await
     }
     async fn get_board(&self, id: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
-        self.read(move |c, b| queries::board_snapshot(c, b, id))
+        self.read(move |conn, store| queries::board_snapshot(conn, store, id, None))
+            .await
+    }
+    async fn get_board_for_member(
+        &self,
+        id: BoardId,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>> {
+        self.read(move |conn, store| queries::board_snapshot(conn, store, id, Some(member)))
             .await
     }
     async fn list_boards(&self, page: PageRequest, member: Option<AgentId>) -> Result<Page<Board>> {
@@ -5714,13 +5722,16 @@ impl Store for SqliteStore {
     }
 
     async fn get_item(&self, id: ItemId) -> Result<Snapshot<ItemDetail>> {
-        self.read(move |c, b| {
-            Ok(Snapshot {
-                value: queries::item_detail(c, id)?,
-                cursor: db::head(c, b)?,
-            })
-        })
-        .await
+        self.read(move |conn, store| queries::item_snapshot(conn, store, id, None))
+            .await
+    }
+    async fn get_item_for_member(
+        &self,
+        id: ItemId,
+        member: AgentId,
+    ) -> Result<Snapshot<ItemDetail>> {
+        self.read(move |conn, store| queries::item_snapshot(conn, store, id, Some(member)))
+            .await
     }
     async fn find_items(
         &self,
