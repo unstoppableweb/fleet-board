@@ -209,9 +209,25 @@ pub struct MessageRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentId>,
     /// Delivery channel id a `delivery_degraded` or `delivery_recovered`
-    /// notice is about.
+    /// notice is about. On write, it must be nonempty and at most 256 bytes,
+    /// with no control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+}
+
+impl MessageRef {
+    /// Checks the delivery channel before writing a new message.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(channel) = &self.channel
+            && (channel.is_empty() || channel.len() > 256 || channel.chars().any(char::is_control))
+        {
+            return Err(CoreError::invalid(
+                "channel",
+                "must contain 1 to 256 bytes and no control characters",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// One durable message row for one recipient.
@@ -2062,6 +2078,55 @@ impl From<&ItemTitle> for MessageSubject {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn message_reference_validates_channel_on_write_only() {
+        for (channel, valid) in [
+            ("chn_\0bad".to_owned(), false),
+            ("chn_\nbad".to_owned(), false),
+            ("chn_\u{85}bad".to_owned(), false),
+            (String::new(), false),
+            ("é".repeat(128), true),
+            ("é".repeat(129), false),
+            ("chn_123".to_owned(), true),
+        ] {
+            let reference = MessageRef {
+                channel: Some(channel),
+                ..MessageRef::default()
+            };
+            let json = serde_json::to_string(&reference).unwrap();
+            assert!(
+                reference.validate().is_ok() == valid,
+                "wrong channel validation result"
+            );
+            assert_eq!(
+                serde_json::from_str::<MessageRef>(&json).unwrap(),
+                reference
+            );
+        }
+    }
+
+    #[test]
+    fn stored_messages_and_events_accept_legacy_channels() {
+        let recipient = AgentId::new();
+        let channel = "chn_\0\nbad";
+        let message = serde_json::json!({
+            "id": MessageId::new(), "recipient": recipient, "kind": "direct",
+            "created_at": 1, "body": "stored message", "ref": {"channel": channel},
+        });
+        let stored: Message = serde_json::from_str(&message.to_string()).unwrap();
+        assert_eq!(stored.reference.unwrap().channel.as_deref(), Some(channel));
+
+        let event = serde_json::json!({
+            "recipient": recipient, "seq": 1, "tag": 1, "at": 1,
+            "kind": "message_received", "data": {"message": message},
+        });
+        let stored: InboxEvent = serde_json::from_str(&event.to_string()).unwrap();
+        let InboxEventBody::MessageReceived { message } = stored.body else {
+            panic!("expected a stored message event");
+        };
+        assert_eq!(message.reference.unwrap().channel.as_deref(), Some(channel));
+    }
+
     use super::*;
     use crate::agent::AgentName;
     use crate::board::BoardSlug;

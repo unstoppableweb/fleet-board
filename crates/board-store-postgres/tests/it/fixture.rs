@@ -124,18 +124,28 @@ impl Workspace {
 
     /// A connection as the migrator role, with no search path set.
     pub(crate) fn migrator(&self) -> Result<Client, String> {
+        connect(&self.migrator_config(), "connect as migrator")
+    }
+
+    /// A configuration for a dedicated migration connection.
+    pub(crate) fn migrator_config(&self) -> Config {
         let mut config = self.config.clone();
         config
             .user(&self.migrator)
             .password(&self.migrator_password);
-        connect(&config, "connect as migrator")
+        config
     }
 
     /// A connection as the runtime role, with no search path set.
     pub(crate) fn runtime(&self) -> Result<Client, String> {
+        connect(&self.runtime_config(), "connect as runtime")
+    }
+
+    /// A configuration for checking migration refusal as the runtime role.
+    pub(crate) fn runtime_config(&self) -> Config {
         let mut config = self.config.clone();
         config.user(&self.runtime).password(&self.runtime_password);
-        connect(&config, "connect as runtime")
+        config
     }
 }
 
