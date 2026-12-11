@@ -10,7 +10,7 @@ use std::{
 
 use board_core::StoreId;
 use board_store_postgres::{CURRENT_VERSION, MigrateError, migrate};
-use postgres::Client;
+use postgres::{Client, GenericClient, IsolationLevel};
 
 use crate::{
     fixture::{Workspace, sqlstate},
@@ -43,6 +43,8 @@ const PORTED: [&str; 19] = [
 const INSUFFICIENT_PRIVILEGE: &str = "SQLSTATE 42501";
 const UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
 const UNIQUE_VIOLATION: &str = "SQLSTATE 23505";
+const SLUG_RESERVED: &str = "SQLSTATE FB001";
+const SERIALIZATION_FAILURE: &str = "SQLSTATE 40001";
 
 /// A new workspace at the current version.
 fn migrated() -> Result<Workspace, Box<dyn Error>> {
@@ -60,12 +62,13 @@ fn meta(client: &mut Client, schema: &str) -> Result<BTreeMap<String, String>, S
     Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
-/// The table names of `schema`, sorted, excluding the provisioned lock table.
+/// The table names of `schema`, sorted, excluding internal lock tables.
 fn tables(client: &mut Client, schema: &str) -> Result<Vec<String>, String> {
     let rows = client
         .query(
             "SELECT tablename::text FROM pg_tables \
-             WHERE schemaname = $1 AND tablename <> 'migration_lock' ORDER BY 1",
+             WHERE schemaname = $1 \
+               AND tablename NOT IN ('migration_lock', 'board_slug_locks') ORDER BY 1",
             &[&schema],
         )
         .map_err(safe("list tables"))?;
@@ -81,15 +84,189 @@ fn insert_agent(schema: &str, id: &str, name: &str, token: u8) -> String {
 }
 
 #[test]
+fn board_slug_triggers_reject_cross_board_conflicts_as_runtime() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut runtime = workspace.runtime()?;
+    seed_slug_owner(&mut runtime, schema)?;
+    insert_board(&mut runtime, schema, "board_b", "Other").map_err(safe("insert another board"))?;
+    runtime
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.board_aliases VALUES ('Past', 'board_b'); \
+             CREATE TEMP TABLE boards (id text, slug text); \
+             CREATE TEMP TABLE board_aliases (slug text, board_id text); \
+             SET search_path TO pg_temp, pg_catalog"
+        ))
+        .map_err(safe("set up the second alias and a shadow search path"))?;
+    for (statement, failure) in [
+        (
+            format!("UPDATE {schema}.boards SET slug = 'oLD' WHERE id = 'board_b'"),
+            "board update did not reject an alias owned by another board",
+        ),
+        (
+            format!("INSERT INTO {schema}.board_aliases VALUES ('cURRENT', 'board_b')"),
+            "alias insert did not reject a slug owned by another board",
+        ),
+        (
+            format!("UPDATE {schema}.board_aliases SET slug = 'cURRENT' WHERE slug = 'Past'"),
+            "alias update did not reject a slug owned by another board",
+        ),
+    ] {
+        assert!(
+            sqlstate(runtime.batch_execute(&statement)).as_deref() == Some(SLUG_RESERVED),
+            "{failure}"
+        );
+    }
+    assert!(
+        sqlstate(insert_board(&mut runtime, schema, "board_c", "oLD")).as_deref()
+            == Some(SLUG_RESERVED),
+        "board insert did not reject an alias owned by another board"
+    );
+    runtime
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.board_aliases VALUES ('CURRENT', 'board_a'); \
+             UPDATE {schema}.boards SET slug = 'OLD' WHERE id = 'board_a'"
+        ))
+        .map_err(safe("allow same-board slugs"))?;
+    Ok(())
+}
+
+fn insert_board(
+    client: &mut impl GenericClient,
+    schema: &str,
+    id: &str,
+    slug: &str,
+) -> Result<u64, postgres::Error> {
+    client.execute(
+        &format!(
+            "INSERT INTO {schema}.boards \
+             (id, slug, name, description, instructions, instructions_version, version, \
+              created_by, created_at, updated_at, data) \
+             VALUES ($1, $2, 'Board', '', '', 1, 1, 'agent_a', 1, 1, '{{}}')"
+        ),
+        &[&id, &slug],
+    )
+}
+
+fn seed_slug_owner(client: &mut Client, schema: &str) -> Result<(), String> {
+    client
+        .batch_execute(&insert_agent(schema, "agent_a", "Alice", 1))
+        .map_err(safe("insert the slug owner agent"))?;
+    insert_board(client, schema, "board_a", "Current").map_err(safe("insert the slug owner"))?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.board_aliases (slug, board_id) VALUES ('Old', 'board_a')"
+        ))
+        .map_err(safe("insert the slug owner alias"))
+}
+
+#[test]
+fn board_slug_triggers_serialize_concurrent_runtime_writes() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut holder = workspace.runtime()?;
+    seed_slug_owner(&mut holder, schema)?;
+    let other = migrated()?;
+    let mut independent = other.runtime()?;
+    seed_slug_owner(&mut independent, &other.schema)?;
+    independent
+        .batch_execute("SET statement_timeout = '3s'")
+        .map_err(safe("set the independent workspace wait limit"))?;
+    let mut observer = workspace.admin()?;
+    let holder_pid: i32 = holder
+        .query_one("SELECT pg_backend_pid()", &[])
+        .map_err(safe("identify the slug holder"))?
+        .try_get(0)
+        .map_err(safe("read the slug holder session id"))?;
+
+    for (slug, alias, isolation, expected) in [
+        (
+            "Shared",
+            "shared",
+            IsolationLevel::ReadCommitted,
+            SLUG_RESERVED,
+        ),
+        (
+            "Repeat",
+            "repeat",
+            IsolationLevel::RepeatableRead,
+            SERIALIZATION_FAILURE,
+        ),
+    ] {
+        let mut waiter = workspace.runtime()?;
+        let waiter_pid: i32 = waiter
+            .query_one("SELECT pg_backend_pid()", &[])
+            .map_err(safe("identify the slug waiter"))?
+            .try_get(0)
+            .map_err(safe("read the slug waiter session id"))?;
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the slug holder"))?;
+        insert_board(&mut guard, schema, slug, slug).map_err(safe("hold the board slug"))?;
+        insert_board(&mut independent, &other.schema, slug, slug)
+            .map_err(safe("insert the same slug in another workspace"))?;
+
+        thread::scope(|scope| -> TestResult {
+            let pending = scope.spawn(move || -> Result<Option<String>, String> {
+                let mut transaction = waiter
+                    .build_transaction()
+                    .isolation_level(isolation)
+                    .start()
+                    .map_err(safe("start the slug waiter"))?;
+                transaction
+                    .batch_execute("SET LOCAL statement_timeout = '10s'")
+                    .map_err(safe("set the slug wait limit"))?;
+                let result = transaction.execute(
+                    &format!("INSERT INTO {schema}.board_aliases VALUES ($1, 'board_a')"),
+                    &[&alias],
+                );
+                if result.is_ok() {
+                    transaction
+                        .commit()
+                        .map_err(safe("commit the concurrent alias"))?;
+                }
+                Ok(sqlstate(result))
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let waited = loop {
+                let waiting: bool = observer
+                    .query_one(
+                        "SELECT $1 = ANY(pg_blocking_pids($2))",
+                        &[&holder_pid, &waiter_pid],
+                    )
+                    .map_err(safe("check the slug wait"))?
+                    .try_get(0)
+                    .map_err(safe("read the slug wait"))?;
+                if waiting || pending.is_finished() || Instant::now() >= deadline {
+                    break waiting;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            guard.commit().map_err(safe("commit the board slug"))?;
+            let result = pending
+                .join()
+                .map_err(|_| "the slug waiter thread stopped")??;
+            assert!(waited, "the alias insert did not wait for the board insert");
+            assert!(
+                result.as_deref() == Some(expected),
+                "the concurrent alias insert returned the wrong SQLSTATE"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     let workspace = Workspace::new()?;
     let mut migrator = workspace.migrator()?;
     migrate(&mut migrator, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 3);
+    assert_eq!(CURRENT_VERSION, 4);
     assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("3"),
-        "meta does not record PostgreSQL schema version 3"
+        first.get("postgres_schema").map(String::as_str) == Some("4"),
+        "meta does not record PostgreSQL schema version 4"
     );
     assert!(
         first.get("sqlite_schema").map(String::as_str) == Some("43"),
@@ -169,13 +346,13 @@ fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = replica_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "3".into());
+    expected_meta.insert("postgres_schema".into(), "4".into());
 
     for _ in 0..2 {
         migrate(&mut migrator, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "migration did not update only the PostgreSQL schema version to 3"
+            "migration did not update only the PostgreSQL schema version to 4"
         );
         assert!(
             replica_rows(&mut migrator)? == before,
@@ -238,7 +415,7 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = existing_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "3".into());
+    expected_meta.insert("postgres_schema".into(), "4".into());
 
     migrate(&mut migrator, schema)?;
     assert!(
@@ -252,6 +429,73 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     assert!(
         tables(&mut migrator, schema)? == PORTED,
         "the version 2 upgrade did not create exactly the ported tables"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = Workspace::new()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let mut setup = migrator
+        .transaction()
+        .map_err(safe("start version 3 setup"))?;
+    setup
+        .batch_execute(&format!(
+            "SET LOCAL search_path TO {schema}, pg_catalog, pg_temp"
+        ))
+        .map_err(safe("set the version 3 search path"))?;
+    for migration in [
+        include_str!("../../migrations/0001_replica_inputs.sql"),
+        include_str!("../../migrations/0002_operational_tables.sql"),
+        include_str!("../../migrations/0003_boards_and_catalog.sql"),
+    ] {
+        setup
+            .batch_execute(migration)
+            .map_err(safe("apply a version 3 migration"))?;
+    }
+    setup
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('postgres_schema', '3'), ('store_id', $1)",
+            &[&StoreId::new().to_string()],
+        )
+        .map_err(safe("write version 3 metadata"))?;
+    setup.commit().map_err(safe("commit version 3 setup"))?;
+    workspace.grant_runtime_access()?;
+
+    let mut runtime = workspace.runtime()?;
+    seed_slug_owner(&mut runtime, schema)?;
+    let existing_rows = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(board)::text FROM {schema}.boards board), \
+                                  (SELECT to_jsonb(alias)::text FROM {schema}.board_aliases alias)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the version 3 rows"))?
+            .try_get(0)
+            .map_err(safe("read the version 3 rows"))
+    };
+    let before = existing_rows(&mut runtime)?;
+    let mut expected_meta = meta(&mut runtime, schema)?;
+    expected_meta.insert("postgres_schema".into(), "4".into());
+
+    migrate(&mut migrator, schema)?;
+    assert!(
+        meta(&mut runtime, schema)? == expected_meta,
+        "the version 3 upgrade did not change only the PostgreSQL version"
+    );
+    assert!(
+        existing_rows(&mut runtime)? == before,
+        "the version 3 upgrade changed existing slug rows"
+    );
+    assert!(
+        sqlstate(insert_board(&mut runtime, schema, "board_b", "OLD")).as_deref()
+            == Some(SLUG_RESERVED),
+        "the version 3 upgrade did not protect an existing alias"
     );
     Ok(())
 }
@@ -356,16 +600,16 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '4' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '5' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 4"))?;
+        .map_err(safe("set version 5"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&mut migrator, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 4 }),
+        result == Err(MigrateError::Newer { found: 5 }),
         "migration did not refuse the newer version"
     );
     assert!(
@@ -476,6 +720,13 @@ fn the_runtime_role_reaches_only_its_own_workspace_and_runs_no_ddl() -> TestResu
             "runtime has write access to meta"
         );
     }
+    let lock_write = runtime.batch_execute(&format!(
+        "INSERT INTO {own}.board_slug_locks VALUES ('extra')"
+    ));
+    assert!(
+        sqlstate(lock_write).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+        "runtime has direct write access to the slug lock table"
+    );
 
     // The other workspace: no read and no write.
     let read = runtime.query(&format!("SELECT count(*) FROM {other}.meta"), &[]);
@@ -1076,13 +1327,8 @@ fn sqlite_facts(
     facts.insert("indexes", sorted(indexes));
 
     facts.insert("checks", sqlite_checks(&sql));
-    // Only these four SQLite board slug triggers are deferred to Group C.
     let triggers = "SELECT CAST(count(*) AS TEXT) FROM sqlite_master \
-                    WHERE type = 'trigger' AND tbl_name = ?1 \
-                    AND NOT ((tbl_name = 'boards' AND name IN ( \
-                        'boards_slug_not_alias_insert', 'boards_slug_not_alias_update')) \
-                    OR (tbl_name = 'board_aliases' AND name IN ( \
-                        'board_aliases_not_current_slug_insert', 'board_aliases_not_current_slug_update')))";
+                    WHERE type = 'trigger' AND tbl_name = ?1";
     facts.insert("triggers", sqlite_rows(db, triggers, table)?.concat());
     Ok((facts, named))
 }

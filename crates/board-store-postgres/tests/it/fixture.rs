@@ -110,7 +110,8 @@ impl Workspace {
             .batch_execute(&format!(
                 "GRANT SELECT ON {schema}.meta TO {runtime}; \
                  GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.agents, \
-                     {schema}.events, {schema}.messages, {schema}.inbox_events TO {runtime};",
+                     {schema}.events, {schema}.messages, {schema}.inbox_events, \
+                     {schema}.boards, {schema}.board_aliases TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,
             ))
