@@ -61,6 +61,139 @@ pub struct Event {
     pub body: EventBody,
 }
 
+impl Event {
+    /// Board access required to send this event, including boards named by
+    /// structured links and moves. Empty for daemon-wide events.
+    #[must_use]
+    pub fn board_scope(&self) -> Vec<BoardId> {
+        let Some(board) = self.board else {
+            return Vec::new();
+        };
+        let mut boards = vec![board];
+        let changes = match &self.body {
+            EventBody::ItemBoardChanged {
+                from, to, changes, ..
+            } => {
+                boards.extend([from.board_id, to.board_id]);
+                changes.as_slice()
+            }
+            EventBody::RelationsChanged { added, removed, .. } => {
+                boards.extend(
+                    added
+                        .iter()
+                        .chain(removed.iter())
+                        .map(|link| link.item.board_id),
+                );
+                &[]
+            }
+            EventBody::ItemMoved {
+                changes,
+                cleared_relation,
+                ..
+            }
+            | EventBody::ItemClaimed {
+                changes,
+                cleared_relation,
+                ..
+            }
+            | EventBody::ItemReleased {
+                changes,
+                cleared_relation,
+                ..
+            } => {
+                if let Some(relation) = cleared_relation {
+                    boards.push(relation.canonical.board_id);
+                    boards.extend(
+                        relation
+                            .repointed
+                            .iter()
+                            .flat_map(|link| [link.dependent.board_id, link.to.board_id]),
+                    );
+                }
+                changes.as_deref().unwrap_or_default()
+            }
+            EventBody::ItemCreated { changes, .. }
+            | EventBody::ItemUpdated { changes, .. }
+            | EventBody::CommentAdded { changes, .. }
+            | EventBody::CommentEdited { changes, .. } => changes.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        for change in changes {
+            match change {
+                ItemChange::ProjectId { from, to } | ItemChange::ParentId { from, to } => {
+                    boards.extend(
+                        from.iter()
+                            .chain(to.iter())
+                            .filter_map(|item| item.board.as_ref().map(|board| board.id)),
+                    );
+                }
+                ItemChange::Board { from, to } => boards.extend([from.board_id, to.board_id]),
+                ItemChange::Dependencies { added, removed }
+                | ItemChange::Dependents { added, removed } => {
+                    boards.extend(
+                        added
+                            .iter()
+                            .chain(removed.iter())
+                            .filter_map(|item| item.board.as_ref().map(|board| board.id)),
+                    );
+                }
+                ItemChange::Relations {
+                    added,
+                    removed,
+                    repointed,
+                } => {
+                    boards.extend(
+                        added
+                            .iter()
+                            .chain(removed.iter())
+                            .map(|link| link.item.board_id),
+                    );
+                    boards.extend(repointed.iter().map(|item| item.board_id));
+                }
+                _ => {}
+            }
+        }
+        let card = match &self.body {
+            EventBody::ItemBoardChanged { item, .. }
+            | EventBody::ItemCreated { item, .. }
+            | EventBody::ItemUpdated { item, .. }
+            | EventBody::ItemMoved { item, .. }
+            | EventBody::ItemClaimed { item, .. }
+            | EventBody::ItemReleased { item, .. }
+            | EventBody::OwnerChanged { item, .. }
+            | EventBody::SubscribersChanged { item, .. }
+            | EventBody::DescriptionRevisionsPurged { item }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => Some(item),
+            EventBody::RelationsChanged { item, .. } => item.as_ref(),
+            _ => None,
+        };
+        if let Some(card) = card {
+            boards.push(card.board_id);
+            boards.extend(card.duplicate_of.iter().map(|item| item.board_id));
+        }
+        match &self.body {
+            EventBody::AttachmentAdded { attachment, .. }
+            | EventBody::AttachmentRemoved { attachment, .. } => boards.push(attachment.board_id),
+            EventBody::CommentAdded { comment, .. }
+            | EventBody::CommentEdited { comment, .. }
+            | EventBody::ThreadResolved { root: comment }
+            | EventBody::ThreadReopened { root: comment } => {
+                boards.extend(
+                    comment
+                        .attachments
+                        .iter()
+                        .map(|attachment| attachment.board_id),
+                );
+            }
+            _ => {}
+        }
+        boards.sort_unstable();
+        boards.dedup();
+        boards
+    }
+}
+
 /// Authority that made a change on behalf of the recorded actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

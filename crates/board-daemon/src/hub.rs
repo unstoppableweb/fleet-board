@@ -1729,6 +1729,7 @@ mod tests {
             EventFilter {
                 boards: vec![board_b, board_a, board_b],
                 item: Some(item_a),
+                member: None,
             },
             Some(Cursor::start(store.store_id)),
         ));

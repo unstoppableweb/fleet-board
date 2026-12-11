@@ -16,9 +16,9 @@ tokio::task_local! {
 use board_core::{
     ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
     AgentState, Attachment, AttachmentId, BoardRef, BoardWatchLevel, CommentKind, Cursor,
-    DeliveryChannelRegistration, DeliveryReach, Description, Fingerprint, ItemDetail, ItemRef,
-    Link, LinkKind, NewAgent, PageRequest, Presence, PresenceState, Priority, StatusCategory,
-    Timestamp, TokenDigest,
+    DeliveryChannelRegistration, DeliveryReach, Description, Event, Fingerprint, ItemDetail,
+    ItemRef, Link, LinkKind, NewAgent, PageRequest, Presence, PresenceState, Priority,
+    StatusCategory, Timestamp, TokenDigest,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MarkDuplicate, MoveTo, NewBoard,
         NewItem, NewStatus, Position, Precondition, ReleaseItem, SetOwner, SetSubscriptionLevel,
@@ -550,7 +550,7 @@ impl Board {
     }
 
     /// Enables board membership checks for hosted agent reads of boards,
-    /// members, statuses, items, comments, waits and attachments.
+    /// members, statuses, items, comments, waits, attachments and events.
     /// Disabled by default. Local administrator access rules do not change.
     #[must_use]
     pub fn with_hosted_read_scope(mut self, enabled: bool) -> Self {
@@ -558,7 +558,8 @@ impl Board {
         self
     }
 
-    fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
+    /// The membership identity for a hosted read, if the policy applies.
+    pub fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
         match actor {
             ActorRef::Agent { agent, .. } if self.hosted_read_scope => Some(agent.id),
             ActorRef::Agent { .. }
@@ -584,6 +585,82 @@ impl Board {
             )));
         }
         Ok(())
+    }
+
+    /// Builds an event filter and checks all explicitly requested boards.
+    pub async fn event_filter(
+        &self,
+        mut boards: Vec<BoardId>,
+        item: Option<ItemId>,
+        actor: &ActorRef,
+    ) -> Result<EventFilter, ApiError> {
+        boards.sort_unstable();
+        boards.dedup();
+        let member = self.hosted_read_member(actor);
+        if member.is_some() {
+            for &board in &boards {
+                self.require_hosted_read_membership(board, actor).await?;
+            }
+        }
+        Ok(EventFilter {
+            boards,
+            item,
+            member,
+        })
+    }
+
+    /// Resolves an event item selector without looking up a board-local
+    /// reference on an ungranted board.
+    pub async fn resolve_event_item(
+        &self,
+        item: &ItemRef,
+        actor: &ActorRef,
+    ) -> Result<ItemId, ApiError> {
+        if self.hosted_read_member(actor).is_some()
+            && let ItemRef::Number(board, _) | ItemRef::Key(board, _) = item
+        {
+            let board = self
+                .store
+                .resolve_board(board)
+                .await
+                .map_err(map_store_error)?;
+            self.require_hosted_read_membership(board, actor).await?;
+        }
+        self.store.resolve_item(item).await.map_err(map_store_error)
+    }
+
+    async fn event_envelopes<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Event>,
+        member: Option<AgentId>,
+    ) -> Result<Vec<EventEnvelope>, ApiError> {
+        let store_id = self.store.store_id();
+        let mut membership = HashMap::new();
+        let mut envelopes = Vec::new();
+        'events: for event in events {
+            if let Some(member) = member {
+                let boards = event.board_scope();
+                if boards.is_empty() {
+                    continue;
+                }
+                for board in boards {
+                    let allowed = match membership.entry(board) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                            self.store
+                                .is_board_member(board, member)
+                                .await
+                                .map_err(map_store_error)?,
+                        ),
+                    };
+                    if !allowed {
+                        continue 'events;
+                    }
+                }
+            }
+            envelopes.push(EventEnvelope::from_event(store_id, event));
+        }
+        Ok(envelopes)
     }
 
     async fn scope_item_detail(
@@ -3866,11 +3943,7 @@ impl Board {
                 })
             }
             RequestBody::ItemHistory(params) => {
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
+                let item = self.resolve_event_item(&params.item, &ctx.actor).await?;
                 let page = page_request(params.limit, params.after)?;
                 let events = if params.newest_first {
                     self.store
@@ -3891,13 +3964,10 @@ impl Board {
                             .map_err(map_store_error)?,
                     }
                 };
-                let board = self.store.store_id();
                 value(&EventPage {
-                    items: events
-                        .items
-                        .iter()
-                        .map(|event| EventEnvelope::from_event(board, event))
-                        .collect(),
+                    items: self
+                        .event_envelopes(&events.items, self.hosted_read_member(&ctx.actor))
+                        .await?,
                     next: events.next,
                     cursor: events.cursor,
                 })
@@ -3912,21 +3982,29 @@ impl Board {
                     ));
                 }
                 let scope = match (params.board, params.project, params.item) {
-                    (Some(board), None, None) => ActivityScope::Board(
-                        self.store
+                    (Some(board), None, None) => {
+                        let board = self
+                            .store
                             .resolve_board(&board)
                             .await
-                            .map_err(map_store_error)?,
-                    ),
-                    (None, Some(project), None) => {
-                        ActivityScope::Project(self.project_ref(&project).await?)
+                            .map_err(map_store_error)?;
+                        self.require_hosted_read_membership(board, &ctx.actor)
+                            .await?;
+                        ActivityScope::Board(board)
                     }
-                    (None, None, Some(item)) => ActivityScope::Item(
-                        self.store
-                            .resolve_item(&item)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
+                    (None, Some(project), None) => {
+                        let ItemId::Project(project) =
+                            self.resolve_event_item(&project, &ctx.actor).await?
+                        else {
+                            return Err(ApiError::invalid_request(
+                                "expected a project item reference",
+                            ));
+                        };
+                        ActivityScope::Project(project)
+                    }
+                    (None, None, Some(item)) => {
+                        ActivityScope::Item(self.resolve_event_item(&item, &ctx.actor).await?)
+                    }
                     _ => {
                         return Err(ApiError::invalid_request(
                             "exactly one of board, project or item is required",
@@ -3946,13 +4024,10 @@ impl Board {
                     )
                     .await
                     .map_err(map_store_error)?;
-                let board = self.store.store_id();
                 value(&EventPage {
-                    items: events
-                        .items
-                        .iter()
-                        .map(|event| EventEnvelope::from_event(board, event))
-                        .collect(),
+                    items: self
+                        .event_envelopes(&events.items, self.hosted_read_member(&ctx.actor))
+                        .await?,
                     next: events.next,
                     cursor: events.cursor,
                 })
@@ -4179,19 +4254,12 @@ impl Board {
                             .map_err(map_store_error)?,
                     });
                 }
-                boards.sort_unstable();
-                boards.dedup();
                 let item = match params.item.as_ref() {
                     Some(ItemRef::Id(id)) => Some(*id),
-                    Some(item) => Some(
-                        self.store
-                            .resolve_item(item)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
+                    Some(item) => Some(self.resolve_event_item(item, &ctx.actor).await?),
                     None => None,
                 };
-                let filter = EventFilter { boards, item };
+                let filter = self.event_filter(boards, item, &ctx.actor).await?;
                 let limit = page_request(params.limit, None)?.limit;
                 #[cfg(feature = "test-support")]
                 let injected = self.hooks().take_events_after_error();
@@ -4231,10 +4299,9 @@ impl Board {
                     tag: event.tag,
                 });
                 value(&EventBatch {
-                    events: events
-                        .iter()
-                        .map(|event| EventEnvelope::from_event(board, event))
-                        .collect(),
+                    events: self
+                        .event_envelopes(events.iter().map(Arc::as_ref), filter.member)
+                        .await?,
                     cursor,
                 })
             }

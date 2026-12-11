@@ -3332,6 +3332,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
             &EventFilter {
                 boards: vec![board.id],
                 item: None,
+                member: None,
             },
             20,
         )
@@ -3359,6 +3360,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
             &EventFilter {
                 boards: vec![board.id],
                 item: None,
+                member: None,
             },
             20,
         )
@@ -6998,6 +7000,7 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
             &board_store::EventFilter {
                 boards: vec![],
                 item: None,
+                member: None,
             },
             500,
         )
@@ -9583,6 +9586,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
             &EventFilter {
                 boards: vec![board.board.id],
                 item: None,
+                member: None,
             },
             100,
         )
@@ -9702,7 +9706,8 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
                 &Cursor::start(store_id),
                 &EventFilter {
                     boards: vec![board.board.id],
-                    item: None
+                    item: None,
+                    member: None,
                 },
                 100
             )
@@ -9795,6 +9800,7 @@ async fn v33_upgrade_adds_event_surface_preserving_data_and_store_id() -> TestRe
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -9935,6 +9941,7 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -10109,6 +10116,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)

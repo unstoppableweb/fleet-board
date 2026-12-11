@@ -41,7 +41,8 @@ use axum::{
     routing::{any, get, post, put},
 };
 use board_core::{
-    ActorRef, AgentLookup, AttachmentId, BoardRef, CommentId, Cursor, IdempotencyKey, ItemRef,
+    ActorRef, AgentLookup, AttachmentId, BoardId, BoardRef, CommentId, Cursor, IdempotencyKey,
+    ItemRef,
 };
 use board_daemon::{Authenticated, Board, HubItem, map_store_error};
 use board_protocol::{
@@ -1573,15 +1574,18 @@ async fn events(
     let Some(authentication) = identity.0 else {
         return api_error(ApiError::unauthorized("an agent token is required"));
     };
-    let revoked = authentication.revoked;
+    let actor = authentication.actor();
+    let hosted = state.board.hosted_read_member(&actor).is_some();
+    let revoked = authentication.revoked.clone();
     let stream_revoked = revoked.clone();
     let params = match event_query(&uri) {
         Ok(params) => params,
         Err(error) => return api_error(error),
     };
-    let presence_opt_in = params
-        .iter()
-        .any(|(key, value)| key == "presence" && value == "1");
+    let presence_opt_in = !hosted
+        && params
+            .iter()
+            .any(|(key, value)| key == "presence" && value == "1");
     let after = headers
         .get("last-event-id")
         .map(|v| v.to_str().unwrap_or_default())
@@ -1630,11 +1634,9 @@ async fn events(
                 }
                 Ok(item) => state
                     .board
-                    .store()
-                    .resolve_item(&item)
+                    .resolve_event_item(&item, &actor)
                     .await
-                    .map(|id| filter.item = Some(id))
-                    .map_err(map_store_error),
+                    .map(|id| filter.item = Some(id)),
                 Err(_) => Err(ApiError::malformed_request(Some("item"))),
             },
             _ => Ok(()),
@@ -1643,8 +1645,14 @@ async fn events(
             return api_error(error);
         }
     }
-    filter.boards.sort_unstable();
-    filter.boards.dedup();
+    let filter = match state
+        .board
+        .event_filter(filter.boards, filter.item, &actor)
+        .await
+    {
+        Ok(filter) => filter,
+        Err(error) => return api_error(error),
+    };
     let subscription = state.board.hub().subscribe_tagged(filter, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -1660,31 +1668,41 @@ async fn events(
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.tick().await;
         loop {
-            let (chunk, generation, end) = tokio::select! {
+            let (chunk, generation, boards, end) = tokio::select! {
                 () = wait_revoked(revoked.clone()) => break,
                 () = sender.closed() => break,
                 () = wait_shutdown(shutdown.clone()) => break,
-                _ = heartbeat.tick() => (sse::HEARTBEAT.to_owned(), None, false),
+                _ = heartbeat.tick() => (sse::HEARTBEAT.to_owned(), None, Vec::new(), false),
                 presence = async {
                     match presence_receiver.as_mut() {
                         Some(receiver) => receiver.recv().await,
                         None => std::future::pending().await,
                     }
                 }, if presence_opt_in => match presence {
-                    Ok(frame) => (sse::format_presence(&frame), None, false),
+                    Ok(frame) => (sse::format_presence(&frame), None, Vec::new(), false),
                     Err(error) => match presence_error_chunk(&error) {
-                        Some(chunk) => (chunk, None, false),
+                        Some(chunk) => (chunk, None, Vec::new(), false),
                         None => break,
                     },
                 },
                 item = subscription.next() => match item {
-                    Some((generation, HubItem::Event(event))) => (sse::format_event(&EventEnvelope::from_event(store_id, &event)), Some(generation), false),
-                    Some((_, HubItem::Reset(cursor))) => (sse::format_reset("snapshot_required", &cursor), None, true),
+                    Some((generation, HubItem::Event(event))) => {
+                        let boards = if hosted {
+                            let boards = event.board_scope();
+                            if boards.is_empty() { continue; }
+                            boards
+                        } else {
+                            Vec::new()
+                        };
+                        (sse::format_event(&EventEnvelope::from_event(store_id, &event)), Some(generation), boards, false)
+                    },
+                    Some((_, HubItem::Reset(cursor))) => (sse::format_reset("snapshot_required", &cursor), None, Vec::new(), true),
                     None => break,
                 },
             };
             let chunk = EgressChunk {
                 generation,
+                boards,
                 bytes: Bytes::from(chunk),
             };
             let queued = gate.as_ref().map(|_| chunk.bytes.clone());
@@ -1711,6 +1729,7 @@ async fn events(
                 receiver,
                 Arc::clone(state.board.store()),
                 state.egress.clone(),
+                hosted.then_some(authentication),
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
             .take_until(wait_revoked(stream_revoked)),
@@ -1732,9 +1751,11 @@ async fn inbox_events(
         Ok(params) => params,
         Err(error) => return api_error(error),
     };
-    let presence_opt_in = params
-        .iter()
-        .any(|(key, value)| key == "presence" && value == "1");
+    let hosted = state.board.hosted_read_member(&auth.actor()).is_some();
+    let presence_opt_in = !hosted
+        && params
+            .iter()
+            .any(|(key, value)| key == "presence" && value == "1");
     let after = headers
         .get("last-event-id")
         .map(|v| v.to_str().unwrap_or_default())
@@ -1767,7 +1788,7 @@ async fn inbox_events(
     // R4-D02).
     let credential = Arc::clone(&auth.credential);
     let unknowns = auth.unknowns;
-    let revoked = auth.revoked;
+    let revoked = auth.revoked.clone();
     let stream_revoked = revoked.clone();
     let shutdown = state.board.shutdown_receiver();
     let (sender, receiver) = tokio::sync::mpsc::channel::<EgressChunk>(256);
@@ -1806,6 +1827,7 @@ async fn inbox_events(
             };
             let chunk = EgressChunk {
                 generation,
+                boards: Vec::new(),
                 bytes: Bytes::from(chunk),
             };
             let queued = gate.as_ref().map(|_| chunk.bytes.clone());
@@ -1832,6 +1854,7 @@ async fn inbox_events(
                 receiver,
                 Arc::clone(state.board.store()),
                 state.egress.clone(),
+                hosted.then_some(auth),
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
             .take_until(wait_revoked(stream_revoked))
@@ -1846,7 +1869,39 @@ async fn inbox_events(
 /// marks a chunk that holds no stored text (a heartbeat, presence, a reset).
 struct EgressChunk {
     generation: Option<u64>,
+    boards: Vec<BoardId>,
     bytes: Bytes,
+}
+
+async fn hosted_egress(
+    store: &dyn board_store::Store,
+    auth: &Authenticated,
+    chunk: EgressChunk,
+) -> Result<Option<EgressChunk>, ()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        for &board in &chunk.boards {
+            if !store
+                .is_board_member(board, auth.agent.id)
+                .await
+                .map_err(|_| ())?
+            {
+                return Ok(None);
+            }
+        }
+        if let Some(_decision) = auth.credential.try_decide() {
+            let (refused, pending) = mcp::credential_answers(auth);
+            return if refused.is_none() && pending.is_none() {
+                Ok(Some(chunk))
+            } else {
+                Err(())
+            };
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || auth.credential.decide(remaining).await.is_none() {
+            return Err(());
+        }
+    }
 }
 
 /// The body of an SSE response: the chunks of the egress queue, in order,
@@ -1862,18 +1917,31 @@ fn egress(
     receiver: tokio::sync::mpsc::Receiver<EgressChunk>,
     store: Arc<dyn board_store::Store>,
     gate: Option<test_support::Hold>,
+    hosted: Option<Authenticated>,
 ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
+    let access_store = Arc::clone(&store);
+    let hosted = hosted.map(Arc::new);
     ReceiverStream::new(receiver)
         .then(move |chunk| {
             let gate = gate.clone();
+            let store = Arc::clone(&access_store);
+            let hosted = hosted.clone();
             async move {
                 if let Some(gate) = gate {
                     gate.wait_open().await;
                 }
-                chunk
+                match hosted {
+                    Some(auth) => hosted_egress(store.as_ref(), &auth, chunk).await,
+                    None => Ok(Some(chunk)),
+                }
             }
         })
-        .take_while(move |chunk| {
+        .take_while(move |result| {
+            let chunk = match result {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => return std::future::ready(true),
+                Err(()) => return std::future::ready(false),
+            };
             let current = chunk
                 .generation
                 .is_none_or(|generation| store.redaction_generation().started == generation);
@@ -1882,7 +1950,7 @@ fn egress(
             }
             std::future::ready(current)
         })
-        .map(|chunk| Ok(chunk.bytes))
+        .filter_map(|result| std::future::ready(result.ok().flatten().map(|chunk| Ok(chunk.bytes))))
 }
 
 #[doc(hidden)]

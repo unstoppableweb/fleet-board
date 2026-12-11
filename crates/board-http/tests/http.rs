@@ -1927,6 +1927,263 @@ async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     h.finish().await
 }
 
+async fn event_test_boards(h: &Harness, slugs: &[&str]) -> TestResult<String> {
+    let (status, registration) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let token = registration["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?;
+    for &slug in slugs {
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        if slug != "hidden" {
+            let (status, _) = h
+                .rpc_as(
+                    false,
+                    None,
+                    json!({"method":"add_member","params":{"board":slug,"agent":"event-reader"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+    Ok(token.to_owned())
+}
+
+async fn event_test_write(h: &Harness, slug: &str) -> TestResult<String> {
+    let (status, result) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":slug,"title":"Event test item"}})).await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(result["result"]["cursor"]
+        .as_str()
+        .ok_or("missing cursor")?
+        .to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
+    for hosted in [true, false] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
+        let token = event_test_boards(&h, &["granted", "hidden", "also-granted"]).await?;
+        let start = h.board.store().head().await?.to_string();
+        let hidden = event_test_write(&h, "hidden").await?;
+        let granted = event_test_write(&h, "granted").await?;
+        let bearer = format!("Bearer {token}");
+        let auth = [("Authorization", bearer.as_str())];
+        let expected = if hosted {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::OK
+        };
+        for request in [
+            json!({"method":"activity","params":{"board":"hidden","since":start}}),
+            json!({"method":"item_history","params":{"item":"hidden#1","since":start}}),
+        ] {
+            let (status, result) = h.rpc_as(true, Some(&token), request).await?;
+            assert_eq!(status, expected);
+            if hosted {
+                assert_eq!(result["error"]["details"]["reason"], "not_a_member");
+            }
+        }
+        for (query, boards) in [
+            ("board=hidden", json!(["hidden"])),
+            ("board=granted&board=hidden", json!(["granted", "hidden"])),
+        ] {
+            assert_eq!(
+                h.tcp(&format!("/api/v1/events?{query}"), &auth)
+                    .await?
+                    .status(),
+                expected
+            );
+            let (status, result) = h
+                .rpc_as(
+                    true,
+                    Some(&token),
+                    json!({"method":"events_after","params":{"after":start,"boards":boards}}),
+                )
+                .await?;
+            assert_eq!(status, expected);
+            if hosted {
+                assert_eq!(result["error"]["details"]["reason"], "not_a_member");
+            }
+        }
+        let (status, page) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({"method":"events_after","params":{"after":start,"limit":1}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page["result"]["cursor"],
+            if hosted { &granted } else { &hidden }.as_str()
+        );
+        assert_eq!(page["result"]["events"].as_array().map(Vec::len), Some(1));
+
+        let mut all = h
+            .tcp(&format!("/api/v1/events?after={start}"), &auth)
+            .await?
+            .into_body();
+        let mut selected = h
+            .tcp(
+                &format!("/api/v1/events?after={start}&board=granted&board=also-granted"),
+                &auth,
+            )
+            .await?
+            .into_body();
+        let mut parser = SseParser::new();
+        let mut selected_parser = SseParser::new();
+        if !hosted {
+            assert_eq!(
+                next_message(&mut all, &mut parser).await?.id.as_deref(),
+                Some(hidden.as_str())
+            );
+        }
+        assert_eq!(
+            next_message(&mut all, &mut parser).await?.id.as_deref(),
+            Some(granted.as_str())
+        );
+        assert_eq!(
+            next_message(&mut selected, &mut selected_parser)
+                .await?
+                .id
+                .as_deref(),
+            Some(granted.as_str())
+        );
+        let hidden_live = event_test_write(&h, "hidden").await?;
+        let granted_live = event_test_write(&h, "also-granted").await?;
+        if !hosted {
+            assert_eq!(
+                next_message(&mut all, &mut parser).await?.id.as_deref(),
+                Some(hidden_live.as_str())
+            );
+        }
+        assert_eq!(
+            next_message(&mut all, &mut parser).await?.id.as_deref(),
+            Some(granted_live.as_str())
+        );
+        assert_eq!(
+            next_message(&mut selected, &mut selected_parser)
+                .await?
+                .id
+                .as_deref(),
+            Some(granted_live.as_str())
+        );
+        drop(selected);
+
+        let (status, page) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({"method":"events_after","params":{"after":hidden}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["result"]["events"][0]["cursor"], granted);
+        assert_eq!(
+            page["result"]["events"].as_array().map(Vec::len),
+            Some(if hosted { 2 } else { 3 })
+        );
+        if hosted {
+            let (status, _) = h.rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let next = event_test_write(&h, "granted").await?;
+            assert_eq!(
+                next_message(&mut all, &mut parser).await?.id.as_deref(),
+                Some(next.as_str())
+            );
+            let read = |after: &str| json!({"method":"events_after","params":{"after":after,"limit":1,"budgeted":true}});
+            let (status, filtered) = h.rpc_as(true, Some(&token), read(&granted_live)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(filtered["result"]["events"], json!([]));
+            let gap = filtered["result"]["cursor"]
+                .as_str()
+                .ok_or("missing filtered cursor")?;
+            assert_ne!(gap, granted_live);
+            let (status, page) = h.rpc_as(true, Some(&token), read(gap)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["result"]["events"][0]["cursor"], next);
+        }
+        drop(all);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_recheck_queued_events_and_revocation() -> TestResult {
+    let (gate, mut queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["removed", "retained"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut body = h.tcp("/api/v1/events", &auth).await?.into_body();
+    let cursor = event_test_write(&h, "removed").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = queued.recv().await {
+            if String::from_utf8_lossy(&chunk).contains(&cursor) {
+                return Ok(());
+            }
+        }
+        Err("egress gate closed")
+    })
+    .await??;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":"removed","agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    event_test_write(&h, "removed").await?;
+    let retained = event_test_write(&h, "retained").await?;
+    gate.open();
+    assert_eq!(
+        next_message(&mut body, &mut SseParser::new())
+            .await?
+            .id
+            .as_deref(),
+        Some(retained.as_str())
+    );
+
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"disable_agent","params":{"agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    event_test_write(&h, "retained").await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        h.tcp("/api/v1/events", &auth).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.finish().await
+}
+
 /// Both listeners: a client that stops reading an event stream is cut off
 /// at the connection write deadline, and it never holds up a writer (#174
 /// review run 1, R1-D04). The clients are real connections that stop
@@ -4137,7 +4394,16 @@ async fn inbox_private_flow_settings_and_headers_on_both_listeners() -> TestResu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
-    let h = Harness::start().await?;
+    inbox_sse_privacy(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
+    inbox_sse_privacy(true).await
+}
+
+async fn inbox_sse_privacy(hosted: bool) -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
     let (_, registration) = h
         .rpc_as(
             false,
@@ -4164,8 +4430,16 @@ async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
         let cursor = list["result"]["cursor"]
             .as_str()
             .ok_or("missing inbox cursor")?;
-        let path = format!("/api/v1/inbox/events?after={cursor}");
+        let path = format!("/api/v1/inbox/events?after={cursor}&agent=test-agent");
         let bearer = format!("Bearer {token}");
+        let send_pair = || async {
+            let (status, _) = h.rpc(json!({"method":"send_message","params":{"recipients":["test-agent"],"body":"another inbox"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let (status, sent) = h.rpc(json!({"method":"send_message","params":{"recipients":["stream-reader"],"body":"private stream"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            Ok::<_, Box<dyn Error + Send + Sync>>(sent["result"]["ids"][0].clone())
+        };
+        let replayed = if tcp { None } else { Some(send_pair().await?) };
         let response = if tcp {
             h.tcp(&path, &[("Authorization", &bearer)]).await?
         } else {
@@ -4181,15 +4455,17 @@ async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
         };
         assert_eq!(response.status(), StatusCode::OK);
         let mut body = response.into_body();
-        h.rpc(json!({"method":"send_message","params":{"recipients":["test-agent"],"body":"another inbox"}})).await?;
-        let (_, sent) = h.rpc(json!({"method":"send_message","params":{"recipients":["stream-reader"],"body":"private stream"}})).await?;
+        let expected = match replayed {
+            Some(id) => id,
+            None => send_pair().await?,
+        };
         let message = next_message(&mut body, &mut SseParser::new()).await?;
         assert_eq!(message.event.as_deref(), Some("message_received"));
         let event: Value = serde_json::from_str(&message.data)?;
         // The first event is stream-reader's own message, not the one sent
         // to test-agent just before it.
         assert_eq!(
-            event["data"]["message"]["id"], sent["result"]["ids"][0],
+            event["data"]["message"]["id"], expected,
             "the first event is not the sent message"
         );
         assert!(event.get("recipient").is_none());

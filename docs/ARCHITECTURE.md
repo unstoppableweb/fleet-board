@@ -2846,7 +2846,20 @@ appends `comment_revisions_purged` when it removed anything.
   {"reason": "snapshot_required", "cursor": "<current>"}`) and closes; the
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
-  With `?presence=1`, board and inbox streams also carry global `event: presence` frames without `id:`; they are ephemeral, never replayed or written to either event log. A lagged presence receiver stays connected and receives `event: presence_resync`; the Rust client and web cache re-fetch presence with `get_presence`. The Rust client also emits a separate `PresenceResync` item after every successful connection, including the first, so consumers can fetch a coherent snapshot.
+  Hosted read scoping requires membership of every explicitly selected board.
+  Replay and `events_after` filter by current membership before paging. SSE
+  checks membership again when queued events reach the response body. Hosted
+  callers receive no daemon-wide events or events that reference an ungranted
+  board. `activity` and `item_history` apply the same event access checks and
+  preserve their page tokens across filtered rows. Filtered gaps do not
+  invalidate a cursor. An inbox stream always reads only the authenticated
+  agent's inbox.
+  In local mode, `?presence=1` adds global `event: presence` frames without
+  `id:` to board and inbox streams. These frames are ephemeral and neither
+  replayed nor stored. A lagged presence receiver stays connected and receives
+  `event: presence_resync`. The Rust client and web cache then call `get_presence`.
+  The Rust client also emits a separate `PresenceResync` item after every
+  successful connection, including the first, to let consumers refresh presence.
 - **Slow subscribers.** If a subscriber lags behind the broadcast buffer, it
   does not block anyone and is not dropped: it re-subscribes to the feed,
   then reads the durable log from its last delivered `seq` until it reaches

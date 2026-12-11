@@ -785,6 +785,7 @@ pub async fn identity_attribution_contract(store: Arc<dyn Store>) -> CaseResult 
             &EventFilter {
                 boards: vec![p1.value.board.id],
                 item: None,
+                member: None,
             },
             500,
         )

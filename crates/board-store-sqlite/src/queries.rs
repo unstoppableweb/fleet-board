@@ -951,6 +951,10 @@ pub(crate) fn events(
         sql.push_str(" AND item_id=?");
         values.push(item.to_string().into());
     }
+    if let Some(member) = filter.member {
+        sql.push_str(" AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)");
+        values.push(member.to_string().into());
+    }
     sql.push_str(" ORDER BY seq LIMIT ?");
     values.push(i64::from(limit).into());
     let mut statement = conn.prepare(&sql).map_err(db::error)?;

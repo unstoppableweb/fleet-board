@@ -544,6 +544,9 @@ pub struct EventFilter {
     /// If set, include only events for this item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<ItemId>,
+    /// If set, include only events on boards this agent currently belongs to.
+    #[serde(skip)]
+    pub member: Option<AgentId>,
 }
 
 /// A subscriber to the store's bounded event feed.

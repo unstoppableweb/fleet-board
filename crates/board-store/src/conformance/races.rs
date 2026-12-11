@@ -1376,6 +1376,7 @@ async fn assert_card_at(
             &EventFilter {
                 boards: vec![],
                 item: Some(initial.id),
+                member: None,
             },
             500,
         )
@@ -1872,6 +1873,7 @@ async fn paging_race_walks(store: &Arc<dyn Store>, mode: RacePages) -> Result {
                 &EventFilter {
                     boards: Vec::new(),
                     item: None,
+                    member: None,
                 },
                 500,
             )
@@ -2165,6 +2167,7 @@ pub async fn open_child_count_races_contract(store: Arc<dyn Store>) -> Result {
                 &EventFilter {
                     boards: vec![board],
                     item: None,
+                    member: None,
                 },
                 100,
             )

@@ -1964,7 +1964,11 @@ impl Backend for HttpBackend {
                 // that commits after that read is in the feed (R3-D03). A
                 // lagged feed wakes the stream, and its budgeted page read
                 // catches up.
-                let filter = EventFilter { boards, item };
+                let filter = EventFilter {
+                    boards,
+                    item,
+                    member: self.board.hosted_read_member(&self.auth.actor()),
+                };
                 let mut feed = self.board.store().feed();
                 match self
                     .board
@@ -1974,7 +1978,23 @@ impl Backend for HttpBackend {
                 {
                     Ok(events) if events.is_empty() => loop {
                         match feed.recv().await {
-                            Ok(event) if wakes(&filter, &event) => break true,
+                            Ok(event) if wakes(&filter, &event) => {
+                                if let Some(member) = filter.member {
+                                    let Some(board) = event.board else {
+                                        continue;
+                                    };
+                                    if !self
+                                        .board
+                                        .store()
+                                        .is_board_member(board, member)
+                                        .await
+                                        .map_err(wake_error)?
+                                    {
+                                        continue;
+                                    }
+                                }
+                                break true;
+                            }
                             Ok(_) => {}
                             Err(board_store::FeedError::Lagged(_)) => break true,
                             Err(board_store::FeedError::Closed) => break false,
