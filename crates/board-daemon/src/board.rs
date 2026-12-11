@@ -26,7 +26,7 @@ use board_core::{
     },
     limits,
 };
-use board_core::{ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
+use board_core::{BoardId, ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
 use board_protocol::{
     ApiError, Manifest, ManifestLimits,
     event::EventEnvelope,
@@ -2658,16 +2658,13 @@ impl Board {
             }
             RequestBody::GetWait(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
-                let read = match member {
-                    Some(member) => {
-                        self.store
-                            .get_wait_for_member(&params.item, params.kind, member)
-                            .await
-                    }
-                    None => {
-                        let item = self.item_of_kind(&params.item, params.kind).await?;
-                        self.store.get_wait(item).await
-                    }
+                let read = if let Some(member) = member {
+                    self.store
+                        .get_wait_for_member(&params.item, params.kind, member)
+                        .await
+                } else {
+                    let item = self.item_of_kind(&params.item, params.kind).await?;
+                    self.store.get_wait(item).await
                 }
                 .map_err(|error| map_read_error(member, error, "item"))?;
                 value(&read)
@@ -4284,22 +4281,19 @@ impl Board {
                     .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
                 let member = self.hosted_read_member(&ctx.actor);
                 let page = page_request(params.limit, params.after)?;
-                let read = match member {
-                    Some(member) => {
-                        self.store
-                            .list_attachments_for_member(&params.item, params.comment, page, member)
-                            .await
-                    }
-                    None => {
-                        let item = self
-                            .store
-                            .resolve_item(&params.item)
-                            .await
-                            .map_err(map_store_error)?;
-                        self.store
-                            .list_attachments(item, params.comment, page)
-                            .await
-                    }
+                let read = if let Some(member) = member {
+                    self.store
+                        .list_attachments_for_member(&params.item, params.comment, page, member)
+                        .await
+                } else {
+                    let item = self
+                        .store
+                        .resolve_item(&params.item)
+                        .await
+                        .map_err(map_store_error)?;
+                    self.store
+                        .list_attachments(item, params.comment, page)
+                        .await
                 }
                 .map_err(|error| map_read_error(member, error, "item"))?;
                 value(&read)
