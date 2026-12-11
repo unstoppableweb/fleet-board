@@ -1479,7 +1479,7 @@ fn copy_duplicate_subscribers(
             .sort_by_key(|subscription| subscription.agent.id);
         canonical.card.subscriber_count =
             u64::try_from(canonical.card.subscriber_ids.len()).map_err(db::invalid)?;
-        let before = queries::item_detail(m.conn, canonical.card.id)?;
+        let before = queries::item_detail(m.conn, canonical.card.id, None)?;
         let changes = subscriber_changes(m.conn, &before, canonical)?;
         changed_without_activity(m, canonical)?;
         m.emit_with_before(
@@ -1996,7 +1996,7 @@ fn mark_duplicate(
 
     if duplicate.card.parent_id.map(ItemId::from) == Some(canonical_id) {
         // Relocation updated this parent's counters after the initial canonical read.
-        canonical = queries::item_detail(m.conn, canonical_id)?;
+        canonical = queries::item_detail(m.conn, canonical_id, None)?;
     }
     let (subscribed, not_subscribed) =
         copy_duplicate_subscribers(m, &duplicate, &mut canonical, old_owner.as_ref())?;
@@ -4295,8 +4295,21 @@ impl Store for SqliteStore {
         let r = r.clone();
         self.read(move |c, _| queries::item(c, &r)).await
     }
+    async fn resolve_item_for_member(&self, r: &ItemRef, member: AgentId) -> Result<ItemId> {
+        let r = r.clone();
+        self.read(move |conn, _| queries::item_for_member(conn, &r, member))
+            .await
+    }
     async fn get_board(&self, id: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
-        self.read(move |c, b| queries::board_snapshot(c, b, id))
+        self.read(move |conn, store| queries::board_snapshot(conn, store, id, None))
+            .await
+    }
+    async fn get_board_for_member(
+        &self,
+        id: BoardId,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>> {
+        self.read(move |conn, store| queries::board_snapshot(conn, store, id, Some(member)))
             .await
     }
     async fn list_boards(&self, page: PageRequest, member: Option<AgentId>) -> Result<Page<Board>> {
@@ -4995,8 +5008,19 @@ impl Store for SqliteStore {
         board: BoardId,
         request: PageRequest,
     ) -> Result<Page<board_core::BoardMember>> {
+        self.list_members_scoped(board, request, None).await
+    }
+    async fn list_members_scoped(
+        &self,
+        board: BoardId,
+        request: PageRequest,
+        member: Option<AgentId>,
+    ) -> Result<Page<board_core::BoardMember>> {
         self.read(move |c, store| {
             let _: Board = db::one(c, "boards", board, "board")?;
+            if let Some(member) = member {
+                db::require_board_member(c, board, member)?;
+            }
             let after: String = queries::token(&request)?.unwrap_or_default();
             let mut statement = c
                 .prepare(
@@ -5078,8 +5102,18 @@ impl Store for SqliteStore {
         &self,
         query: MemberListQuery,
     ) -> Result<Page<board_core::BoardMember>> {
+        self.list_members_with_presence_scoped(query, None).await
+    }
+    async fn list_members_with_presence_scoped(
+        &self,
+        query: MemberListQuery,
+        member: Option<AgentId>,
+    ) -> Result<Page<board_core::BoardMember>> {
         self.read_budgeted(move |c, store, _| {
             let _: Board = db::one(c, "boards", query.board, "board")?;
+            if let Some(member) = member {
+                db::require_board_member(c, query.board, member)?;
+            }
             let after: Option<(String, String)> = queries::token(&query.page)?;
             let mut sql = String::from(
                 "WITH member_rows AS (SELECT a.data AS data,m.joined_at AS joined_at,m.role AS role,a.name AS name,CASE WHEN a.expires_at IS NOT NULL AND a.expires_at<=? THEN 'expired' WHEN a.state='disabled' THEN 'disabled' WHEN (",
@@ -5474,6 +5508,21 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn list_statuses_for_member(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<Status>>> {
+        self.read(move |conn, store| {
+            db::require_board_member(conn, board, member)?;
+            Ok(Snapshot {
+                value: db::statuses(conn, board, kind)?,
+                cursor: db::head(conn, store)?,
+            })
+        })
+        .await
+    }
     async fn create_status(
         &self,
         ctx: &WriteCtx,
@@ -5723,13 +5772,16 @@ impl Store for SqliteStore {
     }
 
     async fn get_item(&self, id: ItemId) -> Result<Snapshot<ItemDetail>> {
-        self.read(move |c, b| {
-            Ok(Snapshot {
-                value: queries::item_detail(c, id)?,
-                cursor: db::head(c, b)?,
-            })
-        })
-        .await
+        self.read(move |conn, store| queries::item_snapshot(conn, store, id, None))
+            .await
+    }
+    async fn get_item_for_member(
+        &self,
+        id: ItemId,
+        member: AgentId,
+    ) -> Result<Snapshot<ItemDetail>> {
+        self.read(move |conn, store| queries::item_snapshot(conn, store, id, Some(member)))
+            .await
     }
     async fn find_items(
         &self,
@@ -5746,7 +5798,7 @@ impl Store for SqliteStore {
     ) -> Result<Page<ItemCard>> {
         let cap = self.small_set_cap();
         self.read_budgeted(move |c, b, deadline| {
-            crate::query::query_items(c, b, &query, &page, deadline, cap)
+            crate::query::query_items(c, b, &query, &page, deadline, cap, None)
         })
         .await
     }
@@ -5759,8 +5811,9 @@ impl Store for SqliteStore {
         // One read transaction and one budget: the catalog, the resolution
         // and the page read one snapshot.
         let cap = self.small_set_cap();
+        let member = scope.member;
         self.read_in_scope(scope, resolve, move |c, b, query, deadline| {
-            crate::query::query_items(c, b, query, &page, deadline, cap)
+            crate::query::query_items(c, b, query, &page, deadline, cap, member)
         })
         .await
     }
@@ -5771,8 +5824,9 @@ impl Store for SqliteStore {
         page: PageRequest,
     ) -> std::result::Result<board_core::filter::GroupedPage, board_store::ScopedQueryError> {
         let cap = self.small_set_cap();
+        let member = scope.member;
         self.read_in_scope(scope, resolve, move |c, b, request, deadline| {
-            crate::group::query_groups(c, b, request, &page, deadline, cap)
+            crate::group::query_groups(c, b, request, &page, deadline, cap, member)
         })
         .await
     }
@@ -5781,8 +5835,9 @@ impl Store for SqliteStore {
         scope: board_store::CatalogQuery,
         resolve: board_store::FacetResolver,
     ) -> std::result::Result<board_core::filter::FacetCounts, board_store::ScopedQueryError> {
+        let member = scope.member;
         self.read_in_scope(scope, resolve, move |c, b, request, deadline| {
-            crate::group::facet_counts(c, b, &request.query, &request.property, deadline)
+            crate::group::facet_counts(c, b, &request.query, &request.property, deadline, member)
         })
         .await
     }
@@ -5805,7 +5860,7 @@ impl Store for SqliteStore {
     ) -> Result<board_core::filter::GroupedPage> {
         let cap = self.small_set_cap();
         self.read_budgeted(move |c, b, deadline| {
-            crate::group::query_groups(c, b, &query, &page, deadline, cap)
+            crate::group::query_groups(c, b, &query, &page, deadline, cap, None)
         })
         .await
     }
@@ -5815,7 +5870,7 @@ impl Store for SqliteStore {
         property: board_core::filter::Grouping,
     ) -> Result<board_core::filter::FacetCounts> {
         self.read_budgeted(move |c, b, deadline| {
-            crate::group::facet_counts(c, b, &query, &property, deadline)
+            crate::group::facet_counts(c, b, &query, &property, deadline, None)
         })
         .await
     }
@@ -5831,6 +5886,18 @@ impl Store for SqliteStore {
         self.read(move |c, b| queries::items(c, b, &query, &page))
             .await
     }
+    async fn list_items_for_member(
+        &self,
+        query: ItemQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<ItemCard>> {
+        self.read(move |conn, store| {
+            db::require_board_member(conn, query.board, member)?;
+            queries::items(conn, store, &query, &page)
+        })
+        .await
+    }
     async fn get_board_view(
         &self,
         board: BoardId,
@@ -5839,6 +5906,19 @@ impl Store for SqliteStore {
     ) -> Result<BoardView> {
         self.read(move |c, b| queries::board_view(c, b, board, kind, per_status))
             .await
+    }
+    async fn get_board_view_for_member(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        per_status: u32,
+        member: AgentId,
+    ) -> Result<BoardView> {
+        self.read(move |conn, store| {
+            db::require_board_member(conn, board, member)?;
+            queries::board_view(conn, store, board, kind, per_status)
+        })
+        .await
     }
     async fn replay_item_key(
         &self,
@@ -7021,6 +7101,18 @@ impl Store for SqliteStore {
     ) -> Result<Snapshot<(board_core::Attachment, String)>> {
         self.read(move |conn, store_id| attachments::blob(conn, store_id, attachment))
             .await
+    }
+    async fn attachment_blob_for_member(
+        &self,
+        attachment: board_core::AttachmentId,
+        member: AgentId,
+    ) -> Result<Snapshot<(board_core::Attachment, String)>> {
+        self.read(move |conn, store| {
+            let snapshot = attachments::blob(conn, store, attachment)?;
+            db::require_board_member(conn, snapshot.value.0.board_id, member)?;
+            Ok(snapshot)
+        })
+        .await
     }
     async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
         self.read(move |conn, _| {

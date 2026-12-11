@@ -845,9 +845,10 @@ pub(crate) fn query_items(
     page: &PageRequest,
     deadline: &Deadline,
     small_set_cap: usize,
+    member: Option<board_core::AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate(page)?;
-    let boards = scope(conn, query)?;
+    let boards = scope(conn, query, member)?;
     let (items, next) = cards(conn, query, &boards, page, deadline, small_set_cap)?;
     Ok(Page {
         items,
@@ -856,8 +857,18 @@ pub(crate) fn query_items(
     })
 }
 
-/// The query's boards, each named once. An unknown board is `NotFound`.
-pub(crate) fn scope(conn: &Connection, query: &FilterQuery) -> Result<BTreeSet<BoardId>> {
+#[derive(Debug)]
+pub(crate) struct BoardScope {
+    boards: BTreeSet<BoardId>,
+    member: Option<board_core::AgentId>,
+}
+
+/// The explicit board list and a separate membership restriction.
+pub(crate) fn scope(
+    conn: &Connection,
+    query: &FilterQuery,
+    member: Option<board_core::AgentId>,
+) -> Result<BoardScope> {
     let boards: BTreeSet<BoardId> = query.boards.iter().copied().collect();
     // Only the existence of each board. The page decodes no board record.
     let mut exists = conn
@@ -868,7 +879,7 @@ pub(crate) fn scope(conn: &Connection, query: &FilterQuery) -> Result<BTreeSet<B
             return Err(StoreError::NotFound { what: "board" });
         }
     }
-    Ok(boards)
+    Ok(BoardScope { boards, member })
 }
 
 /// One page of the cards a query matches, after `page.after`, with no
@@ -879,7 +890,7 @@ pub(crate) fn scope(conn: &Connection, query: &FilterQuery) -> Result<BTreeSet<B
 pub(crate) fn cards(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     deadline: &Deadline,
     small_set_cap: usize,
@@ -955,9 +966,15 @@ pub(crate) fn check_bound(sql: &Sql) -> Result<()> {
     Ok(())
 }
 
-fn scope_sql(column: &str, boards: &BTreeSet<BoardId>, sql: &mut Sql) {
-    if let Some(list) = sql.list(boards.iter().map(ToString::to_string)) {
+fn scope_sql(column: &str, scope: &BoardScope, sql: &mut Sql) {
+    if let Some(list) = sql.list(scope.boards.iter().map(ToString::to_string)) {
         sql.push(&format!(" AND {column} IN {list}"));
+    }
+    if let Some(member) = scope.member {
+        sql.push(&format!(
+            " AND {column} IN (SELECT board_id FROM board_members WHERE agent_id=?)"
+        ));
+        sql.bind(member.to_string());
     }
 }
 
@@ -968,7 +985,7 @@ fn scope_sql(column: &str, boards: &BTreeSet<BoardId>, sql: &mut Sql) {
 fn keyed(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     keys: &[KeyColumn],
     page: &PageRequest,
     deadline: &Deadline,
@@ -1062,7 +1079,7 @@ type KeyedRow = (String, String, Vec<Value>);
 struct Range<'a> {
     conn: &'a Connection,
     query: &'a FilterQuery,
-    boards: &'a BTreeSet<BoardId>,
+    boards: &'a BoardScope,
     select: &'a [KeyColumn],
     deadline: &'a Deadline,
     driver: Option<&'a Driver>,
@@ -1189,7 +1206,10 @@ pub(crate) fn keyed_page_plan(
     small_set_cap: usize,
     after: Option<Vec<Value>>,
 ) -> Result<Vec<String>> {
-    let boards: BTreeSet<BoardId> = query.boards.iter().copied().collect();
+    let boards = BoardScope {
+        boards: query.boards.iter().copied().collect(),
+        member: None,
+    };
     let deadline = Deadline::start(std::time::Duration::from_secs(60), None);
     let driver = page_driver(conn, query, small_set_cap, &deadline)?;
     let keys = key_columns(query.order)
@@ -1516,7 +1536,7 @@ fn level_allowed(terms: &[ResolvedTerm], level: i64) -> bool {
 pub(crate) fn statuses(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
 ) -> Result<Vec<Segment>> {
     let mut select = Sql::default();
     select.push(
@@ -1609,7 +1629,7 @@ fn owner_seek(query: &FilterQuery) -> Option<(usize, OwnerSeek)> {
 fn segments(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     deadline: &Deadline,
 ) -> Result<CardPage> {
@@ -2121,7 +2141,7 @@ fn small_set(
 fn small_segments(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     deadline: &Deadline,
     driver: &Driver,

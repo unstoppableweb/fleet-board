@@ -24,10 +24,10 @@
 //!   ([`Step::GroupPage`]). Each page also checks the deadline at its own
 //!   steps.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use board_core::{
-    BoardId, PageRequest, Priority, StoreId,
+    AgentId, PageRequest, Priority, StoreId,
     filter::{
         FacetCounts, FacetValue, GroupedPage, Grouping, ItemGroup, NONE_KEY, ResolvedCondition,
         ResolvedFilter, ResolvedTerm, other_filters,
@@ -38,7 +38,7 @@ use board_store::{FilterQuery, GroupQuery, StoreError};
 use rusqlite::{Connection, types::Value};
 
 use crate::budget::{Deadline, Step};
-use crate::query::{self, Compile, Scope, Segment, Sql};
+use crate::query::{self, BoardScope, Compile, Scope, Segment, Sql};
 use crate::{Result, db};
 
 /// Most ids one name lookup binds.
@@ -363,7 +363,7 @@ fn narrowed(query: &FilterQuery, extra: &[ResolvedCondition]) -> FilterQuery {
 fn group(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     (key, name): GroupValue,
     total: u64,
@@ -404,10 +404,11 @@ pub(crate) fn query_groups(
     page: &PageRequest,
     deadline: &Deadline,
     small_set_cap: usize,
+    member: Option<AgentId>,
 ) -> Result<GroupedPage> {
     request.validate(page)?;
     let query = &request.query;
-    let boards = query::scope(conn, query)?;
+    let boards = query::scope(conn, query, member)?;
     let statuses = query::statuses(conn, query, &boards)?;
     let by = &request.group_by;
     let totals = counts(conn, query, &statuses, &[by], deadline, Step::GroupCount)?;
@@ -518,7 +519,7 @@ pub(crate) fn query_groups(
 fn total(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     deadline: &Deadline,
 ) -> Result<u64> {
     let statuses = query::statuses(conn, query, boards)?;
@@ -538,12 +539,13 @@ pub(crate) fn facet_counts(
     query: &FilterQuery,
     property: &Grouping,
     deadline: &Deadline,
+    member: Option<AgentId>,
 ) -> Result<FacetCounts> {
     query.validate(&PageRequest {
         limit: 1,
         after: None,
     })?;
-    let boards = query::scope(conn, query)?;
+    let boards = query::scope(conn, query, member)?;
     let others = FilterQuery {
         filter: other_filters(&query.filter, property),
         ..query.clone()

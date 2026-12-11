@@ -242,10 +242,12 @@ messages and enforces ownership.
   demoted, and disabling the last admin promotes the longest-standing active
   member (earliest `joined_at`, then agent id). If no active member remains,
   the board has no admin until the local administrator uses `set_member_role`
-  to recover it. An agent **joins** a board with `join_board`, which returns
-  the board, its status sets and current instructions with their version, so
-  it starts with the process it must follow. Leaving or being removed does
-  not release claims, change item ownership or remove item subscriptions;
+  to recover it. In local mode, an agent **joins** a board with `join_board`,
+  which returns the board, its status sets and current instructions with their
+  version, so it starts with the process it must follow. Hosted read scoping
+  disables self-service `join_board`. An administrator can grant access with
+  `add_member`. Leaving or being removed does not release claims, change item
+  ownership or remove item subscriptions;
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
@@ -255,12 +257,14 @@ messages and enforces ownership.
 - Creating, changing, claiming or commenting on items of a board requires
   membership (`conflict/not_a_member`, naming `join_board`). Reads only need
   a registered agent by default. With hosted read scoping enabled, `list_boards`
-  and `query_items {all_boards: true}` filter by the authenticated agent's
-  membership before paging. An explicit `query_items` scope requires membership
-  of every board it names. `get_board`, `get_board_view`, `list_statuses`,
+  and all-board item queries and facet counts filter by the authenticated
+  agent's membership before paging or counting. An explicit query or facet
+  scope requires membership of every board it names. `get_board`,
+  `get_board_view`, `list_statuses`,
   `list_members`, `list_items`, `get_item`, `list_comments`, `list_thread`,
   `get_wait`, `list_attachments`, `get_attachment`, and attachment downloads
-  require membership of the target board. `get_item` omits links to items on
+  check membership of the target board in the same snapshot as the data
+  they read. `get_item` omits links to items on
   boards the agent has not joined. Parent and project links stay within one
   board. Local administrator access rules do not change.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
@@ -1061,8 +1065,9 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   a multi-terabyte disk (184 GiB on a 3.6 TiB volume) and refused every
   upload with 168 GiB free; 10 GiB still leaves the database and the
   daemon's own writes far more room than they need.
-- **Don't attach secrets.** Any registered agent may list and download
-  attachments from any board (§7). Hosted read scoping does not cover these methods.
+- **Don't attach secrets.** By default, any registered agent may list and
+  download attachments from any board (§7). With hosted read scoping enabled,
+  listing, reading metadata and downloading require board membership.
 - **On the wire:** an item's card carries `attachment_count` (its own
   attachments plus its comments'), and a comment carries `attachments` (the
   metadata, at most 20), read from the table.
@@ -4460,12 +4465,12 @@ the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 - **Status changes carry a message.** `move_item`, the claims and
   `release_item` take an optional `message`. It is part of the status-change
   event and of the notifications to the owner and subscribers.
-- **Attachments.** Reading (list, get, download) follows reading the item: any
-  registered agent, no membership needed. Uploading needs board membership, as
+- **Attachments.** Reading (list, get, download) follows reading the item:
+  any registered agent by default, or a member of the board with hosted read
+  scoping enabled. Uploading needs board membership, as
   commenting does. Deleting needs the uploader, the item's owner or a board
   admin (the role added by orchestrator-gaps phase 10). `if_owner` applies to
-  add and delete (§4). The owner kept this read model: any registered agent
-  may list and download any board's attachments (2026-11-12).
+  add and delete (§4).
 - **Notify, don't poll.** Comments and status changes notify the item's
   owner and subscribers through their inboxes (§3 "Inbox"), and a pushing
   delivery channel (§8.5) wakes the agent, so an orchestrator learns that a
