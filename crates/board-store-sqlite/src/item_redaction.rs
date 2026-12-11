@@ -1217,24 +1217,24 @@ impl Removal {
 
     /// Records each blob file that no remaining attachment uses, for the
     /// daemon to erase (as a comment delete does), owned by this delete.
+    /// The delete also owns pending erasures for attachments, comments and
+    /// items it removes. It does not take records from other items or boards.
     fn record_blob_erasures(&self, m: &Mutation<'_>) -> Result<()> {
         let keys = self.blob_keys.iter().cloned().collect::<Vec<_>>();
-        let used = attachments::keys_referenced(m.conn, &keys)?;
-        for key in keys.iter().filter(|key| !used.contains(key.as_str())) {
-            m.conn
-                .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
-                .map_err(db::error)?
-                .execute(params![key, m.ctx.now.0])
-                .map_err(db::error)?;
-            // The source column holds the deleted item or board id here.
-            m.conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
-                )
-                .map_err(db::error)?
-                .execute(params![key, self.source])
-                .map_err(db::error)?;
-        }
+        // Use the deleted item or board id as the source.
+        attachments::record_unused_erasures(m, &keys, &[self.source.as_str()])?;
+        m.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) \
+                 SELECT key,?1 FROM blob_erasure_sources \
+                 WHERE comment_id IN (SELECT value FROM json_each(?2))",
+            )
+            .map_err(db::error)?
+            .execute(params![
+                self.source,
+                id_array(self.items.iter().chain(&self.comments))
+            ])
+            .map_err(db::error)?;
         Ok(())
     }
 }

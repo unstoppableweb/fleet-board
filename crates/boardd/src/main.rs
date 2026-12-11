@@ -389,9 +389,10 @@ async fn run_owned(
     };
     let blobs: Arc<dyn BlobStore> =
         Arc::new(LocalBlobStore::open(owner.home().join("attachments")).await?);
+    let blob_lock = BlobLock::default();
     let board = Arc::new(
         Board::with_presence_window(store.clone(), meta, presence_window)
-            .with_attachments(blobs, BlobLock::default(), attachment_limits)
+            .with_attachments(blobs, blob_lock.clone(), attachment_limits)
             .with_mcp_http(mcp_http)
             .with_mcp_events(mcp_events),
     );
@@ -405,72 +406,80 @@ async fn run_owned(
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let collector = spawn_attachment_collector(Arc::clone(&board));
-    // The first heartbeat lands before readiness, so a running daemon always
-    // has a record.
-    let first_beat = Arc::clone(&liveness);
-    if let Err(error) = tokio::task::spawn_blocking(move || first_beat.beat()).await? {
-        tracing::warn!(error = %error, "daemon.heartbeat_failed");
-    }
-    // The normal handler's streams exist (above), so a signal from here on is
-    // queued for it; the startup watcher can go, unless it already took a
-    // signal: then it ends the process, and discovery is never published.
-    let mut late_signal = None;
-    if STARTUP.run_takes() {
-        startup_signals.abort();
-        // Once the watcher is finished, a signal it kept is stored.
-        let _ = startup_signals.await;
-        late_signal = STARTUP.take_kept();
-    } else {
-        let _ = startup_signals.await;
-    }
-    // Serialize discovery off the runtime, retaining the run-dir owner here.
-    let publish_owner = Arc::clone(owner);
-    let info_for_publish = info.clone();
-    tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
-    startup.ready();
-    tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
-    let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
-    let signal_board = Arc::clone(&board);
-    let watched_home = owner.home().to_path_buf();
-    // Set before a signal or parent exit requests shutdown, so a shutdown
-    // without it came from the shutdown request (`board daemon stop`).
-    let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let signal_flag = Arc::clone(&signalled);
-    let signals = tokio::spawn(async move {
-        let cause = tokio::select! {
-            signal = shutdown_signal(interrupt, terminate, hangup) => signal,
-            () = process_exited(exit_with_pid) => {
-                tracing::info!("daemon.parent_exited");
-                "parent_exited"
-            }
-            () = home_removed(watched_home) => {
-                tracing::info!("daemon.home_removed");
-                "home_removed"
-            }
-        };
-        signal_flag.store(true, std::sync::atomic::Ordering::Release);
-        signal_board.request_shutdown();
-        tracing::info!(cause, "daemon.shutdown_requested");
-    });
-    if let Some(signal) = late_signal {
-        signalled.store(true, std::sync::atomic::Ordering::Release);
+    let collector = board.start_attachment_collector();
+    let served: Result<std::io::Result<()>> = async {
+        // The first heartbeat lands before readiness, so a running daemon always
+        // has a record.
+        let first_beat = Arc::clone(&liveness);
+        if let Err(error) = tokio::task::spawn_blocking(move || first_beat.beat()).await? {
+            tracing::warn!(error = %error, "daemon.heartbeat_failed");
+        }
+        // The normal handler's streams exist (above), so a signal from here on is
+        // queued for it; the startup watcher can go, unless it already took a
+        // signal: then it ends the process, and discovery is never published.
+        let mut late_signal = None;
+        if STARTUP.run_takes() {
+            startup_signals.abort();
+            // Once the watcher is finished, a signal it kept is stored.
+            let _ = startup_signals.await;
+            late_signal = STARTUP.take_kept();
+        } else {
+            let _ = startup_signals.await;
+        }
+        // Serialize discovery off the runtime, retaining the run-dir owner here.
+        let publish_owner = Arc::clone(owner);
+        let info_for_publish = info.clone();
+        tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
+        startup.ready();
+        tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
+        let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
+        let signal_board = Arc::clone(&board);
+        let watched_home = owner.home().to_path_buf();
+        // Set before a signal or parent exit requests shutdown, so a shutdown
+        // without it came from the shutdown request (`board daemon stop`).
+        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal_flag = Arc::clone(&signalled);
+        let signals = tokio::spawn(async move {
+            let cause = tokio::select! {
+                signal = shutdown_signal(interrupt, terminate, hangup) => signal,
+                () = process_exited(exit_with_pid) => {
+                    tracing::info!("daemon.parent_exited");
+                    "parent_exited"
+                }
+                () = home_removed(watched_home) => {
+                    tracing::info!("daemon.home_removed");
+                    "home_removed"
+                }
+            };
+            signal_flag.store(true, std::sync::atomic::Ordering::Release);
+            signal_board.request_shutdown();
+            tracing::info!(cause, "daemon.shutdown_requested");
+        });
+        if let Some(signal) = late_signal {
+            signalled.store(true, std::sync::atomic::Ordering::Release);
+            board.request_shutdown();
+            tracing::info!(cause = signal.name(), "daemon.shutdown_requested");
+        }
+        let result =
+            board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
+        if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
+        }
         board.request_shutdown();
-        tracing::info!(cause = signal.name(), "daemon.shutdown_requested");
+        presence_sweeper.await?;
+        delivery.await?;
+        heartbeat.await?;
+        signals.abort();
+        let _ = signals.await;
+        Ok(result)
     }
-    let result = board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
-    if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
-        tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
-    }
-    board.request_shutdown();
-    presence_sweeper.await?;
-    collector
-        .await
-        .context("attachment collector task failed")?;
-    delivery.await?;
-    heartbeat.await?;
-    signals.abort();
-    let _ = signals.await;
+    .await;
+
+    // Stop the collector before closing its store. Wait for unlinks without a
+    // deadline: a stuck unlink keeps the home lock, and the stop command times out.
+    let (collector_joined, _idle) = board.stop_erase_sources(collector).await;
+    let result = served?;
+    collector_joined.context("attachment collector task failed")?;
     drop(board);
     // SSE producers cancel when shutdown is signalled. Give their Drop paths a
     // chance to release store handles before explicitly joining the writer.
@@ -678,62 +687,6 @@ fn parse_presence_window(raw: &str) -> Result<std::time::Duration, String> {
         return Err("must be between 1m and 24h".to_owned());
     }
     Ok(std::time::Duration::from_secs(seconds))
-}
-
-fn spawn_attachment_collector(board: Arc<Board>) -> tokio::task::JoinHandle<()> {
-    let mut shutdown = board.shutdown_receiver();
-    tokio::spawn(async move {
-        let Some(attachments) = board.attachments().cloned() else {
-            return;
-        };
-        // An erase that an earlier daemon did not finish (it stopped after a
-        // comment delete committed) completes at start.
-        match attachments.erase_pending_blobs().await {
-            Ok(report) if report.failed > 0 => {
-                tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
-        }
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_mins(10),
-            Duration::from_hours(1),
-        );
-        loop {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow_and_update() {
-                        break;
-                    }
-                }
-                () = attachments.wait_for_collection() => {
-                    if collect_or_shutdown(&mut shutdown, &attachments).await {
-                        break;
-                    }
-                }
-                _ = interval.tick() => {
-                    if collect_or_shutdown(&mut shutdown, &attachments).await {
-                        break;
-                    }
-                }
-            }
-        }
-    })
-}
-
-async fn collect_or_shutdown(
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
-    attachments: &board_daemon::AttachmentService,
-) -> bool {
-    tokio::select! {
-        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow_and_update(),
-        result = attachments.collect_garbage() => {
-            if let Err(error) = result {
-                tracing::warn!(error_class = ?error.code, "attachment.collector.failed");
-            }
-            false
-        }
-    }
 }
 
 fn parse_byte_count(value: &str) -> Result<u64, String> {

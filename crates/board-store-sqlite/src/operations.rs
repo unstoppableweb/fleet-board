@@ -3481,6 +3481,15 @@ impl SqliteStore {
     }
 }
 
+fn erasure_source_id(source: board_store::ErasureSource) -> String {
+    match source {
+        board_store::ErasureSource::Comment(comment) => comment.to_string(),
+        board_store::ErasureSource::Item(item) => item.to_string(),
+        board_store::ErasureSource::Board(board) => board.to_string(),
+        board_store::ErasureSource::Attachment(attachment) => attachment.to_string(),
+    }
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn claim_delivery(
@@ -6970,7 +6979,7 @@ impl Store for SqliteStore {
             .await
     }
     async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
-        self.read(move |conn, _| {
+        self.read(|conn, _| {
             let mut statement = conn
                 .prepare("SELECT key FROM blob_erasures ORDER BY at,key")
                 .map_err(db::error)?;
@@ -6979,6 +6988,34 @@ impl Store for SqliteStore {
                 .map_err(db::error)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(db::error)
+        })
+        .await
+    }
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> {
+        let wal = Arc::clone(&self.wal);
+        self.read(move |conn, _| {
+            // Read the records and check their use in one snapshot.
+            let mut statement = conn
+                .prepare(
+                    "SELECT e.key, EXISTS(SELECT 1 FROM attachments a WHERE a.blob_key=e.key) \
+                     FROM blob_erasures e ORDER BY e.at,e.key",
+                )
+                .map_err(db::error)?;
+            let records = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })
+                .map_err(db::error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db::error)?;
+            // Sync after the read to cover each removal in the snapshot.
+            if !records.is_empty() {
+                wal.sync().map_err(|error| {
+                    tracing::error!(error_kind = ?error.kind(), "sqlite.wal_sync.failed");
+                    StoreError::Unavailable("the erasure records are not on disk yet".into())
+                })?;
+            }
+            Ok(records)
         })
         .await
     }
@@ -7031,17 +7068,33 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn has_blob_erasures(&self, source: board_store::ErasureSource) -> Result<bool> {
+        let id = erasure_source_id(source);
+        self.read(move |conn, _| {
+            conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM blob_erasure_sources WHERE comment_id=?)",
+            )
+            .map_err(db::error)?
+            .query_row([id], |row| row.get(0))
+            .map_err(db::error)
+        })
+        .await
+    }
     async fn delete_blob_erasures(
         &self,
         source: board_store::ErasureSource,
     ) -> Result<Vec<String>> {
-        // `blob_erasure_sources.comment_id` holds the id of the delete that
-        // recorded the key: a comment, or a deleted item or board (#112).
-        let id = match source {
-            board_store::ErasureSource::Comment(comment) => comment.to_string(),
-            board_store::ErasureSource::Item(item) => item.to_string(),
-            board_store::ErasureSource::Board(board) => board.to_string(),
-        };
+        #[cfg(feature = "test-support")]
+        if self
+            .next_delete_blob_erasures_error
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "the delete erasure lookup fails (test)".to_owned(),
+            ));
+        }
+        // `blob_erasure_sources.comment_id` holds the id of the deleted object.
+        let id = erasure_source_id(source);
         self.read(move |conn, _| {
             let mut statement = conn
                 .prepare_cached(
@@ -7125,6 +7178,14 @@ impl Store for SqliteStore {
     ) -> Result<std::collections::BTreeSet<String>> {
         let keys = keys.to_vec();
         self.read(move |conn, _| attachments::keys_referenced(conn, &keys))
+            .await
+    }
+    async fn recorded_blob_erasures(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let keys = keys.to_vec();
+        self.read(move |conn, _| attachments::recorded_blob_erasures(conn, &keys))
             .await
     }
     async fn attachment_admission(

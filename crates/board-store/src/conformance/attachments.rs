@@ -8,7 +8,7 @@ use board_core::{
 };
 
 use super::{CaseResult, context, context_as, item_input, make_board, make_item};
-use crate::{BlobErasure, Idempotency, NewAttachment, Store, StoreError, WriteCtx};
+use crate::{BlobErasure, ErasureSource, Idempotency, NewAttachment, Store, StoreError, WriteCtx};
 
 #[expect(
     clippy::option_option,
@@ -304,6 +304,80 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         used(store.attachment_admission(item.id, None, agent).await?),
         11
     );
+    // The delete records the file because it removes its last use.
+    // The attachment and its item own the record. It has no comment.
+    assert_eq!(
+        store.pending_blob_erasures().await?,
+        vec!["usage-first".to_owned()]
+    );
+    assert_eq!(
+        store.checked_blob_erasures().await?,
+        vec![("usage-first".to_owned(), false)]
+    );
+    for source in [
+        ErasureSource::Attachment(first.value.id),
+        ErasureSource::Item(item.id),
+    ] {
+        assert_eq!(
+            store.delete_blob_erasures(source).await?,
+            vec!["usage-first".to_owned()],
+            "{source:?}"
+        );
+    }
+    store
+        .finish_blob_erasures(vec![BlobErasure::Erased("usage-first".to_owned())])
+        .await?;
+    // The comment owns the record for the exclusive file.
+    // The delete does not record the shared file.
+    let holder = add_comment(store.as_ref(), &actor, item.id, 17).await?;
+    let mut removed = Vec::new();
+    for (key, name) in [
+        ("usage-standalone", "standalone.bin"),
+        ("usage-second", "shared.bin"),
+    ] {
+        removed.push(
+            store
+                .add_attachment(
+                    &actor,
+                    attachment_input(item.id, Some(holder), key, name, 3, 100, None)?,
+                )
+                .await?
+                .value
+                .id,
+        );
+    }
+    for id in &removed {
+        store.delete_attachment(&actor, *id, None).await?;
+    }
+    assert_eq!(
+        store.pending_blob_erasures().await?,
+        vec!["usage-standalone".to_owned()],
+        "the exclusive key only"
+    );
+    assert_eq!(
+        store.comment_blob_erasures(holder).await?,
+        vec!["usage-standalone".to_owned()]
+    );
+    // Only the delete of the exclusive file owns a record.
+    assert_eq!(
+        store
+            .delete_blob_erasures(ErasureSource::Attachment(removed[0]))
+            .await?,
+        vec!["usage-standalone".to_owned()]
+    );
+    assert_eq!(
+        store
+            .delete_blob_erasures(ErasureSource::Attachment(removed[1]))
+            .await?,
+        Vec::<String>::new()
+    );
+    store
+        .finish_blob_erasures(vec![BlobErasure::Erased("usage-standalone".to_owned())])
+        .await?;
+    assert_eq!(
+        used(store.attachment_admission(item.id, None, agent).await?),
+        11
+    );
 
     // An upload staged for a comment that is deleted before the publish:
     // admission refuses the tombstone, and so does the write.
@@ -411,6 +485,10 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?;
     // The daemon's check sees the key in use; the delete lands first.
+    assert_eq!(
+        store.checked_blob_erasures().await?,
+        vec![("usage-reused".to_owned(), true)]
+    );
     store.delete_comment(&actor, reuser).await?;
     store
         .finish_blob_erasures(vec![BlobErasure::InUse("usage-reused".to_owned())])
@@ -455,14 +533,25 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         vec!["usage-orphan".to_owned()]
     );
     assert_eq!(store.head().await?, head, "bookkeeping writes no event");
+    store.record_blob_erasure("usage-other".to_owned()).await?;
+    assert_eq!(
+        store
+            .recorded_blob_erasures(&["usage-orphan".to_owned(), "usage-missing".to_owned()])
+            .await?,
+        BTreeSet::from(["usage-orphan".to_owned()])
+    );
+    assert!(store.recorded_blob_erasures(&[]).await?.is_empty());
     store
-        .finish_blob_erasures(vec![BlobErasure::Erased("usage-orphan".to_owned())])
+        .finish_blob_erasures(vec![
+            BlobErasure::Erased("usage-orphan".to_owned()),
+            BlobErasure::Erased("usage-other".to_owned()),
+        ])
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     Ok(())
 }
 
-async fn add_comment(
+pub(super) async fn add_comment(
     store: &dyn Store,
     ctx: &WriteCtx,
     item: ItemId,

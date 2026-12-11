@@ -1073,7 +1073,8 @@ fn list_page_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Blob
     let limit = limit as usize;
     let mut keys = BTreeSet::new();
     let mut skipped = false;
-    for name in list_shards_at(&objects, keep)? {
+    let mut unexpected = 0;
+    for name in list_shards_at(&objects, keep, &mut unexpected)? {
         if keys.len() >= limit {
             break;
         }
@@ -1085,17 +1086,22 @@ fn list_page_at(root: &File, after: Option<&BlobKey>, limit: u32) -> Result<Blob
                 continue;
             }
             Err(error @ (BlobError::NotFound | BlobError::Corrupt(_))) => {
-                warn_unexpected_entry(&name);
+                warn_unexpected_entry();
                 skipped |= matches!(error, BlobError::Corrupt(_));
+                if matches!(error, BlobError::Corrupt(message) if message == INVALID_BLOB_DIRECTORY)
+                {
+                    unexpected += 1;
+                }
                 continue;
             }
             Err(error) => return Err(error),
         };
-        skipped |= list_shard_at(&shard, &name, after, &mut keys)?;
+        skipped |= list_shard_at(&shard, &name, after, &mut keys, &mut unexpected)?;
     }
     Ok(BlobPage {
         keys: keys.into_iter().take(limit).collect(),
         skipped,
+        unexpected,
     })
 }
 
@@ -1107,20 +1113,24 @@ fn list_group_at(root: &File, after: Option<&BlobKey>) -> Result<BlobPage, BlobE
     };
     let first_shard = after.map(|key| &key.digest_hex()[..2]);
     let keep = |name: &str| first_shard.is_none_or(|first| name > first);
-    let skipped_page = BlobPage {
-        keys: Vec::new(),
-        skipped: true,
-    };
-    for name in list_shards_at(&objects, keep)? {
+    let mut page = BlobPage::default();
+    for name in list_shards_at(&objects, keep, &mut page.unexpected)? {
         let shard = match open_dir_at_with(&objects, &name, map_listing_directory_open) {
             Ok(shard) => shard,
             Err(BlobError::Corrupt(message)) if message == SHARD_NOT_ACCESSIBLE => {
                 tracing::warn!("blob.list.shard_not_accessible");
-                return Ok(skipped_page);
+                page.skipped = true;
+                continue;
+            }
+            Err(BlobError::Corrupt(message)) if message == INVALID_BLOB_DIRECTORY => {
+                warn_unexpected_entry();
+                page.unexpected += 1;
+                continue;
             }
             Err(BlobError::Corrupt(_)) => {
-                warn_unexpected_entry(&name);
-                return Ok(skipped_page);
+                warn_unexpected_entry();
+                page.skipped = true;
+                continue;
             }
             Err(BlobError::NotFound) => continue,
             Err(error) => return Err(error),
@@ -1132,22 +1142,19 @@ fn list_group_at(root: &File, after: Option<&BlobKey>) -> Result<BlobPage, BlobE
             *counts.entry((metadata.dev(), metadata.ino())).or_default() += 1;
         }
         let mut keys = BTreeSet::new();
-        if list_shard_at(&shard, &name, None, &mut keys)? {
-            return Ok(skipped_page);
-        }
+        page.skipped |= list_shard_at(&shard, &name, None, &mut keys, &mut page.unexpected)?;
         if !keys.is_empty() {
-            return Ok(BlobPage {
-                keys: keys.into_iter().collect(),
-                skipped: false,
-            });
+            page.keys = keys.into_iter().collect();
+            break;
         }
     }
-    Ok(BlobPage::default())
+    Ok(page)
 }
 
 fn list_shards_at(
     objects: &File,
     keep: impl Fn(&str) -> bool,
+    unexpected: &mut u64,
 ) -> Result<BTreeSet<String>, BlobError> {
     let mut stream = Dir::from_fd(objects.try_clone().map_err(map_io)?.into())
         .map_err(|error| map_io(error.into()))?;
@@ -1164,7 +1171,10 @@ fn list_shards_at(
                     shards.insert(name.to_owned());
                 }
             }
-            _ => warn_unexpected_entry(name),
+            _ => {
+                warn_unexpected_entry();
+                *unexpected += 1;
+            }
         }
     }
     Ok(shards)
@@ -1175,23 +1185,24 @@ fn list_shard_at(
     name: &str,
     after: Option<&BlobKey>,
     keys: &mut BTreeSet<BlobKey>,
+    unexpected: &mut u64,
 ) -> Result<bool, BlobError> {
     let mut stream = Dir::from_fd(shard.try_clone().map_err(map_io)?.into())
         .map_err(|error| map_io(error.into()))?;
+    let mut skipped = false;
     for entry in stream.iter() {
         let entry = entry.map_err(|error| map_io(error.into()))?;
         let leaf = entry.file_name();
         if matches!(leaf.to_bytes(), b"." | b"..") {
             continue;
         }
-        let Ok(digest) = leaf.to_str() else {
-            warn_unexpected_entry(leaf);
+        let Some(digest) = leaf.to_str().ok().filter(|digest| {
+            digest.len() == 64 && digest.starts_with(name) && is_lower_hex(digest)
+        }) else {
+            warn_unexpected_entry();
+            *unexpected += 1;
             continue;
         };
-        if !digest.starts_with(name) || digest.len() != 64 || !is_lower_hex(digest) {
-            warn_unexpected_entry(leaf);
-            continue;
-        }
         match check_regular_at(shard, leaf, map_listing_leaf_check) {
             Ok(()) => {
                 let key = BlobKey::from_sha256_hex(digest)?;
@@ -1201,13 +1212,20 @@ fn list_shard_at(
             }
             Err(BlobError::Corrupt(message)) if message == SHARD_NOT_ACCESSIBLE => {
                 tracing::warn!("blob.list.shard_not_accessible");
-                return Ok(true);
+                skipped = true;
             }
-            Err(BlobError::NotFound | BlobError::Corrupt(_)) => warn_unexpected_entry(leaf),
-            Err(error) => return Err(error),
+            Err(BlobError::NotFound) => warn_unexpected_entry(),
+            Err(BlobError::Corrupt(_)) => {
+                warn_unexpected_entry();
+                *unexpected += 1;
+            }
+            Err(_) => {
+                warn_unexpected_entry();
+                skipped = true;
+            }
         }
     }
-    Ok(false)
+    Ok(skipped)
 }
 
 fn try_hard_link(root: &Path, key: &BlobKey, dest_root: &Path) -> Result<HardLink, BlobError> {
@@ -1277,8 +1295,8 @@ fn verify_copy_sha256(path: &Path, key: &BlobKey, expected_size: u64) -> Result<
     Ok(())
 }
 
-fn warn_unexpected_entry<Entry: std::fmt::Debug + ?Sized>(entry: &Entry) {
-    tracing::warn!(?entry, "blob.list.unexpected_entry");
+fn warn_unexpected_entry() {
+    tracing::warn!("blob.list.unexpected_entry");
 }
 
 fn hard_link_unsupported(error: &io::Error) -> bool {
@@ -1289,10 +1307,12 @@ fn hard_link_unsupported(error: &io::Error) -> bool {
         })
 }
 
+const INVALID_BLOB_DIRECTORY: &str = "blob directory is not valid";
+
 fn map_directory_open(error: io::Error) -> BlobError {
     match error.raw_os_error() {
         Some(nix::libc::ENOTDIR | nix::libc::ELOOP) => {
-            BlobError::Corrupt("blob directory is not valid".to_owned())
+            BlobError::Corrupt(INVALID_BLOB_DIRECTORY.to_owned())
         }
         _ => map_io(error),
     }

@@ -648,53 +648,71 @@ pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
             .await?;
     }
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    // Leave pending erasures for a comment on the item and for an item on
+    // the board. The later item or board delete also owns those records.
+    let comment = super::attachments::add_comment(store.as_ref(), &admin, deleted.id, 100).await?;
+    for (item, comment, key) in [
+        (deleted.id, Some(comment), "item-delete-earlier"),
+        (with_board.id, None, "board-delete-earlier"),
+    ] {
+        let added = store
+            .add_attachment(
+                &admin,
+                attachment_input(item, comment, key, "file.bin", 3, u64::MAX, None)?,
+            )
+            .await?;
+        store
+            .delete_attachment(&admin, added.value.id, None)
+            .await?;
+    }
+    let owned = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
+    let item_keys = owned(&["item-delete-earlier", "item-delete-exclusive"]);
+    let board_keys = owned(&["board-delete-earlier", "board-delete-exclusive"]);
+    let item_source = ErasureSource::Item(deleted.id);
+    let board_source = ErasureSource::Board(board.id);
 
+    assert!(!store.has_blob_erasures(item_source).await?);
     store
         .delete_item(&admin, deleted.id, false, false, Precondition::default())
         .await?;
+    assert!(store.has_blob_erasures(item_source).await?);
+    assert!(!store.has_blob_erasures(board_source).await?);
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["item-delete-exclusive".to_owned()]
+        owned(&[
+            "board-delete-earlier",
+            "item-delete-earlier",
+            "item-delete-exclusive"
+        ])
     );
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Item(deleted.id))
-            .await?,
-        vec!["item-delete-exclusive".to_owned()]
-    );
+    assert_eq!(store.delete_blob_erasures(item_source).await?, item_keys);
 
     store.delete_board(&admin, board.id).await?;
+    assert!(store.has_blob_erasures(board_source).await?);
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec![
-            "board-delete-exclusive".to_owned(),
-            "item-delete-exclusive".to_owned()
-        ]
-    );
-    // Each delete answers only for the files that it left.
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Board(board.id))
-            .await?,
-        vec!["board-delete-exclusive".to_owned()]
-    );
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Item(deleted.id))
-            .await?,
-        vec!["item-delete-exclusive".to_owned()]
-    );
-    store
-        .finish_blob_erasures(vec![
-            BlobErasure::Erased("item-delete-exclusive".to_owned()),
-            BlobErasure::Erased("board-delete-exclusive".to_owned()),
+        owned(&[
+            "board-delete-earlier",
+            "board-delete-exclusive",
+            "item-delete-earlier",
+            "item-delete-exclusive"
         ])
+    );
+    // The board delete does not own files from the earlier item delete.
+    assert_eq!(store.delete_blob_erasures(board_source).await?, board_keys);
+    assert_eq!(store.delete_blob_erasures(item_source).await?, item_keys);
+    store
+        .finish_blob_erasures(
+            item_keys
+                .into_iter()
+                .chain(board_keys)
+                .map(BlobErasure::Erased)
+                .collect(),
+        )
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
-    for source in [
-        ErasureSource::Item(deleted.id),
-        ErasureSource::Board(board.id),
-    ] {
+    for source in [item_source, board_source] {
+        assert!(!store.has_blob_erasures(source).await?);
         assert_eq!(
             store.delete_blob_erasures(source).await?,
             Vec::<String>::new()

@@ -224,6 +224,8 @@ pub struct BlobStat {
 pub struct BlobPage {
     pub keys: Vec<BlobKey>,
     pub skipped: bool,
+    /// Number of entries that do not match the blob layout.
+    pub unexpected: u64,
 }
 
 /// Available and total capacity reported by a blob backend.
@@ -355,6 +357,7 @@ pub trait PinnedBlobRoot: Send + Sync + fmt::Debug + 'static {
 
     /// Returns the keys of the next group after `after`.
     /// A group is a shard where the backend has shards.
+    /// The default keeps the page listing's unexpected count.
     async fn list_group(&self, after: Option<&BlobKey>) -> Result<BlobPage, BlobError> {
         self.list_page(after, 500).await
     }

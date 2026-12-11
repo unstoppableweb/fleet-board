@@ -17,7 +17,8 @@ use std::{
 
 use crate::map_store_error;
 use board_blob::{
-    BlobError, BlobKey, BlobLock, BlobObject, BlobStore, Marker, PinnedBlobRoot, sniff,
+    BlobError, BlobKey, BlobLock, BlobObject, BlobStore, ExclusiveGuard, Marker, PinnedBlobRoot,
+    sniff,
 };
 use board_core::{
     AgentId, AgentLookup, Attachment, AttachmentId, AttachmentName, BlobDigest, CommentId,
@@ -25,9 +26,7 @@ use board_core::{
     Timestamp,
 };
 use board_protocol::{ApiError, ErrorCode, rpc::BackupResult};
-use board_store::{
-    BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx, Written,
-};
+use board_store::{BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx};
 use serde_json::json;
 use tokio::{
     io::AsyncRead,
@@ -170,8 +169,9 @@ pub struct AttachmentService {
     admitted_hook: Option<HookSlot>,
 }
 
-/// An [`UploadHook`] in the service, shown by name only.
-struct HookSlot(UploadHook);
+/// Holds an [`UploadHook`]. Debug output shows only the hook name.
+#[derive(Clone)]
+pub(crate) struct HookSlot(pub(crate) UploadHook);
 
 impl std::fmt::Debug for HookSlot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -193,9 +193,49 @@ pub struct EraseReport {
     pub failed: u64,
 }
 
-enum ErasePassError {
+pub(crate) enum ErasePassError {
     Owner(ApiError),
+    OwnerAfterRecords(ApiError),
+    Records(ApiError),
     Other(ApiError),
+    /// An unlink task failed, so the pass no longer holds the blob lock.
+    GuardLost(ApiError),
+}
+
+/// The unlink task failed and took the blob lock guard with it.
+struct GuardLost;
+
+fn guard_lost_error() -> ApiError {
+    tracing::error!("attachment.unlink.task_failed");
+    ApiError::internal("The attachment erase did not finish.")
+}
+
+struct PassGuard(Option<ExclusiveGuard>);
+
+impl PassGuard {
+    async fn new(lock: &BlobLock) -> Self {
+        Self(Some(lock.exclusive().await))
+    }
+
+    /// The task owns the lock so a dropped pass cannot unlock a running unlink.
+    async fn unlink<T: Send + 'static>(
+        &mut self,
+        work: impl Future<Output = Result<T, BlobError>> + Send + 'static,
+    ) -> Result<Result<T, BlobError>, GuardLost> {
+        let Some(guard) = self.0.take() else {
+            return Err(GuardLost);
+        };
+        let Ok((guard, result)) = tokio::spawn(async move {
+            let result = work.await;
+            (guard, result)
+        })
+        .await
+        else {
+            return Err(GuardLost);
+        };
+        self.0 = Some(guard);
+        Ok(result)
+    }
 }
 
 impl AttachmentService {
@@ -240,6 +280,19 @@ impl AttachmentService {
         self.collection_wake.notified().await;
     }
 
+    /// Waits until no pass, unlink task, upload or backup holds the blob lock.
+    /// Keep the returned guard to stop a new holder.
+    pub async fn wait_idle(&self) -> board_blob::ExclusiveGuard {
+        self.lock.exclusive().await
+    }
+
+    /// Takes the same shared lock as uploads and backups.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn shared_lock_for_testing(&self) -> board_blob::SharedGuard {
+        self.lock.shared().await
+    }
+
     /// Sets a short collection grace period for integration tests.
     #[doc(hidden)]
     pub fn set_collection_grace_for_testing(&self, grace: Duration) {
@@ -250,7 +303,7 @@ impl AttachmentService {
 
     /// Streams a request into the blob store after read-only admission checks.
     pub async fn upload(
-        &self,
+        self: &Arc<Self>,
         request: UploadRequest,
         actor: &board_core::ActorRef,
         surface: Option<board_core::Surface>,
@@ -486,9 +539,8 @@ impl AttachmentService {
             total_quota_bytes: self.limits.total_quota_bytes,
             if_owner,
         };
-        // Store writers may finish a queued transaction after the caller drops
-        // its future. Keep the publication lock with that work until it has
-        // actually committed or failed.
+        // Keep the publication lock through the write and any attempt to record
+        // an erasure, even if the client drops the request.
         let key = blob.key.to_string();
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
@@ -505,6 +557,7 @@ impl AttachmentService {
                     "attachment.erase.record_failed"
                 );
             }
+            // Release the shared lock before the erase takes the exclusive lock.
             drop(blob_guard);
             drop(quota_permit);
             drop(upload_permit);
@@ -521,8 +574,7 @@ impl AttachmentService {
         let written = match written {
             Ok(written) => written,
             Err(error) => {
-                // The published file has no attachment row: erase it
-                // now, unless another attachment uses the same bytes.
+                // Erase the published file unless another attachment uses it.
                 match self.erase_pending_blobs().await {
                     Ok(report) if report.failed == 0 => {}
                     Ok(_) => tracing::warn!("attachment.erase.incomplete"),
@@ -575,29 +627,6 @@ impl AttachmentService {
         Ok((attachment, object))
     }
 
-    /// Deletes an attachment and counts the bytes it releases toward an
-    /// early collection pass.
-    #[expect(
-        clippy::option_option,
-        reason = "matches the Store's tri-state if_owner precondition"
-    )]
-    pub(crate) async fn delete(
-        &self,
-        ctx: &WriteCtx,
-        attachment: AttachmentId,
-        if_owner: Option<Option<AgentId>>,
-    ) -> Result<Written<Attachment>, ApiError> {
-        let written = self
-            .store
-            .delete_attachment(ctx, attachment, if_owner)
-            .await
-            .map_err(map_store_error)?;
-        if !written.replayed {
-            self.note_released(written.value.size);
-        }
-        Ok(written)
-    }
-
     /// Counts bytes that a delete released (an attachment delete, or a
     /// comment delete that removed attachments) toward an early collection
     /// pass.
@@ -618,37 +647,53 @@ impl AttachmentService {
             refuse(OwnerProof::Io, Gate::Delete)
         })?;
         match prove_owner(&pinned, self.store.store_id()).await {
-            OwnerProof::Same | OwnerProof::Absent => Ok(()),
+            OwnerProof::Same => Ok(()),
+            OwnerProof::Absent => self
+                .check_unmarked_root(&pinned, Gate::Delete)
+                .await
+                .map(|_| ()),
             proof => Err(refuse(proof, Gate::Delete)),
         }
     }
 
-    /// Erases the blob files left for erasure: files that no
-    /// attachment used any more when a comment delete committed, and files
-    /// that an upload published before its attachment commit failed. It
-    /// holds the exclusive blob lock (so no upload is publishing), checks the
-    /// references again (an upload of the same bytes may use the key once
-    /// more), deletes each file that is still unused, and then removes its
-    /// record; an in-use record goes only while the key is still used (see
-    /// `Store::finish_blob_erasures`). A file that it cannot delete keeps
-    /// its record and counts as failed. The daemon calls it before a comment
-    /// delete answers, after a failed upload commit, at start, and at the
-    /// start of each collector pass. Logs carry the error kind, never a key.
+    /// Erases unused files with records from a delete or a failed upload.
+    /// It holds the exclusive blob lock while it checks references and erases files.
+    /// It makes the record and reference check durable before each unlink.
+    /// It keeps the record if it cannot erase the file.
+    /// If the file is in use, the store removes the record only while that
+    /// use exists. See [`Store::finish_blob_erasures`].
+    /// The daemon runs this pass before it answers a delete or a failed upload.
+    /// It also runs this pass at startup and at the start of each collector pass.
+    /// Logs carry the error kind, not the blob key.
     pub async fn erase_pending_blobs(&self) -> Result<EraseReport, ApiError> {
         self.erase_pass().await.map_err(|error| match error {
-            ErasePassError::Owner(error) | ErasePassError::Other(error) => error,
+            ErasePassError::Owner(error)
+            | ErasePassError::OwnerAfterRecords(error)
+            | ErasePassError::Records(error)
+            | ErasePassError::Other(error)
+            | ErasePassError::GuardLost(error) => error,
         })
     }
 
-    async fn erase_pass(&self) -> Result<EraseReport, ErasePassError> {
-        let _guard = self.lock.exclusive().await;
-        let keys = self
-            .store
-            .pending_blob_erasures()
-            .await
-            .map_err(|error| ErasePassError::Other(map_store_error(error)))?;
+    pub(crate) async fn erase_pass(&self) -> Result<EraseReport, ErasePassError> {
+        let mut guard = PassGuard::new(&self.lock).await;
+        let records = match self.store.checked_blob_erasures().await {
+            Ok(records) => records,
+            Err(error) => {
+                if let Ok(pinned) = self.blobs.pin_root().await {
+                    let proof = prove_owner(&pinned, self.store.store_id()).await;
+                    if matches!(proof, OwnerProof::Other | OwnerProof::AgedEmpty) {
+                        return Err(ErasePassError::OwnerAfterRecords(refuse(
+                            proof,
+                            Gate::Erase,
+                        )));
+                    }
+                }
+                return Err(ErasePassError::Records(map_store_error(error)));
+            }
+        };
         let mut report = EraseReport::default();
-        if keys.is_empty() {
+        if records.is_empty() {
             return Ok(report);
         }
         let pinned = self
@@ -658,16 +703,20 @@ impl AttachmentService {
             .map_err(|_| ErasePassError::Other(gate_unavailable()))?;
         match prove_owner(&pinned, self.store.store_id()).await {
             OwnerProof::Same => {}
+            OwnerProof::Absent => {
+                let proof = self
+                    .check_unmarked_root(&pinned, Gate::Erase)
+                    .await
+                    .map_err(ErasePassError::Owner)?;
+                if !matches!(proof, OwnerProof::Same) {
+                    return Err(ErasePassError::Owner(refuse(proof, Gate::Erase)));
+                }
+            }
             proof => return Err(ErasePassError::Owner(refuse(proof, Gate::Erase))),
         }
-        let used = self
-            .store
-            .attachment_keys_referenced(&keys)
-            .await
-            .map_err(|error| ErasePassError::Other(map_store_error(error)))?;
-        let mut done = Vec::with_capacity(keys.len());
-        for key in keys {
-            if used.contains(key.as_str()) {
+        let mut done = Vec::with_capacity(records.len());
+        for (key, in_use) in records {
+            if in_use {
                 done.push(BlobErasure::InUse(key));
                 continue;
             }
@@ -676,7 +725,13 @@ impl AttachmentService {
                 done.push(BlobErasure::Erased(key));
                 continue;
             };
-            match pinned.delete(&blob).await {
+            let root = Arc::clone(&pinned);
+            // A lost lock ends the pass before it records any result.
+            let unlinked = guard
+                .unlink(async move { root.delete(&blob).await })
+                .await
+                .map_err(|GuardLost| ErasePassError::GuardLost(guard_lost_error()))?;
+            match unlinked {
                 Ok(()) => {
                     report.erased = report.erased.saturating_add(1);
                     done.push(BlobErasure::Erased(key));
@@ -709,9 +764,18 @@ impl AttachmentService {
                 tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
                 kept_refusal = Some(error);
             }
+            Err(ErasePassError::OwnerAfterRecords(error)) => {
+                tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                return Err(error);
+            }
+            Err(ErasePassError::Records(error)) => {
+                tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
+                return Ok(CollectionStats::default());
+            }
             Err(ErasePassError::Other(error)) => {
                 tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
             }
+            Err(ErasePassError::GuardLost(error)) => return Err(error),
         }
         if self
             .collector_running
@@ -736,8 +800,11 @@ impl AttachmentService {
         let mut stats = CollectionStats::default();
         let mut seen = HashSet::new();
         let mut after = None;
+        // Log the failure count and the last error kind once per pass.
+        // Do not log the blob key.
+        let (mut stat_failed, mut delete_failed) = ((0_u64, ""), (0_u64, ""));
         loop {
-            let _page_guard = self.lock.exclusive().await;
+            let mut guard = PassGuard::new(&self.lock).await;
             let keys = pinned
                 .list(after.as_ref(), COLLECT_PAGE_SIZE)
                 .await
@@ -751,13 +818,19 @@ impl AttachmentService {
                 .attachment_keys_referenced(&strings)
                 .await
                 .map_err(map_store_error)?;
+            // Skip keys with erasure records. Only the sweep can erase them.
+            let recorded = self
+                .store
+                .recorded_blob_erasures(&strings)
+                .await
+                .map_err(map_store_error)?;
             let mut eligible = Vec::new();
             let grace = self.collection_grace();
             for key in &keys {
                 stats.scanned = stats.scanned.saturating_add(1);
                 let key_string = key.to_string();
                 seen.insert(key_string.clone());
-                if referenced.contains(key.as_str()) {
+                if referenced.contains(key.as_str()) || recorded.contains(&key_string) {
                     self.forget_pending(&key_string)?;
                     continue;
                 }
@@ -781,11 +854,7 @@ impl AttachmentService {
                         continue;
                     }
                     Err(error) => {
-                        tracing::error!(
-                            blob = %key,
-                            error = %blob_error_kind(&error),
-                            "attachment.collector.stat_failed"
-                        );
+                        stat_failed = (stat_failed.0.saturating_add(1), blob_error_kind(&error));
                         continue;
                     }
                 };
@@ -800,7 +869,14 @@ impl AttachmentService {
             }
 
             if !eligible.is_empty() {
-                match pinned.delete_many(&eligible).await {
+                let root = Arc::clone(&pinned);
+                let keys = eligible.clone();
+                // A lost lock ends the pass before any later bookkeeping.
+                let unlinked = guard
+                    .unlink(async move { root.delete_many(&keys).await })
+                    .await
+                    .map_err(|GuardLost| guard_lost_error())?;
+                match unlinked {
                     Ok(deleted) => {
                         stats.deleted = stats.deleted.saturating_add(deleted);
                         for key in &eligible {
@@ -813,7 +889,13 @@ impl AttachmentService {
                             "attachment.collector.batch_delete_failed"
                         );
                         for key in &eligible {
-                            match pinned.delete(key).await {
+                            let root = Arc::clone(&pinned);
+                            let blob = key.clone();
+                            let unlinked = guard
+                                .unlink(async move { root.delete(&blob).await })
+                                .await
+                                .map_err(|GuardLost| guard_lost_error())?;
+                            match unlinked {
                                 Ok(()) => {
                                     stats.deleted = stats.deleted.saturating_add(1);
                                     self.forget_pending(&key.to_string())?;
@@ -822,10 +904,9 @@ impl AttachmentService {
                                     self.forget_pending(&key.to_string())?;
                                 }
                                 Err(error) => {
-                                    tracing::error!(
-                                        blob = %key,
-                                        error = %blob_error_kind(&error),
-                                        "attachment.collector.delete_failed"
+                                    delete_failed = (
+                                        delete_failed.0.saturating_add(1),
+                                        blob_error_kind(&error),
                                     );
                                 }
                             }
@@ -842,6 +923,20 @@ impl AttachmentService {
             .lock()
             .map_err(|_| ApiError::internal("attachment collector state poisoned"))?
             .retain(|key, _| seen.contains(key));
+        if stat_failed.0 > 0 {
+            tracing::error!(
+                failed = stat_failed.0,
+                error = stat_failed.1,
+                "attachment.collector.stat_failed"
+            );
+        }
+        if delete_failed.0 > 0 {
+            tracing::error!(
+                failed = delete_failed.0,
+                error = delete_failed.1,
+                "attachment.collector.delete_failed"
+            );
+        }
         tracing::info!(
             scanned = stats.scanned,
             deleted = stats.deleted,
@@ -942,7 +1037,8 @@ impl AttachmentService {
             let copied = match self.blobs.copy_to_dir(&key, &attachment_root).await {
                 Ok(copied) => copied,
                 Err(BlobError::NotFound) => {
-                    tracing::error!(blob = %key, "attachment.backup.blob_missing");
+                    // Do not log the blob key.
+                    tracing::error!(error = "not_found", "attachment.backup.blob_missing");
                     return Err(ApiError::unavailable(
                         "backup attachment content is unavailable",
                         false,
@@ -1143,15 +1239,8 @@ impl AttachmentService {
 
     async fn adopt_root(&self, pin: &Arc<dyn PinnedBlobRoot>, path: Gate) -> Result<(), ApiError> {
         let store_id = self.store.store_id();
-        let page = pin.list_group(None).await.map_err(|_| gate_unavailable())?;
-        if page.skipped {
-            return Err(ApiError::unavailable(
-                "attachment storage could not be inspected; retry later",
-                true,
-            ));
-        }
-        if !page.keys.is_empty() {
-            return refuse_adoption(pin, store_id, path, page.keys.len()).await;
+        if matches!(self.check_unmarked_root(pin, path).await?, OwnerProof::Same) {
+            return Ok(());
         }
         pin.install_marker(store_id)
             .await
@@ -1160,6 +1249,27 @@ impl AttachmentService {
             OwnerProof::Same => Ok(()),
             proof => Err(refuse(proof, path)),
         }
+    }
+
+    async fn check_unmarked_root(
+        &self,
+        pin: &Arc<dyn PinnedBlobRoot>,
+        path: Gate,
+    ) -> Result<OwnerProof, ApiError> {
+        let page = pin.list_group(None).await.map_err(|_| gate_unavailable())?;
+        if !page.keys.is_empty() || page.unexpected > 0 {
+            let count = page.unexpected.saturating_add(page.keys.len() as u64);
+            return refuse_adoption(pin, self.store.store_id(), path, count)
+                .await
+                .map(|()| OwnerProof::Same);
+        }
+        if page.skipped {
+            return Err(ApiError::unavailable(
+                "attachment storage could not be inspected; retry later",
+                true,
+            ));
+        }
+        Ok(OwnerProof::Absent)
     }
 
     async fn ensure_free_space(&self, requested_bytes: u64) -> Result<(), ApiError> {
@@ -1388,11 +1498,13 @@ async fn refuse_adoption(
     pin: &Arc<dyn PinnedBlobRoot>,
     store_id: StoreId,
     path: Gate,
-    count: usize,
+    count: u64,
 ) -> Result<(), ApiError> {
-    const HINT: &str = "the blob root has no marker and holds files; \
+    const HINT: &str = "the blob root has no marker and holds entries; \
         restore the marker only if every file is known to belong to this database; \
-        otherwise move the files out without marking them; see the restore guide";
+        otherwise move the blob files and every other entry of the object directory \
+        (a file, a folder or a link that is not a blob) out without marking them; \
+        see the restore guide";
     const REFUSAL: &str = "attachment storage has files but no owner record; see the daemon log and the restore guide";
 
     match prove_owner(pin, store_id).await {
@@ -1411,7 +1523,13 @@ async fn refuse_adoption(
         Gate::UploadAdopt => {
             tracing::error!(count, hint = HINT, "attachment.upload.unadopted_blob_store");
         }
-        _ => {}
+        Gate::Delete => {
+            tracing::error!(count, hint = HINT, "attachment.delete.unadopted_blob_store");
+        }
+        Gate::Erase => {
+            tracing::error!(count, hint = HINT, "attachment.erase.unadopted_blob_store");
+        }
+        Gate::UploadCheck => {}
     }
     Err(ApiError::unavailable(REFUSAL, false))
 }
