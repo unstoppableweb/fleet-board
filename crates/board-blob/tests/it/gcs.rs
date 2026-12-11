@@ -1,7 +1,7 @@
 //! The hosted backend against a disposable local server. The server follows
-//! the Google Cloud Storage JSON API rules that the backend uses: media
-//! upload, metadata and media reads, `ifGenerationMatch` on upload and delete,
-//! and paged listing by prefix. It makes no outside call and holds no secret.
+//! the Google Cloud Storage JSON API rules that the backend uses: bucket
+//! erasure settings, media upload, metadata and media reads (also chunked),
+//! `ifGenerationMatch` on upload and delete, and paged listing by prefix. It makes no outside call and holds no secret.
 #![expect(
     clippy::expect_used,
     reason = "the fixture server must fail the test on a broken request"
@@ -14,15 +14,15 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use board_blob::{BlobError, BlobKey, BlobStore, GcsBlobStore, Generation, conformance};
-use serde_json::json;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use serde_json::{Value, json};
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::oneshot, task::JoinHandle};
 
 const BUCKET: &str = "fixture-bucket";
 const TOKEN: &str = "fixture-token";
@@ -38,6 +38,17 @@ struct Bucket {
     uploads: u64,
     fault: Option<Fault>,
     delete_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// Bucket metadata; `None` is a bucket with soft delete off.
+    policy: Option<Value>,
+    /// Serves media reads with chunked encoding and no `Content-Length`.
+    chunked: Option<Chunked>,
+}
+
+#[derive(Clone, Copy)]
+enum Chunked {
+    Exact,
+    Short,
+    Long,
 }
 
 enum Fault {
@@ -61,6 +72,7 @@ impl Server {
     async fn start() -> Self {
         let state = Shared::default();
         let app = Router::new()
+            .route("/storage/v1/b/{bucket}", get(bucket_policy))
             .route("/upload/storage/v1/b/{bucket}/o", post(upload))
             .route("/storage/v1/b/{bucket}/o", get(list))
             .route(
@@ -77,9 +89,13 @@ impl Server {
         Self { state, base, task }
     }
 
-    async fn open(&self, workspace: &str) -> GcsBlobStore {
+    async fn try_open(&self, workspace: &str) -> Result<GcsBlobStore, BlobError> {
         let workspace: board_blob::WorkspaceId = workspace.parse().expect("workspace");
-        GcsBlobStore::open(self.base.clone(), BUCKET, workspace, Some(TOKEN.to_owned()))
+        GcsBlobStore::open(self.base.clone(), BUCKET, workspace, Some(TOKEN.to_owned())).await
+    }
+
+    async fn open(&self, workspace: &str) -> GcsBlobStore {
+        self.try_open(workspace)
             .await
             .expect("open hosted blob store")
     }
@@ -116,6 +132,19 @@ fn precondition(query: &HashMap<String, String>) -> Option<u64> {
 fn meta(name: &str, bytes: &[u8], generation: u64) -> Response {
     let (generation, size) = (generation.to_string(), bytes.len().to_string());
     Json(json!({ "name": name, "generation": generation, "size": size })).into_response()
+}
+
+async fn bucket_policy(
+    State(state): State<Shared>,
+    Path(bucket): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(status) = refused(&bucket, &headers) {
+        return status.into_response();
+    }
+    let policy = state.lock().expect("bucket lock").policy.clone();
+    let permanent = json!({ "softDeletePolicy": { "retentionDurationSeconds": "0" } });
+    Json(policy.unwrap_or(permanent)).into_response()
 }
 
 async fn upload(
@@ -168,8 +197,21 @@ async fn read(
         return StatusCode::NOT_FOUND.into_response();
     };
     if query.get("alt").map(String::as_str) == Some("media") {
-        let generation = [("x-goog-generation", generation.to_string())];
-        (generation, bytes.clone()).into_response()
+        let header = [("x-goog-generation", generation.to_string())];
+        let Some(chunked) = bucket.chunked else {
+            return (header, bytes.clone()).into_response();
+        };
+        let mut body = bytes.clone();
+        match chunked {
+            Chunked::Exact => {}
+            Chunked::Short => body.truncate(body.len().saturating_sub(1)),
+            Chunked::Long => body.push(b'!'),
+        }
+        let chunks: Vec<Result<Bytes, std::io::Error>> = body
+            .chunks(4)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        (header, Body::from_stream(futures::stream::iter(chunks))).into_response()
     } else {
         meta(&object, bytes, *generation)
     }
@@ -295,5 +337,66 @@ async fn list_skips_names_outside_the_key_form() -> Result<(), BlobError> {
             .insert(stray.to_owned(), (Vec::new(), 1));
     }
     assert_eq!(store.list(None, 10).await?, [blob.key]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_requires_permanent_erasure() {
+    let server = Server::start().await;
+    for policy in [
+        json!({}),
+        json!({ "softDeletePolicy": { "retentionDurationSeconds": "0" } }),
+        json!({ "versioning": { "enabled": false } }),
+        json!({ "retentionPolicy": { "retentionPeriod": "0" } }),
+    ] {
+        server.bucket().policy = Some(policy.clone());
+        assert!(server.try_open("first").await.is_ok(), "refused {policy}");
+    }
+    for policy in [
+        json!({ "softDeletePolicy": { "retentionDurationSeconds": "604800" } }),
+        json!({ "versioning": { "enabled": true } }),
+        json!({ "retentionPolicy": { "retentionPeriod": "86400" } }),
+    ] {
+        server.bucket().policy = Some(policy.clone());
+        let opened = server.try_open("first").await;
+        assert!(
+            matches!(opened, Err(BlobError::Internal(_))),
+            "opened with {policy}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chunked_media_uses_the_metadata_size() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let content = b"a media body sent in chunks";
+    let mut body = content.as_slice();
+    let blob = store.publish(store.stage(&mut body, 64).await?).await?;
+    server.bucket().chunked = Some(Chunked::Exact);
+
+    let mut object = store.get(&blob.key).await?;
+    assert_eq!(object.size, content.len() as u64);
+    let mut read = Vec::new();
+    object
+        .reader
+        .read_to_end(&mut read)
+        .await
+        .expect("read the chunked body");
+    assert_eq!(read, content);
+    let directory = tempfile::tempdir().expect("copy directory");
+    assert_eq!(
+        store.copy_to_dir(&blob.key, directory.path()).await?,
+        content.len() as u64
+    );
+
+    for chunked in [Chunked::Short, Chunked::Long] {
+        server.bucket().chunked = Some(chunked);
+        let directory = tempfile::tempdir().expect("copy directory");
+        assert!(matches!(
+            store.copy_to_dir(&blob.key, directory.path()).await,
+            Err(BlobError::Corrupt(_))
+        ));
+    }
     Ok(())
 }

@@ -1694,6 +1694,15 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `ifGenerationMatch=<generation>` with the delete, so the service compares
     and deletes in one step. 404 is `Gone`. 412 is `GenerationChanged`, and
     the replacement object stays.
+  - **Permanent erasure.** `open` reads the bucket's soft delete, versioning
+    and retention settings. It refuses the bucket if any of them keeps
+    deleted objects, so a delete that succeeds leaves no recoverable copy in
+    the bucket. Cloud Storage turns soft delete on by default for a new
+    bucket, so the operator turns it off.
+  - **Reads.** A media response without `Content-Length` (chunked) takes its
+    size from the metadata of the same generation. A body shorter or longer
+    than the size ends the read with an invalid-data error, which
+    `copy_to_dir` reports as `Corrupt`.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries the
     HTTP status, or the transport error without its URL. It never carries a

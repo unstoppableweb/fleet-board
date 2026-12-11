@@ -4,8 +4,10 @@
 //! `<workspace>/sha256/<hex>`; both parts are validated types, so a name
 //! cannot leave its workspace prefix. Create-only publish sends
 //! `ifGenerationMatch=0`, and fenced delete sends the expected generation, so
-//! the service applies both checks atomically. The backend logs nothing and
-//! never puts the bearer token, a URL or a response body in an error.
+//! the service applies both checks atomically. `open` refuses a bucket that
+//! keeps deleted objects (soft delete, versioning or a retention policy), so a
+//! delete is permanent. The backend logs nothing and never puts the bearer
+//! token, a URL or a response body in an error.
 
 use std::{fmt, io, net::IpAddr, time::Duration};
 
@@ -88,11 +90,7 @@ impl GcsBlobStore {
                 "blob storage endpoint must be an HTTPS service root".to_owned(),
             ));
         }
-        if !(3..=63).contains(&bucket.len())
-            || !bucket.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
-            })
-        {
+        if !valid_bucket(bucket) {
             return Err(BlobError::Internal(
                 "invalid blob storage bucket name".to_owned(),
             ));
@@ -109,13 +107,46 @@ impl GcsBlobStore {
         .await
         .map_err(|error| BlobError::Internal(error.to_string()))?
         .map_err(transport)?;
-        Ok(Self {
+        let store = Self {
             client,
             endpoint,
             bucket: bucket.to_owned(),
             workspace,
             token,
-        })
+        };
+        store.check_permanent_erasure().await?;
+        Ok(store)
+    }
+
+    /// Refuses a bucket that keeps deleted bytes recoverable. A present
+    /// setting other than zero or `false` counts as on, unknown forms too.
+    async fn check_permanent_erasure(&self) -> Result<(), BlobError> {
+        let mut url = self.url(&["storage", "v1", "b", &self.bucket]);
+        url.query_pairs_mut()
+            .append_pair("fields", "softDeletePolicy,retentionPolicy,versioning");
+        let response = self.send(self.client.get(url)).await?;
+        if !response.status().is_success() {
+            return Err(status_error(response.status()));
+        }
+        let bucket: serde_json::Value = response.json().await.map_err(transport)?;
+        let on = |pointer: &str| {
+            bucket.pointer(pointer).is_some_and(|value| {
+                value.as_bool() != Some(false)
+                    && value.as_u64() != Some(0)
+                    && value.as_str() != Some("0")
+            })
+        };
+        if on("/softDeletePolicy/retentionDurationSeconds")
+            || on("/versioning/enabled")
+            || on("/retentionPolicy/retentionPeriod")
+        {
+            return Err(BlobError::Internal(
+                "the blob storage bucket keeps deleted objects; turn off soft delete, \
+                 versioning and the retention policy"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     fn object_name(&self, key: &BlobKey) -> String {
@@ -279,17 +310,43 @@ impl BlobStore for GcsBlobStore {
             StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
             status => return Err(status_error(status)),
         }
-        let size = response.content_length().ok_or_else(|| {
-            BlobError::Corrupt("blob storage did not report the object size".to_owned())
-        })?;
-        let chunks = stream::unfold(Some(response), |response| async move {
-            let mut response = response?;
-            match response.chunk().await {
-                Ok(Some(chunk)) => Some((Ok(chunk), Some(response))),
-                Ok(None) => None,
-                Err(error) => Some((Err(io::Error::other(error.without_url())), None)),
+        let size = if let Some(size) = response.content_length() {
+            size
+        } else {
+            // A chunked response has no length: use this generation's metadata.
+            let (stat, generation) = self.stat_generation(key).await?;
+            if generation != header_generation(&response)? {
+                return Err(BlobError::Unavailable(
+                    "the blob changed during the read".to_owned(),
+                ));
             }
-        });
+            stat.size
+        };
+        // A body shorter or longer than `size` ends the read with an error.
+        let chunks = stream::unfold(
+            (Some(response), 0_u64),
+            move |(response, read)| async move {
+                let mut response = response?;
+                let (item, read) = match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let read = read.saturating_add(chunk.len() as u64);
+                        (
+                            if read > size {
+                                Err(size_mismatch())
+                            } else {
+                                Ok(chunk)
+                            },
+                            read,
+                        )
+                    }
+                    Ok(None) if read == size => return None,
+                    Ok(None) => (Err(size_mismatch()), read),
+                    Err(error) => (Err(io::Error::other(error.without_url())), read),
+                };
+                let next = item.is_ok().then_some(response);
+                Some((item, (next, read)))
+            },
+        );
         Ok(BlobObject {
             size,
             reader: Box::pin(StreamReader::new(chunks)),
@@ -398,6 +455,19 @@ impl BlobStore for GcsBlobStore {
     }
 }
 
+/// Checks the Cloud Storage bucket name rules: 3 to 63 characters, or up to
+/// 222 with dots and at most 63 between dots; a letter or digit at each end.
+fn valid_bucket(name: &str) -> bool {
+    let max = if name.contains('.') { 222 } else { 63 };
+    (3..=max).contains(&name.len())
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
+        })
+        && name.split('.').all(|part| (1..=63).contains(&part.len()))
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name.ends_with(|last: char| last.is_ascii_alphanumeric())
+}
+
 fn header_generation(response: &Response) -> Result<Generation, BlobError> {
     response
         .headers()
@@ -405,6 +475,13 @@ fn header_generation(response: &Response) -> Result<Generation, BlobError> {
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| BlobError::Corrupt("blob storage did not report a generation".to_owned()))
         .and_then(parse_generation)
+}
+
+fn size_mismatch() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the blob size did not match its metadata",
+    )
 }
 
 fn parse_generation(value: &str) -> Result<Generation, BlobError> {
@@ -434,7 +511,7 @@ fn transport(error: reqwest::Error) -> BlobError {
 
 #[cfg(test)]
 mod tests {
-    use super::GcsBlobStore;
+    use super::{GcsBlobStore, valid_bucket};
 
     #[tokio::test]
     async fn open_refuses_unsafe_endpoints_and_buckets() {
@@ -454,11 +531,32 @@ mod tests {
             let opened = GcsBlobStore::open(endpoint, bucket, workspace(), None).await;
             assert!(opened.is_err(), "accepted bucket {bucket:?}");
         }
-        let endpoint = "http://127.0.0.1:9/".parse().expect("valid URL");
-        assert!(
-            GcsBlobStore::open(endpoint, "bucket", workspace(), None)
-                .await
-                .is_ok()
-        );
+    }
+
+    #[test]
+    fn bucket_names_follow_cloud_storage_rules() {
+        let part = |length: usize| "b".repeat(length);
+        let dotted = |parts: &[usize]| parts.iter().map(|&length| part(length)).collect::<Vec<_>>();
+        for name in [
+            "abc".to_owned(),
+            "fixture-bucket_1".to_owned(),
+            part(63),
+            dotted(&[63, 63]).join("."),
+            dotted(&[63, 63, 63, 30]).join("."),
+        ] {
+            assert!(valid_bucket(&name), "refused {name:?}");
+        }
+        for name in [
+            part(64),
+            dotted(&[63, 63, 63, 31]).join("."),
+            dotted(&[64, 3]).join("."),
+            "a..b".to_owned(),
+            ".abc".to_owned(),
+            "abc.".to_owned(),
+            "-abc".to_owned(),
+            "abc_".to_owned(),
+        ] {
+            assert!(!valid_bucket(&name), "accepted {name:?}");
+        }
     }
 }
