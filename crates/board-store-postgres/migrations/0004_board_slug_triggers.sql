@@ -53,5 +53,17 @@ BEFORE INSERT ON board_aliases
 FOR EACH ROW EXECUTE FUNCTION guard_board_slug();
 
 CREATE TRIGGER board_aliases_not_current_slug_update
-BEFORE UPDATE OF slug ON board_aliases
+BEFORE UPDATE OF slug, board_id ON board_aliases
 FOR EACH ROW EXECUTE FUNCTION guard_board_slug();
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM boards
+        JOIN board_aliases ON lower(board_aliases.slug COLLATE "C") = lower(boards.slug COLLATE "C")
+        WHERE board_aliases.board_id <> boards.id
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE = 'FB001', MESSAGE = 'slug_reserved';
+    END IF;
+END;
+$$;

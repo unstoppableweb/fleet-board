@@ -131,6 +131,40 @@ fn board_slug_triggers_reject_cross_board_conflicts_as_runtime() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn board_slug_triggers_reject_alias_owner_changes_as_runtime() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut runtime = workspace.runtime()?;
+    seed_slug_owner(&mut runtime, schema)?;
+    insert_board(&mut runtime, schema, "board_b", "Other").map_err(safe("insert another board"))?;
+    runtime
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.board_aliases VALUES ('CURRENT', 'board_a')"
+        ))
+        .map_err(safe("insert a same-board alias"))?;
+    let update = runtime.batch_execute(&format!(
+        "UPDATE {schema}.board_aliases SET board_id = 'board_b' WHERE slug = 'CURRENT'"
+    ));
+    assert!(
+        sqlstate(update).as_deref() == Some(SLUG_RESERVED),
+        "alias owner update did not reject a slug owned by another board"
+    );
+    let owner: String = runtime
+        .query_one(
+            &format!("SELECT board_id FROM {schema}.board_aliases WHERE slug = 'CURRENT'"),
+            &[],
+        )
+        .map_err(safe("query the alias after the rejected update"))?
+        .try_get(0)
+        .map_err(safe("read the alias owner"))?;
+    assert!(
+        owner == "board_a",
+        "the rejected update changed the alias owner"
+    );
+    Ok(())
+}
+
 fn insert_board(
     client: &mut impl GenericClient,
     schema: &str,
@@ -433,8 +467,7 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     Ok(())
 }
 
-#[test]
-fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+fn version_three_workspace() -> Result<Workspace, Box<dyn Error>> {
     let workspace = Workspace::new()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -463,23 +496,36 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
         .map_err(safe("write version 3 metadata"))?;
     setup.commit().map_err(safe("commit version 3 setup"))?;
     workspace.grant_runtime_access()?;
+    Ok(workspace)
+}
 
+fn slug_rows(client: &mut Client, schema: &str) -> Result<Vec<String>, String> {
+    client
+        .query_one(
+            &format!(
+                "SELECT ARRAY(SELECT to_jsonb(board)::text FROM {schema}.boards board ORDER BY id) \
+                     || ARRAY(SELECT to_jsonb(alias)::text FROM {schema}.board_aliases alias ORDER BY slug)"
+            ),
+            &[],
+        )
+        .map_err(safe("query the slug rows"))?
+        .try_get(0)
+        .map_err(safe("read the slug rows"))
+}
+
+#[test]
+fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = version_three_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
     let mut runtime = workspace.runtime()?;
     seed_slug_owner(&mut runtime, schema)?;
-    let existing_rows = |client: &mut Client| -> Result<Vec<String>, String> {
-        client
-            .query_one(
-                &format!(
-                    "SELECT ARRAY[(SELECT to_jsonb(board)::text FROM {schema}.boards board), \
-                                  (SELECT to_jsonb(alias)::text FROM {schema}.board_aliases alias)]"
-                ),
-                &[],
-            )
-            .map_err(safe("query the version 3 rows"))?
-            .try_get(0)
-            .map_err(safe("read the version 3 rows"))
-    };
-    let before = existing_rows(&mut runtime)?;
+    runtime
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.board_aliases VALUES ('CURRENT', 'board_a')"
+        ))
+        .map_err(safe("insert a version 3 same-board alias"))?;
+    let before = slug_rows(&mut runtime, schema)?;
     let mut expected_meta = meta(&mut runtime, schema)?;
     expected_meta.insert("postgres_schema".into(), "4".into());
 
@@ -489,7 +535,7 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
         "the version 3 upgrade did not change only the PostgreSQL version"
     );
     assert!(
-        existing_rows(&mut runtime)? == before,
+        slug_rows(&mut runtime, schema)? == before,
         "the version 3 upgrade changed existing slug rows"
     );
     assert!(
@@ -497,6 +543,51 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
             == Some(SLUG_RESERVED),
         "the version 3 upgrade did not protect an existing alias"
     );
+    Ok(())
+}
+
+#[test]
+fn a_version_three_workspace_with_a_slug_conflict_cannot_upgrade() -> TestResult {
+    let workspace = version_three_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let mut runtime = workspace.runtime()?;
+    seed_slug_owner(&mut runtime, schema)?;
+    insert_board(&mut runtime, schema, "board_b", "oLD")
+        .map_err(safe("insert a version 3 slug conflict"))?;
+    let before = slug_rows(&mut runtime, schema)?;
+    let before_meta = meta(&mut runtime, schema)?;
+
+    let result = migrate(&mut migrator, schema);
+    assert!(
+        matches!(result, Err(MigrateError::Database { sqlstate: Some(code) }) if code == "FB001"),
+        "migration did not reject the existing slug conflict"
+    );
+    assert!(
+        meta(&mut runtime, schema)? == before_meta,
+        "the rejected migration changed version 3 metadata"
+    );
+    assert!(
+        slug_rows(&mut runtime, schema)? == before,
+        "the rejected migration changed existing slug rows"
+    );
+
+    let rolled_back: bool = migrator
+        .query_one(
+            "SELECT to_regclass($1) IS NULL AND to_regprocedure($2) IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE NOT tgisinternal \
+             AND tgrelid IN (to_regclass($3), to_regclass($4)))",
+            &[
+                &format!("{schema}.board_slug_locks"),
+                &format!("{schema}.guard_board_slug()"),
+                &format!("{schema}.boards"),
+                &format!("{schema}.board_aliases"),
+            ],
+        )
+        .map_err(safe("query the schema after the rejected migration"))?
+        .try_get(0)
+        .map_err(safe("read whether migration 0004 objects remain"))?;
+    assert!(rolled_back, "the rejected migration left version 4 objects");
     Ok(())
 }
 
