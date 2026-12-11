@@ -968,7 +968,21 @@ fn current_workspaces_refuse_a_changed_slug_function() -> TestResult {
         "CREATE OR REPLACE FUNCTION {schema}.guard_board_slug() RETURNS pg_catalog.trigger \
          LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path TO '' \
          AS 'BEGIN RETURN NEW; END;'",
+    )?;
+    assert_current_workspace_refuses(
+        "ALTER FUNCTION {schema}.guard_board_slug() SECURITY INVOKER",
+    )?;
+    // Only an administrator can give the function to another role.
+    assert_current_workspace_refuses_as(
+        "ALTER FUNCTION {schema}.guard_board_slug() OWNER TO {schema}_rt",
+        true,
     )
+}
+
+#[test]
+fn current_workspaces_refuse_migration_lock_privileges() -> TestResult {
+    assert_current_workspace_refuses("GRANT SELECT ON {schema}.migration_lock TO PUBLIC")?;
+    assert_current_workspace_refuses("GRANT SELECT ON {schema}.migration_lock TO {schema}_rt")
 }
 
 #[test]
@@ -1052,10 +1066,21 @@ fn current_workspaces_require_slug_guard_definer_privileges() -> TestResult {
 }
 
 fn assert_current_workspace_refuses(change: &str) -> TestResult {
+    assert_current_workspace_refuses_as(change, false)
+}
+
+/// Runs `change` as the migrator, or as the administrator when `as_admin`,
+/// and checks that migration and runtime open both refuse the workspace.
+fn assert_current_workspace_refuses_as(change: &str, as_admin: bool) -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
-    migrator
+    let mut changer = if as_admin {
+        workspace.admin()?
+    } else {
+        workspace.migrator()?
+    };
+    changer
         .batch_execute(&change.replace("{schema}", schema))
         .map_err(safe("change the workspace schema"))?;
     let before = meta(&mut migrator, schema)?;
@@ -1267,10 +1292,24 @@ fn store_id(workspace: &Workspace) -> Result<StoreId, Box<dyn Error>> {
 #[test]
 fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
     let workspace = migrated()?;
-    let replacement = migrated()?;
+    let replacement = Workspace::new()?;
     let (schema, other) = (workspace.schema.as_str(), replacement.schema.as_str());
     let moved = format!("{schema}_moved");
+    let swap =
+        format!("ALTER SCHEMA {schema} RENAME TO {moved}; ALTER SCHEMA {other} RENAME TO {schema}");
+    let restore =
+        format!("ALTER SCHEMA {schema} RENAME TO {other}; ALTER SCHEMA {moved} RENAME TO {schema}");
     let mut admin = workspace.admin()?;
+    // Migrate the replacement under the workspace name: the slug guard SQL
+    // holds that name, so the replacement passes the catalog checks there.
+    admin
+        .batch_execute(&swap)
+        .map_err(safe("give the replacement the workspace name"))?;
+    let migrated_replacement = migrate(&replacement.migrator_config(), NoTls, schema);
+    admin
+        .batch_execute(&restore)
+        .map_err(safe("restore the workspace names"))?;
+    migrated_replacement?;
     // The replacement is readable and valid, so only the relation check can refuse it.
     admin
         .batch_execute(&format!(
@@ -1289,9 +1328,7 @@ fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
         let mut rename = admin.transaction().map_err(safe("start the rename"))?;
         rename
             .batch_execute(&format!(
-                "LOCK TABLE {schema}.statuses IN ACCESS EXCLUSIVE MODE; \
-                 ALTER SCHEMA {schema} RENAME TO {moved}; \
-                 ALTER SCHEMA {other} RENAME TO {schema}"
+                "LOCK TABLE {schema}.statuses IN ACCESS EXCLUSIVE MODE; {swap}"
             ))
             .map_err(safe("move the workspace name"))?;
         let open = scope.spawn(move || open_runtime(&mut runtime, schema, None));
@@ -1318,9 +1355,7 @@ fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
     });
     // Restore the names, so each fixture drops its own schema.
     admin
-        .batch_execute(&format!(
-            "ALTER SCHEMA {schema} RENAME TO {other}; ALTER SCHEMA {moved} RENAME TO {schema}"
-        ))
+        .batch_execute(&restore)
         .map_err(safe("restore the workspace names"))?;
     let (waited, result) = result?;
     assert!(waited, "runtime open did not wait for the rename");

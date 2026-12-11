@@ -203,7 +203,7 @@ JOIN pg_catalog.pg_class aliases ON aliases.relnamespace OPERATOR(pg_catalog.=) 
 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
   AND p.proname OPERATOR(pg_catalog.=) 'guard_board_slug'::pg_catalog.name
 UNION ALL
-SELECT ARRAY['acl', 'board_slug_locks', (NOT EXISTS (
+SELECT ARRAY['acl', c.relname::pg_catalog.text, (NOT EXISTS (
     SELECT 1 FROM pg_catalog.aclexplode(c.relacl) AS acl
     WHERE acl.grantee OPERATOR(pg_catalog.<>) c.relowner
     UNION ALL
@@ -215,7 +215,8 @@ SELECT ARRAY['acl', 'board_slug_locks', (NOT EXISTS (
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
-  AND c.relname OPERATOR(pg_catalog.=) 'board_slug_locks'::pg_catalog.name
+  AND c.relname OPERATOR(pg_catalog.=) ANY (ARRAY['board_slug_locks', 'migration_lock']::pg_catalog.name[])
+  AND c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog."char"
 "#;
 
 /// The expected catalog rows for migration 0001.
@@ -676,6 +677,7 @@ table|statuses|r|p|false|false
 /// The additional catalog rows for migration 0004.
 const V4_FACTS: &str = "
 acl|board_slug_locks|true
+acl|migration_lock|true
 column|board_slug_locks|1|slug|text|true||||pg_catalog.C
 constraint|board_slug_locks|board_slug_locks_pkey|p|{1}|true|false|false|||||||
 function|guard_board_slug|plpgsql|true
@@ -801,8 +803,15 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 ///
 /// Opens a dedicated connection with `config` and `tls`. Requires PostgreSQL
 /// 17 and UTF8 encoding. Provision the schema with an empty `migration_lock`
-/// table owned by the migrator. Do not grant any privileges on that table to
-/// runtime roles or `PUBLIC`. The 5 s lock timeout bounds each lock wait,
+/// table owned by the migrator. Grant the runtime role access only to the 19
+/// ported tables by name: `agents`, `board_aliases`, `board_members`,
+/// `board_watches`, `boards`, `deliveries`, `delivery_channels`, `events`,
+/// `hook_cursors`, `idempotency`, `inbox_events`, `inbox_overflow_items`,
+/// `inbox_overflow_topics`, `instruction_revisions`, `labels`, `messages`,
+/// `meta`, `settings` and `statuses`. Never grant any privilege on
+/// `migration_lock` or `board_slug_locks` to another role or `PUBLIC`, so do
+/// not use a schema-wide `GRANT ... ON ALL TABLES IN SCHEMA`. The verifier
+/// refuses a workspace with such a grant. The 5 s lock timeout bounds each lock wait,
 /// not total lock hold time. A lock wait can return [`MigrateError::LockTimeout`].
 ///
 /// The schema owner (the migrating role) is trusted. The verifier detects

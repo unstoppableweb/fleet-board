@@ -17,7 +17,15 @@ inheritance are controlled by the owner.
 
 `open_runtime` uses the same verifier in a read-only transaction. It checks
 one explicit workspace and returns its stored identity. The runtime role
-needs read access to the 19 ported tables. The verifier takes `ACCESS SHARE`
+needs read access to the 19 ported tables: `agents`, `board_aliases`,
+`board_members`, `board_watches`, `boards`, `deliveries`,
+`delivery_channels`, `events`, `hook_cursors`, `idempotency`,
+`inbox_events`, `inbox_overflow_items`, `inbox_overflow_topics`,
+`instruction_revisions`, `labels`, `messages`, `meta`, `settings` and
+`statuses`. Grant them by name. Never grant any privilege on
+`migration_lock` or `board_slug_locks` to the runtime role, another role or
+`PUBLIC`, so do not use `GRANT ... ON ALL TABLES IN SCHEMA`. The verifier
+refuses a workspace with such a grant. The verifier takes `ACCESS SHARE`
 locks on those tables before it reads the catalog and metadata, so it sees
 changes from any `ACCESS EXCLUSIVE` lock holder it had to wait for. Each lock
 wait stops after 5 s with a retryable `LockTimeout`. It reads `meta` only from
