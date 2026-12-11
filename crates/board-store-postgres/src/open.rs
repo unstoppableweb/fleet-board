@@ -6,7 +6,8 @@ use board_core::StoreId;
 use postgres::{Client, IsolationLevel};
 
 use crate::migrate::{
-    MigrateError, check_server_settings, set_verifier_settings, valid_schema_name, verify_v1_schema,
+    CURRENT_VERSION, MigrateError, check_server_settings, set_verifier_settings, valid_schema_name,
+    verify_schema,
 };
 
 /// Why a runtime session could not read a current workspace's identity.
@@ -70,8 +71,13 @@ pub fn open_runtime(client: &mut Client, schema: &str) -> Result<StoreId, Runtim
         _ => RuntimeOpenError::MetadataUnreadable,
     })?;
     set_verifier_settings(&mut transaction).map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
-    let store_id = verify_v1_schema(&mut transaction, schema, &format!("\"{schema}\".meta"))
-        .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
+    let store_id = verify_schema(
+        &mut transaction,
+        schema,
+        &format!("\"{schema}\".meta"),
+        &CURRENT_VERSION.to_string(),
+    )
+    .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
     transaction
         .commit()
         .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;

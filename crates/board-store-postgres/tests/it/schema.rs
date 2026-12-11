@@ -1,6 +1,5 @@
-//! The checks of PostgreSQL migration 0001: a clean install, the refusal of
-//! a newer version, the role isolation of a workspace, and live parity with
-//! the SQLite schema of the same tables.
+//! Checks for PostgreSQL migrations: clean install, upgrade, refusal of a
+//! newer version, workspace isolation, and live parity with SQLite.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,8 +19,28 @@ use crate::{
     harness::{TestResult, connect, safe, server_config},
 };
 
-/// The tables that PostgreSQL migration 0001 ports from SQLite schema 43.
-const PORTED: [&str; 5] = ["agents", "events", "inbox_events", "messages", "meta"];
+/// The tables that PostgreSQL migrations port from SQLite schema 43.
+const PORTED: [&str; 19] = [
+    "agents",
+    "board_aliases",
+    "board_members",
+    "board_watches",
+    "boards",
+    "deliveries",
+    "delivery_channels",
+    "events",
+    "hook_cursors",
+    "idempotency",
+    "inbox_events",
+    "inbox_overflow_items",
+    "inbox_overflow_topics",
+    "instruction_revisions",
+    "labels",
+    "messages",
+    "meta",
+    "settings",
+    "statuses",
+];
 
 const INSUFFICIENT_PRIVILEGE: &str = "SQLSTATE 42501";
 const UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
@@ -51,6 +70,53 @@ fn migrated() -> Result<Workspace, Box<dyn Error>> {
     let workspace = Workspace::new()?;
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     workspace.grant_runtime_access()?;
+    Ok(workspace)
+}
+
+fn version_one_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = Workspace::new()?;
+    let mut migrator = workspace.migrator()?;
+    let mut setup = migrator
+        .transaction()
+        .map_err(safe("start version 1 setup"))?;
+    setup
+        .batch_execute(&format!(
+            "SET LOCAL search_path TO {}, pg_catalog, pg_temp",
+            workspace.schema
+        ))
+        .map_err(safe("set the version 1 search path"))?;
+    setup
+        .batch_execute(include_str!("../../migrations/0001_replica_inputs.sql"))
+        .map_err(safe("apply migration 0001"))?;
+    setup
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('postgres_schema', '1'), ('store_id', $1)",
+            &[&StoreId::new().to_string()],
+        )
+        .map_err(safe("write version 1 metadata"))?;
+    setup.commit().map_err(safe("commit version 1 setup"))?;
+    Ok(workspace)
+}
+
+fn version_two_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = version_one_workspace()?;
+    let mut migrator = workspace.migrator()?;
+    let mut setup = migrator
+        .transaction()
+        .map_err(safe("start version 2 setup"))?;
+    setup
+        .batch_execute(&format!(
+            "SET LOCAL search_path TO {}, pg_catalog, pg_temp",
+            workspace.schema
+        ))
+        .map_err(safe("set the version 2 search path"))?;
+    setup
+        .batch_execute(include_str!("../../migrations/0002_operational_tables.sql"))
+        .map_err(safe("apply migration 0002"))?;
+    setup
+        .batch_execute("UPDATE meta SET value = '2' WHERE key = 'postgres_schema'")
+        .map_err(safe("write version 2 metadata"))?;
+    setup.commit().map_err(safe("commit version 2 setup"))?;
     Ok(workspace)
 }
 
@@ -167,10 +233,10 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     assert!(non_superuser, "the test migrator must not be a superuser");
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 1);
+    assert_eq!(CURRENT_VERSION, 3);
     assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("1"),
-        "meta does not record PostgreSQL schema version 1"
+        first.get("postgres_schema").map(String::as_str) == Some("3"),
+        "meta does not record PostgreSQL schema version 3"
     );
     assert!(
         first.get("sqlite_schema").map(String::as_str) == Some("43"),
@@ -215,6 +281,190 @@ fn a_nonempty_fresh_workspace_is_refused_without_changes() -> TestResult {
 }
 
 #[test]
+fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = version_one_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&insert_agent(schema, "agent_a", "Alice", 1))
+        .map_err(safe("insert a version 1 agent"))?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data) \
+                VALUES (1, 1, 1, 'agent_a', 'Alice', 'agent_registered', '{{}}'); \
+             INSERT INTO {schema}.messages (id, recipient, body, kind, created_at, data) \
+                VALUES ('message_a', 'agent_a', 'fixture message', 'message', 1, '{{}}'); \
+             INSERT INTO {schema}.inbox_events (recipient, seq, tag, at, kind, data) \
+                VALUES ('agent_a', 1, 1, 1, 'message_received', '{{}}');"
+        ))
+        .map_err(safe("insert version 1 replica rows"))?;
+    let replica_rows = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(agent)::text FROM {schema}.agents agent), \
+                                  (SELECT to_jsonb(event)::text FROM {schema}.events event), \
+                                  (SELECT to_jsonb(message)::text FROM {schema}.messages message), \
+                                  (SELECT to_jsonb(inbox)::text FROM {schema}.inbox_events inbox)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the replica rows"))?
+            .try_get(0)
+            .map_err(safe("read the replica rows"))
+    };
+    let before = replica_rows(&mut migrator)?;
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), "3".into());
+
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert!(
+            meta(&mut migrator, schema)? == expected_meta,
+            "migration did not update only the PostgreSQL schema version to 3"
+        );
+        assert!(
+            replica_rows(&mut migrator)? == before,
+            "migration changed existing replica rows"
+        );
+        assert!(
+            tables(&mut migrator, schema)? == PORTED,
+            "the upgraded workspace does not hold exactly the ported tables"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_corrupt_version_one_workspace_is_not_upgraded() -> TestResult {
+    let workspace = version_one_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.agents DROP CONSTRAINT agents_pkey CASCADE"
+        ))
+        .map_err(safe("drop the version 1 primary key"))?;
+    let prior_meta = meta(&mut migrator, schema)?;
+    let prior_tables = tables(&mut migrator, schema)?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted a corrupt version 1 workspace"
+    );
+    assert!(
+        meta(&mut migrator, schema)? == prior_meta,
+        "metadata changed"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == prior_tables,
+        "tables changed"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = version_two_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&insert_agent(schema, "agent_a", "Alice", 1))
+        .map_err(safe("insert a version 2 agent"))?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.hook_cursors (agent, session, seq) VALUES ('agent_a', 's1', 7)"
+        ))
+        .map_err(safe("insert a version 2 hook cursor"))?;
+
+    let existing_rows = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(agent)::text FROM {schema}.agents agent), \
+                                  (SELECT to_jsonb(hook)::text FROM {schema}.hook_cursors hook)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the version 2 rows"))?
+            .try_get(0)
+            .map_err(safe("read the version 2 rows"))
+    };
+    let before = existing_rows(&mut migrator)?;
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), "3".into());
+
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert!(
+            meta(&mut migrator, schema)? == expected_meta,
+            "the version 2 migration did not update only the PostgreSQL version to 3"
+        );
+        assert!(
+            existing_rows(&mut migrator)? == before,
+            "the version 2 migration changed existing rows"
+        );
+        assert!(
+            tables(&mut migrator, schema)? == PORTED,
+            "the version 2 migration did not leave exactly the ported tables"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_corrupt_version_two_workspace_is_not_upgraded() -> TestResult {
+    let workspace = version_two_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!("DROP INDEX {schema}.deliveries_live_head_lane"))
+        .map_err(safe("drop a version 2 index"))?;
+    let before_meta = meta(&mut migrator, schema)?;
+    let before_tables = tables(&mut migrator, schema)?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted a corrupt version 2 workspace"
+    );
+    assert!(
+        meta(&mut migrator, schema)? == before_meta,
+        "the refused version 2 upgrade changed metadata"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == before_tables,
+        "the refused version 2 upgrade changed the tables"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_version_two_workspace_with_a_noncanonical_marker_is_not_upgraded() -> TestResult {
+    let workspace = version_two_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "UPDATE {schema}.meta SET value = '02' WHERE key = 'postgres_schema'"
+        ))
+        .map_err(safe("set a noncanonical version 2 marker"))?;
+    let before_meta = meta(&mut migrator, schema)?;
+    let before_tables = tables(&mut migrator, schema)?;
+    let result = migrate(&workspace.migrator_config(), NoTls, schema);
+    assert!(
+        meta(&mut migrator, schema)? == before_meta,
+        "the version 2 migration changed metadata with a noncanonical marker"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == before_tables,
+        "the version 2 migration changed tables with a noncanonical marker"
+    );
+    assert!(
+        result == Err(MigrateError::SchemaCorrupt),
+        "the version 2 migration did not reject a noncanonical marker"
+    );
+    Ok(())
+}
+
+#[test]
 fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
     for definition in [
         "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"",
@@ -244,13 +494,20 @@ fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
 }
 
 #[test]
-fn current_workspaces_refuse_a_dropped_unique_index() -> TestResult {
-    assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")
+fn current_workspaces_refuse_a_dropped_index() -> TestResult {
+    assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")?;
+    assert_current_workspace_refuses("DROP INDEX {schema}.deliveries_live_head_lane")?;
+    assert_current_workspace_refuses("DROP INDEX {schema}.statuses_duplicate_role")
 }
 
 #[test]
 fn current_workspaces_refuse_a_dropped_constraint() -> TestResult {
-    assert_current_workspace_refuses("ALTER TABLE {schema}.events DROP CONSTRAINT events_via_check")
+    assert_current_workspace_refuses(
+        "ALTER TABLE {schema}.events DROP CONSTRAINT events_via_check",
+    )?;
+    assert_current_workspace_refuses(
+        "ALTER TABLE {schema}.board_watches DROP CONSTRAINT board_watches_level_check",
+    )
 }
 
 #[test]
@@ -263,6 +520,8 @@ fn current_workspaces_refuse_a_workspace_collation() -> TestResult {
         "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
             ALTER TABLE {schema}.agents ALTER COLUMN display_name \
                 TYPE pg_catalog.text COLLATE {schema}.\"C\"",
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
+            ALTER TABLE {schema}.boards ALTER COLUMN slug TYPE pg_catalog.text COLLATE {schema}.\"C\"",
     ] {
         assert_current_workspace_refuses(change)?;
     }
@@ -272,23 +531,27 @@ fn current_workspaces_refuse_a_workspace_collation() -> TestResult {
 #[test]
 fn current_workspaces_refuse_row_level_security() -> TestResult {
     assert_current_workspace_refuses("ALTER TABLE {schema}.messages ENABLE ROW LEVEL SECURITY")?;
-    assert_current_workspace_refuses("ALTER TABLE {schema}.messages FORCE ROW LEVEL SECURITY")
+    assert_current_workspace_refuses("ALTER TABLE {schema}.messages FORCE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.deliveries ENABLE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.deliveries FORCE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.boards ENABLE ROW LEVEL SECURITY")
 }
 
 #[test]
 fn current_workspaces_refuse_disabled_foreign_key_triggers() -> TestResult {
-    let workspace = migrated()?;
-    let schema = &workspace.schema;
-    workspace
-        .admin()?
-        .batch_execute(&format!(
-            "ALTER TABLE {schema}.messages DISABLE TRIGGER ALL"
-        ))
-        .map_err(safe("disable foreign key triggers"))?;
-    assert!(
-        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
-        "migration accepted disabled foreign key triggers"
-    );
+    for table in ["messages", "deliveries", "board_watches"] {
+        let workspace = migrated()?;
+        let schema = &workspace.schema;
+        workspace
+            .admin()?
+            .batch_execute(&format!("ALTER TABLE {schema}.{table} DISABLE TRIGGER ALL"))
+            .map_err(safe("disable foreign key triggers"))?;
+        assert!(
+            migrate(&workspace.migrator_config(), NoTls, schema)
+                == Err(MigrateError::SchemaCorrupt),
+            "migration accepted disabled foreign key triggers"
+        );
+    }
     Ok(())
 }
 
@@ -302,7 +565,7 @@ fn assert_current_workspace_refuses(change: &str) -> TestResult {
     let before = meta(&mut migrator, schema)?;
     assert!(
         migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
-        "migration accepted a changed v1 schema"
+        "migration accepted a changed current schema"
     );
     assert!(
         meta(&mut migrator, schema)? == before,
@@ -312,7 +575,7 @@ fn assert_current_workspace_refuses(change: &str) -> TestResult {
 }
 
 #[test]
-fn a_current_workspace_must_have_all_five_tables() -> TestResult {
+fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -329,7 +592,10 @@ fn a_current_workspace_must_have_all_five_tables() -> TestResult {
         "runtime open accepted a current workspace with a missing table"
     );
     assert!(
-        tables(&mut migrator, schema)? == ["agents", "inbox_events", "messages", "meta"],
+        tables(&mut migrator, schema)?
+            .iter()
+            .map(String::as_str)
+            .eq(PORTED.into_iter().filter(|&table| table != "events")),
         "migration changed the incomplete schema"
     );
     Ok(())
@@ -359,7 +625,7 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             MigrateError::VersionUnreadable,
         ),
         (
-            "UPDATE {meta} SET value = '01' WHERE key = 'postgres_schema'",
+            "UPDATE {meta} SET value = '03' WHERE key = 'postgres_schema'",
             MigrateError::SchemaCorrupt,
         ),
     ] {
@@ -532,16 +798,16 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '2' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '4' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 2"))?;
+        .map_err(safe("set version 4"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 2 }),
+        result == Err(MigrateError::Newer { found: 4 }),
         "migration did not refuse the newer version"
     );
     assert_eq!(
@@ -811,6 +1077,78 @@ fn agent_names_fold_ascii_case_only_on_both_backends() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn board_catalog_names_fold_ascii_case_only_on_both_backends() -> TestResult {
+    const INSERT_BOARD: &str = "INSERT INTO boards \
+        (id, slug, name, description, instructions, instructions_version, version, \
+         created_by, created_at, updated_at, data) \
+        VALUES ($1, $2, 'Board', '', '', 1, 1, 'catalog_agent', 1, 1, '{}')";
+    const INSERT_AGENT: &str = "INSERT INTO agents \
+        (id, name, token_sha256, kind, state, created_at, data) \
+        VALUES ('catalog_agent', 'Catalog Agent', $1, 'agent', 'active', 1, '{}')";
+    let workspace = Workspace::new()?;
+    let mut postgres = workspace.migrator()?;
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+    postgres
+        .batch_execute(&format!(
+            "SET search_path TO {}, pg_catalog",
+            workspace.schema
+        ))
+        .map_err(safe("set the catalog search path"))?;
+    let (sqlite, _directory) = live_sqlite()?;
+    sqlite
+        .execute_batch("PRAGMA foreign_keys = ON")
+        .map_err(|_| "enable SQLite foreign keys")?;
+    let digest = vec![1_u8; 32];
+    postgres
+        .execute(INSERT_AGENT, &[&digest])
+        .map_err(safe("insert a PostgreSQL catalog agent"))?;
+    sqlite
+        .execute(INSERT_AGENT, [&digest])
+        .map_err(|_| "insert a SQLite catalog agent")?;
+
+    let ids = ["b1", "b2", "b3", "b4"];
+    for (insert, ids, names) in [
+        (
+            INSERT_BOARD,
+            ids,
+            ["Capital", "capital", "Équipe", "équipe"],
+        ),
+        (
+            "INSERT INTO board_aliases (board_id, slug) VALUES ($1, $2)",
+            ["b1"; 4],
+            ["Old", "old", "Époque", "époque"],
+        ),
+        (
+            "INSERT INTO statuses (id, name, board_id, kind, category, position, data) \
+             VALUES ($1, $2, 'b1', 'task', 'todo', 1, '{}')",
+            ids,
+            ["Ready", "ready", "État", "état"],
+        ),
+    ] {
+        for ((id, name), duplicate) in ids.into_iter().zip(names).zip([false, true, false, false]) {
+            let postgres_result = postgres.execute(insert, &[&id, &name]);
+            let sqlite_result = sqlite.execute(insert, [id, name]);
+            if duplicate {
+                assert!(
+                    sqlstate(postgres_result).as_deref() == Some(UNIQUE_VIOLATION),
+                    "PostgreSQL did not reject an ASCII case duplicate"
+                );
+                assert!(
+                    matches!(sqlite_result, Err(rusqlite::Error::SqliteFailure(error, _))
+                        if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                            || error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
+                    "SQLite did not reject an ASCII case duplicate"
+                );
+            } else {
+                postgres_result.map_err(safe("insert a distinct PostgreSQL catalog entry"))?;
+                sqlite_result.map_err(|_| "insert a distinct SQLite catalog entry")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // Live parity. The SQLite side comes from a store that its own migrations
 // built, so a SQLite change to a ported table fails this test until a
 // PostgreSQL migration follows. Both backends state each table as the same
@@ -830,8 +1168,28 @@ const EQUIVALENT: &[(&str, &str)] = &[
     ),
     ("redactedin(0,1)", "redacted=any(array[0,1])"),
     (
+        "lanein('immediate','digest')",
+        "lane=any(array['immediate','digest'])",
+    ),
+    (
+        "statein('pending','retrying','in_flight')",
+        "state=any(array['pending','retrying','in_flight'])",
+    ),
+    (
         "json_extract(data,'$.data.message.ref.item')",
         "data::jsonb#>>'{data,message,ref,item}'",
+    ),
+    (
+        "rolein('admin','member')",
+        "role=any(array['admin','member'])",
+    ),
+    (
+        "levelin('new','all','none')",
+        "level=any(array['new','all','none'])",
+    ),
+    (
+        "kindin('task','project')",
+        "kind=any(array['task','project'])",
     ),
 ];
 
@@ -1358,6 +1716,13 @@ fn sqlite_foreign_keys(
 
 /// The SQLite facts of `table`, and the names of its named indexes.
 /// PostgreSQL assigns `events.seq` in the writer to avoid gaps on rollback.
+fn ported_nocase(table: &str, column: &str) -> bool {
+    matches!(
+        (table, column),
+        ("agents" | "statuses", "name") | ("boards" | "board_aliases", "slug")
+    )
+}
+
 fn sqlite_facts(
     db: &rusqlite::Connection,
     table: &str,
@@ -1421,8 +1786,9 @@ fn sqlite_facts(
             .map_or("BINARY", |pair| pair[1]);
         let declared = sqlite_identifier(declared).to_ascii_uppercase();
         let collation = match (table, row[0].as_str(), row[1].as_str(), declared.as_str()) {
-            ("agents", "name", "TEXT", "NOCASE") => "C",
-            ("agents", "name", "TEXT", other) => other,
+            (table, column, "TEXT", declared) if ported_nocase(table, column) => {
+                if declared == "NOCASE" { "C" } else { declared }
+            }
             ("agents", "harness_ref", "TEXT", "BINARY") => "",
             (_, _, "TEXT", "BINARY") => "C",
             (_, _, _, "BINARY") => "",
@@ -1472,8 +1838,7 @@ fn sqlite_facts(
         "SELECT il.name, CAST(il.\"unique\" AS TEXT), il.origin, coalesce(m.sql, ''), \
                 CAST(il.partial AS TEXT) \
          FROM pragma_index_list(?1) AS il \
-         LEFT JOIN sqlite_master AS m ON m.type = 'index' AND m.name = il.name \
-         WHERE il.origin <> 'pk'",
+         LEFT JOIN sqlite_master AS m ON m.type = 'index' AND m.name = il.name",
         table,
     )? {
         let (name, index_sql) = (&row[0], &row[3]);
@@ -1485,9 +1850,14 @@ fn sqlite_facts(
              FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno",
             name,
         )?;
+        // PostgreSQL keeps the raw primary key and enforces NOCASE in a second index.
+        if row[2] == "pk" && !rows.iter().any(|key| key[3] == "NOCASE") {
+            continue;
+        }
         let mut keys = Vec::new();
         for key in &rows {
             let expression = key[0] == "-2";
+            let folded = key[3] == "NOCASE" && ported_nocase(table, &key[1]);
             let (base, collation) = match (key[0].as_str(), key[1].as_str(), key[3].as_str()) {
                 // shortcut: an expression key is read from the written list,
                 // so only a one-key expression index is supported. Another
@@ -1495,17 +1865,15 @@ fn sqlite_facts(
                 ("-2", _, "BINARY") if rows.len() == 1 => (written, "C"),
                 ("-2", _, collation) if rows.len() == 1 => (written, collation),
                 ("-2", _, _) => return Err("unsupported SQLite expression index".into()),
-                (_, "name", "NOCASE") if table == "agents" => ("lower(name COLLATE \"C\")", "C"),
+                (_, "name", _) if folded => ("lower(name COLLATE \"C\")", "C"),
+                (_, "slug", _) if folded => ("lower(slug COLLATE \"C\")", "C"),
                 (_, name, "BINARY") if text_columns.contains(name) => (name, "C"),
                 (_, name, "BINARY") => (name, ""),
                 (_, name, collation) => (name, collation),
             };
             let descending = key[2] == "1";
             let order = if descending { " desc" } else { "" };
-            let nulls = if expression
-                || nullable_columns.contains(key[1].as_str())
-                || (table == "agents" && key[1] == "name" && key[3] == "NOCASE")
-            {
+            let nulls = if expression || folded || nullable_columns.contains(key[1].as_str()) {
                 if descending { "last" } else { "first" }
             } else {
                 ""
@@ -1523,8 +1891,13 @@ fn sqlite_facts(
     facts.insert("indexes", sorted(indexes));
 
     facts.insert("checks", sqlite_checks(&clauses));
+    // Group C adds only these four deferred SQLite board slug triggers.
     let triggers = "SELECT CAST(count(*) AS TEXT) FROM sqlite_master \
-                    WHERE type = 'trigger' AND tbl_name = ?1";
+                    WHERE type = 'trigger' AND tbl_name = ?1 \
+                    AND NOT ((tbl_name = 'boards' AND name IN ( \
+                        'boards_slug_not_alias_insert', 'boards_slug_not_alias_update')) \
+                    OR (tbl_name = 'board_aliases' AND name IN ( \
+                        'board_aliases_not_current_slug_insert', 'board_aliases_not_current_slug_update')))";
     facts.insert("triggers", sqlite_rows(db, triggers, table)?.concat());
     Ok((facts, named))
 }

@@ -14,9 +14,11 @@ use postgres::{
 };
 
 const V1_SQL: &str = include_str!("../migrations/0001_replica_inputs.sql");
+const V2_SQL: &str = include_str!("../migrations/0002_operational_tables.sql");
+const V3_SQL: &str = include_str!("../migrations/0003_boards_and_catalog.sql");
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = 1;
+pub const CURRENT_VERSION: i64 = 3;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -47,14 +49,19 @@ SELECT EXISTS (
 )
 "#;
 
-const V1_CATALOG_FACTS: &str = r#"
+macro_rules! catalog_facts {
+    ($tables:literal) => {
+        concat!(
+            r#"
 WITH ported AS (
     SELECT c.oid, c.relname::pg_catalog.text AS name, c.relkind, c.relpersistence, c.relnamespace,
            c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
     WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
-      AND c.relname OPERATOR(pg_catalog.=) ANY (ARRAY['meta', 'agents', 'events', 'messages', 'inbox_events']::pg_catalog.name[])
+      AND c.relname OPERATOR(pg_catalog.=) ANY (ARRAY["#,
+            $tables,
+            r#"]::pg_catalog.name[])
 ), collations AS (
     SELECT c.oid, n.nspname::pg_catalog.text OPERATOR(pg_catalog.||) '.'
                OPERATOR(pg_catalog.||) c.collname::pg_catalog.text AS name
@@ -127,7 +134,22 @@ CROSS JOIN LATERAL pg_catalog.unnest(i.indclass::pg_catalog.oid[]) WITH ORDINALI
 JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) k.oid
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) op.opcnamespace
 LEFT JOIN collations co ON co.oid OPERATOR(pg_catalog.=) i.indcollation[k.pos OPERATOR(pg_catalog.-) 1]
-"#;
+"#
+        )
+    };
+}
+
+const V1_CATALOG_FACTS: &str =
+    catalog_facts!("'meta', 'agents', 'events', 'messages', 'inbox_events'");
+const V2_CATALOG_FACTS: &str = catalog_facts!(
+    "'meta', 'agents', 'events', 'messages', 'inbox_events', 'settings', 'idempotency', \
+     'hook_cursors', 'inbox_overflow_topics', 'inbox_overflow_items', 'delivery_channels', 'deliveries'"
+);
+const V3_CATALOG_FACTS: &str = catalog_facts!(
+    "'meta', 'agents', 'events', 'messages', 'inbox_events', 'settings', 'idempotency', \
+     'hook_cursors', 'inbox_overflow_topics', 'inbox_overflow_items', 'delivery_channels', 'deliveries', \
+     'boards', 'board_members', 'board_aliases', 'statuses', 'board_watches', 'labels', 'instruction_revisions'"
+);
 
 /// The expected catalog rows for migration 0001.
 const V1_FACTS: &str = r#"
@@ -295,6 +317,295 @@ table|messages|r|p|false|false
 table|meta|r|p|false|false
 "#;
 
+/// The catalog rows that migration 0002 adds to [`V1_FACTS`].
+const V2_FACTS: &str = "
+column|deliveries|1|seq|bigint|true||a||
+column|deliveries|2|channel_id|text|true||||pg_catalog.C
+column|deliveries|3|message_id|text|true||||pg_catalog.C
+column|deliveries|4|state|text|true|'pending'::text|||pg_catalog.C
+column|deliveries|5|created_at|bigint|true||||
+column|deliveries|6|next_at|bigint|true||||
+column|deliveries|7|batch_key|text|false||||pg_catalog.C
+column|deliveries|8|batch_data|text|false||||pg_catalog.C
+column|deliveries|9|attempt|bigint|true|(0)::bigint|||
+column|deliveries|10|started_at|bigint|false||||
+column|deliveries|11|finished_at|bigint|false||||
+column|deliveries|12|failing_ms|bigint|true|(0)::bigint|||
+column|deliveries|13|interval_at|bigint|false||||
+column|deliveries|14|waits|bigint|true|(0)::bigint|||
+column|deliveries|15|lane|text|true|'immediate'::text|||pg_catalog.C
+column|delivery_channels|1|id|text|true||||pg_catalog.C
+column|delivery_channels|2|agent|text|true||||pg_catalog.C
+column|delivery_channels|3|active|bigint|true|(1)::bigint|||
+column|delivery_channels|4|state|text|true|'ok'::text|||pg_catalog.C
+column|delivery_channels|5|consecutive_dead|bigint|true|(0)::bigint|||
+column|delivery_channels|6|data|text|true||||pg_catalog.C
+column|delivery_channels|7|next_probe_at|bigint|false||||
+column|delivery_channels|8|pending_session|text|false||||pg_catalog.C
+column|delivery_channels|9|repoint_refused|text|false||||pg_catalog.C
+column|hook_cursors|1|agent|text|true||||pg_catalog.C
+column|hook_cursors|2|session|text|true||||pg_catalog.C
+column|hook_cursors|3|seq|bigint|true|(0)::bigint|||
+column|idempotency|1|agent|text|true||||pg_catalog.C
+column|idempotency|2|key|text|true||||pg_catalog.C
+column|idempotency|3|method|text|true||||pg_catalog.C
+column|idempotency|4|fingerprint|text|true||||pg_catalog.C
+column|idempotency|5|result|text|true||||pg_catalog.C
+column|idempotency|6|cursor|text|true||||pg_catalog.C
+column|idempotency|7|created_at|bigint|true||||
+column|idempotency|8|inbox_cursor|text|false||||pg_catalog.C
+column|inbox_overflow_items|1|recipient|text|true||||pg_catalog.C
+column|inbox_overflow_items|2|item|text|true||||pg_catalog.C
+column|inbox_overflow_items|3|board_slug|text|true||||pg_catalog.C
+column|inbox_overflow_items|4|number|bigint|true||||
+column|inbox_overflow_items|5|count|bigint|true||||
+column|inbox_overflow_topics|1|recipient|text|true||||pg_catalog.C
+column|inbox_overflow_topics|2|topic|text|true||||pg_catalog.C
+column|inbox_overflow_topics|3|count|bigint|true||||
+column|settings|1|key|text|true||||pg_catalog.C
+column|settings|2|value|text|true||||pg_catalog.C
+constraint|deliveries|deliveries_channel_id_fkey|f|{2}|true|false|false||delivery_channels|true|{1}|a|a|s
+constraint|deliveries|deliveries_channel_id_message_id_key|u|{2,3}|true|false|false|||||||
+constraint|deliveries|deliveries_lane_check|c|{15}|true|false|false|(lane = ANY (ARRAY['immediate'::text, 'digest'::text]))||||||
+constraint|deliveries|deliveries_pkey|p|{1}|true|false|false|||||||
+constraint|delivery_channels|delivery_channels_agent_fkey|f|{2}|true|false|false||agents|true|{1}|a|a|s
+constraint|delivery_channels|delivery_channels_pkey|p|{1}|true|false|false|||||||
+constraint|hook_cursors|hook_cursors_agent_fkey|f|{1}|true|false|false||agents|true|{1}|a|a|s
+constraint|hook_cursors|hook_cursors_pkey|p|{1,2}|true|false|false|||||||
+constraint|idempotency|idempotency_agent_fkey|f|{1}|true|false|false||agents|true|{1}|a|a|s
+constraint|idempotency|idempotency_pkey|p|{1,2}|true|false|false|||||||
+constraint|inbox_overflow_items|inbox_overflow_items_pkey|p|{1,2}|true|false|false|||||||
+constraint|inbox_overflow_items|inbox_overflow_items_recipient_fkey|f|{1}|true|false|false||agents|true|{1}|a|a|s
+constraint|inbox_overflow_topics|inbox_overflow_topics_pkey|p|{1,2}|true|false|false|||||||
+constraint|inbox_overflow_topics|inbox_overflow_topics_recipient_fkey|f|{1}|true|false|false||agents|true|{1}|a|a|s
+constraint|settings|settings_pkey|p|{1}|true|false|false|||||||
+fk_triggers|deliveries|deliveries_channel_id_fkey|4|true
+fk_triggers|delivery_channels|delivery_channels_agent_fkey|4|true
+fk_triggers|hook_cursors|hook_cursors_agent_fkey|4|true
+fk_triggers|idempotency|idempotency_agent_fkey|4|true
+fk_triggers|inbox_overflow_items|inbox_overflow_items_recipient_fkey|4|true
+fk_triggers|inbox_overflow_topics|inbox_overflow_topics_recipient_fkey|4|true
+index|deliveries|deliveries_batch|btree|false|false|true|7 4|2 0||
+index|deliveries|deliveries_batch_data|btree|false|false|true|1|0||(batch_data IS NOT NULL)
+index|deliveries|deliveries_channel_id_message_id_key|btree|true|false|true|2 3|0 0||
+index|deliveries|deliveries_channel_order|btree|false|false|true|2 4 1|0 0 0||
+index|deliveries|deliveries_due|btree|false|false|true|4 6 1|0 0 0||
+index|deliveries|deliveries_lease|btree|false|false|true|10|2||(state = 'in_flight'::text)
+index|deliveries|deliveries_live_head_lane|btree|false|false|true|2 15 1|0 0 0||(state = ANY (ARRAY['pending'::text, 'retrying'::text, 'in_flight'::text]))
+index|deliveries|deliveries_message|btree|false|false|true|3 4|0 0||
+index|deliveries|deliveries_pkey|btree|true|true|true|1|0||
+index|deliveries|deliveries_retention|btree|false|false|true|4 11|0 2||
+index|delivery_channels|delivery_channels_agent|btree|false|false|true|2 3 1|0 0 0||
+index|delivery_channels|delivery_channels_pkey|btree|true|true|true|1|0||
+index|delivery_channels|delivery_channels_probe_due|btree|false|false|true|7|2||((state = 'degraded'::text) AND (active = (1)::bigint))
+index|delivery_channels|delivery_channels_ready|btree|false|false|true|3 4 1|0 0 0||
+index|hook_cursors|hook_cursors_pkey|btree|true|true|true|1 2|0 0||
+index|idempotency|idempotency_age|btree|false|false|true|7|0||
+index|idempotency|idempotency_method|btree|false|false|true|3|0||
+index|idempotency|idempotency_pkey|btree|true|true|true|1 2|0 0||
+index|inbox_overflow_items|inbox_overflow_items_pkey|btree|true|true|true|1 2|0 0||
+index|inbox_overflow_items|inbox_overflow_top|btree|false|false|true|1 5 2|0 3 0||
+index|inbox_overflow_topics|inbox_overflow_topics_pkey|btree|true|true|true|1 2|0 0||
+index|settings|settings_pkey|btree|true|true|true|1|0||
+index key|deliveries|deliveries_batch|1|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_batch|2|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_batch_data|1||pg_catalog|int8_ops
+index key|deliveries|deliveries_channel_id_message_id_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_channel_id_message_id_key|2|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_channel_order|1|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_channel_order|2|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_channel_order|3||pg_catalog|int8_ops
+index key|deliveries|deliveries_due|1|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_due|2||pg_catalog|int8_ops
+index key|deliveries|deliveries_due|3||pg_catalog|int8_ops
+index key|deliveries|deliveries_lease|1||pg_catalog|int8_ops
+index key|deliveries|deliveries_live_head_lane|1|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_live_head_lane|2|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_live_head_lane|3||pg_catalog|int8_ops
+index key|deliveries|deliveries_message|1|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_message|2|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_pkey|1||pg_catalog|int8_ops
+index key|deliveries|deliveries_retention|1|pg_catalog.C|pg_catalog|text_ops
+index key|deliveries|deliveries_retention|2||pg_catalog|int8_ops
+index key|delivery_channels|delivery_channels_agent|1|pg_catalog.C|pg_catalog|text_ops
+index key|delivery_channels|delivery_channels_agent|2||pg_catalog|int8_ops
+index key|delivery_channels|delivery_channels_agent|3|pg_catalog.C|pg_catalog|text_ops
+index key|delivery_channels|delivery_channels_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|delivery_channels|delivery_channels_probe_due|1||pg_catalog|int8_ops
+index key|delivery_channels|delivery_channels_ready|1||pg_catalog|int8_ops
+index key|delivery_channels|delivery_channels_ready|2|pg_catalog.C|pg_catalog|text_ops
+index key|delivery_channels|delivery_channels_ready|3|pg_catalog.C|pg_catalog|text_ops
+index key|hook_cursors|hook_cursors_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|hook_cursors|hook_cursors_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|idempotency|idempotency_age|1||pg_catalog|int8_ops
+index key|idempotency|idempotency_method|1|pg_catalog.C|pg_catalog|text_ops
+index key|idempotency|idempotency_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|idempotency|idempotency_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|inbox_overflow_items|inbox_overflow_items_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|inbox_overflow_items|inbox_overflow_items_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|inbox_overflow_items|inbox_overflow_top|1|pg_catalog.C|pg_catalog|text_ops
+index key|inbox_overflow_items|inbox_overflow_top|2||pg_catalog|int8_ops
+index key|inbox_overflow_items|inbox_overflow_top|3|pg_catalog.C|pg_catalog|text_ops
+index key|inbox_overflow_topics|inbox_overflow_topics_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|inbox_overflow_topics|inbox_overflow_topics_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|settings|settings_pkey|1|pg_catalog.C|pg_catalog|text_ops
+sequence|deliveries|seq|1|1|1|9223372036854775807|1|false
+table|deliveries|r|p|false|false
+table|delivery_channels|r|p|false|false
+table|hook_cursors|r|p|false|false
+table|idempotency|r|p|false|false
+table|inbox_overflow_items|r|p|false|false
+table|inbox_overflow_topics|r|p|false|false
+table|settings|r|p|false|false
+";
+
+/// The catalog rows that migration 0003 adds to the earlier versions.
+const V3_FACTS: &str = r#"
+column|board_aliases|1|slug|text|true||||pg_catalog.C
+column|board_aliases|2|board_id|text|true||||pg_catalog.C
+column|board_members|1|board_id|text|true||||pg_catalog.C
+column|board_members|2|agent_id|text|true||||pg_catalog.C
+column|board_members|3|joined_at|bigint|true||||
+column|board_members|4|role|text|true|'member'::text|||pg_catalog.C
+column|board_watches|1|board_id|text|true||||pg_catalog.C
+column|board_watches|2|agent_id|text|true||||pg_catalog.C
+column|board_watches|3|level|text|true||||pg_catalog.C
+column|boards|1|id|text|true||||pg_catalog.C
+column|boards|2|slug|text|true||||pg_catalog.C
+column|boards|3|name|text|true||||pg_catalog.C
+column|boards|4|description|text|true||||pg_catalog.C
+column|boards|5|instructions|text|true||||pg_catalog.C
+column|boards|6|instructions_version|bigint|true||||
+column|boards|7|version|bigint|true||||
+column|boards|8|created_by|text|true||||pg_catalog.C
+column|boards|9|created_at|bigint|true||||
+column|boards|10|updated_at|bigint|true||||
+column|boards|11|next_number|bigint|true|(1)::bigint|||
+column|boards|12|data|text|true||||pg_catalog.C
+column|boards|13|attachment_bytes|bigint|true|(0)::bigint|||
+column|instruction_revisions|1|board|text|true||||pg_catalog.C
+column|instruction_revisions|2|version|bigint|true||||
+column|instruction_revisions|3|text|text|true||||pg_catalog.C
+column|instruction_revisions|4|created_at|bigint|true||||
+column|instruction_revisions|5|created_by|text|true||||pg_catalog.C
+column|labels|1|id|text|true||||pg_catalog.C
+column|labels|2|board_id|text|true||||pg_catalog.C
+column|labels|3|name|text|true||||pg_catalog.C
+column|labels|4|name_fold|text|true||||pg_catalog.C
+column|labels|5|color|text|false||||pg_catalog.C
+column|labels|6|description|text|false||||pg_catalog.C
+column|labels|7|group_id|text|false||||pg_catalog.C
+column|labels|8|applies_to|text|true||||pg_catalog.C
+column|labels|9|version|bigint|true||||
+column|labels|10|created_by|text|true||||pg_catalog.C
+column|labels|11|created_at|bigint|true||||
+column|labels|12|updated_at|bigint|true||||
+column|labels|13|data|text|true||||pg_catalog.C
+column|statuses|1|id|text|true||||pg_catalog.C
+column|statuses|2|board_id|text|true||||pg_catalog.C
+column|statuses|3|kind|text|true||||pg_catalog.C
+column|statuses|4|name|text|true||||pg_catalog.C
+column|statuses|5|category|text|true||||pg_catalog.C
+column|statuses|6|position|bigint|true||||
+column|statuses|7|color|text|false||||pg_catalog.C
+column|statuses|8|data|text|true||||pg_catalog.C
+column|statuses|9|role|text|false||||pg_catalog.C
+constraint|board_aliases|board_aliases_board_id_fkey|f|{2}|true|false|false||boards|true|{1}|a|c|s
+constraint|board_aliases|board_aliases_pkey|p|{1}|true|false|false|||||||
+constraint|board_members|board_members_agent_id_fkey|f|{2}|true|false|false||agents|true|{1}|a|a|s
+constraint|board_members|board_members_board_id_fkey|f|{1}|true|false|false||boards|true|{1}|a|c|s
+constraint|board_members|board_members_pkey|p|{1,2}|true|false|false|||||||
+constraint|board_members|board_members_role_check|c|{4}|true|false|false|(role = ANY (ARRAY['admin'::text, 'member'::text]))||||||
+constraint|board_watches|board_watches_board_id_agent_id_fkey|f|{1,2}|true|false|false||board_members|true|{1,2}|a|c|s
+constraint|board_watches|board_watches_level_check|c|{3}|true|false|false|(level = ANY (ARRAY['new'::text, 'all'::text, 'none'::text]))||||||
+constraint|board_watches|board_watches_pkey|p|{1,2}|true|false|false|||||||
+constraint|boards|boards_attachment_bytes_check|c|{13}|true|false|false|(attachment_bytes >= (0)::bigint)||||||
+constraint|boards|boards_created_by_fkey|f|{8}|true|false|false||agents|true|{1}|a|a|s
+constraint|boards|boards_pkey|p|{1}|true|false|false|||||||
+constraint|instruction_revisions|instruction_revisions_created_by_fkey|f|{5}|true|false|false||agents|true|{1}|a|a|s
+constraint|instruction_revisions|instruction_revisions_pkey|p|{1,2}|true|false|false|||||||
+constraint|labels|labels_board_id_fkey|f|{2}|true|false|false||boards|true|{1}|a|c|s
+constraint|labels|labels_board_id_name_fold_key|u|{2,4}|true|false|false|||||||
+constraint|labels|labels_created_by_fkey|f|{10}|true|false|false||agents|true|{1}|a|a|s
+constraint|labels|labels_group_id_fkey|f|{7}|true|false|false||labels|true|{1}|a|n|s
+constraint|labels|labels_pkey|p|{1}|true|false|false|||||||
+constraint|statuses|statuses_board_id_fkey|f|{2}|true|false|false||boards|true|{1}|a|c|s
+constraint|statuses|statuses_kind_check|c|{3}|true|false|false|(kind = ANY (ARRAY['task'::text, 'project'::text]))||||||
+constraint|statuses|statuses_pkey|p|{1}|true|false|false|||||||
+fk_triggers|board_aliases|board_aliases_board_id_fkey|4|true
+fk_triggers|board_members|board_members_agent_id_fkey|4|true
+fk_triggers|board_members|board_members_board_id_fkey|4|true
+fk_triggers|board_watches|board_watches_board_id_agent_id_fkey|4|true
+fk_triggers|boards|boards_created_by_fkey|4|true
+fk_triggers|instruction_revisions|instruction_revisions_created_by_fkey|4|true
+fk_triggers|labels|labels_board_id_fkey|4|true
+fk_triggers|labels|labels_created_by_fkey|4|true
+fk_triggers|labels|labels_group_id_fkey|4|true
+fk_triggers|statuses|statuses_board_id_fkey|4|true
+index|board_aliases|board_aliases_board|btree|false|false|true|2|0||
+index|board_aliases|board_aliases_pkey|btree|true|true|true|1|0||
+index|board_aliases|board_aliases_slug_nocase|btree|true|false|true|0|2|lower((slug COLLATE "C"))|
+index|board_members|board_members_agent|btree|false|false|true|2 1|0 0||
+index|board_members|board_members_pkey|btree|true|true|true|1 2|0 0||
+index|board_watches|board_watches_agent_board|btree|false|false|true|2 1|0 0||
+index|board_watches|board_watches_board_level_agent|btree|false|false|true|1 3 2|0 0 0||
+index|board_watches|board_watches_pkey|btree|true|true|true|1 2|0 0||
+index|boards|boards_pkey|btree|true|true|true|1|0||
+index|boards|boards_slug_nocase|btree|true|false|true|0|2|lower((slug COLLATE "C"))|
+index|boards|boards_slug_order|btree|false|false|true|2|0||
+index|instruction_revisions|instruction_revisions_pkey|btree|true|true|true|1 2|0 0||
+index|labels|labels_board_id_name_fold_key|btree|true|false|true|2 4|0 0||
+index|labels|labels_group|btree|false|false|true|7|2||
+index|labels|labels_pkey|btree|true|true|true|1|0||
+index|statuses|statuses_category|btree|false|false|true|5 1|0 0||
+index|statuses|statuses_duplicate_role|btree|true|false|true|2 3|0 0||(role = 'duplicate'::text)
+index|statuses|statuses_name_nocase|btree|true|false|true|2 3 0|0 0 2|lower((name COLLATE "C"))|
+index|statuses|statuses_order|btree|false|false|true|2 3 6 1|0 0 0 0||
+index|statuses|statuses_pkey|btree|true|true|true|1|0||
+index key|board_aliases|board_aliases_board|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_aliases|board_aliases_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_aliases|board_aliases_slug_nocase|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_members|board_members_agent|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_members|board_members_agent|2|pg_catalog.C|pg_catalog|text_ops
+index key|board_members|board_members_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_members|board_members_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|board_watches|board_watches_agent_board|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_watches|board_watches_agent_board|2|pg_catalog.C|pg_catalog|text_ops
+index key|board_watches|board_watches_board_level_agent|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_watches|board_watches_board_level_agent|2|pg_catalog.C|pg_catalog|text_ops
+index key|board_watches|board_watches_board_level_agent|3|pg_catalog.C|pg_catalog|text_ops
+index key|board_watches|board_watches_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|board_watches|board_watches_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|boards|boards_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|boards|boards_slug_nocase|1|pg_catalog.C|pg_catalog|text_ops
+index key|boards|boards_slug_order|1|pg_catalog.C|pg_catalog|text_ops
+index key|instruction_revisions|instruction_revisions_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|instruction_revisions|instruction_revisions_pkey|2||pg_catalog|int8_ops
+index key|labels|labels_board_id_name_fold_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|labels|labels_board_id_name_fold_key|2|pg_catalog.C|pg_catalog|text_ops
+index key|labels|labels_group|1|pg_catalog.C|pg_catalog|text_ops
+index key|labels|labels_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_category|1|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_category|2|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_duplicate_role|1|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_duplicate_role|2|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_name_nocase|1|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_name_nocase|2|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_name_nocase|3|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_order|1|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_order|2|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_order|3||pg_catalog|int8_ops
+index key|statuses|statuses_order|4|pg_catalog.C|pg_catalog|text_ops
+index key|statuses|statuses_pkey|1|pg_catalog.C|pg_catalog|text_ops
+table|board_aliases|r|p|false|false
+table|board_members|r|p|false|false
+table|board_watches|r|p|false|false
+table|boards|r|p|false|false
+table|instruction_revisions|r|p|false|false
+table|labels|r|p|false|false
+table|statuses|r|p|false|false
+"#;
+
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
 /// idempotent migration after a commit error.
@@ -410,7 +721,7 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 /// runtime roles or `PUBLIC`. The 5 s lock timeout bounds each lock wait,
 /// not total lock hold time. A lock wait can return [`MigrateError::LockTimeout`].
 ///
-/// The schema owner (the migrating role) is trusted. The v1 verifier detects
+/// The schema owner (the migrating role) is trusted. The verifier detects
 /// accidental schema changes that would break the store at runtime. It does
 /// not defend against a hostile owner. Rules, policies, table access method,
 /// and inheritance are controlled by the owner.
@@ -505,22 +816,38 @@ where
     if version > CURRENT_VERSION {
         return Err(MigrateError::Newer { found: version });
     }
-    if version == 0 {
+    if (1..CURRENT_VERSION).contains(&version) {
+        verify_schema(&mut transaction, schema, &meta, &version.to_string())?;
+    }
+    let current_version = CURRENT_VERSION.to_string();
+    if version < CURRENT_VERSION {
         transaction.batch_execute(&format!(
             "SET LOCAL search_path TO \"{schema}\", pg_catalog, pg_temp"
         ))?;
-        transaction.batch_execute(V1_SQL)?;
+        if version == 0 {
+            transaction.batch_execute(V1_SQL)?;
+        }
+        if version < 2 {
+            transaction.batch_execute(V2_SQL)?;
+        }
+        transaction.batch_execute(V3_SQL)?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
-        transaction.execute(
-            &format!("INSERT INTO {meta} (key, value) VALUES ($1, $2), ('store_id', $3)"),
-            &[
-                &VERSION_KEY,
-                &CURRENT_VERSION.to_string(),
-                &StoreId::new().to_string(),
-            ],
-        )?;
+        if version == 0 {
+            transaction.execute(
+                &format!("INSERT INTO {meta} (key, value) VALUES ($1, $2), ('store_id', $3)"),
+                &[&VERSION_KEY, &current_version, &StoreId::new().to_string()],
+            )?;
+        } else {
+            transaction.execute(
+                &format!(
+                    "UPDATE {meta} SET value = $2 WHERE key COLLATE pg_catalog.\"C\" \
+                         OPERATOR(pg_catalog.=) $1::pg_catalog.text"
+                ),
+                &[&VERSION_KEY, &current_version],
+            )?;
+        }
     }
-    verify_v1_schema(&mut transaction, schema, &meta)?;
+    verify_schema(&mut transaction, schema, &meta, &current_version)?;
     transaction
         .commit()
         .map_err(|error| MigrateError::CommitOutcomeUnknown {
@@ -558,12 +885,19 @@ pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result
     Ok(())
 }
 
-pub(crate) fn verify_v1_schema(
+pub(crate) fn verify_schema(
     transaction: &mut Transaction<'_>,
     schema: &str,
     meta: &str,
+    version: &str,
 ) -> Result<StoreId, MigrateError> {
-    let rows = transaction.query(V1_CATALOG_FACTS, &[&schema])?;
+    let (query, version_two, version_three) = match version {
+        "1" => (V1_CATALOG_FACTS, "", ""),
+        "2" => (V2_CATALOG_FACTS, V2_FACTS, ""),
+        "3" => (V3_CATALOG_FACTS, V2_FACTS, V3_FACTS),
+        _ => return Err(MigrateError::SchemaCorrupt),
+    };
+    let rows = transaction.query(query, &[&schema])?;
     let mut actual = rows
         .iter()
         .map(|row| row.try_get::<_, Vec<String>>(0))
@@ -571,6 +905,8 @@ pub(crate) fn verify_v1_schema(
     let mut expected: Vec<Vec<&str>> = V1_FACTS
         .trim()
         .lines()
+        .chain(version_two.trim().lines())
+        .chain(version_three.trim().lines())
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();
@@ -590,13 +926,12 @@ pub(crate) fn verify_v1_schema(
         ),
         &[&VERSION_KEY],
     )?;
-    let current_version = CURRENT_VERSION.to_string();
     let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {
         match (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) {
             (Ok("store_id"), Ok(value)) => store_id = value.parse::<StoreId>().ok(),
             (Ok("sqlite_schema"), Ok("43")) => sqlite_schema_valid = true,
-            (Ok(VERSION_KEY), Ok(value)) => postgres_schema_valid = value == current_version,
+            (Ok(VERSION_KEY), Ok(value)) => postgres_schema_valid = value == version,
             _ => (),
         }
     }
