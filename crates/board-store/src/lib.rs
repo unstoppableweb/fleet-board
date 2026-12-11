@@ -549,6 +549,23 @@ pub struct EventFilter {
     pub member: Option<AgentId>,
 }
 
+impl EventFilter {
+    /// Whether this event invalidates a hosted subscription's selected boards.
+    #[must_use]
+    pub fn matches_access_loss(&self, event: &Event) -> bool {
+        let Some(member) = self.member else {
+            return false;
+        };
+        match &event.body {
+            board_core::EventBody::BoardDeleted { board_id } => self.boards.contains(board_id),
+            board_core::EventBody::MemberLeft {
+                board_id, agent, ..
+            } => agent.id == member && self.boards.contains(board_id),
+            _ => false,
+        }
+    }
+}
+
 /// A subscriber to the store's bounded event feed.
 #[derive(Debug)]
 pub struct EventFeed {
@@ -1025,6 +1042,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(StoreError::Unavailable(
             "board membership lookup is not supported by this store".into(),
         ))
+    }
+    /// Returns which of the requested boards the agent belongs to in one read
+    /// snapshot. Missing boards do not grant access.
+    async fn board_memberships(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<HashSet<BoardId>, StoreError> {
+        let _ = (agent, boards);
+        Err(hosted_read_unavailable())
     }
     /// Lists board members by agent id. It has no reader, so no member
     /// carries a `delivery` summary.

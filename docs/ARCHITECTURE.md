@@ -2856,15 +2856,21 @@ appends `comment_revisions_purged` when it removed anything.
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
   Hosted read scoping requires membership of every explicitly selected board.
-  A denied board selector returns the same `not_found` response as an unknown
-  board.
-  Replay and `events_after` filter by current membership before paging. SSE
-  checks membership again when queued events reach the response body. Hosted
-  callers receive no daemon-wide events or events that reference an ungranted
-  board. `activity` and `item_history` apply the same event access checks and
-  preserve their page tokens across filtered rows. Filtered gaps do not
-  invalidate a cursor. An inbox stream always reads only the authenticated
-  agent's inbox.
+  The daemon checks board selectors before item selectors. A denied board
+  selector returns the same `not_found` response as an unknown board.
+  Replay and `events_after` filter by membership before paging. A second check
+  uses one membership snapshot for all boards in each outgoing SSE event or
+  RPC page. Hosted callers receive no daemon-wide events or payloads that
+  reference an ungranted board. If a move crosses an access boundary, the
+  stream on its still-visible side sends a `snapshot_required` reset and
+  closes. A stream also resets and closes when access to a selected board
+  ends. The reset carries no board or item identifiers.
+  `activity` and `item_history` apply the same event access checks and keep
+  their page tokens across omitted rows. A hosted `events_after` reply includes
+  `has_more` when the store page may have more rows, even if the response has
+  no visible events. Use the returned cursor to continue. Filtered gaps do not
+  invalidate a cursor. An inbox stream reads only the authenticated agent's
+  inbox.
   In local mode, `?presence=1` adds global `event: presence` frames without
   `id:` to board and inbox streams. These frames are ephemeral and neither
   replayed nor stored. A lagged presence receiver stays connected and receives
@@ -2885,9 +2891,8 @@ appends `comment_revisions_purged` when it removed anything.
 - `get_board_view` and every list return the `cursor` their snapshot is consistent
   with (read in the same read transaction), so "pull, then follow from the
   pull's cursor" never double-applies a change, and misses none unless the
-  stream sends `reset`. A `reset` (a cursor that left the retained log, or a
-  lag the replay cannot cover) is a gap: the client takes a new snapshot and
-  follows again from that snapshot's cursor.
+  stream sends `reset`. A `reset` marks a gap: the client takes a new snapshot
+  and follows again from that snapshot's cursor.
 
 ### Why SSE, not WebSocket
 

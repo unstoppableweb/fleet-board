@@ -1967,10 +1967,128 @@ async fn event_test_write(h: &Harness, slug: &str) -> TestResult<String> {
         .to_owned())
 }
 
+async fn assert_event_reset(body: &mut Incoming) -> TestResult {
+    let message = next_message(body, &mut SseParser::new()).await?;
+    assert_eq!(message.event.as_deref(), Some("reset"));
+    assert_eq!(message.id, None);
+    let data: Value = serde_json::from_str(&message.data)?;
+    let cursor: board_core::Cursor = serde_json::from_value(data["cursor"].clone())?;
+    assert_eq!(data, json!({"reason":"snapshot_required","cursor":cursor}));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_authorize_boards_before_items() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let after = h.board.store().head().await?;
+    let expected = json!({"code":"not_found","message":"board not found","retryable":false});
+    for board in ["hidden", "missing"] {
+        let response = h
+            .tcp(
+                &format!("/api/v1/events?item=granted%23999&board=granted&board={board}"),
+                &auth,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(reply["error"], expected);
+        let (status, reply) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({
+                    "method":"events_after",
+                    "params":{"after":after,"boards":["granted",board],"item":"granted#999"}
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(reply["error"], expected);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "granted").await?;
+    let snapshot = h
+        .rpc(json!({"method":"get_item","params":{"item":"granted#1"}}))
+        .await?
+        .1;
+    let item_id = snapshot["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?;
+    let path = format!("/api/v1/events?board=granted&item={item_id}");
+    for destination in ["hidden", "granted"] {
+        let after = h.board.store().head().await?;
+        let response = h.tcp(&path, &auth).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut live = response.into_body();
+        let (status, _) = h
+            .rpc(json!({"method":"move_item_board","params":{"item":item_id,"to_board":destination}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_event_reset(&mut live).await?;
+        let mut replay = h
+            .tcp(&format!("{path}&after={after}"), &auth)
+            .await?
+            .into_body();
+        assert_event_reset(&mut replay).await?;
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_loss_of_selected_board_resets_item_stream() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["removed", "deleted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    for (board, mutation, writer_token) in [
+        (
+            "removed",
+            json!({"method":"remove_member","params":{"board":"removed","agent":"event-reader"}}),
+            None,
+        ),
+        (
+            "deleted",
+            json!({"method":"delete_board","params":{"board":"deleted"}}),
+            Some(h.token.as_str()),
+        ),
+    ] {
+        event_test_write(&h, board).await?;
+        let path = format!("/api/v1/events?board={board}&item={board}%231");
+        let response = h.tcp(&path, &auth).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        assert_eq!(
+            h.rpc_as(false, writer_token, mutation).await?.0,
+            StatusCode::OK
+        );
+        assert_event_reset(&mut body).await?;
+        assert_eq!(h.tcp(&path, &auth).await?.status(), StatusCode::NOT_FOUND);
+    }
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
     for hosted in [true, false] {
-        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
+        let h =
+            Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, hosted).await?;
         let token = event_test_boards(&h, &["granted", "hidden", "also-granted"]).await?;
         let start = h.board.store().head().await?.to_string();
         let hidden = event_test_write(&h, "hidden").await?;
@@ -2054,6 +2172,9 @@ async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
             if hosted { &granted } else { &hidden }.as_str()
         );
         assert_eq!(page["result"]["events"].as_array().map(Vec::len), Some(1));
+        if !hosted {
+            assert!(page["result"].get("has_more").is_none());
+        }
 
         let mut all = h
             .tcp(&format!("/api/v1/events?after={start}"), &auth)
@@ -2120,17 +2241,38 @@ async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
             Some(if hosted { 2 } else { 3 })
         );
         if hosted {
+            let poll = |cursor: Value| {
+                mcp_events(
+                    1,
+                    "events/poll",
+                    &json!({
+                        "name":"fleet_board.board_event","cursor":cursor,"maxEvents":1
+                    }),
+                )
+            };
+            let start_poll = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
             let (status, _) = h.rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}})).await?;
             assert_eq!(status, StatusCode::OK);
             let next = event_test_write(&h, "granted").await?;
-            assert_eq!(
-                next_message(&mut all, &mut parser).await?.id.as_deref(),
-                Some(next.as_str())
-            );
+            let first_poll = h
+                .mcp(
+                    true,
+                    Some(&token),
+                    &poll(start_poll.rpc_ok()["cursor"].clone()),
+                )
+                .await?;
+            let filtered = first_poll.rpc_ok();
+            assert_eq!(filtered["events"], json!([]));
+            assert_eq!(filtered["hasMore"], true);
+            let second_poll = h
+                .mcp(true, Some(&token), &poll(filtered["cursor"].clone()))
+                .await?;
+            assert_eq!(second_poll.rpc_ok()["events"][0]["data"]["cursor"], next);
             let read = |after: &str| json!({"method":"events_after","params":{"after":after,"limit":1,"budgeted":true}});
             let (status, filtered) = h.rpc_as(true, Some(&token), read(&granted_live)).await?;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(filtered["result"]["events"], json!([]));
+            assert_eq!(filtered["result"]["has_more"], true);
             let gap = filtered["result"]["cursor"]
                 .as_str()
                 .ok_or("missing filtered cursor")?;
@@ -2138,6 +2280,9 @@ async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
             let (status, page) = h.rpc_as(true, Some(&token), read(gap)).await?;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(page["result"]["events"][0]["cursor"], next);
+            let (status, end) = h.rpc_as(true, Some(&token), read(&next)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(end["result"]["has_more"], false);
         }
         drop(all);
         h.finish().await?;

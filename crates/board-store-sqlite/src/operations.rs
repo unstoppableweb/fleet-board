@@ -5003,6 +5003,30 @@ impl Store for SqliteStore {
             .await
     }
 
+    async fn board_memberships(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<HashSet<BoardId>> {
+        let boards = serde_json::to_string(boards).map_err(db::invalid)?;
+        self.read(move |conn, _| {
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT board_id FROM board_members WHERE agent_id=?
+                 AND board_id IN (SELECT value FROM json_each(?))",
+                )
+                .map_err(db::error)?;
+            let rows = statement
+                .query_map(params![agent.to_string(), boards], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(db::error)?;
+            rows.map(|row| row.map_err(db::error)?.parse().map_err(db::invalid))
+                .collect()
+        })
+        .await
+    }
+
     async fn list_members(
         &self,
         board: BoardId,

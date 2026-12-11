@@ -1978,6 +1978,7 @@ impl Backend for HttpBackend {
                 {
                     Ok(events) if events.is_empty() => loop {
                         match feed.recv().await {
+                            Ok(event) if filter.matches_access_loss(&event) => break true,
                             Ok(event) if wakes(&filter, &event) => {
                                 if let Some(member) = filter.member {
                                     let Some(board) = event.board else {

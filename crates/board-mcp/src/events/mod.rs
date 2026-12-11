@@ -537,7 +537,10 @@ pub(crate) async fn read_page<B: Backend>(
                     page.push(board_occurrence(name, envelope, &after), envelope.cursor);
                 }
             }
-            Ok(page.page(batch.cursor, full(batch.events.len())))
+            Ok(page.page(
+                batch.cursor,
+                batch.has_more.unwrap_or_else(|| full(batch.events.len())),
+            ))
         }
         Subscription::Inbox(filter) => {
             let agent = opened

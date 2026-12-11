@@ -593,21 +593,26 @@ impl Board {
     pub async fn event_filter(
         &self,
         mut boards: Vec<BoardId>,
-        item: Option<ItemId>,
         actor: &ActorRef,
     ) -> Result<EventFilter, ApiError> {
         boards.sort_unstable();
         boards.dedup();
         let member = self.hosted_read_member(actor);
-        if let Some(member) = member {
-            for &board in &boards {
-                self.require_event_membership(board, member, "board")
-                    .await?;
-            }
+        if let Some(member) = member
+            && !boards.is_empty()
+            && self
+                .store
+                .board_memberships(member, &boards)
+                .await
+                .map_err(|error| map_hosted_read_error(error, "board"))?
+                .len()
+                != boards.len()
+        {
+            return Err(ApiError::not_found("board not found"));
         }
         Ok(EventFilter {
             boards,
-            item,
+            item: None,
             member,
         })
     }
@@ -639,32 +644,40 @@ impl Board {
         member: Option<AgentId>,
     ) -> Result<Vec<EventEnvelope>, ApiError> {
         let store_id = self.store.store_id();
-        let mut membership = HashMap::new();
-        let mut envelopes = Vec::new();
-        'events: for event in events {
-            if let Some(member) = member {
-                let boards = event.board_scope();
-                if boards.is_empty() {
-                    continue;
-                }
-                for board in boards {
-                    let allowed = match membership.entry(board) {
-                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                        std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                            self.store
-                                .is_board_member(board, member)
-                                .await
-                                .map_err(map_store_error)?,
-                        ),
-                    };
-                    if !allowed {
-                        continue 'events;
-                    }
-                }
-            }
-            envelopes.push(EventEnvelope::from_event(store_id, event));
+        let envelope = |event| EventEnvelope::from_event(store_id, event);
+        let Some(member) = member else {
+            return Ok(events.into_iter().map(envelope).collect());
+        };
+        let scoped: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| {
+                let scope = event.board_scope();
+                (!scope.is_empty()).then_some((event, scope))
+            })
+            .collect();
+        let mut boards: Vec<_> = scoped
+            .iter()
+            .flat_map(|(_, scope)| scope.iter().copied())
+            .collect();
+        boards.sort_unstable();
+        boards.dedup();
+        if boards.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(envelopes)
+        let granted = self
+            .store
+            .board_memberships(member, &boards)
+            .await
+            .map_err(map_store_error)?;
+        Ok(scoped
+            .into_iter()
+            .filter_map(|(event, scope)| {
+                scope
+                    .iter()
+                    .all(|board| granted.contains(board))
+                    .then(|| envelope(event))
+            })
+            .collect())
     }
 
     /// Reads attachment metadata for an RPC or the final HTTP download check.
@@ -4262,12 +4275,12 @@ impl Board {
                             .map_err(map_store_error)?,
                     });
                 }
-                let item = match params.item.as_ref() {
+                let mut filter = self.event_filter(boards, &ctx.actor).await?;
+                filter.item = match params.item.as_ref() {
                     Some(ItemRef::Id(id)) => Some(*id),
                     Some(item) => Some(self.resolve_event_item(item, &ctx.actor).await?),
                     None => None,
                 };
-                let filter = self.event_filter(boards, item, &ctx.actor).await?;
                 let limit = page_request(params.limit, None)?.limit;
                 #[cfg(feature = "test-support")]
                 let injected = self.hooks().take_events_after_error();
@@ -4307,6 +4320,9 @@ impl Board {
                     tag: event.tag,
                 });
                 value(&EventBatch {
+                    has_more: filter
+                        .member
+                        .map(|_| events.len() >= usize::try_from(limit).unwrap_or(usize::MAX)),
                     events: self
                         .event_envelopes(events.iter().map(Arc::as_ref), filter.member)
                         .await?,

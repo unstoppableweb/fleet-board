@@ -456,6 +456,8 @@ board watch --board web --item web/phase-6/client --after "$CURSOR" --json
 
 Watch emits one event JSON object per line in sequence order. It resolves board and item references to IDs once, retaining them across reconnects even when names are reused. A reset notice on stderr means refresh snapshots and follow the new cursor. Ctrl-C stops watching.
 
+On a hosted board, watch only receives events you can read. It resets if an item moves across an access boundary or you lose access to a selected board. `task wait` reads a fresh snapshot on reset and returns `not_found` if the task is no longer visible.
+
 ## Read and answer inbox messages
 
 ```bash

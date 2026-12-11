@@ -268,7 +268,51 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
             .await,
         Err(StoreError::Invalid(_))
     ));
-    member_scoped_reads(&store).await
+    member_scoped_reads(&store).await?;
+    membership_snapshot(&store, &admin).await
+}
+
+async fn membership_snapshot(store: &Arc<dyn Store>, admin: &WriteCtx) -> CaseResult {
+    let member = id(&context_as(store.as_ref(), "snapshot-reader", 27).await?)?;
+    let lookup = AgentLookup::Id(member);
+    let left = make_board(store, "snapshot-left", 1).await?.board.id;
+    let right = make_board(store, "snapshot-right", 1).await?.board.id;
+    let boards = [left, right].repeat(128);
+    store.add_member(admin, left, lookup.clone(), None).await?;
+    assert_eq!(
+        store
+            .board_memberships(member, &[left, right, left, BoardId::new()])
+            .await?,
+        [left].into_iter().collect()
+    );
+    let switch = async {
+        for _ in 0..64 {
+            for (before, after) in [(left, right), (right, left)] {
+                store
+                    .remove_member(admin, before, lookup.clone(), false)
+                    .await?;
+                store.add_member(admin, after, lookup.clone(), None).await?;
+            }
+        }
+        Ok::<_, StoreError>(())
+    };
+    let read = async {
+        for _ in 0..16 {
+            let granted = store.board_memberships(member, &boards).await?;
+            if granted.len() > 1 {
+                return Ok::<_, StoreError>(false);
+            }
+        }
+        Ok(true)
+    };
+    let ((), consistent) = tokio::try_join!(switch, read)?;
+    assert!(consistent, "the agent never had both grants at once");
+    store.add_member(admin, right, lookup, None).await?;
+    assert_eq!(
+        store.board_memberships(member, &boards).await?,
+        [left, right].into_iter().collect()
+    );
+    Ok(())
 }
 
 fn assert_not_a_member<T>(result: &CaseResult<T>, board: BoardId) {

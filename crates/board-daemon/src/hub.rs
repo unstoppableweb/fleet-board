@@ -255,6 +255,10 @@ impl Subscription {
                         seq: event.seq,
                         tag: event.tag,
                     };
+                    if self.filter.matches_access_loss(&event) {
+                        self.done = true;
+                        return Some(HubItem::Reset(self.cursor));
+                    }
                     if matches_filter(&self.filter, &event) {
                         return Some(HubItem::Event(event));
                     }
@@ -276,16 +280,13 @@ impl Subscription {
                             return None;
                         }
                     }
-                    match self.store.head().await {
+                    match self.scoped_head("head_after_lag").await {
                         Ok(head) => {
                             if head.seq > self.cursor.seq {
                                 self.replay_until = Some(head);
                             }
                         }
-                        Err(error) => {
-                            self.fail("head_after_lag", &error);
-                            return None;
-                        }
+                        Err(reset) => return reset,
                     }
                 }
                 Err(FeedError::Closed) => {
@@ -309,15 +310,12 @@ impl Subscription {
         self.generation = settled_generation(self.store.as_ref()).await;
         self.replay.clear();
         self.replay_page_start = None;
-        match self.store.head().await {
+        match self.scoped_head("head_after_redaction").await {
             Ok(head) => {
                 self.replay_until = (head.seq > self.cursor.seq).then_some(head);
                 None
             }
-            Err(error) => {
-                self.fail("head_after_redaction", &error);
-                None
-            }
+            Err(reset) => reset,
         }
     }
 
@@ -335,7 +333,7 @@ impl Subscription {
             }
         }
 
-        match self.store.head().await {
+        match self.scoped_head("head").await {
             Ok(head) => {
                 if self.resume.is_some() {
                     if head.seq > self.cursor.seq {
@@ -349,9 +347,36 @@ impl Subscription {
                 }
                 None
             }
+            Err(reset) => reset,
+        }
+    }
+
+    async fn scoped_head(&mut self, operation: &'static str) -> Result<Cursor, Option<HubItem>> {
+        let read = async {
+            let head = self.store.head().await?;
+            let allowed = if let Some(member) = self.filter.member
+                && !self.filter.boards.is_empty()
+            {
+                self.store
+                    .board_memberships(member, &self.filter.boards)
+                    .await?
+                    .len()
+                    == self.filter.boards.len()
+            } else {
+                true
+            };
+            Ok((head, allowed))
+        }
+        .await;
+        match read {
+            Ok((head, true)) => Ok(head),
+            Ok((head, false)) => {
+                self.done = true;
+                Err(Some(HubItem::Reset(head)))
+            }
             Err(error) => {
-                self.fail("head", &error);
-                None
+                self.fail(operation, &error);
+                Err(None)
             }
         }
     }

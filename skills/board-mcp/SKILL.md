@@ -98,6 +98,8 @@ A daemon started with `boardd --mcp-events` also serves the MCP Events draft (pi
 
 ## Cursors
 
+For `board_events_after`, use `has_more` when the reply includes it. If it is true, call again with the returned cursor, even if `events` is empty. If it is absent, use the full-page rule. For `events/poll`, use `hasMore` even if the page is empty.
+
 `board_events_after` (board events) and `board_inbox_after` (your private inbox events) page through changes after a cursor, for clients that cannot hold a wait open. Keep the returned cursor. `board_inbox_after` skips event kinds that the daemon does not know, so a batch can be empty and still move the cursor. When the result has `more: true`, call again at once with the returned cursor. `more` has a meaning only when the daemon's manifest announces the feature `inbox.more`: then, when `more` is absent, you read to the end, so wait before the next poll. A daemon without that feature never sends `more`: after a full page (as many events as your `limit`, 100 when you give none), call again at once, because more events can follow; wait only after a page that is not full. `snapshot_required` means the log behind the cursor is gone: re-read state and use its new cursor.
 
 ## Gotchas
