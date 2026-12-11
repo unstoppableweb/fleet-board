@@ -306,8 +306,10 @@ fn a_corrupt_version_one_workspace_is_not_upgraded() -> TestResult {
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     migrator
-        .batch_execute(&format!("DROP INDEX {schema}.agents_name_nocase"))
-        .map_err(safe("drop the version 1 index"))?;
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.agents DROP CONSTRAINT agents_pkey CASCADE"
+        ))
+        .map_err(safe("drop the version 1 primary key"))?;
     let prior_meta = meta(&mut migrator, schema)?;
     let prior_tables = tables(&mut migrator, schema)?;
     assert!(
