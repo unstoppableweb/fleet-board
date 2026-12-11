@@ -76,6 +76,42 @@ pub(crate) fn item_for_member(
     })
 }
 
+pub(crate) fn hosted_item(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    let found = item_for_member(conn, reference, member).and_then(|item| {
+        let detail: ItemDetail = db::one(conn, "items", item, "item")?;
+        db::require_board_member(conn, detail.card.board_id, member)?;
+        Ok(item)
+    });
+    found.map_err(|error| hosted_target_error(error, "item"))
+}
+
+pub(crate) fn hosted_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: AgentId,
+) -> Result<BoardId> {
+    resolve_board(conn, reference)
+        .and_then(|board| {
+            db::require_board_member(conn, board, member)?;
+            Ok(board)
+        })
+        .map_err(|error| hosted_target_error(error, "board"))
+}
+
+pub(crate) fn hosted_target_error(error: StoreError, what: &'static str) -> StoreError {
+    match error {
+        StoreError::NotFound { .. }
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what }
+        }
+        error => error,
+    }
+}
+
 fn item_reference_board(
     conn: &Connection,
     reference: &BoardRef,
@@ -621,18 +657,41 @@ pub(crate) fn item_detail(
     detail.mentions = db::item_mentions(conn, id)?;
     detail.subscribers = db::item_subscribers(conn, id)?;
     detail.relations = item_relations(conn, id)?;
+    if let Some(member) = member {
+        let visible = |item: &RelatedItem| db::is_board_member(conn, item.board_id, member);
+        detail.relations.related = visible_relations(detail.relations.related, visible)?;
+        detail.relations.duplicates = visible_relations(detail.relations.duplicates, visible)?;
+        if let Some(canonical) = &detail.relations.duplicate_of
+            && !visible(canonical)?
+        {
+            detail.relations.duplicate_of = None;
+        }
+        detail.card.duplicate_of =
+            detail
+                .relations
+                .duplicate_of
+                .as_ref()
+                .map(|item| board_core::DuplicateOf {
+                    id: item.id,
+                    board_id: item.board_id,
+                    number: item.number,
+                });
+    }
     if let ItemId::Task(task) = id {
+        let member_id = member.map(|agent| agent.to_string());
         let mut statement = conn
             .prepare(
                 "SELECT i.data,s.category,b.id,b.slug FROM task_deps d
                  JOIN items i ON i.id=d.depends_on
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.task=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.task=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -678,11 +737,13 @@ pub(crate) fn item_detail(
                  JOIN items i ON i.id=d.task
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.depends_on=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.depends_on=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -722,7 +783,32 @@ pub(crate) fn item_detail(
             });
         }
     }
+    if member.is_some() {
+        detail.card.dep_count =
+            (!detail.dependencies.is_empty()).then_some(detail.dependencies.len() as u64);
+        detail.card.open_deps = detail.card.dep_count.map(|_| {
+            detail
+                .dependencies
+                .iter()
+                .filter(|dependency| !dependency.done)
+                .count() as u64
+        });
+    }
     Ok(detail)
+}
+
+fn visible_relations(
+    items: impl IntoIterator<Item = RelatedItem>,
+    visible: impl Fn(&RelatedItem) -> Result<bool>,
+) -> Result<Vec<RelatedItem>> {
+    items
+        .into_iter()
+        .filter_map(|item| match visible(&item) {
+            Ok(true) => Some(Ok(item)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
 }
 
 pub(crate) fn related_item(conn: &Connection, id: ItemId) -> Result<RelatedItem> {

@@ -256,6 +256,28 @@ impl AttachmentService {
         surface: Option<board_core::Surface>,
         body: &mut (dyn AsyncRead + Send + Unpin),
     ) -> Result<AttachmentUploaded, ApiError> {
+        if let board_core::ActorRef::Agent { agent, .. } = actor
+            && self.store.admin_grants_only()
+        {
+            let target = board_store::write_scope::Target::Item(request.item.clone());
+            board_store::write_scope::run(
+                agent.id,
+                Some(target),
+                self.upload_inner(request, actor, surface, body),
+            )
+            .await
+        } else {
+            self.upload_inner(request, actor, surface, body).await
+        }
+    }
+
+    async fn upload_inner(
+        &self,
+        request: UploadRequest,
+        actor: &board_core::ActorRef,
+        surface: Option<board_core::Surface>,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<AttachmentUploaded, ApiError> {
         let uploader = actor
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
@@ -398,17 +420,20 @@ impl AttachmentService {
             .await
             .map_err(|_| ApiError::internal("attachment admission gate closed"))?;
         if let Some(identity) = &idempotency {
-            match self
-                .store
-                .lookup_idempotency(
-                    uploader,
-                    &identity.key,
-                    &identity.method,
-                    &identity.fingerprint,
-                    now,
-                )
-                .await
-            {
+            let stored = if board_store::write_scope::agent().is_some() {
+                self.store.lookup_scoped_idempotency(&ctx).await
+            } else {
+                self.store
+                    .lookup_idempotency(
+                        uploader,
+                        &identity.key,
+                        &identity.method,
+                        &identity.fingerprint,
+                        now,
+                    )
+                    .await
+            };
+            match stored {
                 Ok(Some(stored)) => {
                     self.blobs.discard(staged).await;
                     return replayed_upload(stored);
@@ -993,6 +1018,9 @@ impl AttachmentService {
             .map_err(map_store_error)?;
         let board = admission.card.board_id;
         if !admission.member {
+            if board_store::write_scope::agent().is_some() {
+                return Err(ApiError::not_found("item not found"));
+            }
             return Err(ApiError::conflict(ConflictReason::NotAMember { board }));
         }
         if !admission.comment_on_item {

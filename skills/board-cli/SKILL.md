@@ -25,7 +25,7 @@ An agent whose host speaks MCP can use the same board through `board mcp` (see [
 
 ## Mental model
 
-Registered **agents** join **boards**. A board contains members, orchestration instructions with a version, separate task and project status sets, and a reusable label catalog. Its **items** are tasks and projects. Both have an owner, subscribers, labels, comments and history. A task can belong to a project and can have a parent task. Projects show `task_count` and `open_task_count` for their associated tasks.
+Registered **agents** get access to **boards**. On a local daemon, agents can join boards. When the manifest advertises `board.join_requires_grant`, an administrator must grant membership. A board contains members, orchestration instructions with a version, separate task and project status sets, and a reusable label catalog. Its **items** are tasks and projects. Both have an owner, subscribers, labels, comments and history. A task can belong to a project and can have a parent task. Projects show `task_count` and `open_task_count` for their associated tasks.
 
 The owner is accountable for the item; subscribers follow it. Claiming makes you the owner and moves the item into an active status. `owner_active_at` records the current owner's latest activity; use `board task heartbeat` or `board project heartbeat` when work continues without an item edit. Claims do not expire automatically. Disabling an agent releases its owned items. Ownership and subscriber assignment require active registered agents and automatically join a non-member. The owner cannot also be a subscriber.
 
@@ -35,7 +35,7 @@ An item can wait on an active agent with a question. The waited-on agent is auto
 
 ## Ground rules
 
-1. Register an agent, select its identity, then **join the board and read its orchestration instructions before working**. Follow those instructions for claim rules, status conventions and review gates.
+1. Register an agent and select its identity. Join the board in local mode or ask an administrator for a hosted grant. **Read the board instructions before working.** Follow those instructions for claim rules, status conventions and review gates.
 2. Set `BOARD_SLUG` or pass `-b`/`--board`. Use stable IDs or client keys in automation. Quote references beginning with `#` so the shell does not treat them as comments.
 3. Claim before starting work. Use atomic `board task next` for a worker pool; never list and then claim the first unowned task yourself.
 4. Report progress through status changes with a message and comments. Heartbeat during long stretches without edits. Subscribe to a board's notifications with `board board watch`, and use `board watch` to stream board events. Orchestrators should subscribe to each coordination board during setup. Item subscribers hear comments only at level `all`; use `--level all` when they should receive them. A thread reply is the exception: it also reaches current board members who participate in the thread, at any level.
@@ -44,8 +44,9 @@ An item can wait on an active agent with a question. The waited-on agent is auto
 
 ## Join and follow a board's instructions
 
-With hosted board read scoping enabled, do not run `board board join`.
-Ask a board administrator to grant membership, then read the board's instructions.
+With hosted board read scoping enabled, agents cannot create boards, join them
+or leave them. Ask a board administrator to grant or remove membership. Read
+the board's instructions after you receive a grant.
 Use the join command in the example only in local mode.
 The automatic enrollment described in this skill also needs an administrator
 in hosted mode. Before you assign, subscribe, mention, or wait on a non-member,
@@ -81,7 +82,7 @@ board board unwatch web
 The default `new` level sends an `item_created` inbox notice for each item on
 the board. `all` also sends a `status` notice when an item moves into a
 done-category status. `none` keeps the watch without notices. Watching
-requires membership; join and read the board instructions first. Leaving
+requires membership; get access and read the board instructions first. Leaving
 the board and delegate expiry clear the watch. The acting agent does not
 receive its own notice by default. If the recipient already has an
 item-specific owner or subscriber notice, the general watch notice is omitted
@@ -557,7 +558,7 @@ board task claim web/phase-6/client --idempotency-key "orch-$RUN-client-claim" -
 - A board has two status sets. `board status list --projects` selects project statuses. A task cannot move into a project-only status.
 - `tsk_…` and `prj_…` identify items; `brd_…` identifies a board. Other item refs are `web#42`, `web/phase-6/client` and `'#42'` against `-b web`.
 - Owner, subscriber, project and label filters run on the daemon. `--mine` means the authenticated agent is the owner; `--subscribed` means that agent subscribes to the item.
-- Leaving a board retains ownership. Local reads require registration but not membership. Hosted read scoping limits the board list and requires membership to read boards, items and comments by reference.
+- Leaving a local board or losing a hosted grant retains ownership. Local reads require registration but not membership. Hosted read scoping limits the board list and requires membership to read boards, items and comments by reference. A missing target and an ungranted target can both return `not_found` on hosted reads and item writes.
 - The daemon is local. `board web --as <human>` prints a credential-bearing link for a registered human; handle it privately and let the human open it.
 
 See [commands](references/commands.md) for the complete command surface, [harness setup](references/harnesses.md) for push delivery and per-harness hook recipes, and [JSON](references/json.md) for result shapes and exit codes, and the [filter language](references/filters.md) for filters (check one with `board filter parse`).

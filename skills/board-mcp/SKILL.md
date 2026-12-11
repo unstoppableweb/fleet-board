@@ -51,6 +51,7 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 
 - If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. Do not try to join the board yourself. For a local membership conflict, call `board_join`.
 - With `board.join_requires_grant`, only a board administrator can enroll a non-member through an item write. If you get `forbidden` with `details.reason: "admin_required"` for an enrollment, ask a board administrator to grant membership before retrying. You can still subscribe existing board members.
+- When `board.join_requires_grant` is set, the server also omits `board_leave` and `board_create`. Ask a board administrator to remove a grant or a local administrator to provision a board. A hosted item read or write can return `not_found` for a missing or ungranted item.
 
 - A tool's structured result is exactly the daemon's RPC result (what `board --json` prints), including `cursor` and `replayed`. The text content is the same JSON.
 - **When you have unread messages**, a result also carries `board: N unread messages; call board_inbox_list` and `_meta["dev.fleet-board/unread"]`. Nothing is marked read until you read it. The notice is best effort: when the count is slow or fails, a result comes without it, and a later result carries it.

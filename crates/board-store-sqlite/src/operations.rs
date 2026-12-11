@@ -1584,6 +1584,16 @@ fn member_or_local_admin(m: &Mutation<'_>, board: BoardId) -> Result<()> {
     }
 }
 
+pub(crate) fn item_member(m: &Mutation<'_>, board: BoardId) -> Result<()> {
+    db::member(m.conn, m.ctx, board).map_err(|error| {
+        if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+            queries::hosted_target_error(error, "item")
+        } else {
+            error
+        }
+    })
+}
+
 fn apply_dependency_repoints(
     m: &mut Mutation<'_>,
     duplicate: TaskId,
@@ -2453,7 +2463,19 @@ fn board_with_statuses(conn: &rusqlite::Connection, board: BoardId) -> Result<Bo
         aliases: db::board_aliases(conn, board)?,
     })
 }
+fn require_hosted_enrollment_admin(m: &Mutation<'_>) -> Result<()> {
+    if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+        return Err(StoreError::Forbidden(
+            board_store::ForbiddenReason::MembershipGrantRequired,
+        ));
+    }
+    Ok(())
+}
+
 fn join(m: &mut Mutation<'_>, board: BoardId, agent: AgentId, auto: bool) -> Result<()> {
+    if !auto {
+        require_hosted_enrollment_admin(m)?;
+    }
     let identity = db::active_agent(m.conn, agent)?;
     let _: Board = db::one(m.conn, "boards", board, "board")?;
     if db::is_board_member(m.conn, board, agent)? {
@@ -4286,8 +4308,54 @@ impl Store for SqliteStore {
         self.read(move |connection, _| queries::idempotency_method(connection, agent, &key, now))
             .await
     }
+    async fn lookup_scoped_idempotency(&self, ctx: &WriteCtx) -> Result<Option<StoredResult>> {
+        let ctx = ctx.clone();
+        let target = board_store::write_scope::target();
+        self.read(move |conn, _| {
+            db::authorize_write(conn, &ctx)?;
+            let Some(identity) = &ctx.idempotency else {
+                return Ok(None);
+            };
+            let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            let result = queries::lookup_idempotency(
+                conn,
+                member,
+                &identity.key,
+                &identity.method,
+                &identity.fingerprint,
+                ctx.now,
+            )?;
+            if let Some(stored) = &result {
+                db::authorize_hosted_replay(
+                    conn,
+                    member,
+                    &identity.method,
+                    &stored.value,
+                    target.as_ref(),
+                )?;
+            }
+            Ok(result)
+        })
+        .await
+    }
     async fn resolve_board(&self, r: &BoardRef) -> Result<BoardId> {
         let r = r.clone();
+        if let Some(member) = board_store::write_scope::agent()
+            && let Some(target) = board_store::write_scope::target()
+        {
+            let reference = r.clone();
+            let board = self
+                .read(move |conn, _| {
+                    if matches!(target, board_store::write_scope::Target::AdminBoard(_)) {
+                        queries::resolve_board(conn, &reference)
+                    } else {
+                        queries::hosted_board(conn, &reference, member)
+                    }
+                })
+                .await?;
+            board_store::write_scope::record_board(r, board);
+            return Ok(board);
+        }
         self.read(move |c, _| queries::resolve_board(c, &r)).await
     }
     async fn resolve_status(&self, p: BoardId, kind: ItemKind, r: &StatusRef) -> Result<StatusId> {
@@ -4296,6 +4364,14 @@ impl Store for SqliteStore {
     }
     async fn resolve_item(&self, r: &ItemRef) -> Result<ItemId> {
         let r = r.clone();
+        if let Some(member) = board_store::write_scope::agent() {
+            let reference = r.clone();
+            let item = self
+                .read(move |conn, _| queries::hosted_item(conn, &reference, member))
+                .await?;
+            board_store::write_scope::record_item(r, item);
+            return Ok(item);
+        }
         self.read(move |c, _| queries::item(c, &r)).await
     }
     async fn get_board(&self, id: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
@@ -4320,6 +4396,9 @@ impl Store for SqliteStore {
         new: NewBoard,
     ) -> Result<Written<BoardWithStatuses>> {
         self.write(ctx, move |m| {
+            if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+                return Err(StoreError::LocalAdminRequired);
+            }
             new.validate().map_err(db::invalid)?;
             let board = Board {
                 estimate_scale: board_core::EstimateScale::default(),
@@ -4715,6 +4794,7 @@ impl Store for SqliteStore {
     }
     async fn leave_board(&self, ctx: &WriteCtx, board: BoardId) -> Result<Written<()>> {
         self.write(ctx, move |m| {
+            require_hosted_enrollment_admin(m)?;
             let _: Board = db::one(m.conn, "boards", board, "board")?;
             let agent = m
                 .ctx
@@ -4996,11 +5076,6 @@ impl Store for SqliteStore {
         })
         .await
     }
-    async fn is_board_member(&self, board: BoardId, agent: AgentId) -> Result<bool> {
-        self.read(move |conn, _| db::is_board_member(conn, board, agent))
-            .await
-    }
-
     async fn list_members(
         &self,
         board: BoardId,
@@ -5271,7 +5346,7 @@ impl Store for SqliteStore {
             let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
             db::project_item_detail(m.conn, &mut item)?;
             item.subscribers = db::item_subscribers(m.conn, id)?;
-            db::member(m.conn, m.ctx, item.card.board_id)?;
+            item_member(m, item.card.board_id)?;
             precondition(&item.card, pre)?;
             // Under an owner policy, taking an owned item from its owner
             // (reassigning or clearing) is the owner's or an admin's call;
@@ -5734,8 +5809,16 @@ impl Store for SqliteStore {
         member: AgentId,
     ) -> Result<Snapshot<ItemDetail>> {
         let item = item.clone();
+        #[cfg(feature = "test-support")]
+        let probe = crate::test_support::MEMBER_READ_PROBE
+            .try_with(Arc::clone)
+            .ok();
         self.read(move |conn, store| {
             let id = queries::item_for_member(conn, &item, member)?;
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = probe {
+                probe();
+            }
             queries::item_snapshot(conn, store, id, Some(member))
         })
         .await
@@ -5857,7 +5940,7 @@ impl Store for SqliteStore {
         fingerprint: Fingerprint,
     ) -> Result<Written<ItemCreated>> {
         self.write(ctx, move |m| {
-            db::member(m.conn, m.ctx, board)?;
+            require_create_board_membership(m, board)?;
             replay_item_key(m, board, &key, &fingerprint)
         })
         .await
@@ -5874,7 +5957,7 @@ impl Store for SqliteStore {
             let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
             db::project_item_detail(m.conn, &mut t)?;
             t.mentions = db::item_mentions(m.conn, id)?;
-            db::member(m.conn, m.ctx, t.card.board_id)?;
+            item_member(m, t.card.board_id)?;
             precondition(&t.card, pre)?;
             let old = t.clone();
             if let Some(v) = patch.title {
@@ -6360,7 +6443,7 @@ impl Store for SqliteStore {
         self.write(ctx, move |m| {
             let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
             db::project_item_detail(m.conn, &mut t)?;
-            db::member(m.conn, m.ctx, t.card.board_id)?;
+            item_member(m, t.card.board_id)?;
             precondition(&t.card, pre)?;
             enforce_move_policy(m, &t.card, false)?;
             let old = t.card.clone();
@@ -6457,7 +6540,7 @@ impl Store for SqliteStore {
                     owner: item.card.owner.clone(),
                 }));
             }
-            db::member(m.conn, m.ctx, item.card.board_id)?;
+            item_member(m, item.card.board_id)?;
             if let Some(owner) = refresh_owner_activity_for_actor(m, &mut item.card) {
                 db::save_item(m.conn, &item, None)?;
                 emit_owner_activity(m, &item.card, owner)?;
@@ -6479,7 +6562,7 @@ impl Store for SqliteStore {
         // writer batch, as a comment delete does.
         self.write_alone(ctx, move |m| {
             let t: ItemDetail = db::one(m.conn, "items", id, "item")?;
-            db::member(m.conn, m.ctx, t.card.board_id)?;
+            item_member(m, t.card.board_id)?;
             precondition(&t.card, pre)?;
             // Read before the detach below writes its events: they are this
             // delete's own, and the project's tasks stay linked to it.
@@ -6597,7 +6680,7 @@ impl Store for SqliteStore {
             let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
             t.mentions = db::item_mentions(m.conn, id)?;
             t.subscribers = db::item_subscribers(m.conn, id)?;
-            db::member(m.conn, m.ctx, t.card.board_id)?;
+            item_member(m, t.card.board_id)?;
             precondition(&t.card, pre)?;
             let quoted_root = if let Some(reply_to) = reply_to {
                 let target: Comment = db::one(m.conn, "comments", reply_to, "comment")?;
@@ -6789,8 +6872,16 @@ impl Store for SqliteStore {
         member: AgentId,
     ) -> Result<Page<Comment>> {
         let item = item.clone();
+        #[cfg(feature = "test-support")]
+        let probe = crate::test_support::MEMBER_READ_PROBE
+            .try_with(Arc::clone)
+            .ok();
         self.read(move |conn, store| {
             let id = queries::item_for_member(conn, &item, member)?;
+            #[cfg(feature = "test-support")]
+            if let Some(probe) = probe {
+                probe();
+            }
             if newest_first {
                 queries::comments_newest_first(conn, store, id, &page, Some(member))
             } else {
@@ -6887,7 +6978,7 @@ impl Store for SqliteStore {
                 )));
             }
             let item: ItemDetail = db::one(m.conn, "items", root.item_id, "item")?;
-            db::member(m.conn, m.ctx, item.card.board_id)?;
+            item_member(m, item.card.board_id)?;
             if let Some(answer) = answer {
                 let answer_comment: Comment = db::one(m.conn, "comments", answer, "comment")?;
                 if answer_comment.item_id != root.item_id
@@ -6943,7 +7034,7 @@ impl Store for SqliteStore {
                 )));
             }
             let item: ItemDetail = db::one(m.conn, "items", root.item_id, "item")?;
-            db::member(m.conn, m.ctx, item.card.board_id)?;
+            item_member(m, item.card.board_id)?;
             if root.resolved_at.is_none() {
                 attachments::hydrate_comments(m.conn, std::slice::from_mut(&mut root))?;
                 return Ok(board_store::ThreadChanged { root, changed: Some(false) });
@@ -7237,7 +7328,7 @@ fn move_one(
 ) -> Result<ItemTransition> {
     let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
     db::project_item_detail(m.conn, &mut t)?;
-    db::member(m.conn, m.ctx, t.card.board_id)?;
+    item_member(m, t.card.board_id)?;
     precondition(&t.card, pre)?;
     enforce_move_policy(m, &t.card, false)?;
     let old = t.card.clone();
@@ -7299,7 +7390,7 @@ fn claim_one(
     let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
     db::project_item_detail(m.conn, &mut t)?;
     t.subscribers = db::item_subscribers(m.conn, id)?;
-    db::member(m.conn, m.ctx, t.card.board_id)?;
+    item_member(m, t.card.board_id)?;
     precondition(&t.card, pre)?;
     enforce_move_policy(m, &t.card, true)?;
     let was_open = is_open(m.conn, t.card.status_id)?;
@@ -8110,7 +8201,7 @@ fn set_waiting(
     let waiting = waiting.validate()?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    db::member(m.conn, m.ctx, item.card.board_id)?;
+    item_member(m, item.card.board_id)?;
     if waiting.questions.is_some() && item.card.kind != ItemKind::Task {
         return Err(StoreError::Invalid(
             "structured questions are only supported on tasks".into(),
@@ -8170,7 +8261,7 @@ fn answer_wait(
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.mentions = db::item_mentions(m.conn, id)?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    db::member(m.conn, m.ctx, item.card.board_id)?;
+    item_member(m, item.card.board_id)?;
     if item.card.kind != ItemKind::Task {
         return Err(StoreError::Invalid(
             "structured questions are only supported on tasks".into(),
@@ -8381,7 +8472,7 @@ fn reactivate_wait(
 ) -> Result<ItemCard> {
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    db::member(m.conn, m.ctx, item.card.board_id)?;
+    item_member(m, item.card.board_id)?;
     if item.card.duplicate_of.is_some() {
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     }
@@ -8450,7 +8541,7 @@ fn clear_waiting(
 ) -> Result<ItemCard> {
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    db::member(m.conn, m.ctx, item.card.board_id)?;
+    item_member(m, item.card.board_id)?;
     // The wait that the caller read: another wait (a replacement) or no
     // wait (already cleared or answered) refuses the clear, as a stale
     // answer does. It is checked before the item preconditions, as in
@@ -8518,7 +8609,7 @@ fn subscribers(
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     db::project_item_detail(m.conn, &mut item)?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    db::member(m.conn, m.ctx, item.card.board_id)?;
+    item_member(m, item.card.board_id)?;
     precondition(&item.card, pre)?;
     let before = item.clone();
     let old = item.card.subscriber_ids.clone();
@@ -8612,7 +8703,7 @@ fn set_subscription_level(
     }
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    db::member(m.conn, m.ctx, item.card.board_id)?;
+    item_member(m, item.card.board_id)?;
     precondition(&item.card, pre)?;
     let before = item.clone();
     let subscription = item
@@ -8654,7 +8745,7 @@ fn create_item(
     key_fingerprint: Option<&Fingerprint>,
 ) -> Result<ItemCreated> {
     let new = new.validate().map_err(db::invalid)?;
-    db::member(m.conn, m.ctx, new.board)?;
+    require_create_board_membership(m, new.board)?;
     if let Some(key) = &new.key {
         let fingerprint = key_fingerprint
             .ok_or_else(|| StoreError::Invalid("key requires a fingerprint".into()))?;
@@ -9266,6 +9357,16 @@ fn update_status(m: &mut Mutation<'_>, id: StatusId, patch: StatusPatch) -> Resu
     Ok(s)
 }
 
+fn require_create_board_membership(m: &Mutation<'_>, board: BoardId) -> Result<()> {
+    db::member(m.conn, m.ctx, board).map_err(|error| {
+        if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+            queries::hosted_target_error(error, "board")
+        } else {
+            error
+        }
+    })
+}
+
 fn replay_item_key(
     m: &mut Mutation<'_>,
     board: BoardId,
@@ -9289,6 +9390,11 @@ fn replay_item_key(
         .map_err(db::error)?;
     let (id, stored) = existing.ok_or(StoreError::NotFound { what: "item key" })?;
     let mut item: ItemDetail = db::one(m.conn, "items", &id, "item")?;
+    if let (true, board_core::ActorRef::Agent { agent, .. }) = (m.admin_grants_only, &m.ctx.actor)
+        && !db::is_board_member(m.conn, item.card.board_id, agent.id)?
+    {
+        return Err(StoreError::NotFound { what: "item" });
+    }
     db::project_item_detail(m.conn, &mut item)?;
     if stored.as_deref() != Some(fingerprint.to_string().as_str()) {
         return Err(StoreError::Conflict(ConflictReason::KeyExists {
