@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use board_core::StoreId;
@@ -15,7 +15,7 @@ use postgres::Client;
 
 use crate::{
     fixture::{Workspace, sqlstate},
-    harness::{TestResult, safe},
+    harness::{TestResult, connect, safe, server_config},
 };
 
 /// The tables that PostgreSQL migration 0001 ports from SQLite schema 43.
@@ -24,6 +24,25 @@ const PORTED: [&str; 5] = ["agents", "events", "inbox_events", "messages", "meta
 const INSUFFICIENT_PRIVILEGE: &str = "SQLSTATE 42501";
 const UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
 const UNIQUE_VIOLATION: &str = "SQLSTATE 23505";
+
+struct TemporaryDatabase {
+    admin: Client,
+    name: String,
+}
+
+impl TemporaryDatabase {
+    fn remove(&mut self) -> Result<(), String> {
+        self.admin
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {}", self.name))
+            .map_err(safe("drop the test database"))
+    }
+}
+
+impl Drop for TemporaryDatabase {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
 
 /// A new workspace at the current version.
 fn migrated() -> Result<Workspace, Box<dyn Error>> {
@@ -59,6 +78,37 @@ fn insert_agent(schema: &str, id: &str, name: &str, token: u8) -> String {
         "INSERT INTO {schema}.agents (id, name, token_sha256, kind, state, created_at, data) \
          VALUES ('{id}', '{name}', decode(repeat('{token:02x}', 32), 'hex'), 'agent', 'active', 1, '{{}}')"
     )
+}
+
+#[test]
+fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
+    let mut config = server_config()?;
+    let mut admin = connect(&config, "connect to create a LATIN1 database")?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let name = format!("fbt_latin1_{}_{nanos}", std::process::id());
+    admin
+        .batch_execute(&format!(
+            "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'LATIN1' \
+             LC_COLLATE 'C' LC_CTYPE 'C' LOCALE_PROVIDER libc"
+        ))
+        .map_err(safe("create a LATIN1 database"))?;
+    config.dbname(&name);
+    let mut database = TemporaryDatabase { admin, name };
+    let mut client = connect(&config, "connect to the LATIN1 database")?;
+    client
+        .batch_execute("CREATE SCHEMA workspace; CREATE TABLE workspace.migration_lock ()")
+        .map_err(safe("provision the workspace"))?;
+    assert!(
+        migrate(&mut client, "workspace") == Err(MigrateError::UnsupportedEncoding),
+        "migration must reject a database without UTF8 encoding"
+    );
+    assert!(
+        tables(&mut client, "workspace")?.is_empty(),
+        "the rejected migration created application tables"
+    );
+    drop(client);
+    database.remove()?;
+    Ok(())
 }
 
 #[test]
@@ -546,6 +596,8 @@ fn sorted(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
+const SQLITE_AUTOINCREMENT: &str = " increment=1 min=1 max=9223372036854775807 cycle=false";
+
 fn column_line(
     name: &str,
     kind: &str,
@@ -553,9 +605,12 @@ fn column_line(
     default: &str,
     identity: &str,
     collation: &str,
+    sequence: &str,
 ) -> String {
     let default = as_sqlite(default);
-    format!("{name} {kind} {nullness} default={default} identity={identity} collation={collation}")
+    format!(
+        "{name} {kind} {nullness} default={default} identity={identity} collation={collation}{sequence}"
+    )
 }
 
 fn postgres_column(row: &[String]) -> Result<String, &'static str> {
@@ -565,8 +620,11 @@ fn postgres_column(row: &[String]) -> Result<String, &'static str> {
         "d" => "by default",
         _ => return Err("unmapped PostgreSQL identity mode"),
     };
+    if identity != "none" && row[6].is_empty() {
+        return Err("PostgreSQL identity column has no backing sequence");
+    }
     Ok(column_line(
-        &row[0], &row[1], &row[2], &row[3], identity, &row[5],
+        &row[0], &row[1], &row[2], &row[3], identity, &row[5], &row[6],
     ))
 }
 
@@ -677,8 +735,9 @@ fn sqlite_checks(sql: &str) -> Vec<String> {
     sorted(checks)
 }
 
-/// Tokens of the SQLite table text, excluding SQL comments and white space.
-fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = &str> {
+/// Tokens and byte offsets of SQLite DDL, excluding comments and white space.
+fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = (usize, &str)> {
+    let length = sql.len();
     std::iter::from_fn(move || {
         loop {
             sql = sql.trim_start();
@@ -690,7 +749,8 @@ fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = &str> {
                 sql = comment.split_once("*/")?.1;
                 continue;
             }
-            let word = |character: char| character.is_alphanumeric() || character == '_';
+            let word =
+                |character: char| character.is_alphanumeric() || matches!(character, '_' | '$');
             let head = sql.chars().next()?;
             let end = match head {
                 '\'' | '"' | '`' => {
@@ -708,16 +768,53 @@ fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = &str> {
                 _ if word(head) => sql.find(|character| !word(character)).unwrap_or(sql.len()),
                 _ => head.len_utf8(),
             };
+            let start = length - sql.len();
             let (token, rest) = sql.split_at(end);
             sql = rest;
-            return Some(token);
+            return Some((start, token));
         }
     })
+}
+
+fn sqlite_index_parts(sql: &str, partial: bool) -> Result<(&str, String), &'static str> {
+    if sql.is_empty() && !partial {
+        return Ok(("", String::new()));
+    }
+    let mut tokens = sqlite_ddl_tokens(sql).skip_while(|&(_, token)| token != "(");
+    let (open, _) = tokens.next().ok_or("SQLite index has no key list")?;
+    let mut depth = 1;
+    let (close, _) = tokens
+        .by_ref()
+        .find(|&(_, token)| {
+            match token {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => (),
+            }
+            depth == 0
+        })
+        .ok_or("SQLite index has an unclosed key list")?;
+    let predicate: String = if tokens
+        .next()
+        .is_some_and(|(_, token)| token.eq_ignore_ascii_case("WHERE"))
+    {
+        tokens
+            .map(|(_, token)| token)
+            .take_while(|&token| token != ";")
+            .collect()
+    } else {
+        String::new()
+    };
+    if partial && predicate.is_empty() {
+        return Err("SQLite partial index has no predicate");
+    }
+    Ok((&sql[open + 1..close], predicate))
 }
 
 /// Split a table declaration at commas outside expressions and quoted tokens.
 fn sqlite_table_clauses(sql: &str) -> Option<Vec<Vec<&str>>> {
     let tokens = sqlite_ddl_tokens(sql)
+        .map(|(_, token)| token)
         .skip_while(|&token| token != "(")
         .skip(1);
     let mut clauses = Vec::new();
@@ -891,8 +988,13 @@ fn sqlite_facts(
             (_, _, true) => "always",
             (_, _, false) => "none",
         };
+        let sequence = if identity == "always" {
+            SQLITE_AUTOINCREMENT
+        } else {
+            ""
+        };
         columns.push(column_line(
-            &row[0], kind, &row[2], &row[3], identity, collation,
+            &row[0], kind, &row[2], &row[3], identity, collation, sequence,
         ));
     }
     facts.insert("columns", columns);
@@ -916,19 +1018,15 @@ fn sqlite_facts(
     let mut indexes = Vec::new();
     for row in sqlite_rows(
         db,
-        "SELECT il.name, CAST(il.\"unique\" AS TEXT), il.origin, coalesce(m.sql, '') \
+        "SELECT il.name, CAST(il.\"unique\" AS TEXT), il.origin, coalesce(m.sql, ''), \
+                CAST(il.partial AS TEXT) \
          FROM pragma_index_list(?1) AS il \
          LEFT JOIN sqlite_master AS m ON m.type = 'index' AND m.name = il.name \
          WHERE il.origin <> 'pk'",
         table,
     )? {
         let (name, index_sql) = (&row[0], &row[3]);
-        let upper = index_sql.to_ascii_uppercase();
-        // The key list as written, for an expression key.
-        let written = upper
-            .find(" ON ")
-            .and_then(|on| parenthesized(index_sql, on))
-            .map_or("", |(list, _)| list);
+        let (written, predicate) = sqlite_index_parts(index_sql, row[4] == "1")?;
         let rows = sqlite_rows(
             db,
             "SELECT CAST(cid AS TEXT), coalesce(name, ''), CAST(\"desc\" AS TEXT), \
@@ -950,16 +1048,13 @@ fn sqlite_facts(
             let order = if key[2] == "1" { " desc" } else { "" };
             keys.push(index_key(&format!("{base}{order}")));
         }
-        let predicate = upper
-            .rfind(" WHERE ")
-            .map_or("", |at| &index_sql[at + " WHERE ".len()..]);
         let label = if row[2] == "c" {
             named.insert(name.clone());
             name.as_str()
         } else {
             "(constraint)"
         };
-        indexes.push(index_line(label, row[1] == "1", &keys, predicate));
+        indexes.push(index_line(label, row[1] == "1", &keys, &predicate));
     }
     facts.insert("indexes", sorted(indexes));
 
@@ -994,10 +1089,18 @@ fn postgres_facts(
         "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), \
                 CASE WHEN a.attnotnull THEN 'not null' ELSE 'null' END, \
                 coalesce(pg_get_expr(d.adbin, d.adrelid), ''), \
-                a.attidentity::text, coalesce(co.collname::text, '') \
+                a.attidentity::text, coalesce(co.collname::text, ''), \
+                coalesce(' increment=' || s.seqincrement || ' min=' || s.seqmin || \
+                         ' max=' || s.seqmax || ' cycle=' || s.seqcycle::text, '') \
          FROM pg_attribute a \
          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
          LEFT JOIN pg_collation co ON co.oid = a.attcollation \
+         LEFT JOIN (pg_catalog.pg_depend dep \
+                    JOIN pg_catalog.pg_sequence s ON s.seqrelid = dep.objid) \
+           ON a.attidentity <> '' AND dep.deptype = 'i' \
+          AND dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dep.objsubid = 0 \
+          AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+          AND dep.refobjid = a.attrelid AND dep.refobjsubid = a.attnum \
          WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
         relation,
     )?;
@@ -1120,11 +1223,48 @@ fn parity_reports_an_unexpected_sqlite_column_collation() -> TestResult {
 }
 
 #[test]
+fn sqlite_partial_index_predicates_ignore_layout_and_comments() -> TestResult {
+    let (keys, predicate) = sqlite_index_parts(
+        "CREATE INDEX \"ix(WHERE)\" ON probe (lower(\"value)\")) /* ) WHERE fake */\n\
+         -- WHERE fake\n\t wHeRe\t/* ignore */ \"value)\" = 'keep WHERE text' -- ignore\n;",
+        true,
+    )?;
+    assert!(
+        keys == "lower(\"value)\")",
+        "the index key list was read incorrectly"
+    );
+    assert!(
+        predicate == "\"value)\"='keep WHERE text'",
+        "the partial index predicate was read incorrectly"
+    );
+    for sql in [
+        "CREATE INDEX probe_index ON probe (value) /* WHERE fake */",
+        "CREATE INDEX probe_index ON probe (value) 'WHERE'",
+        "CREATE INDEX probe_index ON probe (value) WHERE /* no expression */;",
+    ] {
+        assert!(
+            sqlite_index_parts(sql, true).is_err(),
+            "a partial index without a predicate was accepted"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn parity_distinguishes_identity_modes() -> TestResult {
     let sqlite = rusqlite::Connection::open_in_memory()?;
     sqlite.execute_batch("CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT)")?;
     let (expected, _) = sqlite_facts(&sqlite, "messages")?;
-    let mut catalog = ["seq", "bigint", "not null", "", "a", ""].map(str::to_owned);
+    let mut catalog = [
+        "seq",
+        "bigint",
+        "not null",
+        "",
+        "a",
+        "",
+        SQLITE_AUTOINCREMENT,
+    ]
+    .map(str::to_owned);
     let mut postgres = expected.clone();
     postgres.insert("columns", vec![postgres_column(&catalog)?]);
     assert!(postgres == expected, "AUTOINCREMENT must match ALWAYS");
@@ -1134,6 +1274,11 @@ fn parity_distinguishes_identity_modes() -> TestResult {
     assert!(
         differing_kinds(&postgres, &expected) == "columns",
         "parity missed an identity mode change"
+    );
+    catalog[6].clear();
+    assert!(
+        postgres_column(&catalog).is_err(),
+        "an identity column without a backing sequence was accepted"
     );
 
     sqlite.execute_batch(
@@ -1149,11 +1294,48 @@ fn parity_distinguishes_identity_modes() -> TestResult {
 }
 
 #[test]
+fn parity_distinguishes_postgres_identity_sequence_options() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "messages")?;
+    assert!(
+        postgres_facts(&mut migrator, schema, "messages", &named)? == expected,
+        "the default identity sequence does not match SQLite AUTOINCREMENT"
+    );
+    for (change, restore) in [
+        ("INCREMENT BY 2", "INCREMENT BY 1"),
+        ("MINVALUE 0", "MINVALUE 1"),
+        ("MAXVALUE 100", "MAXVALUE 9223372036854775807"),
+        ("CYCLE", "NO CYCLE"),
+    ] {
+        let alter = format!("ALTER TABLE {schema}.messages ALTER COLUMN seq SET");
+        migrator
+            .batch_execute(&format!("{alter} {change}"))
+            .map_err(safe("alter an identity sequence option"))?;
+        let actual = postgres_facts(&mut migrator, schema, "messages", &named)?;
+        assert!(
+            differing_kinds(&actual, &expected) == "columns",
+            "parity missed an identity sequence option change"
+        );
+        migrator
+            .batch_execute(&format!("{alter} {restore}"))
+            .map_err(safe("restore an identity sequence option"))?;
+        assert!(
+            postgres_facts(&mut migrator, schema, "messages", &named)? == expected,
+            "the restored identity sequence does not match SQLite AUTOINCREMENT"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn parity_requires_autoincrement_for_the_writer_assigned_event_sequence() -> TestResult {
     let sqlite = rusqlite::Connection::open_in_memory()?;
     sqlite.execute_batch("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT)")?;
     let (expected, _) = sqlite_facts(&sqlite, "events")?;
-    let catalog = ["seq", "bigint", "not null", "", "", ""].map(str::to_owned);
+    let catalog = ["seq", "bigint", "not null", "", "", "", ""].map(str::to_owned);
     let mut postgres = expected.clone();
     postgres.insert("columns", vec![postgres_column(&catalog)?]);
     assert!(

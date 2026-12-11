@@ -29,6 +29,8 @@ const VERSION_KEY: &str = "postgres_schema";
 pub enum MigrateError {
     /// The workspace schema name is not a plain lowercase identifier.
     InvalidSchemaName,
+    /// The database server encoding is not UTF8.
+    UnsupportedEncoding,
     /// The workspace schema does not exist.
     SchemaMissing,
     /// The session cannot use the workspace schema as its current schema.
@@ -58,6 +60,7 @@ impl fmt::Display for MigrateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSchemaName => f.write_str("the workspace schema name is not valid"),
+            Self::UnsupportedEncoding => f.write_str("the database encoding must be UTF8"),
             Self::SchemaMissing => f.write_str("the workspace schema does not exist"),
             Self::SchemaNotCurrent => {
                 f.write_str("the session cannot use the workspace schema as its current schema")
@@ -115,9 +118,10 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 /// transaction. A fresh schema also gets its `store_id`. A schema at the
 /// current version is left unchanged.
 ///
-/// Provision the schema with an empty `migration_lock` table owned by the
-/// migrator. Do not grant any privileges on that table to runtime roles or
-/// `PUBLIC`. A lock wait can return [`MigrateError::LockTimeout`].
+/// The database must use UTF8 encoding. Provision the schema with an empty
+/// `migration_lock` table owned by the migrator. Do not grant any privileges
+/// on that table to runtime roles or `PUBLIC`. A lock wait can return
+/// [`MigrateError::LockTimeout`].
 pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
     if !valid_schema_name(schema) {
         return Err(MigrateError::InvalidSchemaName);
@@ -126,6 +130,15 @@ pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
         .start()?;
+    let utf8: bool = transaction
+        .query_one(
+            "SELECT pg_catalog.current_setting('server_encoding') = 'UTF8'",
+            &[],
+        )?
+        .try_get(0)?;
+    if !utf8 {
+        return Err(MigrateError::UnsupportedEncoding);
+    }
     transaction.batch_execute("SET LOCAL lock_timeout = '5s'")?;
     let exists: bool = transaction
         .query_one(
