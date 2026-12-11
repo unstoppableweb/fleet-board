@@ -834,6 +834,9 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
 - **Comments** (`cmt_…`) belong to an item of either kind: `author` (agent),
   `body` (markdown ≤ 16 KiB). The author is immutable. The body changes
   only by an edit or a delete (below).
+  `get_comment {comment}` reads one current comment by its full id. It uses
+  the same read access and deleted-comment tombstone as `list_comments`.
+  The CLI exposes this read as `board comment show <comment>`.
   There is one kind of comment (maintainer decision). The wire
   keeps `kind` (`comment` | `progress`; absent means `comment`) and the store
   keeps `CommentKind::Progress` for compatibility: older clients may still
@@ -1510,7 +1513,7 @@ unauthenticated local-administrator Unix socket.
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
 | Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
-| Comments | `add_comment`, `list_comments` (on items of either kind), `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
+| Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
 | Events | `events_after` (poll; the SSE stream is the push path) |
 | Attachments | `list_attachments`, `get_attachment`, `delete_attachment` (manifest feature `attachments`; upload and download are HTTP routes, below) |
@@ -5199,7 +5202,8 @@ channel with `format=json`, receive the JSON envelope: the agent, message
 ids, unread count, and senders, kinds, topics and refs. A `fleet` channel
 by default receives a **text prompt** instead (at most 64 KiB): the same
 untrusted-input frame, one line per message (sender name, topic, `board#n`
-and title, and `From → To` for status notices), and a ready-to-run
+and title, `From → To` for status notices, and the full comment id for
+mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
 transitions when it freezes the batch.
 Whether it carries **text** depends on the channel's `content` setting:
@@ -5212,7 +5216,12 @@ Whether it carries **text** depends on the channel's `content` setting:
 
 In `notice` mode the text prompt carries titles and refs but no message
 subject or body; in `summary` mode it adds the newest subject and body
-excerpt inside the frame. A channel's optional `quiet_secs` (CLI `quiet=N`,
+excerpt inside the frame. Only the newest message can have a first-line
+preview, derived from that same excerpt when it is a `comment` notice
+with a comment reference and the first line is nonblank. The summary labels
+the preview with the message id and the comment id. The preview escapes
+controls and fits in 128 UTF-8 bytes. It omits redaction placeholders and
+is not part of the JSON envelope. A channel's optional `quiet_secs` (CLI `quiet=N`,
 at most 3,600) holds its next unfrozen batch until that long after the
 batch's first message, so later messages join it; the window is fixed (not
 reset by each arrival) and never shortens a retry delay, and frozen batches

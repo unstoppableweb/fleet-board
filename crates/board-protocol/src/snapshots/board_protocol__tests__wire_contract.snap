@@ -3164,6 +3164,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "per_status": 30
       }
     },
+    "get_comment": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "get_comment",
+      "params": {
+        "comment": "cmt_0000000000000000000000000o"
+      }
+    },
     "get_description_revision": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -5340,6 +5349,48 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "version": 2
           }
         ]
+      }
+    },
+    "get_comment": {
+      "ok": true,
+      "result": {
+        "attachments": [
+          {
+            "board_id": "brd_00000000000000000000000000",
+            "comment_id": "cmt_0000000000000000000000000o",
+            "content_type": "application/pdf",
+            "created_at": 1800000000123,
+            "id": "att_00000000000000000000000000",
+            "item_id": "tsk_0000000000000000000000000g",
+            "name": "protocol.pdf",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 1234,
+            "uploader": {
+              "id": "agt_00000000000000000000000000",
+              "name": "protocol-agent"
+            }
+          }
+        ],
+        "author": {
+          "id": "agt_00000000000000000000000000",
+          "name": "protocol-agent"
+        },
+        "body": "@protocol-agent",
+        "created_at": 1800000000123,
+        "id": "cmt_0000000000000000000000000o",
+        "item_id": "tsk_0000000000000000000000000g",
+        "kind": "progress",
+        "mentions": [
+          {
+            "agent": {
+              "id": "agt_00000000000000000000000000",
+              "name": "protocol-agent"
+            },
+            "len": 15,
+            "start": 0
+          }
+        ],
+        "surface": "web"
       }
     },
     "get_description_revision": {
@@ -8109,7 +8160,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "purge_comment_revisions",
         "react",
         "unreact",
-        "list_reactions"
+        "list_reactions",
+        "get_comment"
       ],
       "reactions": [
         "+1",

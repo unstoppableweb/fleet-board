@@ -6747,6 +6747,17 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn get_comment(&self, id: CommentId) -> Result<Comment> {
+        self.read(move |conn, _| {
+            let mut comment = db::one(conn, "comments", id, "comment")?;
+            let comments = std::slice::from_mut(&mut comment);
+            attachments::hydrate_comments(conn, comments)?;
+            crate::comment_edits::hydrate_reactions(conn, comments)?;
+            Ok(comment)
+        })
+        .await
+    }
+
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
         self.read(move |c, b| queries::comments(c, b, id, &page))
             .await

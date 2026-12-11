@@ -1239,6 +1239,7 @@ impl Board {
                     | "query_items"
                     | "get_board_view"
                     | "list_comments"
+                    | "get_comment"
                     | "list_thread"
                     | "list_inbox"
                     | "read_messages"
@@ -3862,6 +3863,13 @@ impl Board {
                     .map_err(map_store_error)?,
                 )
             }
+            RequestBody::GetComment(params) => value(
+                &self
+                    .store
+                    .get_comment(params.comment)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
             RequestBody::ListThread(params) => {
                 let page = page_request(params.limit, params.after)?;
                 value(

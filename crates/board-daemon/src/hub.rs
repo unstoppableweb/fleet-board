@@ -1444,6 +1444,10 @@ mod tests {
             unimplemented!("not used by EventHub tests")
         }
 
+        async fn get_comment(&self, _comment: CommentId) -> StoreResult<Comment> {
+            unimplemented!("not used by EventHub tests")
+        }
+
         async fn list_comments(
             &self,
             _item: ItemId,

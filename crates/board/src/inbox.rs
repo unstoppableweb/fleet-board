@@ -7,6 +7,7 @@ use super::{
 use crate::{args, output};
 use args::{Inbox, InboxList, Settings};
 use board_client::ClientInboxEvent;
+use board_core::delivery::notification_body_preview;
 use board_core::{
     AgentId, BoardId, InboxEventBody, ItemId, MessageBody, MessageSubject, MessageSummary, Topic,
 };
@@ -87,11 +88,26 @@ pub(super) async fn run(
                 let mut senders = HashMap::new();
                 for message in result.messages {
                     let summary = MessageSummary::from(&message);
-                    println!("{}", summary_line(client, &summary, &mut senders).await);
+                    let line = summary_line(client, &summary, &mut senders).await;
+                    let comment = summary
+                        .reference
+                        .as_ref()
+                        .and_then(|reference| reference.comment);
+                    if let Some(comment) = comment {
+                        println!("{line} · comment {comment}");
+                    } else {
+                        println!("{line}");
+                    }
                     println!(
                         "{}",
                         frame(&sender_name(client, message.sender, &mut senders).await)
                     );
+                    if comment.is_some()
+                        && message.topic == Some(Topic::Comment)
+                        && let Some(preview) = notification_body_preview(message.body.as_str())
+                    {
+                        println!("  Preview: {preview}");
+                    }
                     println!("{}", output::safe_block(message.body.as_str(), "  "));
                     if let Some(instructions) = message.instructions {
                         println!("Referenced board instructions:");

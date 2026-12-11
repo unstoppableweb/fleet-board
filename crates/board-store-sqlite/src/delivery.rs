@@ -1007,7 +1007,21 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                 |r| r.get(0),
             )
             .map_err(db::error)?;
-        db::decode::<DeliveryBatch>(&data)?
+        let mut batch: DeliveryBatch = db::decode(&data)?;
+        if matches!(
+            batch.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) && let Some(newest) = batch.payload.messages.last()
+            && newest.topic == Some(Topic::Comment)
+            && let Some(summary) = &mut batch.payload.summary
+        {
+            summary.body_excerpt = match db::one(m.conn, "messages", newest.id, "message") {
+                Ok(source) => board_core::DeliverySummary::of(&source).body_excerpt,
+                Err(StoreError::NotFound { .. }) => String::new(),
+                Err(error) => return Err(error),
+            };
+        }
+        batch
     } else {
         let channel = channel(m.conn, &id)?;
         let agent: String = m
