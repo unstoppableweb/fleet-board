@@ -6758,6 +6758,14 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn get_live_comment_body(&self, id: CommentId) -> Result<Option<CommentBody>> {
+        self.read(move |conn, _| {
+            let comment: Comment = db::one(conn, "comments", id, "comment")?;
+            Ok((!comment.is_deleted() && !comment.redacted).then_some(comment.body))
+        })
+        .await
+    }
+
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
         self.read(move |c, b| queries::comments(c, b, id, &page))
             .await

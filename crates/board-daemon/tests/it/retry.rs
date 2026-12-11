@@ -1025,6 +1025,12 @@ impl Store for GateStore {
     async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError> {
         self.inner.get_comment(comment).await
     }
+    async fn get_live_comment_body(
+        &self,
+        comment: CommentId,
+    ) -> Result<Option<CommentBody>, StoreError> {
+        self.inner.get_live_comment_body(comment).await
+    }
     async fn list_comments(
         &self,
         item: ItemId,

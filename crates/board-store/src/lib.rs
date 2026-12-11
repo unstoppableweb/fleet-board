@@ -1563,6 +1563,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Gets one comment by id. A deleted comment returns its tombstone.
     async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError>;
 
+    /// Reads the current body by exact id without loading attachments or reactions.
+    /// A deleted or redacted comment has no body for delivery.
+    async fn get_live_comment_body(
+        &self,
+        comment: CommentId,
+    ) -> Result<Option<CommentBody>, StoreError>;
+
     /// Lists an item's comments in creation order.
     async fn list_comments(
         &self,

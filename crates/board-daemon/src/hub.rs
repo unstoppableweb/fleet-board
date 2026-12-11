@@ -1448,6 +1448,13 @@ mod tests {
             unimplemented!("not used by EventHub tests")
         }
 
+        async fn get_live_comment_body(
+            &self,
+            _comment: CommentId,
+        ) -> StoreResult<Option<CommentBody>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
         async fn list_comments(
             &self,
             _item: ItemId,

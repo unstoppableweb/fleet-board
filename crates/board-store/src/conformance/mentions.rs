@@ -955,6 +955,30 @@ pub async fn mentions_notice_routing_and_hourly_cap_contract(store: Arc<dyn Stor
         MentionNoticeStatus::Coalesced
     );
     comment_notices(1).await?;
+    let inbox = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::Mentioned),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let source = inbox
+        .items
+        .first()
+        .and_then(|notice| notice.reference.as_ref())
+        .and_then(|reference| reference.comment);
+    assert_eq!(source, Some(first.value.comment.id));
+    assert!(
+        store
+            .get_live_comment_body(first.value.comment.id)
+            .await?
+            .as_ref()
+            .is_some_and(|body| body.as_str() == "First @mention-routing-target"),
+        "the notice source is the older exact comment"
+    );
 
     // A description mention's auto-subscription is recorded once.
     context_as(store.as_ref(), "mention-routing-second", 12_000).await?;

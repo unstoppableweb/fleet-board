@@ -5217,11 +5217,14 @@ Whether it carries **text** depends on the channel's `content` setting:
 In `notice` mode the text prompt carries titles and refs but no message
 subject or body; in `summary` mode it adds the newest subject and body
 excerpt inside the frame. Only the newest message can have a first-line
-preview, derived from that same excerpt when it is a `comment` notice
-with a comment reference and the first line is nonblank. The summary labels
-the preview with the message id and the comment id. The preview escapes
-controls and fits in 128 UTF-8 bytes. It omits redaction placeholders and
-is not part of the JSON envelope. A channel's optional `quiet_secs` (CLI `quiet=N`,
+preview. A `comment` notice uses the first line of the excerpt. A `mentioned`
+notice uses the current first line of the exact referenced comment. The
+worker reads that comment by id on each delivery attempt, including retries.
+The preview is not stored in the batch. The summary labels it with the message
+id and the comment id. It escapes controls and fits in 128 UTF-8 bytes.
+There is no preview for a missing reference, unavailable text, a blank first
+line, or a redaction placeholder. The JSON envelope is unchanged.
+A channel's optional `quiet_secs` (CLI `quiet=N`,
 at most 3,600) holds its next unfrozen batch until that long after the
 batch's first message, so later messages join it; the window is fixed (not
 reset by each arrival) and never shortens a retry delay, and frozen batches
