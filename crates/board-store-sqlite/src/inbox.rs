@@ -680,6 +680,7 @@ pub(crate) fn prune(
         conn,
         ctx: &ctx,
         admin_grants_only,
+        replay_admin_board: None,
         now_at_write: now,
         events: Vec::new(),
         inbox_events: Vec::new(),

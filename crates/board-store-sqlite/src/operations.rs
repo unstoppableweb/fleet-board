@@ -4310,48 +4310,20 @@ impl Store for SqliteStore {
     }
     async fn lookup_scoped_idempotency(&self, ctx: &WriteCtx) -> Result<Option<StoredResult>> {
         let ctx = ctx.clone();
-        let target = board_store::write_scope::target();
+        let scope = board_store::write_scope::capture().ok_or(StoreError::Unauthorized)?;
         self.read(move |conn, _| {
             db::authorize_write(conn, &ctx)?;
-            let Some(identity) = &ctx.idempotency else {
-                return Ok(None);
-            };
             let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-            let result = queries::lookup_idempotency(
-                conn,
-                member,
-                &identity.key,
-                &identity.method,
-                &identity.fingerprint,
-                ctx.now,
-            )?;
-            if let Some(stored) = &result {
-                db::authorize_hosted_replay(
-                    conn,
-                    member,
-                    &identity.method,
-                    &stored.value,
-                    target.as_ref(),
-                )?;
-            }
-            Ok(result)
+            crate::hosted::HostedGate::new(conn, member).replay(&ctx, &scope)
         })
         .await
     }
     async fn resolve_board(&self, r: &BoardRef) -> Result<BoardId> {
         let r = r.clone();
-        if let Some(member) = board_store::write_scope::agent()
-            && let Some(target) = board_store::write_scope::target()
-        {
+        if let Some(member) = board_store::write_scope::agent() {
             let reference = r.clone();
             let board = self
-                .read(move |conn, _| {
-                    if matches!(target, board_store::write_scope::Target::AdminBoard(_)) {
-                        queries::resolve_board(conn, &reference)
-                    } else {
-                        queries::hosted_board(conn, &reference, member)
-                    }
-                })
+                .read(move |conn, _| queries::hosted_board(conn, &reference, member))
                 .await?;
             board_store::write_scope::record_board(r, board);
             return Ok(board);
@@ -4506,6 +4478,7 @@ impl Store for SqliteStore {
                 || patch.description.is_some()
             {
                 db::require_admin(m.conn, m.ctx, id)?;
+                m.replay_admin_board = Some(id);
             } else {
                 db::member(m.conn, m.ctx, id)?;
             }
@@ -7431,7 +7404,11 @@ fn claim_one(
     } else {
         None
     };
-    join(m, t.card.board_id, owner.id, true)?;
+    if m.admin_grants_only {
+        db::require_board_member(m.conn, t.card.board_id, owner.id)?;
+    } else {
+        join(m, t.card.board_id, owner.id, true)?;
+    }
     let removed = if t.card.subscriber_ids.contains(&owner.id) {
         t.card.subscriber_ids.retain(|id| *id != owner.id);
         t.subscribers

@@ -259,10 +259,12 @@ impl AttachmentService {
         if let board_core::ActorRef::Agent { agent, .. } = actor
             && self.store.admin_grants_only()
         {
-            let target = board_store::write_scope::Target::Item(request.item.clone());
+            let target =
+                board_store::write_scope::Target::Item(request.item.clone(), request.comment);
             board_store::write_scope::run(
                 agent.id,
-                Some(target),
+                "attachment.add",
+                target,
                 self.upload_inner(request, actor, surface, body),
             )
             .await
@@ -518,9 +520,10 @@ impl AttachmentService {
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
         // with the result.
+        let scope = board_store::write_scope::capture();
         let (written, note) = tokio::spawn(async move {
-            let (result, note) =
-                board_store::commit_note::scope(store.add_attachment(&ctx, new)).await;
+            let write = board_store::write_scope::resume(scope, store.add_attachment(&ctx, new));
+            let (result, note) = board_store::commit_note::scope(write).await;
             if result.is_err()
                 && let Err(error) = store.record_blob_erasure(key).await
             {
@@ -1024,6 +1027,9 @@ impl AttachmentService {
             return Err(ApiError::conflict(ConflictReason::NotAMember { board }));
         }
         if !admission.comment_on_item {
+            if board_store::write_scope::agent().is_some() {
+                return Err(ApiError::not_found("item not found"));
+            }
             return Err(ApiError::invalid_request("comment must belong to the item"));
         }
         if admission.comment_deleted {

@@ -1150,10 +1150,11 @@ impl Board {
         let member = self
             .hosted_read_member(actor)
             .filter(|_| request.body.mutates());
-        let target = member.and_then(|_| hosted_write_target(&request.body));
+        let method = request.body.name();
+        let target = member.map(|_| hosted_write_target(&request.body));
         let dispatch = Box::pin(self.dispatch_checked(request, actor, surface, again));
-        if let Some(member) = member {
-            board_store::write_scope::run(member, target, dispatch).await
+        if let Some((member, target)) = member.zip(target) {
+            board_store::write_scope::run(member, method, target, dispatch).await
         } else {
             dispatch.await
         }
@@ -1273,8 +1274,12 @@ impl Board {
             if let Some(deleted) = deleted
                 && again.is_none()
             {
-                self.erase_after_replayed_delete(deleted, &stored.cursor, true)
-                    .await?;
+                self.erase_after_replayed_delete(
+                    stored.erasure.map_or(deleted, ReplayedDelete::Named),
+                    &stored.cursor,
+                    true,
+                )
+                .await?;
             }
             return replay_result(&method, stored);
         }
@@ -1330,8 +1335,12 @@ impl Board {
                 match self.lookup(&ctx, false).await? {
                     Some(stored) => {
                         if let Some(deleted) = deleted {
-                            self.erase_after_replayed_delete(deleted, &stored.cursor, true)
-                                .await?;
+                            self.erase_after_replayed_delete(
+                                stored.erasure.map_or(deleted, ReplayedDelete::Named),
+                                &stored.cursor,
+                                true,
+                            )
+                            .await?;
                         }
                         replay_result(&method, stored)
                     }
@@ -1677,7 +1686,16 @@ impl Board {
             if matches!(body.name(), "get_settings" | "set_settings") {
                 return Ok(());
             }
-            if self.store.admin_grants_only() && matches!(body, RequestBody::CreateBoard(_)) {
+            if self.store.admin_grants_only()
+                && matches!(
+                    body,
+                    RequestBody::CreateBoard(_)
+                        | RequestBody::ListBoards(_)
+                        | RequestBody::GetBoard(_)
+                        | RequestBody::GetItem(_)
+                        | RequestBody::ListComments(_)
+                )
+            {
                 return Ok(());
             }
             return if matches!(
@@ -2928,29 +2946,6 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let retry = params.key.clone().zip(key_fingerprint.clone());
-                if self.hosted_read_member(&ctx.actor).is_some()
-                    && let Some((key, fingerprint)) = retry.clone()
-                {
-                    match self
-                        .store
-                        .replay_item_key(ctx, board, key, fingerprint)
-                        .await
-                    {
-                        Ok(written) => {
-                            return value(&ItemWritten {
-                                item: written.value.item,
-                                created: written.value.created,
-                                cursor: written.cursor,
-                                inbox_cursor: written.inbox_cursor,
-                                replayed: written.replayed,
-                                mentions: written.value.mentions,
-                                cleared_relation: None,
-                            });
-                        }
-                        Err(StoreError::NotFound { what: "item key" }) => {}
-                        Err(error) => return Err(map_store_error(error)),
-                    }
-                }
                 let result: Result<Value, ApiError> = async {
                     let existing = if let Some(key) = params.key.as_ref() {
                         let reference = ItemRef::Key(BoardRef::Id(board), key.clone());
@@ -5216,38 +5211,44 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
     }
 }
 
-fn hosted_write_target(body: &RequestBody) -> Option<board_store::write_scope::Target> {
+fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
     use board_store::write_scope::Target;
     let item = match body {
-        RequestBody::AddMember(params) => return Some(Target::AdminBoard(params.board.clone())),
-        RequestBody::RemoveMember(params) => return Some(Target::AdminBoard(params.board.clone())),
-        RequestBody::SetMemberRole(params) => {
-            return Some(Target::AdminBoard(params.board.clone()));
-        }
-        RequestBody::CreateItem(params) => return Some(Target::Board(params.board.clone())),
-        RequestBody::ClaimNextTask(params) => return Some(Target::Board(params.board.clone())),
-        RequestBody::ClaimNextOwnedTask(params) => {
-            return Some(Target::Board(params.board.clone()));
-        }
-        RequestBody::EditComment(params) => return Some(Target::Comment(params.comment)),
+        RequestBody::AddMember(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::RemoveMember(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::SetMemberRole(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::UpdateBoard(params) => return Target::Board(params.board.clone()),
+        RequestBody::ReleaseBoardAlias(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::DeleteBoard(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::CreateStatus(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::UpdateStatus(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::ReorderStatuses(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::DeleteStatus(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::CreateLabel(params) => return Target::Board(params.board.clone()),
+        RequestBody::UpdateLabel(params) => return Target::Board(params.board.clone()),
+        RequestBody::DeleteLabel(params) => return Target::Board(params.board.clone()),
+        RequestBody::WatchBoard(params) => return Target::Board(params.board.clone()),
+        RequestBody::UnwatchBoard(params) => return Target::Board(params.board.clone()),
+        RequestBody::CreateItem(params) => return Target::Board(params.board.clone()),
+        RequestBody::ClaimNextTask(params) => return Target::Board(params.board.clone()),
+        RequestBody::ClaimNextOwnedTask(params) => return Target::Board(params.board.clone()),
+        RequestBody::EditComment(params) => return Target::Comment(params.comment, None),
         RequestBody::DeleteComment(params) | RequestBody::PurgeCommentRevisions(params) => {
-            return Some(Target::Comment(params.comment));
+            return Target::Comment(params.comment, None);
         }
-        RequestBody::ResolveThread(params) => return Some(Target::Comment(params.root)),
-        RequestBody::ReopenThread(params) => return Some(Target::Comment(params.root)),
-        RequestBody::DeleteAttachment(params) => {
-            return Some(Target::Attachment(params.attachment));
-        }
+        RequestBody::ResolveThread(params) => return Target::Comment(params.root, params.answer),
+        RequestBody::ReopenThread(params) => return Target::Comment(params.root, None),
+        RequestBody::DeleteAttachment(params) => return Target::Attachment(params.attachment),
         RequestBody::UpdateItem(params) => &params.item,
         RequestBody::MoveItem(params) => &params.item,
         RequestBody::MoveItemBoard(params) => {
-            return Some(Target::Move(params.item.clone(), params.to_board.clone()));
+            return Target::Move(params.item.clone(), params.to_board.clone());
         }
         RequestBody::MarkDuplicate(params) => {
-            return Some(Target::Relation(params.item.clone(), params.of.clone()));
+            return Target::Relation(params.item.clone(), params.of.clone());
         }
         RequestBody::RelateItems(params) | RequestBody::UnrelateItems(params) => {
-            return Some(Target::Relation(params.a.clone(), params.b.clone()));
+            return Target::Relation(params.a.clone(), params.b.clone());
         }
         RequestBody::SetOwner(params) => &params.item,
         RequestBody::SetWaiting(params) => &params.item,
@@ -5262,11 +5263,68 @@ fn hosted_write_target(body: &RequestBody) -> Option<board_store::write_scope::T
         RequestBody::HeartbeatItem(params) => &params.item,
         RequestBody::DeleteItem(params) => &params.item,
         RequestBody::PurgeDescriptionRevisions(params) => &params.item,
-        RequestBody::AddComment(params) => &params.item,
-        RequestBody::React(params) | RequestBody::Unreact(params) => &params.item,
-        _ => return None,
+        RequestBody::AddComment(params) => {
+            return Target::Item(params.item.clone(), params.reply_to);
+        }
+        RequestBody::React(params) | RequestBody::Unreact(params) => {
+            return Target::Item(params.item.clone(), params.comment);
+        }
+        RequestBody::DaemonStatus(_)
+        | RequestBody::Shutdown(_)
+        | RequestBody::RegisterAgent(_)
+        | RequestBody::Whoami(_)
+        | RequestBody::GetAgent(_)
+        | RequestBody::GetPresence(_)
+        | RequestBody::ListAgents(_)
+        | RequestBody::UpdateAgent(_)
+        | RequestBody::RepointFleetChannel(_)
+        | RequestBody::RotateAgentToken(_)
+        | RequestBody::DisableAgent(_)
+        | RequestBody::CreateBoard(_)
+        | RequestBody::JoinBoard(_)
+        | RequestBody::LeaveBoard(_)
+        | RequestBody::ListBoards(_)
+        | RequestBody::GetBoard(_)
+        | RequestBody::GetItem(_)
+        | RequestBody::ListComments(_)
+        | RequestBody::ListBoardWatches(_)
+        | RequestBody::ListMembers(_)
+        | RequestBody::ListStatuses(_)
+        | RequestBody::ListLabels(_)
+        | RequestBody::ListItems(_)
+        | RequestBody::FindItems(_)
+        | RequestBody::MentionsOf(_)
+        | RequestBody::GetUnifiedColumn(_)
+        | RequestBody::ParseFilter(_)
+        | RequestBody::QueryItems(_)
+        | RequestBody::FacetCounts(_)
+        | RequestBody::Stats(_)
+        | RequestBody::GetBoardView(_)
+        | RequestBody::GetWait(_)
+        | RequestBody::ItemHistory(_)
+        | RequestBody::Activity(_)
+        | RequestBody::GetDescriptionRevision(_)
+        | RequestBody::ListThread(_)
+        | RequestBody::ListCommentRevisions(_)
+        | RequestBody::ListReactions(_)
+        | RequestBody::ListAttachments(_)
+        | RequestBody::GetAttachment(_)
+        | RequestBody::Backup(_)
+        | RequestBody::EventsAfter(_)
+        | RequestBody::SendMessage(_)
+        | RequestBody::ListInbox(_)
+        | RequestBody::ReadMessages(_)
+        | RequestBody::MarkRead(_)
+        | RequestBody::InboxCounts(_)
+        | RequestBody::InboxAfter(_)
+        | RequestBody::GetSettings(_)
+        | RequestBody::SetSettings(_)
+        | RequestBody::TestDelivery(_)
+        | RequestBody::DeliveryReport(_)
+        | RequestBody::InboxHook(_)
+        | RequestBody::AckInboxHook(_) => return Target::Global,
     };
-    Some(Target::Item(item.clone()))
+    Target::Item(item.clone(), None)
 }
 
 fn map_hosted_read_error(error: StoreError, what: &'static str) -> ApiError {

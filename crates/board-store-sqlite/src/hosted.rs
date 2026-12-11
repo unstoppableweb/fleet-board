@@ -1,0 +1,495 @@
+use crate::{Result, db, queries};
+use board_core::{
+    AgentId, BoardId, BoardRef, CommentId, ConflictReason, ItemCard, ItemId, ItemRef, RelatedItem,
+};
+use board_store::{
+    ErasureSource, StoreError, StoredResult, WriteCtx,
+    write_scope::{Scope, Target},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+pub(crate) struct HostedGate<'a> {
+    conn: &'a Connection,
+    member: AgentId,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Proof {
+    boards: Vec<(BoardId, bool)>,
+    named: Vec<BoardId>,
+    items: Vec<ItemId>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Ledger {
+    hosted_scope: Proof,
+    payload: Value,
+}
+
+pub(crate) fn payload(result: &mut Value) -> &mut Value {
+    if result.get("hosted_scope").is_some() && result.get("payload").is_some() {
+        return &mut result["payload"];
+    }
+    result
+}
+
+fn item_missing() -> StoreError {
+    StoreError::NotFound { what: "item" }
+}
+
+fn invalid_reply() -> StoreError {
+    StoreError::Internal("unrecognized hosted result".into())
+}
+
+impl<'a> HostedGate<'a> {
+    pub(crate) fn new(conn: &'a Connection, member: AgentId) -> Self {
+        Self { conn, member }
+    }
+
+    pub(crate) fn board(&self, board: BoardId) -> Result<()> {
+        db::require_board_member(self.conn, board, self.member)
+    }
+
+    pub(crate) fn item(&self, item: &ItemRef) -> Result<ItemId> {
+        let item = queries::item_for_member(self.conn, item, self.member)
+            .map_err(|error| queries::hosted_target_error(error, "item"))?;
+        let board = self.item_board(item)?;
+        self.board(board)
+            .map_err(|error| queries::hosted_target_error(error, "item"))?;
+        Ok(item)
+    }
+
+    fn item_board(&self, item: ItemId) -> Result<BoardId> {
+        let board: String = self
+            .conn
+            .query_row(
+                "SELECT board_id FROM items WHERE id=?",
+                [item.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db::error)?
+            .ok_or_else(item_missing)?;
+        board.parse().map_err(db::invalid)
+    }
+
+    fn related_visible(&self, item: &RelatedItem) -> Result<bool> {
+        Ok(db::is_board_member(self.conn, item.board_id, self.member)? && self.visible(item.id)?)
+    }
+
+    fn visible(&self, item: ItemId) -> Result<bool> {
+        match self.item(&ItemRef::Id(item)) {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn authorize(&self, scope: &Scope) -> Result<Proof> {
+        let mut proof = Proof::default();
+        match &scope.target {
+            Target::Global => {}
+            Target::Board(board) => self.bind_board(board, false, &mut proof)?,
+            Target::AdminBoard(board) => self.bind_board(board, true, &mut proof)?,
+            Target::Item(item, comment) => self.bind_item(item, *comment, &mut proof)?,
+            Target::Relation(item, other) => {
+                self.bind_item(item, None, &mut proof)?;
+                self.bind_item(other, None, &mut proof)?;
+            }
+            Target::Move(item, board) => {
+                self.bind_item(item, None, &mut proof)?;
+                self.bind_board(board, false, &mut proof)?;
+            }
+            Target::Comment(comment, secondary) => {
+                self.bind_item(
+                    &ItemRef::Id(self.parent("comments", comment.to_string())?),
+                    *secondary,
+                    &mut proof,
+                )?;
+            }
+            Target::Attachment(attachment) => {
+                self.bind_item(
+                    &ItemRef::Id(self.parent("attachments", attachment.to_string())?),
+                    None,
+                    &mut proof,
+                )?;
+            }
+        }
+        let refs = scope.references();
+        for (reference, board) in refs.boards {
+            if queries::hosted_board(self.conn, &reference, self.member)? != board {
+                return Err(StoreError::NotFound { what: "board" });
+            }
+            proof.boards.push((board, false));
+        }
+        for (reference, item) in refs.items {
+            if self.item(&reference)? != item {
+                return Err(item_missing());
+            }
+            self.bind_item(&reference, None, &mut proof)?;
+        }
+        Ok(proof)
+    }
+
+    fn bind_board(&self, board: &BoardRef, admin: bool, proof: &mut Proof) -> Result<()> {
+        let board = queries::hosted_board(self.conn, board, self.member)?;
+        if admin {
+            db::require_board_admin(self.conn, board, self.member)?;
+        }
+        proof.boards.push((board, admin));
+        proof.named.push(board);
+        Ok(())
+    }
+
+    fn bind_item(
+        &self,
+        item: &ItemRef,
+        comment: Option<CommentId>,
+        proof: &mut Proof,
+    ) -> Result<()> {
+        let id = self.item(item)?;
+        if let Some(comment) = comment
+            && self.parent("comments", comment.to_string())? != id
+        {
+            return Err(item_missing());
+        }
+        if let ItemRef::Number(board, _) | ItemRef::Key(board, _) = item {
+            self.bind_board(board, false, proof)?;
+        }
+        proof.boards.push((self.item_board(id)?, false));
+        if !proof.items.contains(&id) {
+            proof.items.push(id);
+        }
+        Ok(())
+    }
+
+    fn parent(&self, table: &str, id: String) -> Result<ItemId> {
+        let item: String = self
+            .conn
+            .query_row(
+                &format!("SELECT item_id FROM {table} WHERE id=?"),
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db::error)?
+            .ok_or_else(item_missing)?;
+        item.parse().map_err(db::invalid)
+    }
+
+    pub(crate) fn remember(
+        mut proof: Proof,
+        admin_board: Option<BoardId>,
+        value: Value,
+    ) -> Result<Value> {
+        if let Some(board) = admin_board {
+            proof.boards.push((board, true));
+        }
+        serde_json::to_value(Ledger {
+            hosted_scope: proof,
+            payload: value,
+        })
+        .map_err(db::json_error)
+    }
+
+    pub(crate) fn replay(&self, ctx: &WriteCtx, scope: &Scope) -> Result<Option<StoredResult>> {
+        let Some(identity) = &ctx.idempotency else {
+            return Ok(None);
+        };
+        let row = self.conn.query_row(
+            "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
+            params![self.member.to_string(), identity.key.as_str(), ctx.now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
+        ).optional().map_err(db::error)?;
+        let Some((method, fingerprint, raw, cursor, inbox_cursor)) = row else {
+            return Ok(None);
+        };
+        let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
+        let delete = matches!(method.as_str(), "delete_item" | "delete_attachment");
+        let current = if !matched || !delete {
+            Some(self.authorize(scope)?)
+        } else {
+            None
+        };
+        let saved: Ledger = serde_json::from_str(&raw).map_err(|_| item_missing())?;
+        if matched
+            && let Some(current) = current
+            && (!current
+                .items
+                .iter()
+                .all(|item| saved.hosted_scope.items.contains(item))
+                || !current
+                    .named
+                    .iter()
+                    .all(|board| saved.hosted_scope.named.contains(board)))
+        {
+            return Err(item_missing());
+        }
+        for (board, admin) in &saved.hosted_scope.boards {
+            self.board(*board)
+                .map_err(|error| queries::hosted_target_error(error, "item"))?;
+            if *admin {
+                db::require_board_admin(self.conn, *board, self.member)?;
+            }
+        }
+        if method != "delete_item" {
+            for item in &saved.hosted_scope.items {
+                self.item(&ItemRef::Id(*item))?;
+            }
+        }
+        if !matched {
+            self.finish(&method, Ok(saved.payload))?;
+            return self
+                .finish(
+                    scope.method,
+                    Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused)),
+                )
+                .map(|_| None);
+        }
+        let erasure = if method == "delete_item" {
+            Some(ErasureSource::Item(
+                *saved.hosted_scope.items.first().ok_or_else(invalid_reply)?,
+            ))
+        } else {
+            None
+        };
+        Ok(Some(StoredResult {
+            erasure,
+            value: self.finish(
+                &method,
+                Ok(db::check_replayed_result(&method, saved.payload)?),
+            )?,
+            cursor: cursor.parse().map_err(db::invalid)?,
+            inbox_cursor: inbox_cursor
+                .map(|value| value.parse().map_err(db::invalid))
+                .transpose()?,
+        }))
+    }
+
+    pub(crate) fn finish(&self, method: &str, result: Result<Value>) -> Result<Value> {
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return Err(self.error(error)?),
+        };
+        match method {
+            "create_item" => project(value, |reply: &mut board_store::ItemCreated| {
+                self.card(&mut reply.item)
+            }),
+            "update_item" => project(value, |reply: &mut board_store::ItemUpdated| {
+                self.card(&mut reply.item)
+            }),
+            "move_item" | "claim_item" | "release_item" => {
+                project(value, |reply: &mut board_store::ItemTransition| {
+                    self.transition(reply)
+                })
+            }
+            "claim_next_task" | "claim_next_owned_task" => {
+                project(value, |reply: &mut Option<board_store::ItemTransition>| {
+                    if let Some(reply) = reply {
+                        self.transition(reply)?;
+                    }
+                    Ok(())
+                })
+            }
+            "set_owner"
+            | "set_waiting"
+            | "clear_waiting"
+            | "reactivate_wait"
+            | "add_subscribers"
+            | "remove_subscribers"
+            | "set_subscription_level"
+            | "heartbeat_item" => project(value, |card: &mut ItemCard| self.card(card)),
+            "answer_wait" => project(value, |reply: &mut board_store::WaitAnswered| {
+                self.comment(&mut reply.comment)?;
+                self.card(&mut reply.item)
+            }),
+            "move_item_board" => project(value, |reply: &mut board_core::ItemBoardMoved| {
+                self.board(reply.from.board_id)
+                    .map_err(|error| queries::hosted_target_error(error, "item"))?;
+                for endpoint in [&mut reply.cleared.project, &mut reply.cleared.parent] {
+                    if let Some(item) = endpoint
+                        && !self.visible(item.id)?
+                    {
+                        *endpoint = None;
+                    }
+                }
+                self.card(&mut reply.item)
+            }),
+            "mark_duplicate" => project(value, |reply: &mut board_store::MarkDuplicateResult| {
+                self.card(&mut reply.item)?;
+                self.card(&mut reply.canonical)?;
+                keep(&mut reply.repointed, |item| self.related_visible(item))?;
+                keep(&mut reply.not_repointed, |entry| {
+                    self.related_visible(&entry.item)
+                })
+            }),
+            "attachment.add" | "delete_attachment" => {
+                project(value, |reply: &mut board_core::Attachment| {
+                    self.board(reply.board_id)
+                        .map_err(|error| queries::hosted_target_error(error, "item"))?;
+                    self.item(&ItemRef::Id(reply.item_id)).map(drop)
+                })
+            }
+            "add_comment" => project(value, |reply: &mut board_store::CommentAdded| {
+                self.comment(&mut reply.comment)
+            }),
+            "resolve_thread" | "reopen_thread" => {
+                project(value, |reply: &mut board_store::ThreadChanged| {
+                    self.comment(&mut reply.root)
+                })
+            }
+            "edit_comment" => project(value, |reply: &mut board_store::CommentEdited| {
+                self.comment(&mut reply.comment)
+            }),
+            "delete_comment" => project(value, |reply: &mut board_store::CommentDeleted| {
+                self.comment(&mut reply.comment)?;
+                keep(&mut reply.removed_attachments, |attachment| {
+                    db::is_board_member(self.conn, attachment.board_id, self.member)
+                })
+            }),
+            "relate_items" => project(value, |reply: &mut board_core::RelationRecord| {
+                self.relation(reply)
+            }),
+            "unrelate_items" => project(value, |reply: &mut Option<board_core::RelationRecord>| {
+                reply.as_ref().map_or(Ok(()), |reply| self.relation(reply))
+            }),
+            "update_board" | "release_board_alias" => {
+                project(value, |reply: &mut board_store::BoardWithStatuses| {
+                    self.board(reply.board.id)
+                })
+            }
+            "add_member" | "set_member_role" => checked::<board_core::BoardMember>(value),
+            "create_status" | "update_status" => {
+                project(value, |reply: &mut board_core::Status| {
+                    self.board(reply.board_id)
+                })
+            }
+            "reorder_statuses" => project(value, |reply: &mut Vec<board_core::Status>| {
+                reply
+                    .iter()
+                    .try_for_each(|status| self.board(status.board_id))
+            }),
+            "create_label" | "update_label" => project(value, |reply: &mut board_core::Label| {
+                self.board(reply.board_id)
+            }),
+            "watch_board" => project(value, |reply: &mut board_core::BoardWatch| {
+                self.board(reply.board_id)
+            }),
+            "react" | "unreact" => checked::<Vec<board_core::ReactionSummary>>(value),
+            "delete_item" | "delete_board" | "delete_status" | "purge_comment_revisions" => {
+                checked::<u64>(value)
+            }
+            "remove_member" | "unwatch_board" | "delete_label" | "purge_description_revisions" => {
+                checked::<()>(value)
+            }
+            "update_agent" | "repoint_fleet_channel" | "rotate_agent_token" | "disable_agent" => {
+                checked::<board_core::Agent>(value)
+            }
+            "send_message" => checked::<board_store::MessageSent>(value),
+            "read_messages" => checked::<Vec<board_core::Message>>(value),
+            "mark_read" => checked::<Vec<board_core::MessageId>>(value),
+            "set_settings" => checked::<board_core::Settings>(value),
+            "ack_inbox_hook" => checked::<board_core::Seq>(value),
+            _ => Err(invalid_reply()),
+        }
+    }
+
+    fn relation(&self, reply: &board_core::RelationRecord) -> Result<()> {
+        self.item(&ItemRef::Id(reply.a))?;
+        self.item(&ItemRef::Id(reply.b)).map(drop)
+    }
+
+    pub(crate) fn comment(&self, comment: &mut board_core::Comment) -> Result<()> {
+        self.item(&ItemRef::Id(comment.item_id))?;
+        keep(&mut comment.attachments, |attachment| {
+            db::is_board_member(self.conn, attachment.board_id, self.member)
+        })
+    }
+
+    fn transition(&self, reply: &mut board_store::ItemTransition) -> Result<()> {
+        self.card(&mut reply.item)?;
+        if let Some(cleared) = &mut reply.cleared_relation {
+            if self.related_visible(&cleared.canonical)? {
+                keep(&mut cleared.repointed, |edge| {
+                    Ok(self.related_visible(&edge.dependent)? && self.related_visible(&edge.to)?)
+                })?;
+            } else {
+                reply.cleared_relation = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn card(&self, card: &mut ItemCard) -> Result<()> {
+        self.board(card.board_id)
+            .map_err(|error| queries::hosted_target_error(error, "item"))?;
+        self.item(&ItemRef::Id(card.id))?;
+        let live = queries::item_detail(self.conn, card.id, Some(self.member))?.card;
+        card.duplicate_of = live.duplicate_of;
+        card.dep_count = live.dep_count;
+        card.open_deps = live.open_deps;
+        Ok(())
+    }
+
+    fn error(&self, error: StoreError) -> Result<StoreError> {
+        if let StoreError::Conflict(ConflictReason::SlugReserved { board }) = &error
+            && !db::is_board_member(self.conn, *board, self.member)?
+        {
+            return Ok(StoreError::Conflict(ConflictReason::SlugTaken));
+        }
+        let item = match &error {
+            StoreError::Conflict(ConflictReason::KeyExists { item }) => Some(*item),
+            StoreError::Conflict(ConflictReason::DuplicateChain { canonical }) => Some(*canonical),
+            StoreError::Conflict(ConflictReason::DependencyCycle { dependency }) => {
+                Some((*dependency).into())
+            }
+            _ => None,
+        };
+        if let Some(item) = item
+            && !self.visible(item)?
+        {
+            return Ok(item_missing());
+        }
+        let board = match &error {
+            StoreError::Conflict(
+                ConflictReason::LastAdmin { board } | ConflictReason::NotAMember { board },
+            )
+            | StoreError::Forbidden(
+                board_store::ForbiddenReason::AdminRequired { board }
+                | board_store::ForbiddenReason::AttachmentRemoval { board }
+                | board_store::ForbiddenReason::CommentDeleteRequired { board },
+            ) => Some(*board),
+            _ => None,
+        };
+        if let Some(board) = board
+            && !db::is_board_member(self.conn, board, self.member)?
+        {
+            return Ok(item_missing());
+        }
+        Ok(error)
+    }
+}
+
+fn keep<T>(items: &mut Vec<T>, visible: impl Fn(&T) -> Result<bool>) -> Result<()> {
+    for item in std::mem::take(items) {
+        if visible(&item)? {
+            items.push(item);
+        }
+    }
+    Ok(())
+}
+
+fn project<T: Serialize + DeserializeOwned>(
+    value: Value,
+    filter: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<Value> {
+    let mut reply = serde_json::from_value(value).map_err(|_| invalid_reply())?;
+    filter(&mut reply)?;
+    serde_json::to_value(reply).map_err(db::json_error)
+}
+
+fn checked<T: Serialize + DeserializeOwned>(value: Value) -> Result<Value> {
+    project::<T>(value, |_| Ok(()))
+}

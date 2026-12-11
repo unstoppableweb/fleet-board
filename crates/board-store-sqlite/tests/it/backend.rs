@@ -2711,6 +2711,106 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
 }
 
 #[tokio::test]
+async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("legacy-dependencies.db");
+    let store = SqliteStore::open(&path)?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let visible = store
+        .create_board(&admin, board_input("visible")?)
+        .await?
+        .value
+        .board
+        .id;
+    let private = store
+        .create_board(&admin, board_input("private")?)
+        .await?
+        .value
+        .board
+        .id;
+    let reader = fixture_actor(&store, "saved-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    for board in [visible, private] {
+        store
+            .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+            .await?;
+    }
+    let blocker = store
+        .create_item(&admin, task_input(private, "Private blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let mut task = task_input(visible, "Visible task")?;
+    task.dependencies.push(blocker.to_string().parse()?);
+    let item = store.create_item(&admin, task, None).await?.value.item.id;
+    let mut dependent = task_input(private, "Private dependent")?;
+    dependent.dependencies.push(item.to_string().parse()?);
+    store.create_item(&admin, dependent, None).await?;
+
+    let legacy = store.get_item(item).await?.value;
+    assert_eq!(legacy.dependencies.len(), 1);
+    assert_eq!(legacy.dependents.len(), 1);
+    assert_eq!(
+        Connection::open(&path)?.execute(
+            "UPDATE items SET data=?1 WHERE id=?2",
+            params![serde_json::to_string(&legacy)?, item.to_string()],
+        )?,
+        1
+    );
+    let reference = board_core::ItemRef::Id(item);
+    let before = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(before.dependencies, legacy.dependencies);
+    assert_eq!(before.dependents, legacy.dependents);
+
+    store
+        .remove_member(&admin, private, board_core::AgentLookup::Id(reader), false)
+        .await?;
+    let after = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(after.card.id, item);
+    assert_eq!(after.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(after.dependents, [] as [board_core::DependencyRef; 0]);
+    assert_eq!((after.card.dep_count, after.card.open_deps), (None, None));
+
+    let patch = ItemPatch {
+        title: Some(ItemTitle::parse("Renamed task")?),
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&admin, item, patch, Precondition::default())
+        .await?;
+    let data: String = Connection::open(&path)?.query_row(
+        "SELECT data FROM items WHERE id=?1",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    let saved: board_core::ItemDetail = serde_json::from_str(&data)?;
+    assert_eq!(saved.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(saved.dependents, [] as [board_core::DependencyRef; 0]);
+    store.close().await?;
+    Ok(())
+}
+
+#[test]
+fn hosted_gate_refuses_unknown_methods_and_malformed_results() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    for method in ["unknown", "create_item", "read_messages"] {
+        assert!(matches!(
+            test_support::hosted_reply(&conn, method, serde_json::Value::Null),
+            Err(StoreError::Internal(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
     let temp = tempfile::tempdir()?;
     let store = SqliteStore::open(&temp.path().join("snapshot.db"))?;

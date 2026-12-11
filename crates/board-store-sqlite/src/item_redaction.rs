@@ -894,8 +894,9 @@ impl Removal {
         let mut changed = 0;
         for (agent, key, result) in found {
             let mut value: Value = db::decode(&result)?;
-            let scrubbed = self.scrub_copy(conn, &mut value)?;
-            if self.mark_tombstones(&mut value, deletion) | scrubbed {
+            let payload = crate::hosted::payload(&mut value);
+            let scrubbed = self.scrub_copy(conn, payload)?;
+            if self.mark_tombstones(payload, deletion) | scrubbed {
                 conn.prepare_cached("UPDATE idempotency SET result=? WHERE agent=? AND key=?")
                     .map_err(db::error)?
                     .execute(params![db::encode(&value)?, agent, key])

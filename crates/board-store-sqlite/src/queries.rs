@@ -81,12 +81,7 @@ pub(crate) fn hosted_item(
     reference: &ItemRef,
     member: AgentId,
 ) -> Result<ItemId> {
-    let found = item_for_member(conn, reference, member).and_then(|item| {
-        let detail: ItemDetail = db::one(conn, "items", item, "item")?;
-        db::require_board_member(conn, detail.card.board_id, member)?;
-        Ok(item)
-    });
-    found.map_err(|error| hosted_target_error(error, "item"))
+    crate::hosted::HostedGate::new(conn, member).item(reference)
 }
 
 pub(crate) fn hosted_board(
@@ -650,6 +645,8 @@ pub(crate) fn item_detail(
     member: Option<AgentId>,
 ) -> Result<ItemDetail> {
     let mut detail: ItemDetail = db::one(conn, "items", id, "item")?;
+    detail.dependencies.clear();
+    detail.dependents.clear();
     if let Some(member) = member {
         db::require_board_member(conn, detail.card.board_id, member)?;
     }
@@ -979,6 +976,11 @@ pub(crate) fn comments(
         ],
     )?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         (c.created_at.0, c.id.to_string())
@@ -1016,6 +1018,11 @@ pub(crate) fn comments_newest_first(
     values.push(i64::from(request.limit + 1).into());
     let mut rows = db::rows(conn, &sql, values)?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         newest(
@@ -1800,6 +1807,7 @@ pub(crate) fn lookup_idempotency(
         ));
     }
     Ok(Some(board_store::StoredResult {
+        erasure: None,
         value: db::decode_replayed_result(&stored_method, &value)?,
         cursor: cursor.parse().map_err(db::invalid)?,
         inbox_cursor: inbox_cursor

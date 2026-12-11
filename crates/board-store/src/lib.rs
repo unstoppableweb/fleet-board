@@ -156,6 +156,8 @@ pub fn attachment_add_fingerprint(
 /// A persisted mutation value and the exact cursor stored with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredResult {
+    /// Trusted source for finishing a hosted delete's pending blob erasure.
+    pub erasure: Option<ErasureSource>,
     /// Serialized store result, decoded by the caller for the original method.
     pub value: serde_json::Value,
     /// Cursor of the original mutation, never the current log head.

@@ -1229,12 +1229,12 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
-    let (uploaded, note) = board_store::commit_note::scope(attachments.upload(
+    let (uploaded, note) = Box::pin(board_store::commit_note::scope(attachments.upload(
         request,
         &actor,
         Some(client_surface(&headers)),
         &mut reader,
-    ))
+    )))
     .await;
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;
