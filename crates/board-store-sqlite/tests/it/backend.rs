@@ -234,7 +234,6 @@ async fn reopen_preserves_store_and_data() -> TestResult {
     let result = store
         .create_board(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: test_actor(&store).await?,
                 now: Timestamp(42),
                 idempotency: None,
@@ -274,7 +273,6 @@ async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
     store
         .update_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(1),
                 idempotency: None,
@@ -297,7 +295,6 @@ async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
     let sent = store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor,
                 now: Timestamp(2),
                 idempotency: None,
@@ -393,7 +390,6 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
     store
         .update_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(0),
                 idempotency: None,
@@ -416,7 +412,6 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
     let sent = store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor,
                 now: Timestamp(0),
                 idempotency: None,
@@ -500,7 +495,6 @@ async fn queued_agent(
     store
         .update_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(1),
                 idempotency: None,
@@ -523,7 +517,6 @@ async fn queued_agent(
     store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor,
                 now: Timestamp(2),
                 idempotency: None,
@@ -1028,7 +1021,6 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
     let written = store
         .create_board(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp(60_000),
                 idempotency: Some(board_store::Idempotency {
@@ -1051,7 +1043,6 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
     let item = store
         .create_item(
             &WriteCtx {
-                admin_grants_only: false,
                 actor,
                 now: Timestamp(60_000),
                 idempotency: Some(board_store::Idempotency {
@@ -1453,7 +1444,6 @@ async fn keyed_update_replays_a_result_stored_before_mentions() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -1549,7 +1539,6 @@ async fn v13_upgrade_backfills_searchable_link_columns() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -1654,7 +1643,6 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(10),
         idempotency: None,
@@ -1663,7 +1651,6 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
     let target = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(10),
                 idempotency: None,
@@ -1896,7 +1883,6 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(10),
         idempotency: None,
@@ -1952,7 +1938,6 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         .value
         .item;
     let commenter_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: commenter.clone(),
         now: Timestamp(20),
         idempotency: None,
@@ -2022,7 +2007,6 @@ async fn v20_upgrade_adds_task_relations_without_seeding_statuses() -> TestResul
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(10),
         idempotency: None,
@@ -2260,7 +2244,6 @@ async fn v21_upgrade_preserves_data_through_watch_unified_and_attribution_migrat
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -2447,7 +2430,6 @@ async fn v24_upgrade_adds_board_aliases_preserving_data_and_store_id() -> TestRe
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -2677,7 +2659,6 @@ async fn alias_triggers_refuse_direct_writes_that_bypass_the_store() -> TestResu
     let path = dir.path().join("alias-triggers.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -2776,7 +2757,6 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
     let path = dir.path().join("item-key-alias-triggers.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -2960,7 +2940,6 @@ async fn item_key_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> 
     let path = dir.path().join("item-key-alias-adapter.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -3086,7 +3065,6 @@ async fn move_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> Test
     let path = dir.path().join("move-alias-adapter.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -3209,7 +3187,6 @@ async fn v25_upgrade_adds_alias_triggers_preserving_data_and_store_id() -> TestR
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -3328,7 +3305,6 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -3414,7 +3390,6 @@ async fn v26_upgrade_adds_item_aliases_preserving_data_and_store_id() -> TestRes
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -3586,7 +3561,6 @@ async fn v27_upgrade_adds_item_key_alias_triggers_preserving_data_and_store_id()
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -3772,7 +3746,6 @@ async fn v28_upgrade_adds_item_key_alias_guard_triggers_preserving_data_and_stor
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -4001,7 +3974,6 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
     let board = store
         .create_board(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp(10),
                 idempotency: None,
@@ -4021,7 +3993,6 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
         let item = store
             .create_item(
                 &WriteCtx {
-                    admin_grants_only: false,
                     actor: actor.clone(),
                     now: Timestamp(now),
                     idempotency: None,
@@ -4136,7 +4107,6 @@ async fn v30_upgrade_adds_query_items_order_indexes_preserving_data_and_store_id
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = |now: i64| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -4302,7 +4272,6 @@ async fn budget_fixture(
 ) -> Result<board_core::BoardId, Box<dyn std::error::Error>> {
     let actor = test_actor(store).await?;
     let ctx = |now: i64| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -4710,7 +4679,6 @@ async fn the_probe_counts_at_most_eight_candidates() -> TestResult {
     let store = SqliteStore::open(&dir.path().join("probe-cap.db"))?;
     let actor = test_actor(&store).await?;
     let ctx = |actor: &ActorRef, now: i64| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -4924,7 +4892,6 @@ async fn a_small_set_reads_only_the_counted_range() -> TestResult {
     test_support::set_query_budget(&store, std::time::Duration::from_secs(60));
     let actor = test_actor(&store).await?;
     let ctx = |actor: &ActorRef, now: i64| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -5131,7 +5098,6 @@ async fn query_small_set_cap_boundary_gives_the_same_pages() -> TestResult {
     let actor = test_actor(&store).await?;
     let owner = actor.id().ok_or("an agent actor")?;
     let ctx = |now: i64| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -6005,7 +5971,6 @@ async fn v31_upgrade_adds_comment_thread_fields_preserving_data_and_store_id() -
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -6140,7 +6105,6 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(10),
         idempotency: None,
@@ -6185,7 +6149,6 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
     let mentioned = fixture_actor(&store, "participant-mentioned", 96, 9).await?;
     let replier = fixture_actor(&store, "participant-replier", 97, 9).await?;
     let reply_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: replier.clone(),
         now: Timestamp(11),
         idempotency: None,
@@ -6313,7 +6276,6 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
     let board = store
         .create_board(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp(10),
                 idempotency: None,
@@ -6333,7 +6295,6 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
         let item = store
             .create_item(
                 &WriteCtx {
-                    admin_grants_only: false,
                     actor: actor.clone(),
                     now: Timestamp(now),
                     idempotency: None,
@@ -6462,7 +6423,6 @@ async fn failed_first_duplicate_mark_rolls_back_lazy_status_seed() -> TestResult
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(10),
         idempotency: None,
@@ -6584,7 +6544,6 @@ async fn v14_upgrade_adds_waiting_fields_and_keeps_history() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(77),
         idempotency: None,
@@ -6776,7 +6735,6 @@ async fn v10_owner_activity_migration_backfills_claimed_and_unclaimed_owners() -
         .id()
         .ok_or_else(|| std::io::Error::other("test owner has no id"))?;
     let ctx = |now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -6982,7 +6940,6 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
     let connection = Connection::open(dir.path().join("batch.db"))?;
     connection.execute_batch("CREATE TRIGGER reject_status BEFORE INSERT ON statuses WHEN NEW.name='reject' BEGIN SELECT RAISE(ABORT,'test failure after board event'); END;")?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(1),
         idempotency: None,
@@ -7055,7 +7012,6 @@ async fn retention_uses_write_time_and_prunes_at_most_hourly() -> TestResult {
     let path = dir.path().join("retention.db");
     let store = SqliteStore::open(&path)?;
     let mut ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(0),
         idempotency: Some(board_store::Idempotency {
@@ -7126,7 +7082,6 @@ async fn commit_failure_publishes_nothing_and_writer_recovers() -> TestResult {
     let connection = Connection::open(&path)?;
     connection.execute_batch("CREATE TABLE deferred_failure(board_id TEXT REFERENCES boards(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER poison_commit AFTER INSERT ON statuses WHEN NEW.name='poison' BEGIN INSERT INTO deferred_failure VALUES('missing'); END;")?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(1),
         idempotency: None,
@@ -7189,7 +7144,6 @@ async fn close_drains_accepted_commands_after_caller_cancellation() -> TestResul
     let path = directory.path().join("drain.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(1),
         idempotency: None,
@@ -7233,7 +7187,6 @@ pub(crate) async fn test_actor(
     store: &SqliteStore,
 ) -> Result<ActorRef, Box<dyn std::error::Error>> {
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(0),
         idempotency: None,
@@ -7276,7 +7229,6 @@ async fn fixture_actor(
     let agent = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(now),
                 idempotency: None,
@@ -7324,7 +7276,6 @@ async fn v11_board_roles_upgrade_backfills_creator_and_longest_standing_admin() 
         })
     };
     let create = |actor: &ActorRef, now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -7532,7 +7483,6 @@ async fn status_transitions_record_display_changes_on_primary_events() -> TestRe
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = |now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -7949,7 +7899,6 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
     let path = directory.path().join("v3.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(42),
         idempotency: None,
@@ -7974,7 +7923,6 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
     let editor = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(42),
                 idempotency: None,
@@ -7995,7 +7943,6 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
         .await?
         .value;
     let editor_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&editor),
             token_digest: editor_digest,
@@ -8137,7 +8084,6 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
     let actor = test_actor(&store).await?;
     let agent = actor.id().ok_or("agent id")?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(100),
         idempotency: None,
@@ -8183,7 +8129,6 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
     // Extend this existing populated upgrade test with the v8 -> v10 step.
     // The v4 path above has already proved the inbox survived earlier upgrades.
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(200),
         idempotency: None,
@@ -8369,7 +8314,6 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
     let opened = path.clone();
     let store = tokio::task::spawn_blocking(move || SqliteStore::open(&opened)).await??;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(50),
         idempotency: None,
@@ -8379,7 +8323,6 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
     let subscriber = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(50),
                 idempotency: None,
@@ -8713,7 +8656,6 @@ async fn v6_upgrade_adds_pull_requests_and_keeps_data_and_timeline() -> TestResu
     let path = dir.path().join("v6.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(42),
         idempotency: None,
@@ -8824,7 +8766,6 @@ async fn v8_upgrade_adds_dependencies_and_keeps_data_and_timeline() -> TestResul
     let path = directory.path().join("v8.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(42),
         idempotency: None,
@@ -8942,7 +8883,6 @@ async fn v12_upgrade_adds_default_subscription_levels_and_keeps_history() -> Tes
     let actor = test_actor(&store).await?;
     let actor_id = actor.id().ok_or("agent id")?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(77),
         idempotency: None,
@@ -9084,7 +9024,6 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let make_ctx = |now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -9399,7 +9338,6 @@ async fn v16_attachment_upgrade_preserves_rows_and_initializes_counters() -> Tes
     let timeline = store.store_id();
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(1),
         idempotency: None,
@@ -9521,7 +9459,6 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
     let path = dir.path().join("v32-child-count.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -9842,7 +9779,6 @@ async fn v33_upgrade_adds_event_surface_preserving_data_and_store_id() -> TestRe
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -9929,7 +9865,6 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -10096,7 +10031,6 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
     let actor = test_actor(&store).await?;
     let store_id = store.store_id();
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -10389,7 +10323,6 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let actor = test_actor(&store).await?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -10547,7 +10480,6 @@ async fn named_actor(
     let agent = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(0),
                 idempotency: None,
@@ -10615,7 +10547,6 @@ async fn v37_upgrade_adds_comment_edits_preserving_data_and_store_id() -> TestRe
     let path = dir.path().join("v37-comment-edits.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -10786,7 +10717,6 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
     let path = dir.path().join("comment-delete.db");
     let store = SqliteStore::open(&path)?;
     let author = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -10818,7 +10748,6 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
     store
         .update_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(10),
                 idempotency: None,
@@ -11055,7 +10984,6 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
     store
         .set_settings(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(13),
                 idempotency: None,
@@ -11419,7 +11347,6 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
     let path = dir.path().join("item-delete.db");
     let store = SqliteStore::open(&path)?;
     let author = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -11469,7 +11396,6 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
     store
         .update_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(10),
                 idempotency: None,
@@ -11821,7 +11747,6 @@ async fn a_clipped_delivery_summary_keeps_no_deleted_title_fragment() -> TestRes
     let path = dir.path().join("clip.db");
     let store = SqliteStore::open(&path)?;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -11960,7 +11885,6 @@ async fn delivery_claim_cleanup_leaves_excluded_stale_rows() -> TestResult {
     let path = dir.path().join("stale.db");
     let store = SqliteStore::open(&path)?;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -12037,7 +11961,6 @@ async fn a_comment_delete_never_shares_a_writer_batch_with_an_edit() -> TestResu
     let dir = tempfile::tempdir()?;
     let store = Arc::new(SqliteStore::open(&dir.path().join("batch.db"))?);
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -12276,7 +12199,6 @@ async fn a_busy_wal_truncate_after_a_delete_is_retried() -> TestResult {
     let path = dir.path().join("wal-retry.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -12413,7 +12335,6 @@ async fn a_wal_truncate_due_at_close_finishes_after_the_next_open() -> TestResul
     let path = dir.path().join("reopen.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -12495,7 +12416,6 @@ async fn a_busy_truncate_after_the_upgrade_vacuum_finishes_with_the_store_open()
     let path = dir.path().join("busy-vacuum.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -12566,7 +12486,6 @@ async fn the_upgrade_to_38_vacuums_text_freed_before_secure_delete() -> TestResu
     let path = dir.path().join("free-pages.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -12656,7 +12575,6 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
     let owner = actor.id().ok_or("the test actor is an agent")?;
     let store_id = store.store_id();
     let ctx = |now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -12794,7 +12712,6 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     let me = actor.id().ok_or("the test actor is an agent")?;
     let store_id = store.store_id();
     let ctx = |now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
@@ -12809,7 +12726,6 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     let waiter = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(11),
                 idempotency: None,
@@ -13002,7 +12918,6 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     store
         .update_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now: Timestamp(10),
                 idempotency: None,
@@ -13028,7 +12943,6 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             store
                 .send_message(
                     &WriteCtx {
-                        admin_grants_only: false,
                         actor: actor.clone(),
                         now: Timestamp(now),
                         idempotency: None,
@@ -13183,7 +13097,6 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     let marked = recipient_store
         .mark_read(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp(36),
                 idempotency: None,
@@ -13217,7 +13130,6 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         async move {
             let store = SqliteStore::open(&path)?;
             let ctx = WriteCtx {
-                admin_grants_only: false,
                 actor,
                 now: Timestamp(36),
                 idempotency: None,
@@ -13264,7 +13176,6 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         store
             .send_message(
                 &WriteCtx {
-                    admin_grants_only: false,
                     actor: actor.clone(),
                     now: Timestamp(37),
                     idempotency: None,
@@ -13436,7 +13347,6 @@ async fn digest_prefs_change_moves_only_movable_rows() -> TestResult {
     let actor = test_actor(&store).await?;
     let agent = actor.id().ok_or("the test actor is an agent")?;
     let ctx = |actor: board_core::ActorRef, now: i64| WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(now),
         idempotency: None,
@@ -13659,7 +13569,6 @@ async fn stored_legacy_channels_remain_readable() -> TestResult {
     let actor = test_actor(&store).await?;
     let agent = actor.id().ok_or("the test actor is an agent")?;
     let mut ctx = WriteCtx {
-        admin_grants_only: false,
         actor,
         now: Timestamp(10),
         idempotency: None,
@@ -13759,7 +13668,6 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp(10),
                 idempotency: None,
@@ -13954,7 +13862,6 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         let path = dir.path().join(name);
         let store = SqliteStore::open(&path)?;
         let ctx = WriteCtx {
-            admin_grants_only: false,
             actor: test_actor(&store).await?,
             now: Timestamp(10),
             idempotency: None,
@@ -14304,7 +14211,6 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
         })
     };
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(now.load(Relaxed)),
         idempotency: None,
@@ -15109,7 +15015,6 @@ async fn every_delete_kind_records_the_vacuum_marker() -> TestResult {
     let path = dir.path().join("marker.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -15193,7 +15098,6 @@ async fn the_idle_compaction_runs_at_most_once_per_interval() -> TestResult {
     let path = dir.path().join("interval.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -15280,7 +15184,6 @@ async fn a_compaction_on_low_disk_skips_and_keeps_the_marker() -> TestResult {
     let path = dir.path().join("low-disk.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -15483,7 +15386,6 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
     );
 
     let local = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(10),
         idempotency: None,
@@ -15763,7 +15665,6 @@ async fn a_compaction_needs_twice_the_database_free() -> TestResult {
     let path = dir.path().join("headroom.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -15841,7 +15742,6 @@ async fn no_compaction_starts_while_its_truncate_is_pending() -> TestResult {
     let path = dir.path().join("pinned.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -15915,7 +15815,6 @@ async fn the_truncate_after_the_marker_removal_does_not_stall_the_writer() -> Te
     let path = dir.path().join("short-truncate.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -15991,7 +15890,6 @@ async fn a_delete_is_pending_compaction_before_it_returns() -> TestResult {
     let path = dir.path().join("pending-first.db");
     let store = Arc::new(SqliteStore::open(&path)?);
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -16060,7 +15958,6 @@ async fn a_delete_during_a_pending_truncate_keeps_its_marker() -> TestResult {
     let path = dir.path().join("busy-compaction.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -16194,7 +16091,6 @@ async fn a_failed_compaction_truncates_keeps_the_marker_and_backs_off() -> TestR
     let path = dir.path().join("failed-vacuum.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -16371,7 +16267,6 @@ async fn a_writer_compaction_over_its_budget_stops_and_backs_off() -> TestResult
     let path = dir.path().join("writer-budget.db");
     let store = SqliteStore::open(&path)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -16716,7 +16611,6 @@ async fn the_token_count_finds_stored_tokens_by_place_and_a_clean_store_has_none
     let dir = tempfile::tempdir()?;
     let store = SqliteStore::open(&dir.path().join("board.db"))?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -17046,7 +16940,6 @@ async fn the_token_count_makes_no_sidecar_file_and_counts_a_copy_twice() -> Test
     let source = dir.path().join("board.db");
     let store = SqliteStore::open(&source)?;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: test_actor(&store).await?,
         now: Timestamp(10),
         idempotency: None,
@@ -17207,7 +17100,6 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
     let path = dir.path().join("answer-replay.db");
     let store = SqliteStore::open(&path)?;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(1),
         idempotency: None,
@@ -17249,7 +17141,6 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         .value;
     let target_id = target_agent.id;
     let asker_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&asker_agent),
             token_digest: TokenDigest::new([31; 32]),
@@ -17259,7 +17150,6 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         surface: None,
     };
     let target_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&target_agent),
             token_digest: TokenDigest::new([32; 32]),
@@ -17350,7 +17240,6 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
     let clean_key = board_core::IdempotencyKey::parse("answer-replay-clean")?;
     let clean_fp = board_core::Fingerprint::from_bytes([61; 32]);
     let clean_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: target_ctx.actor.clone(),
         now: Timestamp(20),
         idempotency: Some(Idempotency {
@@ -17525,7 +17414,6 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         }
 
         let replay_ctx = WriteCtx {
-            admin_grants_only: false,
             actor: target_ctx.actor.clone(),
             now: Timestamp(30),
             idempotency: Some(Idempotency {
@@ -17607,7 +17495,6 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
     );
 
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(10_000),
         idempotency: None,
@@ -17649,7 +17536,6 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         .value;
     let target_id = target.id;
     let asker_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&asker),
             token_digest: TokenDigest::new([41; 32]),
@@ -17659,7 +17545,6 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         surface: None,
     };
     let target_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&target),
             token_digest: TokenDigest::new([42; 32]),
@@ -17841,7 +17726,6 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
     let store = SqliteStore::open(&path)?;
     let base_now = Timestamp::now().0;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(base_now),
         idempotency: None,
@@ -17873,7 +17757,6 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
     let asker = register("title-asker", None, 81).await?;
     let target = register("title-target", Some(60), 82).await?;
     let asker_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&asker),
             token_digest: TokenDigest::new([81; 32]),
@@ -17950,7 +17833,6 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         )
         .await?;
     let sweep = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(base_now + 60_000),
         idempotency: None,
@@ -18014,7 +17896,6 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
 
 fn marker_context(agent: &board_core::Agent, byte: u8, now: i64) -> WriteCtx {
     WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(agent),
             token_digest: TokenDigest::new([byte; 32]),
@@ -18033,7 +17914,6 @@ async fn marker_agent(
     now: i64,
 ) -> Result<board_core::Agent, Box<dyn std::error::Error>> {
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,
@@ -18244,7 +18124,6 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
     }
 
     let sweep_at = |offset: i64| WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(base_now + offset),
         idempotency: None,
@@ -18459,7 +18338,6 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
     let damaged_before = inbox_state(&Connection::open(&path)?, damaged_asker.id)?;
     let mut inbox_feed = store.inbox_feed();
     let sweep = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(base_now + 61_000),
         idempotency: None,
@@ -18722,7 +18600,6 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
         )?;
     }
     let sweep = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(base_now + 61_000),
         idempotency: None,

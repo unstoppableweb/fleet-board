@@ -148,7 +148,6 @@ const BUSY_WAITS: usize = 10_000;
 
 fn agent_ctx(agent: &board_core::Agent, now: i64, digest: TokenDigest) -> WriteCtx {
     WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef {
                 id: agent.id,
@@ -194,7 +193,6 @@ struct Fixture {
 ///   time.
 async fn build(store: &Arc<dyn Store>, settings: Settings) -> BenchResult<Fixture> {
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(1),
         idempotency: None,

@@ -88,7 +88,6 @@ pub struct Board {
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
     mcp_events: bool,
-    hosted_read_scope: bool,
     /// The test hooks (`crate::test_support`); built only with
     /// `test-support`.
     #[cfg(feature = "test-support")]
@@ -426,7 +425,6 @@ impl Board {
             attachments: None,
             mcp_http: false,
             mcp_events: false,
-            hosted_read_scope: false,
             #[cfg(feature = "test-support")]
             hooks: Arc::default(),
         }
@@ -550,17 +548,21 @@ impl Board {
 
     /// Scopes agent calls to `list_boards`, `get_board`, `get_item` and
     /// `list_comments` by board membership and disallows agent self-joins.
-    /// This does not scope other reads.
-    /// Disabled by default.
+    /// This does not scope other reads. Disabled by default.
+    /// Configure once before serving requests. All users of this store share
+    /// the same policy.
+    ///
+    /// # Panics
+    /// Panics if the store does not support hosted membership grants.
     #[must_use]
-    pub fn with_hosted_read_scope(mut self, enabled: bool) -> Self {
-        self.hosted_read_scope = enabled;
+    pub fn with_hosted_read_scope(self, enabled: bool) -> Self {
+        self.store.set_admin_grants_only(enabled);
         self
     }
 
     fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
         match actor {
-            ActorRef::Agent { agent, .. } if self.hosted_read_scope => Some(agent.id),
+            ActorRef::Agent { agent, .. } if self.store.admin_grants_only() => Some(agent.id),
             ActorRef::Agent { .. }
             | ActorRef::LocalAdmin
             | ActorRef::LocalAdminOnBehalfOf { .. } => None,
@@ -661,7 +663,7 @@ impl Board {
         if self.mcp_events {
             manifest.features.push(feature::MCP_EVENTS.to_owned());
         }
-        if self.hosted_read_scope {
+        if self.store.admin_grants_only() {
             manifest
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
@@ -955,7 +957,6 @@ impl Board {
         #[cfg(not(feature = "test-support"))]
         let now = Timestamp::now();
         let ctx = WriteCtx {
-            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now,
             idempotency: None,
@@ -1235,7 +1236,6 @@ impl Board {
         };
         let key_fingerprint = keyed_create.then_some(fingerprint).flatten();
         let ctx = WriteCtx {
-            admin_grants_only: self.hosted_read_scope,
             actor: effective_actor,
             now: Timestamp::now(),
             idempotency,
@@ -6113,7 +6113,6 @@ mod tests {
         let board = Board::new(Arc::clone(&store), metadata());
         // `events_after` needs an agent (the event streams read as one).
         let admin = WriteCtx {
-            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now: Timestamp(0),
             idempotency: None,
@@ -6177,7 +6176,6 @@ mod tests {
         );
         let board = Board::new(Arc::clone(&store), metadata());
         let admin = WriteCtx {
-            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now: Timestamp(0),
             idempotency: None,
@@ -6238,7 +6236,6 @@ mod tests {
         );
         let board = Board::new(Arc::clone(&store), metadata());
         let admin = WriteCtx {
-            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now: Timestamp(0),
             idempotency: None,
@@ -6294,7 +6291,6 @@ mod tests {
         let registered = store
             .register_agent(
                 &WriteCtx {
-                    admin_grants_only: false,
                     actor: ActorRef::LocalAdmin,
                     now: Timestamp(0),
                     idempotency: None,

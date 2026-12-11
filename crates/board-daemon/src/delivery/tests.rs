@@ -615,7 +615,6 @@ async fn repoint_fixture(
     let agent = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -642,7 +641,6 @@ async fn repoint_fixture(
     store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp(now.0.saturating_add(1)),
                 idempotency: None,
@@ -661,7 +659,6 @@ async fn repoint_fixture(
     store
         .repoint_fleet_channel(
             &WriteCtx {
-                admin_grants_only: false,
                 actor,
                 now: Timestamp(now.0.saturating_add(2)),
                 idempotency: None,
@@ -1560,7 +1557,6 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
         tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&db_path))
             .await??;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp::now(),
         idempotency: None,
@@ -1603,7 +1599,6 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
         .await?
         .value;
     let author_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&author),
             token_digest: author_digest,
@@ -1669,7 +1664,6 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
     assert_eq!(mentioned.items.len(), 1);
     let mention_message_id = mentioned.items[0].id;
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&agent),
             token_digest: digest,
@@ -1833,7 +1827,6 @@ esac
     let escalation = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp::now(),
                 idempotency: None,
@@ -1856,7 +1849,6 @@ esac
     let recipient = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp::now(),
                 idempotency: None,
@@ -1905,7 +1897,6 @@ esac
     store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp::now(),
                 idempotency: None,
@@ -1934,7 +1925,6 @@ esac
         store
             .send_message(
                 &WriteCtx {
-                    admin_grants_only: false,
                     actor: actor.clone(),
                     now: Timestamp::now(),
                     idempotency: None,
@@ -1968,7 +1958,6 @@ esac
     store
         .repoint_fleet_channel(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp::now(),
                 idempotency: None,
@@ -2067,7 +2056,6 @@ async fn probes_never_hold_back_deliveries_and_a_stale_requester_runs_nothing() 
         tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path)).await??,
     );
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp::now(),
         idempotency: None,
@@ -2178,7 +2166,6 @@ async fn probes_never_hold_back_deliveries_and_a_stale_requester_runs_nothing() 
     store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::Agent {
                     agent: AgentRef::from(&prober),
                     token_digest: TokenDigest::new([11; 32]),
@@ -2436,7 +2423,6 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
         }))
     };
     let mut ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp::now(),
         idempotency: None,
@@ -2696,7 +2682,6 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
     let agent = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp::now(),
                 idempotency: None,
@@ -3061,7 +3046,6 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     );
     let store: Arc<dyn Store> = Arc::clone(&concrete) as Arc<dyn Store>;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp::now(),
         idempotency: None,
@@ -3093,7 +3077,6 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 .await?
                 .value;
             TestResult::Ok(WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::Agent {
                     agent: AgentRef::from(&agent),
                     token_digest: TokenDigest::new([digest; 32]),
@@ -4145,7 +4128,6 @@ fi
             .await??,
     );
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp::now(),
         idempotency: None,
@@ -4174,7 +4156,6 @@ fi
     store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::Agent {
                     agent: AgentRef::from(&agent),
                     token_digest: digest,
@@ -4317,7 +4298,6 @@ async fn backstop_case(
             .await??,
     );
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp::now(),
         idempotency: None,
@@ -4346,7 +4326,6 @@ async fn backstop_case(
     store
         .send_message(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::Agent {
                     agent: AgentRef::from(&agent),
                     token_digest: digest,
@@ -5224,7 +5203,6 @@ impl HeldCase {
                 let agent = store
                     .register_agent(
                         &WriteCtx {
-                            admin_grants_only: false,
                             actor: ActorRef::LocalAdmin,
                             now: Timestamp::now(),
                             idempotency: None,
@@ -5247,7 +5225,6 @@ impl HeldCase {
                     .await?
                     .value;
                 let ctx = WriteCtx {
-                    admin_grants_only: false,
                     actor: ActorRef::Agent {
                         agent: AgentRef::from(&agent),
                         token_digest: digest,
@@ -5297,7 +5274,6 @@ impl HeldCase {
             return Err(format!("relay warm-up exited with {status}").into());
         }
         let ctx = board_store::WriteCtx {
-            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now: Timestamp::now(),
             idempotency: None,

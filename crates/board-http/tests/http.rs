@@ -3666,7 +3666,6 @@ async fn credential_revocation_closes_streams_and_preserves_attribution() -> Tes
         .store()
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(expires_at.0.saturating_sub(60_000)),
                 idempotency: None,

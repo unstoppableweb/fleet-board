@@ -388,7 +388,6 @@ impl AttachmentService {
         });
         let now = Timestamp::now();
         let ctx = WriteCtx {
-            admin_grants_only: false,
             actor: actor.clone(),
             now,
             idempotency: idempotency.clone(),

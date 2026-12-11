@@ -661,13 +661,16 @@ pub(crate) fn admit_notification(m: &mut Mutation<'_>, mut message: Message) -> 
     insert(m, &mut message)
 }
 
-pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEvent>>> {
+pub(crate) fn prune(
+    conn: &Connection,
+    now: Timestamp,
+    admin_grants_only: bool,
+) -> Result<Vec<Arc<InboxEvent>>> {
     let retention = settings(conn)?.inbox.read_retention;
     let retention_ms = i64::try_from(retention)
         .map_err(db::invalid)?
         .saturating_mul(1000);
     let ctx = board_store::WriteCtx {
-        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now,
         idempotency: None,
@@ -676,6 +679,7 @@ pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEv
     let mut m = Mutation {
         conn,
         ctx: &ctx,
+        admin_grants_only,
         now_at_write: now,
         events: Vec::new(),
         inbox_events: Vec::new(),

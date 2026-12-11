@@ -12,7 +12,6 @@ use board_core::{
 use std::sync::Arc;
 fn admin(now: i64) -> WriteCtx {
     WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,

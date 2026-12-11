@@ -56,9 +56,6 @@ pub struct WriteCtx {
     /// The client surface the request came through, stamped on the
     /// events and comments it writes; `None` for internal writes.
     pub surface: Option<board_core::Surface>,
-    /// Only board or local administrators may enroll non-members as a side
-    /// effect of a write. The store checks the role in the write transaction.
-    pub admin_grants_only: bool,
 }
 
 impl WriteCtx {
@@ -585,6 +582,23 @@ pub enum FeedError {
 /// its state change and corresponding events atomically.
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
+    /// Whether automatic enrollment requires a board or local administrator.
+    fn admin_grants_only(&self) -> bool {
+        false
+    }
+
+    /// Configures the policy for this store before serving requests.
+    /// The store must check the caller's role in the write transaction.
+    ///
+    /// # Panics
+    /// Panics if enabled on a backend that does not support this policy.
+    fn set_admin_grants_only(&self, enabled: bool) {
+        assert!(
+            !enabled,
+            "this store does not support hosted membership grants"
+        );
+    }
+
     /// Atomically freezes and leases the oldest due batch of an eligible channel.
     /// A channel in `excluded` is skipped whatever its state (fresh, retrying
     /// or a reclaimed lease): none of its rows is returned or leased.

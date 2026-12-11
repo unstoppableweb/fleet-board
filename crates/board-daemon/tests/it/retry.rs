@@ -1519,7 +1519,6 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
     let second = concrete
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(2),
                 idempotency: None,
@@ -1547,7 +1546,6 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
     concrete
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(2),
                 idempotency: None,
@@ -1572,7 +1570,6 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
     concrete
         .join_board(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: second_actor.clone(),
                 now: Timestamp(3),
                 idempotency: None,
@@ -1586,7 +1583,6 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
     concrete
         .update_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp::now(),
                 idempotency: None,
@@ -1812,7 +1808,6 @@ async fn key_deleted_between_lookup_and_create_cannot_insert_with_unresolved_def
 
 async fn test_actor(store: &dyn Store) -> TestResult<ActorRef> {
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(0),
         idempotency: None,
@@ -1889,7 +1884,6 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
     let registered = concrete
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(now.0 - 59_000),
                 idempotency: None,
@@ -1933,7 +1927,6 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         "params":{"slug":"expired-write"}
     }))?;
     let sweep_ctx = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: expires_at,
         idempotency: None,
@@ -2304,7 +2297,6 @@ async fn named_actor(
     digest: u8,
 ) -> TestResult<ActorRef> {
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(0),
         idempotency: None,

@@ -689,7 +689,6 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
     ));
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp(16),
         idempotency: None,
