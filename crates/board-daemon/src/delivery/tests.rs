@@ -2311,6 +2311,11 @@ async fn process_payload_after_a_delete_after_launch_is_not_written() -> TestRes
     delete_across_a_claimed_batch(DeleteAt::AfterTheFleetStart).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_revision_purge_after_launch_is_not_written() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::PurgeAfterTheFleetStart).await
+}
+
 /// G4b, with the child alive past its deadline: the run found the payload
 /// stale before its first byte, and the timeout keeps that outcome, so the
 /// worker reloads at once instead of counting a failed attempt.
@@ -2794,6 +2799,7 @@ enum DeleteAt {
     AtTheWebhookBody,
     /// After the fleet channel's check, while its `send` process starts.
     AfterTheFleetStart,
+    PurgeAfterTheFleetStart,
     /// As `AfterTheFleetStart`, and that `send` child never exits.
     AfterTheFleetStartThenTimeout,
     /// While the fleet `send` writes its payload to a full pipe.
@@ -2878,6 +2884,7 @@ impl DeleteAt {
             self,
             Self::DuringTheFleetShow
                 | Self::AfterTheFleetStart
+                | Self::PurgeAfterTheFleetStart
                 | Self::AfterTheFleetStartThenTimeout
                 | Self::MidStdinWrite
                 | Self::RefusedDisableMidStdin
@@ -3208,9 +3215,29 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .await?
         .ok_or("no batch was claimed")?;
     assert!(serde_json::to_string(&batch.payload)?.contains(SECRET));
+    if matches!(
+        at,
+        DeleteAt::AfterTheFleetStart | DeleteAt::PurgeAfterTheFleetStart
+    ) {
+        let newest = batch
+            .payload
+            .message_ids
+            .last()
+            .ok_or("no message in the batch")?;
+        let prompt = batch.payload.fleet_prompt(DeliveryContent::Summary);
+        let label = format!(
+            "Preview for message {newest} · comment {}: pasted {SECRET}",
+            comment.id
+        );
+        assert!(
+            prompt.lines().any(|line| line == label),
+            "the claimed preview lacks its labels or text"
+        );
+    }
     let (pause, due, resume) = match at {
         DeleteAt::AtTheWebhookBody | DeleteAt::DisableAtTheWebhookBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
+        | DeleteAt::PurgeAfterTheFleetStart
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
         | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3230,6 +3257,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::BeforeTheExecCheck
             | DeleteAt::AtTheWebhookBody
             | DeleteAt::AfterTheFleetStart
+            | DeleteAt::PurgeAfterTheFleetStart
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
             | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3526,6 +3554,18 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
+            DeleteAt::PurgeAfterTheFleetStart => {
+                store
+                    .edit_comment(
+                        &author,
+                        comment.id,
+                        board_core::CommentBody::parse("current text")?,
+                        None,
+                    )
+                    .await?;
+                let purged = store.purge_comment_revisions(&author, comment.id).await?;
+                assert_eq!(purged.value, 1, "the previous revision was purged");
+            }
             _ => {
                 store.delete_comment(&author, comment.id).await?;
             }
@@ -3694,6 +3734,15 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             sent.iter().all(|input| !input.contains(SECRET)),
             "the fleet channel sent removed text"
         );
+        if matches!(
+            at,
+            DeleteAt::AfterTheFleetStart | DeleteAt::PurgeAfterTheFleetStart
+        ) {
+            assert!(
+                !sent[0].contains("Preview for message "),
+                "the reloaded prompt must not preview removed text"
+            );
+        }
         return Ok(());
     }
     tokio::time::timeout(Duration::from_secs(30), worker).await??;

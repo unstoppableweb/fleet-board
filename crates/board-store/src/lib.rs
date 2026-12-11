@@ -1553,7 +1553,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         pre: Precondition,
     ) -> Result<Written<CommentAdded>, StoreError>;
 
-    /// Lists a item's comments in creation order.
+    /// Gets one comment by id. A deleted comment returns its tombstone.
+    async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError>;
+
+    /// Lists an item's comments in creation order.
     async fn list_comments(
         &self,
         item: ItemId,

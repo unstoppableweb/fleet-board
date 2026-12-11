@@ -777,7 +777,12 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// Schema yet. `facet_counts` and `stats` wait for a later
 /// change that names their toolset; `query_items` and `parse_filter` are the
 /// tools `board_item_query` and `board_filter_parse`.
-pub const NOT_YET_EXPOSED: [&str; 3] = ["release_board_alias", "facet_counts", "stats"];
+pub const NOT_YET_EXPOSED: [&str; 4] = [
+    "release_board_alias",
+    "facet_counts",
+    "stats",
+    "get_comment",
+];
 
 /// The tool names a server lists for `toolsets` against `manifest`.
 pub fn tool_names(toolsets: Toolsets, manifest: &Manifest) -> Vec<&'static str> {

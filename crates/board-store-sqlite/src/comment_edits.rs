@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use board_core::{
     ActorRef, Agent, AgentRef, Comment, CommentBody, CommentId, CommentRevision, ConflictReason,
     DELETED_COMMENT_TEXT, EventBody, ItemDetail, MentionOccurrence, MentionOutcome, Message,
-    ReactionName, ReactionSummary, StoreId, limits,
+    ReactionName, ReactionSummary, StoreId, comment::REMOVED_REVISION_TEXT, limits,
 };
 use board_store::{
     CommentDeleted, CommentEdited, DeliveryBatch, ForbiddenReason, ReactionTarget, Snapshot,
@@ -23,10 +23,6 @@ use crate::{
     db::{self, Mutation},
     operations,
 };
-
-/// The text that a revision purge puts in place of an earlier text in an
-/// event payload, a keyed result or a notice.
-const REMOVED_REVISION_TEXT: &str = "(earlier text removed)";
 
 /// Replaces a comment's text: author only (agents and humans alike).
 pub(crate) fn edit(

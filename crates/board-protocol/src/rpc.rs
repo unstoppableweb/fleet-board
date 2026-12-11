@@ -73,7 +73,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 100] = [
+pub const METHOD_NAMES: [&str; 101] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -174,6 +174,7 @@ pub const METHOD_NAMES: [&str; 100] = [
     "react",
     "unreact",
     "list_reactions",
+    "get_comment",
 ];
 
 macro_rules! method {
@@ -1996,6 +1997,14 @@ pub struct ListCommentsParams {
     pub newest_first: bool,
 }
 
+/// Parameters for `get_comment`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetCommentParams {
+    /// Exact comment id.
+    pub comment: CommentId,
+}
+
 /// Parameters for `list_thread`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3248,6 +3257,13 @@ method!(
     Page<Comment>
 );
 method!(
+    GetCommentMethod,
+    "get_comment",
+    false,
+    GetCommentParams,
+    Comment
+);
+method!(
     ListThreadMethod,
     "list_thread",
     false,
@@ -3576,6 +3592,8 @@ pub enum RequestBody {
     AddComment(AddCommentParams),
     /// List an item's comments.
     ListComments(ListCommentsParams),
+    /// Read one comment by id.
+    GetComment(GetCommentParams),
     /// List one comment thread's replies.
     ListThread(ListThreadParams),
     /// Resolve a comment thread.
@@ -3709,6 +3727,7 @@ impl RequestBody {
             Self::PurgeDescriptionRevisions(_) => "purge_description_revisions",
             Self::AddComment(_) => "add_comment",
             Self::ListComments(_) => "list_comments",
+            Self::GetComment(_) => "get_comment",
             Self::ListThread(_) => "list_thread",
             Self::ResolveThread(_) => "resolve_thread",
             Self::ReopenThread(_) => "reopen_thread",

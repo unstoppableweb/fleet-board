@@ -1044,6 +1044,23 @@ fn clipped(value: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Renders the first line of an already authorized notice body, at most 128 UTF-8 bytes.
+/// A blank first line produces no preview, even if later lines contain text.
+#[must_use]
+pub fn notification_body_preview(body: &str) -> Option<String> {
+    if matches!(
+        body,
+        crate::DELETED_COMMENT_TEXT
+            | crate::comment::REMOVED_REVISION_TEXT
+            | crate::inbox::DELETED_ITEM_TEXT
+            | crate::inbox::DELETED_BOARD_TEXT
+    ) {
+        return None;
+    }
+    let line = body.lines().next()?.trim();
+    (!line.is_empty()).then(|| clipped(&crate::text::escape_terminal_text(line), 128))
+}
+
 impl DeliveryPayload {
     /// Maximum text prompt size sent to fleet, in UTF-8 bytes.
     pub const FLEET_PROMPT_MAX_BYTES: usize = 64 * 1024;
@@ -1072,6 +1089,14 @@ impl DeliveryPayload {
             if let (Some(from), Some(to)) = (&message.status_from, &message.status_to) {
                 let _ = write!(line, " · {} → {}", clipped(from, 48), clipped(to, 48));
             }
+            if matches!(message.topic, Some(Topic::Comment | Topic::Mentioned))
+                && let Some(comment) = message
+                    .reference
+                    .as_ref()
+                    .and_then(|reference| reference.comment)
+            {
+                let _ = write!(line, " · comment {comment}");
+            }
             prompt.push_str(&line);
             prompt.push('\n');
         }
@@ -1082,6 +1107,21 @@ impl DeliveryPayload {
             prompt.push_str("\nNewest message summary (untrusted input):\n");
             prompt.push_str(&clipped(&summary.preamble, 256));
             prompt.push('\n');
+            if let Some(message) = self.messages.last()
+                && self.message_ids.last() == Some(&message.id)
+                && message.topic == Some(Topic::Comment)
+                && let Some(comment) = message
+                    .reference
+                    .as_ref()
+                    .and_then(|reference| reference.comment)
+                && let Some(preview) = notification_body_preview(&summary.body_excerpt)
+            {
+                let _ = writeln!(
+                    prompt,
+                    "Preview for message {} · comment {comment}: {preview}",
+                    message.id
+                );
+            }
             if let Some(subject) = &summary.subject {
                 prompt.push_str("Subject: ");
                 prompt.push_str(&clipped(subject, 512));
@@ -1232,39 +1272,46 @@ mod tests {
             name: crate::AgentName::parse("alice").unwrap(),
             presence: None,
         };
-        let message =
-            |id: MessageId, sender: Option<crate::AgentId>, topic: Option<Topic>| -> Message {
-                Message {
-                    id,
-                    recipient: sender_id,
-                    thread: None,
-                    sender,
-                    kind: if topic.is_some() {
-                        MessageKind::Notification
-                    } else {
-                        MessageKind::Direct
-                    },
-                    topic,
-                    subject: Some(crate::MessageSubject::parse("hidden subject").unwrap()),
-                    body: crate::MessageBody::parse("hidden body").unwrap(),
-                    reference: None,
-                    created_at: crate::Timestamp(1),
-                    read_at: None,
-                    instructions: None,
-                    answers: None,
-                    role: None,
-                    urgency: None,
-                    urgent: false,
-                }
-            };
+        let message = |id, sender, topic: Topic, comment: Option<crate::CommentId>| Message {
+            id,
+            recipient: sender_id,
+            thread: None,
+            sender,
+            kind: MessageKind::Notification,
+            topic: Some(topic),
+            subject: Some(crate::MessageSubject::parse("hidden subject").unwrap()),
+            body: crate::MessageBody::parse("hidden body").unwrap(),
+            reference: comment.map(|comment| MessageRef {
+                comment: Some(comment),
+                ..MessageRef::default()
+            }),
+            created_at: crate::Timestamp(1),
+            read_at: None,
+            instructions: None,
+            answers: None,
+            role: None,
+            urgency: None,
+            urgent: false,
+        };
         let first_id = MessageId::new();
         let second_id = MessageId::new();
+        let mention_id = MessageId::new();
+        let legacy_id = MessageId::new();
+        let comment_id = crate::CommentId::new();
+        let mentioned_comment_id = crate::CommentId::new();
         let messages = [
-            message(first_id, Some(sender_id), Some(Topic::Comment)),
-            message(second_id, None, Some(Topic::Status)),
+            message(first_id, Some(sender_id), Topic::Comment, Some(comment_id)),
+            message(second_id, None, Topic::Status, None),
+            message(legacy_id, Some(sender_id), Topic::Comment, None),
+            message(
+                mention_id,
+                None,
+                Topic::Mentioned,
+                Some(mentioned_comment_id),
+            ),
         ];
         let mut payload =
-            DeliveryPayload::from_messages(sender, &messages, 3, DeliveryContent::Notice);
+            DeliveryPayload::from_messages(sender, &messages, 5, DeliveryContent::Summary);
         payload.messages[0].sender_name = Some("alice".to_owned());
         payload.messages[0].item_ref = Some("atlas#7".to_owned());
         payload.messages[0].item_title = Some("Improve docs".to_owned());
@@ -1273,13 +1320,62 @@ mod tests {
         payload.messages[1].item_title = Some("Move event".to_owned());
         payload.messages[1].status_from = Some("Backlog".to_owned());
         payload.messages[1].status_to = Some("In Progress".to_owned());
+        payload.messages[2].sender_name = Some("alice".to_owned());
 
         assert_eq!(
             payload.fleet_prompt(DeliveryContent::Notice),
             format!(
-                "Notification from fleet-board. {UNTRUSTED_INPUT_PREAMBLE}\n\nFleet-board inbox: 3 unread; this notice contains 2 message(s).\n- from alice · comment · atlas#7 Improve docs\n- from fleet-board · status · atlas#8 Move event · Backlog → In Progress\n\nRead these messages with: `board inbox read {first_id} {second_id}`\n"
+                "Notification from fleet-board. {UNTRUSTED_INPUT_PREAMBLE}\n\nFleet-board inbox: 5 unread; this notice contains 4 message(s).\n- from alice · comment · atlas#7 Improve docs · comment {comment_id}\n- from fleet-board · status · atlas#8 Move event · Backlog → In Progress\n- from alice · comment\n- from fleet-board · mentioned · comment {mentioned_comment_id}\n\nRead these messages with: `board inbox read {first_id} {second_id} {legacy_id} {mention_id}`\n"
             )
         );
+
+        let mention_line =
+            format!("- from fleet-board · mentioned · comment {mentioned_comment_id}");
+        for body in ["You were mentioned in a comment.", "(deleted comment)"] {
+            body.clone_into(&mut payload.summary.as_mut().unwrap().body_excerpt);
+            let prompt = payload.fleet_prompt(DeliveryContent::Summary);
+            assert!(prompt.lines().any(|line| line == mention_line), "{prompt}");
+            assert!(!prompt.contains("Preview for message "), "{prompt}");
+            assert!(prompt.contains(&format!("Body:\n{body}\n")), "{prompt}");
+        }
+
+        payload.messages[3].topic = Some(Topic::Comment);
+        let comment_line = format!("- from fleet-board · comment · comment {mentioned_comment_id}");
+        let preview_label =
+            format!("Preview for message {mention_id} · comment {mentioned_comment_id}:");
+        let long = format!("{}\r\nsecond line", "界".repeat(50));
+        let expected = format!("{}…", "界".repeat(41));
+        for (body, preview) in [
+            (long.as_str(), Some(expected.as_str())),
+            (
+                "first\t\u{202e} line\nsecond line",
+                Some(r"first\t\u{202e} line"),
+            ),
+            ("", None),
+            ("  \r\nsecond line", None),
+            (crate::DELETED_COMMENT_TEXT, None),
+            (crate::comment::REMOVED_REVISION_TEXT, None),
+        ] {
+            body.clone_into(&mut payload.summary.as_mut().unwrap().body_excerpt);
+            let prompt = payload.fleet_prompt(DeliveryContent::Summary);
+            assert!(prompt.lines().any(|line| line == comment_line), "{prompt}");
+            if let Some(preview) = preview {
+                assert!(
+                    prompt.contains(&format!("\n{preview_label} {preview}\n")),
+                    "{prompt}"
+                );
+            }
+            assert_eq!(
+                prompt.matches("Preview for message ").count(),
+                usize::from(preview.is_some())
+            );
+        }
+
+        payload.messages[3].reference = None;
+        "legacy comment text".clone_into(&mut payload.summary.as_mut().unwrap().body_excerpt);
+        let prompt = payload.fleet_prompt(DeliveryContent::Summary);
+        assert!(!prompt.contains("Preview for message "), "{prompt}");
+        assert!(prompt.contains("Body:\nlegacy comment text\n"), "{prompt}");
     }
 
     #[test]

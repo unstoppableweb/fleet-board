@@ -1258,6 +1258,9 @@ fn requests() -> Vec<Request> {
             after: Some(PageToken("comments-next".to_owned())),
             newest_first: true,
         })),
+        request(RequestBody::GetComment(GetCommentParams {
+            comment: comment_id(),
+        })),
         request(RequestBody::ListThread(ListThreadParams {
             root: comment_id(),
             limit: Some(20),
@@ -2870,6 +2873,7 @@ fn results() -> Vec<(String, Value)> {
             })
             .unwrap(),
         ),
+        ("get_comment", serde_json::to_value(&comment).unwrap()),
         (
             "list_thread",
             serde_json::to_value(Page {
