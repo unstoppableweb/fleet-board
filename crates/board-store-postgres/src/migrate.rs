@@ -168,7 +168,7 @@ const V4_CATALOG_FACTS: &str = catalog_facts!(
      'board_slug_locks'"
 );
 
-const V4_FUNCTION_FACTS: &str = r#"
+const V4_GUARD_FACTS: &str = r#"
 SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text,
              (p.prorettype OPERATOR(pg_catalog.=) 'pg_catalog.trigger'::pg_catalog.regtype
               AND p.pronargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND NOT p.proretset
@@ -184,6 +184,20 @@ JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace
 JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang
 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
   AND p.proname OPERATOR(pg_catalog.=) 'guard_board_slug'::pg_catalog.name
+UNION ALL
+SELECT ARRAY['acl', 'board_slug_locks', (NOT EXISTS (
+    SELECT 1 FROM pg_catalog.aclexplode(c.relacl) AS acl
+    WHERE acl.grantee OPERATOR(pg_catalog.<>) c.relowner
+    UNION ALL
+    SELECT 1 FROM pg_catalog.pg_attribute AS a
+    CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) AS acl
+    WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
+      AND acl.grantee OPERATOR(pg_catalog.<>) c.relowner
+))::pg_catalog.text]
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
+  AND c.relname OPERATOR(pg_catalog.=) 'board_slug_locks'::pg_catalog.name
 "#;
 
 /// The expected catalog rows for migration 0001.
@@ -643,6 +657,7 @@ table|statuses|r|p|false|false
 
 /// The additional catalog rows for migration 0004.
 const V4_FACTS: &str = "
+acl|board_slug_locks|true
 column|board_slug_locks|1|slug|text|true||||pg_catalog.C
 constraint|board_slug_locks|board_slug_locks_pkey|p|{1}|true|false|false|||||||
 function|guard_board_slug|plpgsql|true
@@ -951,7 +966,7 @@ fn verify_schema(
             .nth(1)
             .ok_or(MigrateError::SchemaCorrupt)?;
         let body = v4_workspace_sql(body, schema);
-        rows.extend(transaction.query(V4_FUNCTION_FACTS, &[&schema, &body])?);
+        rows.extend(transaction.query(V4_GUARD_FACTS, &[&schema, &body])?);
     }
     let mut actual = rows
         .iter()

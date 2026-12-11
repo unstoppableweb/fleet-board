@@ -546,8 +546,10 @@ fn a_corrupt_version_one_workspace_is_not_upgraded() -> TestResult {
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     migrator
-        .batch_execute(&format!("DROP INDEX {schema}.agents_name_nocase"))
-        .map_err(safe("drop the version 1 index"))?;
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.agents DROP CONSTRAINT agents_pkey CASCADE"
+        ))
+        .map_err(safe("drop the version 1 primary key"))?;
     let prior_meta = meta(&mut migrator, schema)?;
     let prior_tables = tables(&mut migrator, schema)?;
     assert!(
@@ -639,6 +641,34 @@ fn a_corrupt_version_two_workspace_is_not_upgraded() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_version_two_workspace_with_a_noncanonical_marker_is_not_upgraded() -> TestResult {
+    let workspace = version_two_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "UPDATE {schema}.meta SET value = '02' WHERE key = 'postgres_schema'"
+        ))
+        .map_err(safe("set a noncanonical version 2 marker"))?;
+    let before_meta = meta(&mut migrator, schema)?;
+    let before_tables = tables(&mut migrator, schema)?;
+    let result = migrate(&workspace.migrator_config(), NoTls, schema);
+    assert!(
+        meta(&mut migrator, schema)? == before_meta,
+        "the version 2 migration changed metadata with a noncanonical marker"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == before_tables,
+        "the version 2 migration changed tables with a noncanonical marker"
+    );
+    assert!(
+        result == Err(MigrateError::SchemaCorrupt),
+        "the version 2 migration did not reject a noncanonical marker"
+    );
+    Ok(())
+}
+
 fn version_three_workspace() -> Result<Workspace, Box<dyn Error>> {
     let workspace = version_two_workspace()?;
     let schema = &workspace.schema;
@@ -701,12 +731,54 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
             slug_rows(&mut runtime, schema)? == before,
             "the version 3 upgrade changed existing slug rows"
         );
+        let locks: Vec<String> = workspace
+            .migrator()?
+            .query_one(
+                &format!("SELECT ARRAY(SELECT slug FROM {schema}.board_slug_locks ORDER BY slug)"),
+                &[],
+            )
+            .map_err(safe("query the seeded slug locks"))?
+            .try_get(0)
+            .map_err(safe("read the seeded slug locks"))?;
+        assert!(
+            locks == ["current", "old"],
+            "the version 3 upgrade did not seed one lock per folded slug"
+        );
     }
     assert!(
         sqlstate(insert_board(&mut runtime, schema, "board_b", "OLD")).as_deref()
             == Some(SLUG_RESERVED),
         "the version 3 upgrade did not protect an existing alias"
     );
+    Ok(())
+}
+
+#[test]
+fn a_stale_runtime_snapshot_cannot_claim_a_slug_seeded_on_upgrade() -> TestResult {
+    let workspace = version_three_workspace()?;
+    let schema = &workspace.schema;
+    let mut writer = workspace.runtime()?;
+    seed_slug_owner(&mut writer, schema)?;
+    let mut runtime = workspace.runtime()?;
+    let mut stale = runtime
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .start()
+        .map_err(safe("start the stale snapshot"))?;
+    stale
+        .batch_execute(&format!("SELECT key FROM {schema}.meta"))
+        .map_err(safe("take the snapshot before the slug assignment"))?;
+    insert_board(&mut writer, schema, "board_b", "Shared")
+        .map_err(safe("assign a board slug after the snapshot"))?;
+    migrate(&workspace.migrator_config(), NoTls, schema)?;
+    let claim = stale.batch_execute(&format!(
+        "INSERT INTO {schema}.board_aliases VALUES ('sHARED', 'board_a')"
+    ));
+    assert!(
+        sqlstate(claim).as_deref() == Some(SERIALIZATION_FAILURE),
+        "the stale snapshot did not reject the conflicting alias with SQLSTATE 40001"
+    );
+    stale.rollback().map_err(safe("close the stale snapshot"))?;
     Ok(())
 }
 
@@ -886,6 +958,52 @@ fn current_workspaces_refuse_a_changed_slug_function() -> TestResult {
          LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path TO '' \
          AS 'BEGIN RETURN NEW; END;'",
     )
+}
+
+#[test]
+fn slug_locks_do_not_inherit_runtime_table_privileges() -> TestResult {
+    let workspace = Workspace::new()?;
+    let schema = &workspace.schema;
+    let mut runtime = workspace.runtime()?;
+    let role: String = runtime
+        .query_one("SELECT pg_catalog.quote_ident(CURRENT_USER)", &[])
+        .map_err(safe("query the runtime role identifier"))?
+        .try_get(0)
+        .map_err(safe("read the runtime role identifier"))?;
+    workspace
+        .migrator()?
+        .batch_execute(&format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role}, PUBLIC"
+        ))
+        .map_err(safe("set workspace default grants"))?;
+    migrate(&workspace.migrator_config(), NoTls, schema)?;
+    seed_slug_owner(&mut runtime, schema)?;
+    runtime
+        .batch_execute(&format!(
+            "UPDATE {schema}.boards SET slug = 'OLD' WHERE id = 'board_a'; \
+             UPDATE {schema}.board_aliases SET slug = 'Prior' WHERE slug = 'Old'"
+        ))
+        .map_err(safe("update slugs as the runtime role"))?;
+    let locks = format!("{schema}.board_slug_locks");
+    for statement in [
+        format!("SELECT slug FROM {locks}"),
+        format!("INSERT INTO {locks} VALUES ('direct')"),
+        format!("UPDATE {locks} SET slug = 'direct'"),
+        format!("DELETE FROM {locks}"),
+    ] {
+        assert!(
+            sqlstate(runtime.batch_execute(&statement)).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+            "the runtime role accessed the internal slug locks"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn current_workspaces_refuse_non_owner_slug_lock_privileges() -> TestResult {
+    assert_current_workspace_refuses("GRANT DELETE ON {schema}.board_slug_locks TO PUBLIC")?;
+    assert_current_workspace_refuses("GRANT UPDATE (slug) ON {schema}.board_slug_locks TO PUBLIC")
 }
 
 fn assert_current_workspace_refuses(change: &str) -> TestResult {

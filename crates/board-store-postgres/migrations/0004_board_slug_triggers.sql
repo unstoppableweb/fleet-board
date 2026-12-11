@@ -8,6 +8,27 @@ CREATE TABLE "__workspace__".board_slug_locks (
     slug pg_catalog.text COLLATE pg_catalog."C" PRIMARY KEY
 );
 
+REVOKE ALL ON TABLE "__workspace__".board_slug_locks FROM PUBLIC CASCADE;
+
+DO $$
+DECLARE
+    grantee pg_catalog.name;
+BEGIN
+    FOR grantee IN
+        SELECT DISTINCT roles.rolname
+        FROM pg_catalog.pg_class AS locks
+        CROSS JOIN LATERAL pg_catalog.aclexplode(locks.relacl) AS acl
+        JOIN pg_catalog.pg_roles AS roles ON roles.oid OPERATOR(pg_catalog.=) acl.grantee
+        WHERE locks.oid OPERATOR(pg_catalog.=) '"__workspace__".board_slug_locks'::pg_catalog.regclass
+          AND acl.grantee OPERATOR(pg_catalog.<>) locks.relowner
+    LOOP
+        EXECUTE pg_catalog.format(
+            'REVOKE ALL ON TABLE "__workspace__".board_slug_locks FROM %I CASCADE', grantee
+        );
+    END LOOP;
+END;
+$$;
+
 CREATE FUNCTION "__workspace__".guard_board_slug() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path TO ''
@@ -71,3 +92,9 @@ BEGIN
     END IF;
 END;
 $$;
+
+INSERT INTO "__workspace__".board_slug_locks (slug)
+SELECT pg_catalog.lower(slug COLLATE pg_catalog."C") FROM "__workspace__".boards
+UNION
+SELECT pg_catalog.lower(slug COLLATE pg_catalog."C") FROM "__workspace__".board_aliases
+ON CONFLICT DO NOTHING;
