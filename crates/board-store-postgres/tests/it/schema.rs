@@ -1,6 +1,5 @@
-//! The checks of PostgreSQL migration 0001: a clean install, the refusal of
-//! a newer version, the role isolation of a workspace, and live parity with
-//! the SQLite schema of the same tables.
+//! Checks for PostgreSQL migrations: clean install, upgrade, refusal of a
+//! newer version, workspace isolation, and live parity with SQLite.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,8 +17,21 @@ use crate::{
     harness::{TestResult, connect, safe, server_config},
 };
 
-/// The tables that PostgreSQL migration 0001 ports from SQLite schema 43.
-const PORTED: [&str; 5] = ["agents", "events", "inbox_events", "messages", "meta"];
+/// The tables that PostgreSQL migrations port from SQLite schema 43.
+const PORTED: [&str; 12] = [
+    "agents",
+    "deliveries",
+    "delivery_channels",
+    "events",
+    "hook_cursors",
+    "idempotency",
+    "inbox_events",
+    "inbox_overflow_items",
+    "inbox_overflow_topics",
+    "messages",
+    "meta",
+    "settings",
+];
 
 const INSUFFICIENT_PRIVILEGE: &str = "SQLSTATE 42501";
 const UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
@@ -49,6 +61,31 @@ fn migrated() -> Result<Workspace, Box<dyn Error>> {
     let workspace = Workspace::new()?;
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     workspace.grant_runtime_access()?;
+    Ok(workspace)
+}
+
+fn version_one_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = Workspace::new()?;
+    let mut migrator = workspace.migrator()?;
+    let mut setup = migrator
+        .transaction()
+        .map_err(safe("start version 1 setup"))?;
+    setup
+        .batch_execute(&format!(
+            "SET LOCAL search_path TO {}, pg_catalog, pg_temp",
+            workspace.schema
+        ))
+        .map_err(safe("set the version 1 search path"))?;
+    setup
+        .batch_execute(include_str!("../../migrations/0001_replica_inputs.sql"))
+        .map_err(safe("apply migration 0001"))?;
+    setup
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('postgres_schema', '1'), ('store_id', $1)",
+            &[&StoreId::new().to_string()],
+        )
+        .map_err(safe("write version 1 metadata"))?;
+    setup.commit().map_err(safe("commit version 1 setup"))?;
     Ok(workspace)
 }
 
@@ -161,10 +198,10 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     assert!(non_superuser, "the test migrator must not be a superuser");
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 1);
+    assert_eq!(CURRENT_VERSION, 2);
     assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("1"),
-        "meta does not record PostgreSQL schema version 1"
+        first.get("postgres_schema").map(String::as_str) == Some("2"),
+        "meta does not record PostgreSQL schema version 2"
     );
     assert!(
         first.get("sqlite_schema").map(String::as_str) == Some("43"),
@@ -209,6 +246,88 @@ fn a_nonempty_fresh_workspace_is_refused_without_changes() -> TestResult {
 }
 
 #[test]
+fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = version_one_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&insert_agent(schema, "agent_a", "Alice", 1))
+        .map_err(safe("insert a version 1 agent"))?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data) \
+                VALUES (1, 1, 1, 'agent_a', 'Alice', 'agent_registered', '{{}}'); \
+             INSERT INTO {schema}.messages (id, recipient, body, kind, created_at, data) \
+                VALUES ('message_a', 'agent_a', 'fixture message', 'message', 1, '{{}}'); \
+             INSERT INTO {schema}.inbox_events (recipient, seq, tag, at, kind, data) \
+                VALUES ('agent_a', 1, 1, 1, 'message_received', '{{}}');"
+        ))
+        .map_err(safe("insert version 1 replica rows"))?;
+    let replica_rows = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(agent)::text FROM {schema}.agents agent), \
+                                  (SELECT to_jsonb(event)::text FROM {schema}.events event), \
+                                  (SELECT to_jsonb(message)::text FROM {schema}.messages message), \
+                                  (SELECT to_jsonb(inbox)::text FROM {schema}.inbox_events inbox)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the replica rows"))?
+            .try_get(0)
+            .map_err(safe("read the replica rows"))
+    };
+    let before = replica_rows(&mut migrator)?;
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), "2".into());
+
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert!(
+            meta(&mut migrator, schema)? == expected_meta,
+            "migration did not update only the PostgreSQL schema version to 2"
+        );
+        assert!(
+            replica_rows(&mut migrator)? == before,
+            "migration changed existing replica rows"
+        );
+        assert!(
+            tables(&mut migrator, schema)? == PORTED,
+            "the upgraded workspace does not hold exactly the ported tables"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_corrupt_version_one_workspace_is_not_upgraded() -> TestResult {
+    let workspace = version_one_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.agents DROP CONSTRAINT agents_pkey CASCADE"
+        ))
+        .map_err(safe("drop the version 1 primary key"))?;
+    let prior_meta = meta(&mut migrator, schema)?;
+    let prior_tables = tables(&mut migrator, schema)?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted a corrupt version 1 workspace"
+    );
+    assert!(
+        meta(&mut migrator, schema)? == prior_meta,
+        "metadata changed"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == prior_tables,
+        "tables changed"
+    );
+    Ok(())
+}
+
+#[test]
 fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
     for definition in [
         "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"",
@@ -238,8 +357,9 @@ fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
 }
 
 #[test]
-fn current_workspaces_refuse_a_dropped_unique_index() -> TestResult {
-    assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")
+fn current_workspaces_refuse_a_dropped_index() -> TestResult {
+    assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")?;
+    assert_current_workspace_refuses("DROP INDEX {schema}.deliveries_live_head_lane")
 }
 
 #[test]
@@ -266,23 +386,26 @@ fn current_workspaces_refuse_a_workspace_collation() -> TestResult {
 #[test]
 fn current_workspaces_refuse_row_level_security() -> TestResult {
     assert_current_workspace_refuses("ALTER TABLE {schema}.messages ENABLE ROW LEVEL SECURITY")?;
-    assert_current_workspace_refuses("ALTER TABLE {schema}.messages FORCE ROW LEVEL SECURITY")
+    assert_current_workspace_refuses("ALTER TABLE {schema}.messages FORCE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.deliveries ENABLE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.deliveries FORCE ROW LEVEL SECURITY")
 }
 
 #[test]
 fn current_workspaces_refuse_disabled_foreign_key_triggers() -> TestResult {
-    let workspace = migrated()?;
-    let schema = &workspace.schema;
-    workspace
-        .admin()?
-        .batch_execute(&format!(
-            "ALTER TABLE {schema}.messages DISABLE TRIGGER ALL"
-        ))
-        .map_err(safe("disable foreign key triggers"))?;
-    assert!(
-        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
-        "migration accepted disabled foreign key triggers"
-    );
+    for table in ["messages", "deliveries"] {
+        let workspace = migrated()?;
+        let schema = &workspace.schema;
+        workspace
+            .admin()?
+            .batch_execute(&format!("ALTER TABLE {schema}.{table} DISABLE TRIGGER ALL"))
+            .map_err(safe("disable foreign key triggers"))?;
+        assert!(
+            migrate(&workspace.migrator_config(), NoTls, schema)
+                == Err(MigrateError::SchemaCorrupt),
+            "migration accepted disabled foreign key triggers"
+        );
+    }
     Ok(())
 }
 
@@ -296,7 +419,7 @@ fn assert_current_workspace_refuses(change: &str) -> TestResult {
     let before = meta(&mut migrator, schema)?;
     assert!(
         migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
-        "migration accepted a changed v1 schema"
+        "migration accepted a changed current schema"
     );
     assert!(
         meta(&mut migrator, schema)? == before,
@@ -306,7 +429,7 @@ fn assert_current_workspace_refuses(change: &str) -> TestResult {
 }
 
 #[test]
-fn a_current_workspace_must_have_all_five_tables() -> TestResult {
+fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -318,7 +441,10 @@ fn a_current_workspace_must_have_all_five_tables() -> TestResult {
         "migration accepted a current workspace with a missing table"
     );
     assert!(
-        tables(&mut migrator, schema)? == ["agents", "inbox_events", "messages", "meta"],
+        tables(&mut migrator, schema)?
+            .iter()
+            .map(String::as_str)
+            .eq(PORTED.into_iter().filter(|&table| table != "events")),
         "migration changed the incomplete schema"
     );
     Ok(())
@@ -344,7 +470,7 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             MigrateError::VersionUnreadable,
         ),
         (
-            "UPDATE {meta} SET value = '01' WHERE key = 'postgres_schema'",
+            "UPDATE {meta} SET value = '02' WHERE key = 'postgres_schema'",
             MigrateError::SchemaCorrupt,
         ),
     ] {
@@ -512,16 +638,16 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '2' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '3' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 2"))?;
+        .map_err(safe("set version 3"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 2 }),
+        result == Err(MigrateError::Newer { found: 3 }),
         "migration did not refuse the newer version"
     );
     assert!(
@@ -746,6 +872,14 @@ const EQUIVALENT: &[(&str, &str)] = &[
         "surfaceisnullorsurface=any(array['cli','web','mcp','hook','api'])",
     ),
     ("redactedin(0,1)", "redacted=any(array[0,1])"),
+    (
+        "lanein('immediate','digest')",
+        "lane=any(array['immediate','digest'])",
+    ),
+    (
+        "statein('pending','retrying','in_flight')",
+        "state=any(array['pending','retrying','in_flight'])",
+    ),
     (
         "json_extract(data,'$.data.message.ref.item')",
         "data::jsonb#>>'{data,message,ref,item}'",
