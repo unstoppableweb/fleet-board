@@ -6,9 +6,9 @@ use super::{
 };
 use crate::{ActivityQuery, InboxFilter, SendMessage};
 use board_core::{
-    ActivityKind, ActivityScope, ActorRef, AgentKind, AgentName, AgentRef, Instructions,
-    ItemChange, ItemId, ItemPatch, MessageBody, MessageSubject, NewAgent, SubscriptionLevel,
-    TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
+    ActivityKind, ActivityScope, ActorRef, AgentKind, AgentName, AgentRef, InboxEventBody,
+    Instructions, ItemChange, ItemId, ItemPatch, MessageBody, MessageRef, MessageSubject, NewAgent,
+    SubscriptionLevel, TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
 };
 
 fn actor_id(ctx: &WriteCtx) -> CaseResult<AgentId> {
@@ -70,6 +70,22 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
     let c = context_as(store.as_ref(), "stranger", 102).await?;
     let start = store.inbox_head(actor_id(&b)?).await?;
     let mut command = direct(actor_id(&b)?)?;
+    command.reference = Some(MessageRef {
+        channel: Some("chn_\0bad".into()),
+        ..MessageRef::default()
+    });
+    assert!(
+        matches!(
+            store.send_message(&a, command).await,
+            Err(StoreError::Invalid(_))
+        ),
+        "a channel with NUL must be refused"
+    );
+    let mut command = direct(actor_id(&b)?)?;
+    command.reference = Some(MessageRef {
+        channel: Some("chn_123".into()),
+        ..MessageRef::default()
+    });
     command.recipients.push(actor_id(&c)?);
     let sent = store.send_message(&a, command).await?;
     assert_eq!(sent.value.ids.len(), 2);
@@ -78,6 +94,14 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
         .await?;
     let id = list.items[0].id;
+    assert!(
+        list.items[0]
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.channel.as_deref())
+            == Some("chn_123"),
+        "the valid message channel did not persist"
+    );
     assert_eq!(list.items[0].thread, Some(sent.value.thread));
     assert!(store.read_messages(&c, vec![id]).await.is_err());
     let first = store.read_messages(&b, vec![id]).await?;
@@ -88,6 +112,14 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(store.unread_count(actor_id(&b)?).await?, 0);
     let events = store.inbox_after(actor_id(&b)?, &start, 500).await?;
     assert_eq!(events.len(), 2);
+    assert!(
+        events.iter().any(|event| {
+            matches!(&event.body, InboxEventBody::MessageReceived { message }
+                if message.reference.as_ref().and_then(|reference| reference.channel.as_deref())
+                    == Some("chn_123"))
+        }),
+        "the inbox event did not preserve the valid message channel"
+    );
     assert!(
         events
             .iter()

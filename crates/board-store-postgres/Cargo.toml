@@ -7,11 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
-# The library has no code yet: no unit tests and no doc examples, so
-# `cargo test` links no library test binary (docs/agents/rust.md,
-# "Test binaries").
+# The version check has a unit test. Live schema tests are in the integration
+# binary. The crate has no doc examples.
 [lib]
-test = false
 doctest = false
 
 # `pg-tests` builds the integration test binary, which needs a disposable
@@ -20,8 +18,16 @@ doctest = false
 [features]
 pg-tests = []
 
-[dev-dependencies]
+[dependencies]
+board-core.workspace = true
 postgres.workspace = true
+
+# The live parity test opens a SQLite store with its own migrations and
+# reads its schema. Test-only: no SQLite code in the library.
+[dev-dependencies]
+board-store-sqlite.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
 
 [[test]]
 name = "it"

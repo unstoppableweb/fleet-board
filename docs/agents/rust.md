@@ -86,7 +86,18 @@ or binary target links a unit-test binary only when it has unit tests:
 | `boardd` bin; `board-store`, `board-http`, `board-store-sqlite`, `board-ui` libs | none: `test = false` in their `Cargo.toml` |
 
 Run the `board-store-postgres` binary only against a disposable local
-server (a Unix socket or a loopback address; the test refuses any other):
+PostgreSQL 17 server. Use a Unix socket or a loopback address. The test
+refuses other hosts and does not use TLS. Connect as a database superuser
+in `BOARD_TEST_POSTGRES_URL` so the fixture can create and remove schemas
+and login roles. Do not install statement auditing extensions on this
+server. The fixture generates passwords on the server and reads them in memory.
+
+Both `trust` and `scram-sha-256` authentication work. If the server uses
+password authentication, supply the superuser password through the
+connection variable. The fixture generates separate passwords for the
+migrator and runtime roles. Both roles connect to the database that the
+superuser connection opened, even if the connection omits `dbname`.
+
 `BOARD_TEST_POSTGRES_URL=<connection> cargo test --locked -p board-store-postgres --features pg-tests --test it`.
 The `postgres` CI job runs it against a service container.
 

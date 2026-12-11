@@ -4431,6 +4431,15 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
+#### PostgreSQL migrations
+
+PostgreSQL migrations (`crates/board-store-postgres/migrations/`) have their
+own sequence. It is separate from the SQLite sequence, starts at `0001` and
+gets the next number in merge order. Each migration file names the SQLite
+schema version and the tables it matches. A migration is never edited after
+it ships. Each real upgrade gets a test from the previous version once it
+exists, and a clean install is tested from the first migration.
+
 ## 7. Agent coordination semantics
 
 - **Identity.** Every mutation runs as the authenticated agent (§9), and the

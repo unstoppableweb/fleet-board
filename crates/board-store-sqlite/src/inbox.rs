@@ -244,6 +244,9 @@ pub(crate) fn list(
 }
 
 pub(crate) fn send(m: &mut Mutation<'_>, mut command: SendMessage) -> Result<MessageSent> {
+    if let Some(reference) = &command.reference {
+        reference.validate()?;
+    }
     command.recipients.sort_unstable();
     command.recipients.dedup();
     if command.recipients.is_empty() || command.recipients.len() > 100 {
