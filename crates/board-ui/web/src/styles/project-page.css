@@ -29,6 +29,16 @@
   display: none;
 }
 
+.project-panel .activity-item {
+  scroll-margin-bottom: var(--space-inline);
+}
+
+.project-panel .activity-item:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 .project-panel .activity-item > a {
   flex: none;
 }
