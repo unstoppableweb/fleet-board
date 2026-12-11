@@ -21,6 +21,7 @@ const PERIOD: i64 = 600_000;
 
 fn admin(now: i64) -> WriteCtx {
     WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,

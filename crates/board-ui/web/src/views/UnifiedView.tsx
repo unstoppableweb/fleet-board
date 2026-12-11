@@ -28,6 +28,7 @@ import { createEffect, createMemo, createResource, createSignal, For, onCleanup,
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
+import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
 import type { ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
@@ -151,6 +152,7 @@ interface Entry extends UnifiedBoard {
 
 function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }): JSX.Element {
   const manifest = props.client.manifest;
+  const selfJoinAllowed = allowsBoardSelfJoin(manifest?.features);
   const roles = manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false;
   const prFeature = hasPullRequests(manifest);
   const ownerActivity = manifest?.features.includes(OWNER_ACTIVITY_FEATURE) ?? false;
@@ -197,6 +199,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       store: controller.store,
       view,
       kind: "task",
+      selfJoinAllowed,
       presence: props.presence,
       slug,
       boardSlug: (id) => slugById.get(id),
@@ -508,7 +511,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const send = (entry: Entry, task: string, status: string, label: string, message?: string): void => {
     void entry.controller.move(task, status, "bottom", message).then((result) => {
       if (result.ok || entry.controller.isDisposed) return;
-      if (result.notMember) notify(`Join board ${entry.ctx.slug()} to move ${label}.`);
+      if (result.notMember) notify(boardMembershipGuidance(`Join board ${entry.ctx.slug()} to move ${label}.`, selfJoinAllowed, result.error));
       else if (errorReason(result.error) === "mark_duplicate_required") notify(`Use “Mark as duplicate of…” in ${label}'s panel to close it as a duplicate.`);
       else if (result.ownerOnly !== undefined) {
         const owner = result.ownerOnly.owner;

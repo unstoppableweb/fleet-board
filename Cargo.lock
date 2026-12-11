@@ -397,7 +397,11 @@ dependencies = [
 name = "board-store-postgres"
 version = "0.1.0"
 dependencies = [
+ "board-core",
+ "board-store-sqlite",
  "postgres",
+ "rusqlite",
+ "tempfile",
 ]
 
 [[package]]

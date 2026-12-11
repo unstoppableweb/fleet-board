@@ -884,6 +884,7 @@ enum LastCheck {
     Download {
         generation: u64,
         attachment: AttachmentId,
+        membership: Option<u64>,
     },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
@@ -926,9 +927,8 @@ const fn first_run_unchecked(body: &RequestBody) -> bool {
 
 /// Runs `check`: an error when a delete or purge began after its generation
 /// was noted, when the downloaded attachment is gone, or when the caller's
-/// credential was revoked. A download reads its row first and checks the
-/// credential after that read; then the synchronous revocation and
-/// generation checks come last, with no await after them.
+/// credential was revoked. For hosted downloads, the row read follows the
+/// credential lookup. The synchronous checks come last in both modes.
 async fn last_check(
     state: &HttpState,
     identity: Option<&Authenticated>,
@@ -939,20 +939,23 @@ async fn last_check(
         LastCheck::Download {
             generation,
             attachment,
+            membership,
         } => {
             let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
-            let hosted = state.board.hosted_read_member(&actor).is_some();
-            if !hosted {
+            if membership.is_none() {
                 state.board.read_attachment(attachment, &actor).await?;
-            }
-            if let Some(gate) = &state.egress {
-                gate.row_held().await;
+                if let Some(gate) = &state.egress {
+                    gate.row_held().await;
+                }
             }
             if let Some(authentication) = identity {
                 state.board.still_valid(authentication).await?;
             }
-            if hosted {
+            if membership.is_some() {
                 state.board.read_attachment(attachment, &actor).await?;
+                if let Some(gate) = &state.egress {
+                    gate.row_held().await;
+                }
             }
             Some(generation)
         }
@@ -998,6 +1001,14 @@ async fn last_check(
     }
     if let Some(pending) = pending {
         return Err(pending);
+    }
+    if let LastCheck::Download {
+        membership: Some(expected),
+        ..
+    } = check
+        && store.membership_revocation_generation().started != expected
+    {
+        return Err(ApiError::not_found("attachment not found"));
     }
     if overtaken {
         return Err(ApiError::unavailable(
@@ -1272,7 +1283,7 @@ async fn upload_attachment(
             }
             response
         }
-        Err(error) => attachment_upload_error(error),
+        Err(error) => attachment_upload_error(state.board.membership_error(&actor, error)),
     }
 }
 
@@ -1289,9 +1300,11 @@ async fn download_attachment(
     };
     let actor = identity.actor();
     let store = state.board.store();
+    let hosted = state.board.hosted_read_member(&actor).is_some();
     let mut runs = 0;
-    let (attachment, object, generation) = loop {
+    let (attachment, object, generation, membership) = loop {
         let generation = store.redaction_generation().finished;
+        let membership = hosted.then(|| store.membership_revocation_generation().finished);
         let (attachment, object) = match state.board.download_attachment(id, &actor).await {
             Ok(download) => download,
             Err(error) => return api_error(error),
@@ -1304,10 +1317,15 @@ async fn download_attachment(
         {
             return api_error(error);
         }
+        if membership
+            .is_some_and(|expected| store.membership_revocation_generation().started != expected)
+        {
+            return api_error(ApiError::not_found("attachment not found"));
+        }
         // A delete or purge since the open opens the download again. The
         // guard checks the row and the generation last, after its awaits.
         if store.redaction_generation().started == generation {
-            break (attachment, object, generation);
+            break (attachment, object, generation, membership);
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {
@@ -1325,21 +1343,31 @@ async fn download_attachment(
     );
     // A lost grant, delete or purge ends the body before the next chunk.
     let chunks = {
-        let state = Arc::clone(&state);
-        let hosted = state.board.hosted_read_member(&actor).is_some();
+        let store = Arc::clone(store);
+        let gate = state.egress.clone();
+        let authentication = identity.0.filter(|_| hosted).map(Arc::new);
         ReaderStream::new(object.reader).take_while(move |_| {
-            let state = Arc::clone(&state);
-            let actor = actor.clone();
+            let store = Arc::clone(&store);
+            let gate = gate.clone();
+            let authentication = authentication.clone();
             async move {
-                if hosted {
-                    if let Some(gate) = &state.egress {
+                if let Some(authentication) = authentication {
+                    if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    if state.board.read_attachment(id, &actor).await.is_err() {
+                    if authentication.refusal().is_some()
+                        || authentication
+                            .agent
+                            .expires_at
+                            .is_some_and(|at| at <= board_core::Timestamp::now())
+                    {
                         return false;
                     }
                 }
-                state.board.store().redaction_generation().started == generation
+                store.redaction_generation().started == generation
+                    && membership.is_none_or(|expected| {
+                        store.membership_revocation_generation().started == expected
+                    })
             }
         })
     };
@@ -1377,6 +1405,7 @@ async fn download_attachment(
     response.extensions_mut().insert(LastCheck::Download {
         generation,
         attachment: id,
+        membership,
     });
     response
 }
@@ -1590,6 +1619,9 @@ async fn events(
     let Some(authentication) = identity.0 else {
         return api_error(ApiError::unauthorized("an agent token is required"));
     };
+    if let Err(error) = state.board.require_unscoped_read(&authentication.actor()) {
+        return api_error(error);
+    }
     let revoked = authentication.revoked;
     let stream_revoked = revoked.clone();
     let params = match event_query(&uri) {
@@ -2348,7 +2380,7 @@ pub mod test_support {
         }
 
         /// Holds the next download in the request guard's last check, once,
-        /// before its credential check and after the local attachment-row read.
+        /// after its attachment-row read and before the response handoff.
         /// As [`Self::hold_next_reply`].
         #[must_use]
         pub fn hold_next_row(

@@ -11,6 +11,7 @@ import { createMemo, createResource, createSignal, For, Match, onCleanup, Show, 
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
+import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
 import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member } from "../api/types";
 import { scaleOf } from "../estimate";
 import { countEdits, navigateAnyway, registerDraft } from "../navGuard";
@@ -409,7 +410,7 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
             if (errorCode(e) === "conflict" && errorReason(e) === "not_a_member") {
               props.controller.refusedNotMember(mark);
               setEditing(false);
-              props.ctx.notify("Join this board to edit its instructions.");
+              props.ctx.notify(boardMembershipGuidance("Join this board to edit its instructions.", props.ctx.selfJoinAllowed, e));
               return;
             }
             props.ctx.notify(`Could not save the instructions: ${e instanceof Error ? e.message : "error"}`);
@@ -514,7 +515,9 @@ function Members(props: {
   return (
     <section class="settings-section" data-testid="settings-members" aria-labelledby="members-settings-title">
       <h3 id="members-settings-title">Members</h3>
-      <p class="muted">Admins change settings and instructions and can move any card. Agents join a board themselves, or when they are assigned, subscribed or mentioned.</p>
+      <p class="muted">Admins change settings and instructions and can move any card. {props.ctx.selfJoinAllowed
+        ? "Agents join a board themselves, or when they are assigned, subscribed or mentioned."
+        : "Agents cannot join this board themselves. Board administrators can grant access."}</p>
       <ol class="members" data-testid="settings-member-list">
         <For each={rows()}>
           {(member) => (
@@ -909,6 +912,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   /** Access confirmed lost: open editors close and drafts are dropped. An unknown role is not this. */
   const lost = createMemo(() => access() === "read-only");
   const features = props.client.manifest?.features ?? [];
+  const selfJoinAllowed = allowsBoardSelfJoin(features);
 
   // Unsaved changes (M2): each section registers what it holds unsaved, with
   // the tab's draft registry (`navGuard.ts`) under the section's name. While
@@ -925,6 +929,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   const issued = new WeakMap<object, number>();
   const ctx: SettingsCtx = {
     store,
+    selfJoinAllowed,
     view: props.view,
     statuses,
     board: id,
@@ -967,7 +972,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
           fail(READ_ONLY);
         } else if (errorCode(error) === "conflict" && errorReason(error) === "not_a_member") {
           controller.refusedNotMember(mark);
-          fail("Join this board to change its settings.");
+          fail(boardMembershipGuidance("Join this board to change its settings.", selfJoinAllowed, error));
         } else {
           // The rename cap and a former slug gone meanwhile, in words.
           const worded = errorReason(error) === "too_many_aliases" || (method === "release_board_alias" && errorCode(error) === "not_found") ? aliasError(error) : undefined;

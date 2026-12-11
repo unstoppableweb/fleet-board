@@ -101,6 +101,7 @@ pub(crate) struct Compile {
     /// page walks the order's index and stops at the limit, instead of
     /// sorting every card of the matching priorities.
     priority: &'static str,
+    member: Option<board_core::AgentId>,
 }
 
 impl Compile {
@@ -139,12 +140,18 @@ impl Compile {
         Self {
             scope,
             now: query.now.0,
+            member: None,
             priority: if by_priority {
                 "items.priority"
             } else {
                 "+items.priority"
             },
         }
+    }
+
+    pub(crate) fn for_member(mut self, member: Option<board_core::AgentId>) -> Self {
+        self.member = member;
+        self
     }
 }
 
@@ -343,6 +350,7 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
         scope,
         now,
         priority,
+        member,
     } = compile;
     let op = condition.op;
     let none: [String; 0] = [];
@@ -606,7 +614,11 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
             Ok(())
         }
         (FilterField::Blocked, ResolvedValues::None) => {
-            flag("items.open_deps>0", op, condition, sql)
+            flag(blocked_expression(member), op, condition, sql)?;
+            if let Some(member) = member {
+                sql.bind(member.to_string());
+            }
+            Ok(())
         }
         (FilterField::HasPr, ResolvedValues::None) => flag(
             "EXISTS(SELECT 1 FROM item_pull_requests t WHERE t.item=items.id)",
@@ -860,7 +872,18 @@ pub(crate) fn query_items(
 #[derive(Debug)]
 pub(crate) struct BoardScope {
     boards: BTreeSet<BoardId>,
-    member: Option<board_core::AgentId>,
+    pub(crate) member: Option<board_core::AgentId>,
+}
+
+pub(crate) fn blocked_expression(member: Option<board_core::AgentId>) -> &'static str {
+    if member.is_some() {
+        "EXISTS(SELECT 1 FROM task_deps d JOIN items target ON target.id=d.depends_on
+         JOIN statuses status ON status.id=target.status_id
+         JOIN board_members grant_row ON grant_row.board_id=target.board_id AND grant_row.agent_id=?
+         WHERE d.task=items.id AND status.category!='done')"
+    } else {
+        "items.open_deps>0"
+    }
 }
 
 /// The explicit board list and a separate membership restriction.
@@ -1172,7 +1195,7 @@ impl Range<'_> {
         scope_sql("items.board_id", self.boards, &mut sql);
         compile_terms(
             &self.query.filter.all,
-            Compile::new(Scope::Item, self.query),
+            Compile::new(Scope::Item, self.query).for_member(self.boards.member),
             |term| skipped.is_none_or(|skip| !std::ptr::eq(skip, term)),
             &mut sql,
         )?;
@@ -1652,7 +1675,7 @@ fn segments(
     let mut residual = Sql::default();
     compile_terms(
         &query.filter.all,
-        Compile::new(Scope::Item, query),
+        Compile::new(Scope::Item, query).for_member(boards.member),
         |term| !status_level(term) && !seek_term.is_some_and(|seek| std::ptr::eq(seek, term)),
         &mut residual,
     )?;
@@ -2174,7 +2197,7 @@ fn small_segments(
     )?;
     compile_terms(
         &query.filter.all,
-        Compile::new(Scope::Item, query),
+        Compile::new(Scope::Item, query).for_member(boards.member),
         |term| !status_level(term),
         &mut sql,
     )?;

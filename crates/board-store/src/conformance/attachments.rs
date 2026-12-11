@@ -689,6 +689,7 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
     ));
     let admin = WriteCtx {
+        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp(16),
         idempotency: None,
@@ -720,11 +721,23 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         .await?
         .value;
     assert!(matches!(
-        store.list_attachments_for_member(item.id, None, PageRequest::first(), agent_id(&outsider)?).await,
-        Err(StoreError::Conflict(ConflictReason::NotAMember { board: id })) if id == board.board.id
+        store
+            .list_attachments_for_member(
+                &board_core::ItemRef::Id(item.id),
+                None,
+                PageRequest::first(),
+                agent_id(&outsider)?
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
     ));
     let visible = store
-        .list_attachments_for_member(item.id, None, PageRequest::first(), agent_id(&member)?)
+        .list_attachments_for_member(
+            &board_core::ItemRef::Id(item.id),
+            None,
+            PageRequest::first(),
+            agent_id(&member)?,
+        )
         .await?;
     assert_eq!(visible.items.as_slice(), std::slice::from_ref(&attachment));
     let wrong_owner_guard = store

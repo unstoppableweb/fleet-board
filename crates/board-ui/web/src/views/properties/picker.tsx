@@ -3,6 +3,7 @@
 import { createSignal, Show, type JSX } from "solid-js";
 import type { ItemCard, ItemId } from "../../api/types";
 import { ROW, type BoardCtx } from "../context";
+import { boardMembershipGuidance } from "../../features";
 import PropertyMenu from "./PropertyMenu";
 import type { PropertyKind } from "./model";
 import { pick, shown } from "./queue";
@@ -74,7 +75,7 @@ export function pickerController(env: PickerEnv): PickerController {
     const card = ctx.store.card(id);
     if (!card) return true;
     if (ctx.store.member !== false) return false;
-    env.notify(`Join this board to change ${ctx.slug()}#${card.number}.`);
+    env.notify(boardMembershipGuidance(`Join this board to change ${ctx.slug()}#${card.number}.`, ctx.selfJoinAllowed));
     return true;
   };
   return {

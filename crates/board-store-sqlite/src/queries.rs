@@ -63,8 +63,14 @@ pub(crate) fn status(
         .ok_or(StoreError::NotFound { what: "status" })
 }
 pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
+    resolve_item(conn, reference, None)
+}
+
+fn resolve_item(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
     if let ItemRef::Id(id) = reference {
-        let _: ItemDetail = db::one(conn, "items", id, "item")?;
+        if member.is_none() {
+            let _: ItemDetail = db::one(conn, "items", id, "item")?;
+        }
         return Ok(*id);
     }
     if let ItemRef::Number(board, number) = reference {
@@ -72,6 +78,9 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
         // number then falls back to a moved task's alias in one statement,
         // so a concurrent move can't fall between the two lookups.
         let board = resolve_board(conn, board)?;
+        if let Some(member) = member {
+            db::require_board_member(conn, board, member)?;
+        }
         let number = i64::try_from(*number).map_err(db::invalid)?;
         let id: Option<String> = conn
             .query_row(
@@ -89,6 +98,9 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
     }
     if let ItemRef::Key(board, key) = reference {
         let board = resolve_board(conn, board)?;
+        if let Some(member) = member {
+            db::require_board_member(conn, board, member)?;
+        }
         let id: Option<String> = conn
             .query_row(
                 "SELECT COALESCE(\
@@ -112,13 +124,14 @@ pub(crate) fn item_for_member(
     reference: &ItemRef,
     member: AgentId,
 ) -> Result<ItemId> {
-    let id = match reference {
-        ItemRef::Id(id) => *id,
-        reference => item(conn, reference).map_err(|error| match error {
-            StoreError::NotFound { .. } => StoreError::NotFound { what: "item" },
-            error => error,
-        })?,
-    };
+    let id = resolve_item(conn, reference, Some(member)).map_err(|error| match error {
+        StoreError::NotFound { .. }
+        | StoreError::Invalid(_)
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what: "item" }
+        }
+        error => error,
+    })?;
     if conn
         .prepare_cached(
             "SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id
@@ -274,13 +287,14 @@ pub(crate) fn items(
     board: StoreId,
     q: &ItemQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     q.validate().map_err(db::invalid)?;
     if q.sort == ItemSort::Activity {
-        return activity_items(conn, board, q, request);
+        return activity_items(conn, board, q, request, member);
     }
     if q.active_before.is_some() {
-        return stale_rank_items(conn, board, q, request);
+        return stale_rank_items(conn, board, q, request, member);
     }
     let after: Option<(StatusId, String, String)> = token(request)?;
     let statuses = db::statuses(conn, q.board, q.kind)?;
@@ -368,11 +382,7 @@ pub(crate) fn items(
             values.push(parent.to_string().into());
         }
         if let Some(blocked) = q.blocked {
-            sql.push_str(if blocked {
-                " AND open_deps>0"
-            } else {
-                " AND open_deps=0"
-            });
+            append_blocked(&mut sql, &mut values, blocked, member);
         }
         for field in &q.fields {
             sql.push_str(
@@ -407,6 +417,7 @@ fn append_item_query_filters(
     query: &ItemQuery,
     sql: &mut String,
     values: &mut Vec<Value>,
+    member: Option<AgentId>,
 ) -> Result<()> {
     match query.owner {
         OwnerFilter::Any => {}
@@ -464,11 +475,7 @@ fn append_item_query_filters(
         values.push(parent.to_string().into());
     }
     if let Some(blocked) = query.blocked {
-        sql.push_str(if blocked {
-            " AND items.open_deps>0"
-        } else {
-            " AND items.open_deps=0"
-        });
+        append_blocked(sql, values, blocked, member);
     }
     for field in &query.fields {
         sql.push_str(
@@ -482,11 +489,32 @@ fn append_item_query_filters(
     Ok(())
 }
 
+fn append_blocked(
+    sql: &mut String,
+    values: &mut Vec<Value>,
+    blocked: bool,
+    member: Option<AgentId>,
+) {
+    let Some(member) = member else {
+        sql.push_str(if blocked {
+            " AND items.open_deps>0"
+        } else {
+            " AND items.open_deps=0"
+        });
+        return;
+    };
+    sql.push_str(if blocked { " AND (" } else { " AND NOT (" });
+    sql.push_str(crate::query::blocked_expression(Some(member)));
+    sql.push(')');
+    values.push(member.to_string().into());
+}
+
 fn activity_items(
     conn: &Connection,
     timeline: StoreId,
     query: &ItemQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     let after: Option<(bool, i64, String)> = token(request)?;
     let statuses = db::statuses(conn, query.board, query.kind)?;
@@ -509,7 +537,7 @@ fn activity_items(
         sql.push_str(" AND items.status_id=?");
         values.push(status.to_string().into());
     }
-    append_item_query_filters(conn, query, &mut sql, &mut values)?;
+    append_item_query_filters(conn, query, &mut sql, &mut values, member)?;
     if let Some((is_unowned, at, id)) = after {
         sql.push_str(
             " AND ((items.owner_active_at IS NULL),COALESCE(items.owner_active_at,9223372036854775807),items.id)>(?,?,?)",
@@ -540,6 +568,7 @@ fn stale_rank_items(
     timeline: StoreId,
     query: &ItemQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     let after: Option<(StatusId, String, String)> = token(request)?;
     let statuses = db::statuses(conn, query.board, query.kind)?;
@@ -575,7 +604,7 @@ fn stale_rank_items(
         sql.push_str(" AND items.status_id=?");
         values.push(status.to_string().into());
     }
-    append_item_query_filters(conn, query, &mut sql, &mut values)?;
+    append_item_query_filters(conn, query, &mut sql, &mut values, member)?;
     if let (Some((_anchor, rank, id)), Some(position)) = (after, after_position) {
         sql.push_str(" AND (s.position,items.rank,items.id)>(?,?,?)");
         values.extend([
@@ -941,6 +970,7 @@ pub(crate) fn board_view(
                 limit: per_status,
                 after: None,
             },
+            None,
         )?;
         let total = conn
             .query_row(
@@ -1956,9 +1986,17 @@ pub(crate) fn find_items(
     timeline: StoreId,
     query: &FindItemsQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate()?;
-    let (base, base_values) = find_source(query)?;
+    let (mut base, mut base_values) = find_source(query)?;
+    if let Some(member) = member {
+        if let Some(board) = query.prefer_board {
+            db::require_board_member(conn, board, member)?;
+        }
+        base.push_str(" AND EXISTS(SELECT 1 FROM board_members m WHERE m.board_id=i.board_id AND m.agent_id=?)");
+        base_values.push(member.to_string().into());
+    }
     let activity_sort = query.sort == ItemSort::Activity;
     let limit = usize::try_from(request.limit).map_err(db::invalid)?;
     let title = query.search.title.as_ref();
@@ -2114,8 +2152,12 @@ pub(crate) fn find_items(
         })
         .transpose()?
         .map(PageToken);
+    let mut items: Vec<_> = cards.into_iter().map(|(card, _)| card).collect();
+    if let Some(member) = member {
+        redact_card_links(conn, &mut items, member)?;
+    }
     Ok(Page {
-        items: cards.into_iter().map(|(card, _)| card).collect(),
+        items,
         next,
         cursor: db::head(conn, timeline)?,
     })
@@ -2218,15 +2260,20 @@ pub(crate) fn mentions_of(
     timeline: StoreId,
     agent: board_core::AgentId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<MentionListItem>> {
     let after: Option<(i64, String, i64, String, String)> = token(request)?;
     let mut values: Vec<Value> = vec![agent.to_string().into()];
     let mut sql = String::from(
         "WITH page AS (\
            SELECT item,source_kind,source_id,MIN(start) AS start,MAX(created_at) AS created_at \
-           FROM mentions INDEXED BY mentions_agent_created WHERE agent=? \
-           GROUP BY item,source_kind,source_id",
+           FROM mentions INDEXED BY mentions_agent_created WHERE agent=?",
     );
+    if let Some(member) = member {
+        sql.push_str(" AND EXISTS(SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id WHERE i.id=mentions.item AND m.agent_id=?)");
+        values.push(member.to_string().into());
+    }
+    sql.push_str(" GROUP BY item,source_kind,source_id");
     if let Some((at, item, start, source_kind, source_id)) = after {
         sql.push_str(
             " HAVING (MAX(created_at)<? OR (MAX(created_at)=? AND (item,MIN(start),source_kind,source_id)>(?,?,?,?)))",
@@ -2288,6 +2335,9 @@ pub(crate) fn mentions_of(
         item.status_category = Some(
             serde_json::from_value(serde_json::Value::String(category)).map_err(db::json_error)?,
         );
+        if let Some(member) = member {
+            redact_card_links(conn, std::slice::from_mut(&mut item), member)?;
+        }
         let source = match source_kind.as_str() {
             "title" => MentionSource::Title,
             "description" => MentionSource::Description,

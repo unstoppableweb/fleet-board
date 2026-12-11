@@ -46,6 +46,7 @@ pub async fn mentions_resolution_bounds_contract(store: Arc<dyn Store>) -> CaseR
     let expiring = store
         .register_agent(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(3),
                 idempotency: None,
@@ -679,6 +680,21 @@ pub async fn mentions_side_effects_and_current_search_contract(
         2
     );
     let mut current = store.mentions_of(target_id, PageRequest::first()).await?;
+    let outsider = context_as(store.as_ref(), "mention-read-outsider", 60_019).await?;
+    assert_eq!(
+        store
+            .mentions_of_for_member(target_id, PageRequest::first(), actor_id(&outsider)?)
+            .await?
+            .items,
+        []
+    );
+    assert_eq!(
+        store
+            .mentions_of_for_member(target_id, PageRequest::first(), owner_id)
+            .await?
+            .items,
+        current.items
+    );
     assert_eq!(current.items.len(), 1);
     assert_eq!(current.items[0].item.id, plain_id);
     assert_eq!(
@@ -1278,6 +1294,7 @@ pub async fn creator_subscription_contract(store: Arc<dyn Store>) -> CaseResult 
     store.join_board(&creator, board.board.id).await?;
     store.join_board(&commenter, board.board.id).await?;
     let admin = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(3),
         idempotency: None,

@@ -193,6 +193,9 @@ pub mod feature {
     pub const ITEM_MOVE_BOARD: &str = "item.move_board";
     /// `list_boards` can filter to the caller's board memberships.
     pub const BOARD_LIST_MEMBER_FILTER: &str = "board.list_member_filter";
+    /// An administrator must grant membership. `join_board` is unavailable
+    /// and `not_a_member` write conflicts carry `details.self_join_allowed: false`.
+    pub const BOARD_JOIN_REQUIRES_GRANT: &str = "board.join_requires_grant";
     /// `update_board` honours `append_instructions` and
     /// `if_instructions_version`.
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";

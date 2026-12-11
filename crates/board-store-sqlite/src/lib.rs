@@ -250,6 +250,7 @@ pub struct SqliteStore {
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
+    pub(crate) membership_revocation: Arc<RedactionCounters>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
@@ -325,6 +326,8 @@ impl SqliteStore {
         let commit_probe = writer_probe.clone();
         let redaction = Arc::new(RedactionCounters::default());
         let writer_redaction = Arc::clone(&redaction);
+        let membership_revocation = Arc::new(RedactionCounters::default());
+        let writer_membership_revocation = Arc::clone(&membership_revocation);
         let mut writer_compaction = Compaction {
             path: path.to_owned(),
             hooks: Arc::clone(&compaction),
@@ -355,6 +358,7 @@ impl SqliteStore {
                     &inbox_publisher,
                     &writer_probe,
                     &writer_redaction,
+                    &writer_membership_revocation,
                     writer_truncate,
                     writer_compaction,
                 );
@@ -383,6 +387,7 @@ impl SqliteStore {
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
             redaction,
+            membership_revocation,
             #[cfg(feature = "test-support")]
             compaction,
         })
@@ -645,6 +650,7 @@ fn writer_loop(
     inbox_feed: &broadcast::Sender<Arc<board_core::InboxEvent>>,
     commit_probe: &CommitProbeSlot,
     redaction: &RedactionCounters,
+    membership_revocation: &RedactionCounters,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
 ) {
@@ -762,7 +768,29 @@ fn writer_loop(
                 .started
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        let revoking = replies.iter().any(|(_, result)| {
+            result.as_ref().is_ok_and(|outcome| {
+                outcome.events.iter().any(|event| {
+                    matches!(
+                        event.body,
+                        board_core::EventBody::MemberLeft { .. }
+                            | board_core::EventBody::BoardDeleted { .. }
+                            | board_core::EventBody::ItemBoardChanged { .. }
+                            | board_core::EventBody::AgentUpdated { .. }
+                    )
+                })
+            })
+        });
+        if revoking {
+            membership_revocation.started.fetch_add(1, Ordering::SeqCst);
+        }
         let committed = conn.execute_batch("COMMIT");
+        if revoking {
+            membership_revocation.finished.store(
+                membership_revocation.started.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
         if redacting {
             redaction.finished.store(
                 redaction.started.load(std::sync::atomic::Ordering::SeqCst),
@@ -1642,10 +1670,7 @@ pub mod test_support {
         store: &crate::SqliteStore,
         mut f: impl FnMut(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Vec<T>, StoreError> {
-        let permits = Arc::clone(&store.permits)
-            .acquire_many_owned(u32::try_from(crate::READERS).unwrap_or(u32::MAX))
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let permits = hold_read_permits(store).await?;
         let readers = Arc::clone(&store.readers);
         tokio::task::spawn_blocking(move || {
             let _permits = permits;
@@ -1663,5 +1688,15 @@ pub mod test_support {
         })
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?
+    }
+
+    /// Holds all permits of the regular reader pool until the guard drops.
+    pub async fn hold_read_permits(
+        store: &crate::SqliteStore,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
+        Arc::clone(&store.permits)
+            .acquire_many_owned(u32::try_from(crate::READERS).unwrap_or(u32::MAX))
+            .await
+            .map_err(|error| StoreError::Unavailable(error.to_string()))
     }
 }

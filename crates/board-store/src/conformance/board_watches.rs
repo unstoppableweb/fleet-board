@@ -333,6 +333,7 @@ pub async fn admin_on_behalf_of_event_and_self_notice_contract(
             .ok_or(StoreError::Unauthorized)?,
     };
     let attributed = WriteCtx {
+        admin_grants_only: false,
         actor,
         now: Timestamp(19),
         idempotency: None,
@@ -409,6 +410,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
 
     let parent = context_as(store.as_ref(), "watch-expiry-parent", 24).await?;
     let admin_ctx = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(25),
         idempotency: None,
@@ -432,6 +434,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
         .await?
         .value;
     let delegate_ctx = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&delegate),
             token_digest: digest,
@@ -450,6 +453,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
     store
         .expire_agents(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: expires_at,
                 idempotency: None,

@@ -33,6 +33,7 @@ fn at(mut ctx: WriteCtx, now: i64) -> WriteCtx {
 
 fn local_admin(now: i64) -> WriteCtx {
     WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,
@@ -923,6 +924,33 @@ pub async fn comment_reactions_contract(store: Arc<dyn Store>) -> CaseResult {
 
     // Reads: the summary per name, oldest reactor first.
     let summary = store.list_reactions(target).await?.value;
+    let reference = board_core::ItemRef::Id(item.id);
+    assert_eq!(
+        store
+            .list_reactions_for_member(&reference, Some(comment.id), author_id)
+            .await?
+            .value,
+        summary
+    );
+    assert!(matches!(
+        store
+            .list_reactions_for_member(&reference, Some(comment.id), actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert_eq!(
+        store
+            .list_comment_revisions_for_member(comment.id, author_id)
+            .await?
+            .value,
+        store.list_comment_revisions(comment.id).await?.value
+    );
+    assert!(matches!(
+        store
+            .list_comment_revisions_for_member(comment.id, actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
     assert_eq!(summary.len(), 1);
     assert_eq!(summary[0].name, ReactionName::PlusOne);
     assert_eq!(summary[0].count, 2);
