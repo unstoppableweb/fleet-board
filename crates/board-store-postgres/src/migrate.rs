@@ -873,21 +873,7 @@ where
         if !layout.try_get::<_, bool>(0)? {
             return Err(MigrateError::SchemaCorrupt);
         }
-        let rows = transaction.query(
-            &format!(
-                "SELECT value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
-                     OPERATOR(pg_catalog.=) $1::pg_catalog.text"
-            ),
-            &[&VERSION_KEY],
-        )?;
-        let [row] = rows.as_slice() else {
-            return Err(MigrateError::VersionUnreadable);
-        };
-        row.try_get::<_, &str>(0)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .filter(|&version| version >= 1)
-            .ok_or(MigrateError::VersionUnreadable)?
+        read_version(&mut transaction, &meta)?
     } else {
         let has_other_objects: bool = transaction
             .query_one(FRESH_SCHEMA_OBJECTS, &[&schema])?
@@ -901,7 +887,7 @@ where
         return Err(MigrateError::Newer { found: version });
     }
     if (1..CURRENT_VERSION).contains(&version) {
-        verify_schema(&mut transaction, schema, &meta, &version.to_string())?;
+        verify_schema(&mut transaction, schema, &meta, &version.to_string(), None)?;
     }
     let current_version = CURRENT_VERSION.to_string();
     if version < CURRENT_VERSION {
@@ -934,7 +920,7 @@ where
             )?;
         }
     }
-    verify_schema(&mut transaction, schema, &meta, &current_version)?;
+    verify_schema(&mut transaction, schema, &meta, &current_version, None)?;
     transaction
         .commit()
         .map_err(|error| MigrateError::CommitOutcomeUnknown {
@@ -992,11 +978,37 @@ pub(crate) fn lock_runtime_tables(
     Ok(())
 }
 
+/// The stored schema version in `meta`, which is at least 1.
+pub(crate) fn read_version(
+    transaction: &mut Transaction<'_>,
+    meta: &str,
+) -> Result<i64, MigrateError> {
+    let rows = transaction.query(
+        &format!(
+            "SELECT value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
+                 OPERATOR(pg_catalog.=) $1::pg_catalog.text"
+        ),
+        &[&VERSION_KEY],
+    )?;
+    let [row] = rows.as_slice() else {
+        return Err(MigrateError::VersionUnreadable);
+    };
+    row.try_get::<_, &str>(0)
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|&version| version >= 1)
+        .ok_or(MigrateError::VersionUnreadable)
+}
+
+/// Checks the workspace against the facts of `version` and returns its
+/// `store_id`. With `meta_oid`, only rows of that relation count, so a `meta`
+/// name that moved to another relation reads as corrupt.
 pub(crate) fn verify_schema(
     transaction: &mut Transaction<'_>,
     schema: &str,
     meta: &str,
     version: &str,
+    meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
     let (query, facts) = match version {
         "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
@@ -1036,9 +1048,10 @@ pub(crate) fn verify_schema(
     let rows = transaction.query(
         &format!(
             "SELECT key, value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
-            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', $1::pg_catalog.text])"
+            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', $1::pg_catalog.text]) \
+            AND ($2::pg_catalog.oid IS NULL OR tableoid OPERATOR(pg_catalog.=) $2::pg_catalog.oid)"
         ),
-        &[&VERSION_KEY],
+        &[&VERSION_KEY, &meta_oid],
     )?;
     let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {

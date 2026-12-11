@@ -417,7 +417,7 @@ fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
         "migration must reject a database without UTF8 encoding"
     );
     assert_eq!(
-        open_runtime(&mut client, "workspace"),
+        open_runtime(&mut client, "workspace", None),
         Err(RuntimeOpenError::UnsupportedEncoding)
     );
     assert!(
@@ -940,6 +940,11 @@ fn current_workspaces_refuse_disabled_foreign_key_triggers() -> TestResult {
                 == Err(MigrateError::SchemaCorrupt),
             "migration accepted disabled foreign key triggers"
         );
+        assert_eq!(
+            open_runtime(&mut workspace.runtime()?, schema, None),
+            Err(RuntimeOpenError::SchemaCorrupt),
+            "runtime open accepted disabled foreign key triggers"
+        );
     }
     Ok(())
 }
@@ -1058,6 +1063,11 @@ fn assert_current_workspace_refuses(change: &str) -> TestResult {
         migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
         "migration accepted a changed current schema"
     );
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Err(RuntimeOpenError::SchemaCorrupt),
+        "runtime open accepted a changed current schema"
+    );
     assert!(
         meta(&mut migrator, schema)? == before,
         "migration changed metadata"
@@ -1078,8 +1088,8 @@ fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
         "migration accepted a current workspace with a missing table"
     );
     assert_eq!(
-        open_runtime(&mut workspace.runtime()?, schema),
-        Err(RuntimeOpenError::MetadataUnreadable),
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Err(RuntimeOpenError::SchemaCorrupt),
         "runtime open accepted a current workspace with a missing table"
     );
     assert!(
@@ -1128,12 +1138,16 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             .map_err(safe("corrupt the workspace metadata"))?;
         let before = meta(&mut migrator, schema)?;
         assert!(
-            migrate(&workspace.migrator_config(), NoTls, schema) == Err(expected),
+            migrate(&workspace.migrator_config(), NoTls, schema) == Err(expected.clone()),
             "migration did not reject corrupt metadata"
         );
         assert_eq!(
-            open_runtime(&mut workspace.runtime()?, schema),
-            Err(RuntimeOpenError::MetadataUnreadable),
+            open_runtime(&mut workspace.runtime()?, schema, None),
+            Err(if expected == MigrateError::VersionUnreadable {
+                RuntimeOpenError::VersionUnreadable
+            } else {
+                RuntimeOpenError::SchemaCorrupt
+            }),
             "runtime open accepted corrupt metadata"
         );
         assert!(
@@ -1212,7 +1226,7 @@ fn runtime_open_rejects_ddl_committed_while_it_waits() -> TestResult {
         let mut ddl = holder.transaction().map_err(safe("start schema change"))?;
         ddl.batch_execute(&format!("ALTER TABLE {meta} DROP CONSTRAINT meta_pkey"))
             .map_err(safe("drop the metadata primary key"))?;
-        let open = scope.spawn(move || open_runtime(&mut runtime, schema));
+        let open = scope.spawn(move || open_runtime(&mut runtime, schema, None));
         let deadline = Instant::now() + Duration::from_secs(3);
         let waited = loop {
             let waiting: bool = ddl
@@ -1234,11 +1248,150 @@ fn runtime_open_rejects_ddl_committed_while_it_waits() -> TestResult {
         assert!(waited, "runtime open did not wait for the schema change");
         assert_eq!(
             open.join().map_err(|_| "the runtime open thread stopped")?,
-            Err(RuntimeOpenError::MetadataUnreadable),
+            Err(RuntimeOpenError::SchemaCorrupt),
             "runtime open accepted the schema after the primary key was dropped"
         );
         Ok(())
     })
+}
+
+/// The stored `store_id` of `workspace`.
+fn store_id(workspace: &Workspace) -> Result<StoreId, Box<dyn Error>> {
+    Ok(meta(&mut workspace.migrator()?, &workspace.schema)?
+        .remove("store_id")
+        .ok_or("no store_id")?
+        .parse()
+        .map_err(|_| "store_id is not valid")?)
+}
+
+#[test]
+fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
+    let workspace = migrated()?;
+    let replacement = migrated()?;
+    let (schema, other) = (workspace.schema.as_str(), replacement.schema.as_str());
+    let moved = format!("{schema}_moved");
+    let mut admin = workspace.admin()?;
+    // The replacement is readable and valid, so only the relation check can refuse it.
+    admin
+        .batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA {other} TO {schema}_rt; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA {other} TO {schema}_rt; \
+             REVOKE SELECT ON {other}.migration_lock, {other}.board_slug_locks FROM {schema}_rt"
+        ))
+        .map_err(safe("let the runtime role read the replacement"))?;
+    let statuses: u32 = admin
+        .query_one(&format!("SELECT '{schema}.statuses'::regclass::oid"), &[])
+        .map_err(safe("find the last locked table"))?
+        .try_get(0)
+        .map_err(safe("read the last locked table"))?;
+    let mut runtime = workspace.runtime()?;
+    let result = thread::scope(|scope| -> Result<_, Box<dyn Error>> {
+        let mut rename = admin.transaction().map_err(safe("start the rename"))?;
+        rename
+            .batch_execute(&format!(
+                "LOCK TABLE {schema}.statuses IN ACCESS EXCLUSIVE MODE; \
+                 ALTER SCHEMA {schema} RENAME TO {moved}; \
+                 ALTER SCHEMA {other} RENAME TO {schema}"
+            ))
+            .map_err(safe("move the workspace name"))?;
+        let open = scope.spawn(move || open_runtime(&mut runtime, schema, None));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let waited = loop {
+            let waiting: bool = rename
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                     WHERE relation = $1 AND locktype = 'relation' \
+                       AND mode = 'AccessShareLock' AND NOT granted)",
+                    &[&statuses],
+                )
+                .map_err(safe("check whether runtime open is waiting"))?
+                .try_get(0)
+                .map_err(safe("read the runtime lock check"))?;
+            if waiting || open.is_finished() || Instant::now() >= deadline {
+                break waiting;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        rename.commit().map_err(safe("commit the rename"))?;
+        let result = open.join().map_err(|_| "the runtime open thread stopped")?;
+        Ok((waited, result))
+    });
+    // Restore the names, so each fixture drops its own schema.
+    admin
+        .batch_execute(&format!(
+            "ALTER SCHEMA {schema} RENAME TO {other}; ALTER SCHEMA {moved} RENAME TO {schema}"
+        ))
+        .map_err(safe("restore the workspace names"))?;
+    let (waited, result) = result?;
+    assert!(waited, "runtime open did not wait for the rename");
+    assert_eq!(
+        result,
+        Err(RuntimeOpenError::SchemaCorrupt),
+        "runtime open read metadata from a relation it did not lock"
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_open_lock_waits_time_out_and_can_retry() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut holder = workspace.migrator()?;
+    let mut guard = holder
+        .transaction()
+        .map_err(safe("start the lock holder"))?;
+    guard
+        .batch_execute(&format!(
+            "LOCK TABLE {schema}.statuses IN ACCESS EXCLUSIVE MODE"
+        ))
+        .map_err(safe("hold an exclusive table lock"))?;
+    let started = Instant::now();
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Err(RuntimeOpenError::LockTimeout)
+    );
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_millis(4500)..Duration::from_secs(30)).contains(&waited),
+        "runtime open did not wait about 5 s"
+    );
+    guard.rollback().map_err(safe("release the table lock"))?;
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Ok(store_id(&workspace)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn runtime_open_refuses_older_workspaces_without_changes() -> TestResult {
+    for (workspace, found) in [
+        (version_one_workspace()?, 1),
+        (version_two_workspace()?, 2),
+        (version_three_workspace()?, 3),
+    ] {
+        let schema = &workspace.schema;
+        let mut migrator = workspace.migrator()?;
+        migrator
+            .batch_execute(&format!(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {schema}_rt; \
+                 REVOKE SELECT ON {schema}.migration_lock FROM {schema}_rt"
+            ))
+            .map_err(safe("grant runtime reads"))?;
+        let (meta_before, tables_before) =
+            (meta(&mut migrator, schema)?, tables(&mut migrator, schema)?);
+        assert_eq!(
+            open_runtime(&mut workspace.runtime()?, schema, None),
+            Err(RuntimeOpenError::Older { found }),
+            "runtime open accepted an older workspace"
+        );
+        assert!(
+            meta(&mut migrator, schema)? == meta_before
+                && tables(&mut migrator, schema)? == tables_before,
+            "runtime open changed an older workspace"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1345,8 +1498,8 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
         "migration did not refuse the newer version"
     );
     assert_eq!(
-        open_runtime(&mut workspace.runtime()?, &workspace.schema),
-        Err(RuntimeOpenError::MetadataUnreadable)
+        open_runtime(&mut workspace.runtime()?, &workspace.schema, None),
+        Err(RuntimeOpenError::Newer { found: 5 })
     );
     assert!(
         meta(&mut migrator, &workspace.schema)? == before,
@@ -1359,8 +1512,8 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
 fn the_runtime_role_cannot_migrate() -> TestResult {
     let workspace = Workspace::new()?;
     assert_eq!(
-        open_runtime(&mut workspace.runtime()?, &workspace.schema),
-        Err(RuntimeOpenError::MetadataUnreadable)
+        open_runtime(&mut workspace.runtime()?, &workspace.schema, None),
+        Err(RuntimeOpenError::Older { found: 0 })
     );
     let result = migrate(&workspace.runtime_config(), NoTls, &workspace.schema);
     let denied = MigrateError::Database {
@@ -1499,11 +1652,7 @@ fn runtime_open_checks_the_explicit_workspace_and_preserves_session_settings() -
     let workspace = migrated()?;
     let other = migrated()?;
     let schema = &workspace.schema;
-    let expected: StoreId = meta(&mut workspace.migrator()?, schema)?
-        .remove("store_id")
-        .ok_or("no store_id")?
-        .parse()
-        .map_err(|_| "store_id is not valid")?;
+    let expected = store_id(&workspace)?;
     let mut runtime = workspace.runtime()?;
     runtime
         .batch_execute(&format!(
@@ -1511,10 +1660,15 @@ fn runtime_open_checks_the_explicit_workspace_and_preserves_session_settings() -
              SET default_transaction_read_only TO on"
         ))
         .map_err(safe("set runtime session options"))?;
-    assert_eq!(open_runtime(&mut runtime, schema), Ok(expected));
+    assert_eq!(open_runtime(&mut runtime, schema, None), Ok(expected));
     assert_eq!(
-        open_runtime(&mut workspace.runtime()?, schema),
+        open_runtime(&mut workspace.runtime()?, schema, Some(expected)),
         Ok(expected)
+    );
+    assert_eq!(
+        open_runtime(&mut runtime, schema, Some(store_id(&other)?)),
+        Err(RuntimeOpenError::StoreIdMismatch),
+        "runtime open accepted a workspace with another store_id"
     );
     let denied = runtime
         .query_one(&format!("SELECT count(*) FROM {}.meta", other.schema), &[])
@@ -1525,9 +1679,9 @@ fn runtime_open_checks_the_explicit_workspace_and_preserves_session_settings() -
         .as_db_error()
         .ok_or("the permission error did not come from PostgreSQL")?
         .message();
-    let error = open_runtime(&mut runtime, &other.schema)
+    let error = open_runtime(&mut runtime, &other.schema, None)
         .expect_err("runtime open accepted a workspace without access");
-    assert_eq!(error, RuntimeOpenError::MetadataUnreadable);
+    assert_eq!(error, RuntimeOpenError::PermissionDenied);
     let rendered = format!("{error:?} {error}");
     assert!(
         !rendered.contains(&other.schema),
@@ -1539,11 +1693,11 @@ fn runtime_open_checks_the_explicit_workspace_and_preserves_session_settings() -
     );
     assert!(error.source().is_none(), "error exposed a driver source");
     assert_eq!(
-        open_runtime(&mut runtime, &format!("{schema}_missing")),
-        Err(RuntimeOpenError::MetadataUnreadable)
+        open_runtime(&mut runtime, &format!("{schema}_missing"), None),
+        Err(RuntimeOpenError::SchemaMissing)
     );
     assert_eq!(
-        open_runtime(&mut runtime, "invalid.schema"),
+        open_runtime(&mut runtime, "invalid.schema", None),
         Err(RuntimeOpenError::InvalidSchemaName)
     );
     let row = runtime

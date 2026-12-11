@@ -19,5 +19,10 @@ inheritance are controlled by the owner.
 one explicit workspace and returns its stored identity. The runtime role
 needs read access to the 19 ported tables. The verifier takes `ACCESS SHARE`
 locks on those tables before it reads the catalog and metadata, so it sees
-changes from any `ACCESS EXCLUSIVE` lock holder it had to wait for. It does
-not run migrations or require access to either private lock table.
+changes from any `ACCESS EXCLUSIVE` lock holder it had to wait for. Each lock
+wait stops after 5 s with a retryable `LockTimeout`. It reads `meta` only from
+the relation that it locked. When the caller gives the expected `store_id`, a
+workspace with another `store_id` is refused. Each refusal has its own
+`RuntimeOpenError` variant (for example `Older`, `Newer`, `SchemaCorrupt`,
+`PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
+does not run migrations or require access to either private lock table.
