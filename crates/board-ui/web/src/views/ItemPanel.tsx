@@ -461,8 +461,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const crumb = (): { text: string; href?: string } | undefined => {
     const key = crumbKey();
     const resolved = key === null ? undefined : crumbItem();
-    if (resolved === undefined || resolved.key !== key) return undefined;
-    if (resolved.found !== null) {
+    const c = card();
+    if (resolved === undefined || resolved.key !== key || c === null) return undefined;
+    if (resolved.found !== null && resolved.found.board_id === c.board_id && resolved.found.board_id === props.boardId) {
       return { text: `#${resolved.found.number} ${resolved.found.title}`, href: itemHash(addressBoard(), resolved.kind, resolved.found.number) };
     }
     return resolved.kind === "task" ? { text: "Parent task" } : undefined;
