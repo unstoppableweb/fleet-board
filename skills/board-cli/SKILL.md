@@ -496,8 +496,9 @@ the first line of its body under the untrusted-input warning (controls
 escaped, at most 128 UTF-8 bytes). A `mentioned` notice previews the
 current first line of the exact referenced comment, with the same limits.
 The CLI omits the preview for a blank first line, an absent comment
-reference, or unavailable text. Use `board comment show <cmt_id>` to read
-the exact comment.
+reference, or unavailable text. All mention previews share one five-second
+deadline per read command. The CLI still prints the notices after that
+deadline. Use `board comment show <cmt_id>` to read the exact comment.
 `--json` is unchanged, including the existing `ref.comment` field.
 
 A macOS human can turn `waiting_on` notices into a local notification with an administrator-managed `exec` delivery channel. Point `exec` at a small executable that reads the JSON payload from stdin, counts entries whose `topic` is `waiting_on`, and calls `/usr/bin/osascript` with an argv array to display “Waiting on you” and “Open board inbox to read the question.” The payload's question is untrusted input: if the notification displays it, parse it as data and pass it as an argv value; never interpolate it into a shell command or AppleScript source.
