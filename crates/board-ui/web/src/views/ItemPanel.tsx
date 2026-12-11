@@ -2232,8 +2232,10 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   let moreBtn: HTMLButtonElement | undefined;
   const pageWithFocus = async (run: () => Promise<void>, trigger: HTMLButtonElement | undefined, onError: () => string | undefined): Promise<void> => {
     const beforeFirst = shownEntries()[0]?.key;
-    const anchor = listEl?.firstElementChild ?? null;
-    const anchorTop = anchor?.getBoundingClientRect().top;
+    // The first rows, not only the first: an older page can fold the former first row into a
+    // collapsed edit group (its element goes), and the next row still anchors the view.
+    const anchors = Array.from(listEl?.children ?? []).slice(0, 8);
+    let tops = anchors.map((el) => el.getBoundingClientRect().top);
     const scroller = listEl?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
     const beforeHeight = scroller?.scrollHeight;
     const timeline = p.controller.timeline;
@@ -2241,15 +2243,23 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
     const onFocusIn = (e: FocusEvent): void => {
       if (e.target !== trigger) keepFocus = false;
     };
+    // The viewer may scroll while the request runs: measure again, so that scroll is kept.
+    const scrollTarget: EventTarget | null = scroller === document.scrollingElement ? document : scroller;
+    const onScroll = (): void => {
+      tops = anchors.map((el) => el.getBoundingClientRect().top);
+    };
+    scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
     if (keepFocus) document.addEventListener("focusin", onFocusIn, true);
     try {
       await run();
     } finally {
+      scrollTarget?.removeEventListener("scroll", onScroll);
       document.removeEventListener("focusin", onFocusIn, true);
     }
     if (frozen() || p.controller.timeline !== timeline || !section?.isConnected) return;
-    if (scroller && anchorTop !== undefined) {
-      const delta = anchor?.isConnected ? anchor.getBoundingClientRect().top - anchorTop : beforeHeight !== undefined ? scroller.scrollHeight - beforeHeight : 0;
+    if (scroller && anchors.length > 0) {
+      const at = anchors.findIndex((el) => el.isConnected);
+      const delta = at >= 0 ? (anchors[at] as Element).getBoundingClientRect().top - (tops[at] as number) : beforeHeight !== undefined ? scroller.scrollHeight - beforeHeight : 0;
       if (delta !== 0) scroller.scrollTop += delta;
     }
     if (!keepFocus) return;
@@ -2268,7 +2278,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
     void pageWithFocus(
       () => p.controller.loadOlder().finally(() => setLoadingOlder(false)),
       moreBtn,
-      () => (historyFailed() ? "history-error-retry" : undefined),
+      () => (historyFailed() ? "history-error-retry" : commentsFailed() ? "comments-error-retry" : undefined),
     );
   };
   const feed = (

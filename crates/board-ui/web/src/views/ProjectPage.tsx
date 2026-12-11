@@ -165,6 +165,9 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") p.refreshComments();
         return;
       }
+      // Task Activity grows live: only this project's tasks (the feed itself ignores older seqs).
+      const itemId = eventItemId(event);
+      if (activityOpened && itemId !== undefined && taskIds().has(itemId)) tasksFeed.applyEvent(event);
       if (!projectTasksDirty(event, props.boardId, projectId(), taskIds())) return;
       if (!dirty) soon = setTimeout(() => void read(), 250);
       dirty = true;
