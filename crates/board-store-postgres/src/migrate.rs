@@ -7,7 +7,7 @@
 use std::fmt;
 
 use board_core::StoreId;
-use postgres::Client;
+use postgres::{Client, IsolationLevel, error::SqlState};
 
 /// The migrations, in order. The number is the schema version after it.
 const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_replica_inputs.sql"))];
@@ -32,6 +32,8 @@ pub enum MigrateError {
     SchemaMissing,
     /// The session cannot use the workspace schema as its current schema.
     SchemaNotCurrent,
+    /// A lock wait timed out. The caller can retry the migration.
+    LockTimeout,
     /// The schema is at a version this code does not know.
     Newer {
         /// The version in the schema.
@@ -54,6 +56,7 @@ impl fmt::Display for MigrateError {
             Self::SchemaNotCurrent => {
                 f.write_str("the session cannot use the workspace schema as its current schema")
             }
+            Self::LockTimeout => f.write_str("migration lock wait timed out; retry the migration"),
             Self::Newer { found } => write!(
                 f,
                 "the workspace schema is at version {found}, newer than {CURRENT_VERSION}"
@@ -72,16 +75,16 @@ impl std::error::Error for MigrateError {}
 
 impl From<postgres::Error> for MigrateError {
     fn from(error: postgres::Error) -> Self {
+        if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
+            return Self::LockTimeout;
+        }
         // The server sends the code, so only the protocol's form is kept.
-        let sqlstate = error
-            .code()
-            .map(postgres::error::SqlState::code)
-            .filter(|code| {
-                code.len() == 5
-                    && code
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
-            });
+        let sqlstate = error.code().map(SqlState::code).filter(|code| {
+            code.len() == 5
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        });
         Self::Database {
             sqlstate: sqlstate.map(str::to_owned),
         }
@@ -91,19 +94,26 @@ impl From<postgres::Error> for MigrateError {
 /// Brings the workspace schema `schema` to [`CURRENT_VERSION`] in one
 /// transaction. A fresh schema also gets its `store_id`. A schema at the
 /// current version is left unchanged.
+///
+/// Provision the schema with an empty `migration_lock` table owned by the
+/// migrator. Do not grant any privileges on that table to runtime roles or
+/// `PUBLIC`. A lock wait can return [`MigrateError::LockTimeout`].
 pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
     if !valid_schema_name(schema) {
         return Err(MigrateError::InvalidSchemaName);
     }
-    let mut transaction = client.transaction()?;
-    // Two migrations of one workspace run one after the other.
-    let locked = transaction.query(
-        "SELECT pg_catalog.pg_advisory_xact_lock(\
-             pg_catalog.hashtextextended('fleet-board.migrate:' || nspname, 0)) \
-         FROM pg_catalog.pg_namespace WHERE nspname = $1",
-        &[&schema],
-    )?;
-    if locked.is_empty() {
+    let mut transaction = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()?;
+    transaction.batch_execute("SET LOCAL lock_timeout = '5s'")?;
+    let exists: bool = transaction
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+            &[&schema],
+        )?
+        .try_get(0)?;
+    if !exists {
         return Err(MigrateError::SchemaMissing);
     }
     // The migration SQL names no schema, so it lands in the first schema on
@@ -118,6 +128,9 @@ pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
     if current.as_deref() != Some(schema) {
         return Err(MigrateError::SchemaNotCurrent);
     }
+    transaction.batch_execute(&format!(
+        "LOCK TABLE ONLY \"{schema}\".migration_lock IN EXCLUSIVE MODE"
+    ))?;
 
     // Every catalog read and `meta` write names the workspace schema.
     let meta = format!("\"{schema}\".meta");

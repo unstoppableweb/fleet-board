@@ -5,6 +5,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
+    thread,
+    time::{Duration, Instant},
 };
 
 use board_core::StoreId;
@@ -27,6 +29,7 @@ const UNIQUE_VIOLATION: &str = "SQLSTATE 23505";
 fn migrated() -> Result<Workspace, Box<dyn Error>> {
     let workspace = Workspace::new()?;
     migrate(&mut workspace.migrator()?, &workspace.schema)?;
+    workspace.grant_runtime_access()?;
     Ok(workspace)
 }
 
@@ -38,11 +41,12 @@ fn meta(client: &mut Client, schema: &str) -> Result<BTreeMap<String, String>, S
     Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
-/// The table names of `schema`, sorted.
+/// The table names of `schema`, sorted, excluding the provisioned lock table.
 fn tables(client: &mut Client, schema: &str) -> Result<Vec<String>, String> {
     let rows = client
         .query(
-            "SELECT tablename::text FROM pg_tables WHERE schemaname = $1 ORDER BY 1",
+            "SELECT tablename::text FROM pg_tables \
+             WHERE schemaname = $1 AND tablename <> 'migration_lock' ORDER BY 1",
             &[&schema],
         )
         .map_err(safe("list tables"))?;
@@ -77,7 +81,7 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
         .ok_or("no store_id")?
         .parse::<StoreId>()
         .map_err(|_| "store_id is not a valid store id")?;
-    assert_eq!(first.len(), 3, "meta has more rows than expected");
+    assert!(first.len() == 3, "meta does not have exactly three rows");
     assert!(
         tables(&mut migrator, &workspace.schema)? == PORTED,
         "the workspace schema does not hold exactly the ported tables"
@@ -88,6 +92,99 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
         meta(&mut migrator, &workspace.schema)? == first,
         "a second migration changed meta"
     );
+    Ok(())
+}
+
+#[test]
+fn concurrent_migrators_with_repeatable_read_defaults_serialize() -> TestResult {
+    let workspace = Workspace::new()?;
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let mut client = workspace.migrator()?;
+        client
+            .batch_execute("SET default_transaction_isolation = 'repeatable read'")
+            .map_err(safe("set the default isolation level"))?;
+        let pid: i32 = client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .map_err(safe("identify a migrator session"))?
+            .try_get(0)
+            .map_err(safe("read the migrator session id"))?;
+        sessions.push((client, pid));
+    }
+    let mut holder = workspace.migrator()?;
+    let mut observer = workspace.admin()?;
+    let schema = workspace.schema.as_str();
+    thread::scope(|scope| -> TestResult {
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the lock holder"))?;
+        guard
+            .batch_execute(&format!(
+                "LOCK TABLE {schema}.migration_lock IN EXCLUSIVE MODE"
+            ))
+            .map_err(safe("hold the migration lock"))?;
+        let (pids, workers): (Vec<_>, Vec<_>) = sessions
+            .into_iter()
+            .map(|(mut client, pid)| (pid, scope.spawn(move || migrate(&mut client, schema))))
+            .unzip();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let both_waited = loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT bool_and(cardinality(pg_blocking_pids(pid)) > 0) \
+                     FROM unnest($1::int[]) AS pid",
+                    &[&pids],
+                )
+                .map_err(safe("check both migrators are waiting"))?
+                .try_get(0)
+                .map_err(safe("read whether both migrators are waiting"))?;
+            if waiting || Instant::now() >= deadline {
+                break waiting;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        guard.commit().map_err(safe("release the migration lock"))?;
+        assert!(both_waited, "both migrators must wait for the lock");
+        for worker in workers {
+            let result = worker.join().map_err(|_| "a migrator thread stopped")?;
+            assert!(result.is_ok(), "a concurrent migration failed");
+        }
+        Ok(())
+    })?;
+    assert!(
+        tables(&mut observer, schema)? == PORTED,
+        "the ported tables are incomplete"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_contended_migration_times_out_and_can_retry() -> TestResult {
+    let workspace = Workspace::new()?;
+    let schema = workspace.schema.as_str();
+    let mut holder = workspace.migrator()?;
+    let mut waiter = workspace.migrator()?;
+    waiter
+        .batch_execute("SET statement_timeout = '10s'")
+        .map_err(safe("bound the contention test"))?;
+    let mut guard = holder
+        .transaction()
+        .map_err(safe("start the lock holder"))?;
+    guard
+        .batch_execute(&format!(
+            "LOCK TABLE {schema}.migration_lock IN EXCLUSIVE MODE"
+        ))
+        .map_err(safe("hold the migration lock"))?;
+    assert!(
+        migrate(&mut waiter, schema) == Err(MigrateError::LockTimeout),
+        "a contended migration must return a retryable lock error"
+    );
+    guard.commit().map_err(safe("release the migration lock"))?;
+    assert!(
+        tables(&mut waiter, schema)?.is_empty(),
+        "a timed out migration wrote tables"
+    );
+    migrate(&mut waiter, schema)?;
     Ok(())
 }
 
@@ -106,8 +203,10 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
         .map_err(safe("set version 2"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&mut migrator, &workspace.schema);
-    // The error holds only checked data, so its Debug text is safe to show.
-    assert_eq!(result, Err(MigrateError::Newer { found: 2 }));
+    assert!(
+        result == Err(MigrateError::Newer { found: 2 }),
+        "migration did not refuse the newer version"
+    );
     assert!(
         meta(&mut migrator, &workspace.schema)? == before,
         "a refused migration changed meta"
@@ -123,10 +222,9 @@ fn the_runtime_role_cannot_migrate() -> TestResult {
     let denied = MigrateError::Database {
         sqlstate: Some("42501".to_owned()),
     };
-    assert_eq!(result, Err(denied));
-    assert_eq!(
-        tables(&mut workspace.admin()?, &workspace.schema)?.len(),
-        0,
+    assert!(result == Err(denied), "the runtime role was not refused");
+    assert!(
+        tables(&mut workspace.admin()?, &workspace.schema)?.is_empty(),
         "the workspace schema must have no tables"
     );
     Ok(())
@@ -142,12 +240,45 @@ fn a_session_that_cannot_use_the_workspace_schema_is_refused() -> TestResult {
         .batch_execute(&revoke)
         .map_err(safe("revoke usage"))?;
     let result = migrate(&mut workspace.runtime()?, &workspace.schema);
-    assert_eq!(result, Err(MigrateError::SchemaNotCurrent));
-    assert_eq!(
-        tables(&mut workspace.admin()?, &workspace.schema)?.len(),
-        0,
+    assert!(
+        result == Err(MigrateError::SchemaNotCurrent),
+        "migration did not refuse an inaccessible schema"
+    );
+    assert!(
+        tables(&mut workspace.admin()?, &workspace.schema)?.is_empty(),
         "the workspace schema must have no tables"
     );
+    Ok(())
+}
+
+#[test]
+fn a_runtime_role_cannot_lock_a_workspace_migration_table() -> TestResult {
+    let workspace = Workspace::new()?;
+    let other_workspace = Workspace::new()?;
+    let mut runtime = workspace.runtime()?;
+    for target in [&workspace, &other_workspace] {
+        let schema = &target.schema;
+        let mut transaction = runtime
+            .transaction()
+            .map_err(safe("start a runtime transaction"))?;
+        for mode in ["EXCLUSIVE", "ROW SHARE", "ACCESS SHARE"] {
+            let mut attempt = transaction
+                .transaction()
+                .map_err(safe("start a lock attempt"))?;
+            let result = attempt.batch_execute(&format!(
+                "LOCK TABLE {schema}.migration_lock IN {mode} MODE NOWAIT"
+            ));
+            assert!(
+                sqlstate(result).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+                "runtime has access to the private migration table"
+            );
+            attempt.rollback().map_err(safe("end the lock attempt"))?;
+        }
+        migrate(&mut target.migrator()?, schema)?;
+        transaction
+            .rollback()
+            .map_err(safe("end the runtime transaction"))?;
+    }
     Ok(())
 }
 
@@ -174,12 +305,28 @@ fn the_runtime_role_reaches_only_its_own_workspace_and_runs_no_ddl() -> TestResu
     runtime
         .query_one(&format!("SELECT count(*) FROM {own}.meta"), &[])
         .map_err(safe("read own meta"))?;
+    for write in [
+        format!("INSERT INTO {own}.meta VALUES ('runtime_key', 'value')"),
+        format!("UPDATE {own}.meta SET value = 'value' WHERE key = 'postgres_schema'"),
+        format!("DELETE FROM {own}.meta WHERE key = 'postgres_schema'"),
+    ] {
+        assert!(
+            sqlstate(runtime.batch_execute(&write)).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+            "runtime has write access to meta"
+        );
+    }
 
     // The other workspace: no read and no write.
     let read = runtime.query(&format!("SELECT count(*) FROM {other}.meta"), &[]);
-    assert_eq!(sqlstate(read).as_deref(), Some(INSUFFICIENT_PRIVILEGE));
+    assert!(
+        sqlstate(read).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+        "runtime read access to another workspace was not refused"
+    );
     let write = runtime.execute(&insert_agent(other, "agent_x", "Xavier", 2), &[]);
-    assert_eq!(sqlstate(write).as_deref(), Some(INSUFFICIENT_PRIVILEGE));
+    assert!(
+        sqlstate(write).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+        "runtime write access to another workspace was not refused"
+    );
 
     // No DDL, also in its own workspace.
     for ddl in [
@@ -188,10 +335,9 @@ fn the_runtime_role_reaches_only_its_own_workspace_and_runs_no_ddl() -> TestResu
         format!("DROP TABLE {own}.events"),
         format!("TRUNCATE {own}.events"),
     ] {
-        assert_eq!(
-            sqlstate(runtime.batch_execute(&ddl)).as_deref(),
-            Some(INSUFFICIENT_PRIVILEGE),
-            "{ddl}"
+        assert!(
+            sqlstate(runtime.batch_execute(&ddl)).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+            "runtime DDL was not refused"
         );
     }
     Ok(())
@@ -203,10 +349,9 @@ fn a_connection_without_workspace_context_finds_no_table() -> TestResult {
     let mut runtime = workspace.runtime()?;
     for table in PORTED {
         let result = runtime.query(&format!("SELECT 1 FROM {table}"), &[]);
-        assert_eq!(
-            sqlstate(result).as_deref(),
-            Some(UNDEFINED_TABLE),
-            "{table}"
+        assert!(
+            sqlstate(result).as_deref() == Some(UNDEFINED_TABLE),
+            "an unqualified table name resolved without a workspace"
         );
     }
     Ok(())
@@ -229,7 +374,10 @@ fn agent_names_fold_ascii_case_only_on_both_backends() -> TestResult {
             .map_err(safe("insert an agent"))?;
     }
     let folded = runtime.execute(&insert_agent(schema, "a2", "bob", 2), &[]);
-    assert_eq!(sqlstate(folded).as_deref(), Some(UNIQUE_VIOLATION));
+    assert!(
+        sqlstate(folded).as_deref() == Some(UNIQUE_VIOLATION),
+        "PostgreSQL accepted a name that differs only in ASCII case"
+    );
     let postgres_order: Vec<String> = runtime
         .query(
             &format!("SELECT name FROM {schema}.agents ORDER BY lower(name COLLATE \"C\"), id"),
@@ -322,13 +470,19 @@ fn differing_kinds(actual: &Facts, expected: &Facts) -> String {
     kinds.join(", ")
 }
 
-/// Lowercase, without casts, white space, parentheses and double quotes.
+/// Lowercase SQL syntax without casts, white space, parentheses or identifier
+/// quotes. Preserve single-quoted literals, including doubled quotes.
 fn norm(text: &str) -> String {
-    let lower = text.to_lowercase();
     let mut out = String::new();
-    let mut chars = lower.chars().peekable();
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
     while let Some(c) = chars.next() {
-        if c == ':' && chars.peek() == Some(&':') {
+        if c == '\'' {
+            quoted = !quoted;
+            out.push(c);
+        } else if quoted {
+            out.push(c);
+        } else if c == ':' && chars.peek() == Some(&':') {
             chars.next();
             while chars
                 .peek()
@@ -343,7 +497,7 @@ fn norm(text: &str) -> String {
                 chars = rest;
             }
         } else if !c.is_whitespace() && !matches!(c, '(' | ')' | '"') {
-            out.push(c);
+            out.extend(c.to_lowercase());
         }
     }
     out
@@ -471,6 +625,82 @@ fn sqlite_checks(sql: &str) -> Vec<String> {
     sorted(checks)
 }
 
+/// Tokens of the SQLite table text, excluding SQL comments and white space.
+fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        loop {
+            sql = sql.trim_start();
+            if let Some(comment) = sql.strip_prefix("--") {
+                sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+                continue;
+            }
+            if let Some(comment) = sql.strip_prefix("/*") {
+                sql = comment.split_once("*/")?.1;
+                continue;
+            }
+            let word = |character: char| character.is_alphanumeric() || character == '_';
+            let head = sql.chars().next()?;
+            let end = match head {
+                '\'' | '"' | '`' => {
+                    let mut inside = &sql[1..];
+                    loop {
+                        let (_, rest) = inside.split_once(head)?;
+                        if let Some(escaped) = rest.strip_prefix(head) {
+                            inside = escaped;
+                        } else {
+                            break sql.len() - rest.len();
+                        }
+                    }
+                }
+                '[' => sql.find(']')? + 1,
+                _ if word(head) => sql.find(|character| !word(character)).unwrap_or(sql.len()),
+                _ => head.len_utf8(),
+            };
+            let (token, rest) = sql.split_at(end);
+            sql = rest;
+            return Some(token);
+        }
+    })
+}
+
+/// The collation of each SQLite column. Read only top-level clauses and
+/// ignore commas and keywords inside quoted tokens and nested expressions.
+fn sqlite_column_collations(sql: &str) -> Option<BTreeMap<String, String>> {
+    let tokens = sqlite_ddl_tokens(sql)
+        .skip_while(|&token| token != "(")
+        .skip(1);
+    let mut collations = BTreeMap::new();
+    let mut words = Vec::new();
+    let mut depth = 0;
+    let unquote = |word: &str| word.trim_matches(['"', '`', '[', ']', '\'']).to_owned();
+    for token in tokens {
+        match token {
+            "(" => depth += 1,
+            ")" if depth > 0 => depth -= 1,
+            "," | ")" if depth == 0 => {
+                if let Some((name, clauses)) = words.split_first() {
+                    let declared = clauses
+                        .windows(2)
+                        .rev()
+                        .find(|pair: &&[&str]| pair[0].eq_ignore_ascii_case("COLLATE"))
+                        .map_or("BINARY", |pair| pair[1]);
+                    collations.insert(
+                        unquote(name).to_ascii_lowercase(),
+                        unquote(declared).to_ascii_uppercase(),
+                    );
+                }
+                if token == ")" {
+                    return Some(collations);
+                }
+                words.clear();
+            }
+            _ if depth == 0 => words.push(token),
+            _ => (),
+        }
+    }
+    None
+}
+
 /// The SQLite facts of `table`, and the names of its named indexes.
 fn sqlite_facts(
     db: &rusqlite::Connection,
@@ -481,6 +711,7 @@ fn sqlite_facts(
         [table],
         |row| row.get(0),
     )?;
+    let collations = sqlite_column_collations(&sql).ok_or("invalid SQLite table declaration")?;
     let mut facts = Facts::new();
 
     let mut columns = Vec::new();
@@ -492,11 +723,21 @@ fn sqlite_facts(
          FROM pragma_table_xinfo(?1) WHERE hidden = 0 ORDER BY cid",
         table,
     )? {
-        let (kind, collation) = match row[1].as_str() {
-            "TEXT" => ("text", "C"),
-            "INTEGER" => ("bigint", ""),
-            "BLOB" => ("bytea", ""),
-            other => return Err(format!("unmapped SQLite type {other} in {table}").into()),
+        let kind = match row[1].as_str() {
+            "TEXT" => "text",
+            "INTEGER" => "bigint",
+            "BLOB" => "bytea",
+            _ => return Err("unmapped SQLite column type".into()),
+        };
+        let declared = collations
+            .get(&row[0].to_ascii_lowercase())
+            .ok_or("missing SQLite column declaration")?;
+        let collation = match (table, row[0].as_str(), kind, declared.as_str()) {
+            ("agents", "name", "text", "NOCASE") => "C",
+            ("agents", "name", "text", other) => other,
+            (_, _, "text", "BINARY") => "C",
+            (_, _, _, "BINARY") => "",
+            (_, _, _, other) => other,
         };
         // SQLite lets a non-integer primary key hold NULL. PostgreSQL does
         // not, and the store never writes one.
@@ -709,18 +950,47 @@ fn postgres_facts(
 }
 
 #[test]
+fn parity_preserves_case_and_escapes_in_sql_literals() {
+    assert!(
+        as_sqlite("topic = 'overflow'") != as_sqlite("TOPIC = 'OVERFLOW'"),
+        "parity folded the case of a predicate literal"
+    );
+    assert!(
+        norm("TOPIC = 'A ''B'' (::text)'") == "topic='A ''B'' (::text)'",
+        "parity changed the contents of a quoted literal"
+    );
+}
+
+#[test]
+fn parity_reports_an_unexpected_sqlite_column_collation() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+    let (expected, _) = sqlite_facts(&sqlite, "meta")?;
+    sqlite.execute_batch(
+        "DROP TABLE meta; \
+         CREATE TABLE meta (key TEXT PRIMARY KEY, \
+         value TEXT COLLATE /* use ASCII folding */ \"NOCASE\" NOT NULL -- COLLATE BINARY\n)",
+    )?;
+    let (actual, _) = sqlite_facts(&sqlite, "meta")?;
+    assert!(
+        differing_kinds(&actual, &expected) == "columns",
+        "parity missed a collation change"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_ported_tables_match_the_live_sqlite_schema() -> TestResult {
     let workspace = migrated()?;
     let mut admin = workspace.admin()?;
     let (sqlite, _directory) = live_sqlite()?;
-    let version: i64 = sqlite.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     for table in PORTED {
         let (expected, named) = sqlite_facts(&sqlite, table)?;
         let actual = postgres_facts(&mut admin, &workspace.schema, table, &named)?;
         // Full equality. The message names only constants and local data.
         assert!(
             actual == expected,
-            "PostgreSQL table {table} differs from SQLite schema {version} in: {}",
+            "PostgreSQL table {table} differs from SQLite in: {}",
             differing_kinds(&actual, &expected)
         );
     }

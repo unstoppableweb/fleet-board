@@ -31,40 +31,90 @@ pub(crate) struct Workspace {
     pub(crate) schema: String,
     migrator: String,
     runtime: String,
+    migrator_password: String,
+    runtime_password: String,
 }
 
 impl Workspace {
-    /// Makes the schema and both roles. The migrator owns the schema. The
-    /// runtime role gets `USAGE` on it and data privileges on every table
-    /// and sequence that the migrator makes there, and nothing more.
+    /// Makes the schema, its private lock table and both roles. The migrator
+    /// owns the schema. The runtime role starts with schema usage and default
+    /// sequence privileges only.
     pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let config = server_config()?;
+        let mut config = server_config()?;
+        let mut admin = connect(&config, "connect as administrator")?;
+        let database: String = admin
+            .query_one("SELECT pg_catalog.current_database()::text", &[])
+            .map_err(safe("identify the database"))?
+            .try_get(0)
+            .map_err(safe("read the database name"))?;
+        config.dbname(&database);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let schema = format!("fbt_{}_{nanos}_{next}", std::process::id());
-        let workspace = Self {
-            migrator: format!("{schema}_mig"),
-            runtime: format!("{schema}_rt"),
-            schema,
-            config,
-        };
-        let (schema, migrator, runtime) =
-            (&workspace.schema, &workspace.migrator, &workspace.runtime);
-        let mut admin = workspace.admin()?;
-        admin
+        let migrator = format!("{schema}_mig");
+        let runtime = format!("{schema}_rt");
+        let mut setup = admin.transaction().map_err(safe("start workspace setup"))?;
+        setup
             .batch_execute(&format!(
-                "CREATE ROLE {migrator} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE; \
-                 CREATE ROLE {runtime} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE; \
+                "SET LOCAL log_error_verbosity = 'terse'; \
+                 SET LOCAL password_encryption = 'scram-sha-256'; \
+                 DO $$ DECLARE \
+                     migrator_password text := pg_catalog.gen_random_uuid()::text; \
+                     runtime_password text := pg_catalog.gen_random_uuid()::text; \
+                 BEGIN \
+                     EXECUTE pg_catalog.format(\
+                         'CREATE ROLE %I LOGIN NOINHERIT NOCREATEDB NOCREATEROLE PASSWORD %L', \
+                         '{migrator}', migrator_password); \
+                     EXECUTE pg_catalog.format(\
+                         'CREATE ROLE %I LOGIN NOINHERIT NOCREATEDB NOCREATEROLE PASSWORD %L', \
+                         '{runtime}', runtime_password); \
+                     PERFORM pg_catalog.set_config('board_test.migrator_password', migrator_password, true); \
+                     PERFORM pg_catalog.set_config('board_test.runtime_password', runtime_password, true); \
+                 END $$; \
                  CREATE SCHEMA {schema} AUTHORIZATION {migrator}; \
+                 SET LOCAL ROLE {migrator}; \
+                 CREATE TABLE {schema}.migration_lock (); RESET ROLE; \
                  GRANT USAGE ON SCHEMA {schema} TO {runtime}; \
-                 ALTER DEFAULT PRIVILEGES FOR ROLE {migrator} IN SCHEMA {schema} \
-                     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {runtime}; \
                  ALTER DEFAULT PRIVILEGES FOR ROLE {migrator} IN SCHEMA {schema} \
                      GRANT USAGE, SELECT ON SEQUENCES TO {runtime};"
             ))
             .map_err(safe("make the workspace"))?;
+        let passwords = setup
+            .query_one(
+                "SELECT pg_catalog.current_setting('board_test.migrator_password'), \
+                        pg_catalog.current_setting('board_test.runtime_password')",
+                &[],
+            )
+            .map_err(safe("get the test passwords"))?;
+        let workspace = Self {
+            config,
+            schema,
+            migrator,
+            runtime,
+            migrator_password: passwords
+                .try_get(0)
+                .map_err(safe("read the migrator password"))?,
+            runtime_password: passwords
+                .try_get(1)
+                .map_err(safe("read the runtime password"))?,
+        };
+        setup.commit().map_err(safe("commit workspace setup"))?;
         Ok(workspace)
+    }
+
+    /// Grants runtime access to the ported tables after migration. The
+    /// runtime role can read `meta` but cannot change it.
+    pub(crate) fn grant_runtime_access(&self) -> Result<(), String> {
+        self.migrator()?
+            .batch_execute(&format!(
+                "GRANT SELECT ON {schema}.meta TO {runtime}; \
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.agents, \
+                     {schema}.events, {schema}.messages, {schema}.inbox_events TO {runtime};",
+                schema = self.schema,
+                runtime = self.runtime,
+            ))
+            .map_err(safe("grant runtime access"))
     }
 
     /// A connection as the server's administrator user.
@@ -75,14 +125,16 @@ impl Workspace {
     /// A connection as the migrator role, with no search path set.
     pub(crate) fn migrator(&self) -> Result<Client, String> {
         let mut config = self.config.clone();
-        config.user(&self.migrator);
+        config
+            .user(&self.migrator)
+            .password(&self.migrator_password);
         connect(&config, "connect as migrator")
     }
 
     /// A connection as the runtime role, with no search path set.
     pub(crate) fn runtime(&self) -> Result<Client, String> {
         let mut config = self.config.clone();
-        config.user(&self.runtime);
+        config.user(&self.runtime).password(&self.runtime_password);
         connect(&config, "connect as runtime")
     }
 }
