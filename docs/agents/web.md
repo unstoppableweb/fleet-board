@@ -2111,7 +2111,9 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
   is a comment: the waited-on agent's comment clears the wait in the same
-  transaction, and its `item_updated` updates the card.
+  transaction, and its `item_updated` updates the card. When a structured
+  wait ends, the recipient's open panel keeps a dismissible status. It keeps
+  the old questions read-only only if they have an unsent answer draft.
 - **Quick reply** (`waiting-reply`, `WaitingSection.tsx`): directly below
   the highlight when the wait is on the signed-in agent, a markdown box
   (`waiting-reply-text`) whose Reply (`waiting-reply-post`) or Ctrl/Cmd+Enter
