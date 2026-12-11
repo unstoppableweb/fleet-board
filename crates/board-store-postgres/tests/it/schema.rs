@@ -9,9 +9,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use board_core::StoreId;
+use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId};
 use board_store_postgres::{CURRENT_VERSION, MigrateError, migrate};
-use postgres::Client;
+use postgres::{Client, Config, NoTls};
 
 use crate::{
     fixture::{Workspace, sqlstate},
@@ -47,7 +47,7 @@ impl Drop for TemporaryDatabase {
 /// A new workspace at the current version.
 fn migrated() -> Result<Workspace, Box<dyn Error>> {
     let workspace = Workspace::new()?;
-    migrate(&mut workspace.migrator()?, &workspace.schema)?;
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     workspace.grant_runtime_access()?;
     Ok(workspace)
 }
@@ -81,60 +81,38 @@ fn insert_agent(schema: &str, id: &str, name: &str, token: u8) -> String {
 }
 
 #[test]
-fn migration_leaves_the_callers_transaction_open() -> TestResult {
+fn migration_uses_a_separate_connection_from_the_callers_transaction() -> TestResult {
     let workspace = Workspace::new()?;
-    let mut migrator = workspace.migrator()?;
-    migrator
+    let config = workspace.migrator_config();
+    let mut caller = workspace.migrator()?;
+    caller
         .batch_execute("CREATE TEMP TABLE caller_rows (value integer)")
         .map_err(safe("create the caller scratch table"))?;
-    migrator
-        .batch_execute("BEGIN; INSERT INTO caller_rows VALUES (1); SAVEPOINT caller_checkpoint")
+    caller
+        .batch_execute("BEGIN; INSERT INTO caller_rows VALUES (1)")
         .map_err(safe("open the caller transaction"))?;
+    migrate(&config, NoTls, &workspace.schema)?;
+    caller
+        .batch_execute("INSERT INTO caller_rows VALUES (2); ROLLBACK")
+        .map_err(safe("use and roll back the caller transaction"))?;
+    let has_rows: bool = caller
+        .query_one("SELECT EXISTS (SELECT 1 FROM caller_rows)", &[])
+        .map_err(safe("check the caller rows"))?
+        .try_get(0)
+        .map_err(safe("read the caller row check"))?;
     assert!(
-        matches!(
-            migrate(&mut migrator, &workspace.schema),
-            Err(MigrateError::TransactionActive)
-        ),
-        "migration did not refuse an open caller transaction"
+        !has_rows,
+        "migration committed or interrupted the caller transaction"
     );
-    let failure = migrator.batch_execute("SELECT 1 / 0");
-    assert!(failure.is_err(), "the caller transaction did not fail");
-    assert!(
-        matches!(
-            migrate(&mut migrator, &workspace.schema),
-            Err(MigrateError::TransactionActive)
-        ),
-        "migration did not refuse a failed caller transaction"
-    );
-    migrator
-        .batch_execute("ROLLBACK TO SAVEPOINT caller_checkpoint")
-        .map_err(safe("recover the caller transaction"))?;
-    let has_row = |client: &mut Client| -> Result<bool, String> {
-        client
-            .query_one("SELECT EXISTS (SELECT 1 FROM caller_rows)", &[])
-            .map_err(safe("check for the caller row"))?
-            .try_get(0)
-            .map_err(safe("read the caller row check"))
-    };
-    assert!(has_row(&mut migrator)?, "migration lost the caller row");
-    migrator
-        .batch_execute("ROLLBACK")
-        .map_err(safe("roll back the caller transaction"))?;
-    assert!(
-        !has_row(&mut migrator)?,
-        "the caller row persisted after rollback"
-    );
-    migrator
-        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .map_err(safe("open a read-only caller transaction"))?;
-    assert!(
-        migrate(&mut migrator, &workspace.schema) == Err(MigrateError::TransactionActive),
-        "migration did not refuse a read-only caller transaction"
-    );
-    migrator
-        .batch_execute("SAVEPOINT after_probe; RELEASE SAVEPOINT after_probe; COMMIT")
-        .map_err(safe("finish the read-only caller transaction"))?;
     Ok(())
+}
+
+#[test]
+fn an_invalid_schema_name_is_refused_before_connecting() {
+    assert!(
+        migrate(&Config::new(), NoTls, "invalid.schema") == Err(MigrateError::InvalidSchemaName),
+        "migration did not refuse the schema name before connecting"
+    );
 }
 
 #[test]
@@ -156,7 +134,7 @@ fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
         .batch_execute("CREATE SCHEMA workspace; CREATE TABLE workspace.migration_lock ()")
         .map_err(safe("provision the workspace"))?;
     assert!(
-        migrate(&mut client, "workspace") == Err(MigrateError::UnsupportedEncoding),
+        migrate(&config, NoTls, "workspace") == Err(MigrateError::UnsupportedEncoding),
         "migration must reject a database without UTF8 encoding"
     );
     assert!(
@@ -181,7 +159,7 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
         .try_get(0)
         .map_err(safe("read the migrator role check"))?;
     assert!(non_superuser, "the test migrator must not be a superuser");
-    migrate(&mut migrator, &workspace.schema)?;
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
     assert_eq!(CURRENT_VERSION, 1);
     assert!(
@@ -203,7 +181,7 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
         "the workspace schema does not hold exactly the ported tables"
     );
 
-    migrate(&mut migrator, &workspace.schema)?;
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     assert!(
         meta(&mut migrator, &workspace.schema)? == first,
         "a second migration changed meta"
@@ -220,12 +198,86 @@ fn a_nonempty_fresh_workspace_is_refused_without_changes() -> TestResult {
         .batch_execute(&format!("CREATE TABLE {schema}.unrelated ()"))
         .map_err(safe("create an unrelated table"))?;
     assert!(
-        migrate(&mut migrator, schema) == Err(MigrateError::SchemaNotEmpty),
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaNotEmpty),
         "migration accepted a nonempty fresh schema"
     );
     assert!(
         tables(&mut migrator, schema)? == ["unrelated"],
         "migration changed a nonempty fresh schema"
+    );
+    Ok(())
+}
+
+#[test]
+fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
+    for definition in [
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"",
+        "CREATE DOMAIN {schema}.text AS pg_catalog.text",
+        "CREATE FUNCTION {schema}.lower(pg_catalog.text) RETURNS pg_catalog.text \
+            LANGUAGE sql IMMUTABLE AS 'SELECT $1'",
+        "CREATE OPERATOR {schema}.= (FUNCTION = pg_catalog.texteq, \
+            LEFTARG = pg_catalog.text, RIGHTARG = pg_catalog.text)",
+    ] {
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        let mut migrator = workspace.migrator()?;
+        migrator
+            .batch_execute(&definition.replace("{schema}", schema))
+            .map_err(safe("create an unrelated object"))?;
+        assert!(
+            migrate(&workspace.migrator_config(), NoTls, schema)
+                == Err(MigrateError::SchemaNotEmpty),
+            "migration accepted a foreign object in a fresh workspace"
+        );
+        assert!(
+            tables(&mut migrator, schema)?.is_empty(),
+            "migration created application tables in a nonempty schema"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn current_workspaces_refuse_a_dropped_unique_index() -> TestResult {
+    assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")
+}
+
+#[test]
+fn current_workspaces_refuse_a_dropped_constraint() -> TestResult {
+    assert_current_workspace_refuses("ALTER TABLE {schema}.events DROP CONSTRAINT events_via_check")
+}
+
+#[test]
+fn current_workspaces_refuse_a_workspace_collation() -> TestResult {
+    for change in [
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
+            DROP INDEX {schema}.agents_name_nocase; \
+            CREATE UNIQUE INDEX agents_name_nocase ON {schema}.agents \
+                (pg_catalog.lower(name COLLATE pg_catalog.\"C\") COLLATE {schema}.\"C\" NULLS FIRST)",
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
+            ALTER TABLE {schema}.agents ALTER COLUMN display_name \
+                TYPE pg_catalog.text COLLATE {schema}.\"C\"",
+    ] {
+        assert_current_workspace_refuses(change)?;
+    }
+    Ok(())
+}
+
+fn assert_current_workspace_refuses(change: &str) -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&change.replace("{schema}", schema))
+        .map_err(safe("change the workspace schema"))?;
+    let before = meta(&mut migrator, schema)?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted a changed v1 schema"
+    );
+    assert!(
+        meta(&mut migrator, schema)? == before,
+        "migration changed metadata"
     );
     Ok(())
 }
@@ -239,7 +291,7 @@ fn a_current_workspace_must_have_all_five_tables() -> TestResult {
         .batch_execute(&format!("DROP TABLE {schema}.events"))
         .map_err(safe("remove a required table"))?;
     assert!(
-        migrate(&mut migrator, schema) == Err(MigrateError::SchemaCorrupt),
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
         "migration accepted a current workspace with a missing table"
     );
     assert!(
@@ -268,6 +320,10 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             "UPDATE {meta} SET value = '0' WHERE key = 'postgres_schema'",
             MigrateError::VersionUnreadable,
         ),
+        (
+            "UPDATE {meta} SET value = '01' WHERE key = 'postgres_schema'",
+            MigrateError::SchemaCorrupt,
+        ),
     ] {
         let workspace = migrated()?;
         let schema = &workspace.schema;
@@ -277,7 +333,7 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             .map_err(safe("corrupt the workspace metadata"))?;
         let before = meta(&mut migrator, schema)?;
         assert!(
-            migrate(&mut migrator, schema) == Err(expected),
+            migrate(&workspace.migrator_config(), NoTls, schema) == Err(expected),
             "migration did not reject corrupt metadata"
         );
         assert!(
@@ -289,21 +345,12 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
 }
 
 #[test]
-fn concurrent_migrators_with_repeatable_read_defaults_serialize() -> TestResult {
+fn concurrent_migrators_override_repeatable_read_and_read_only_defaults() -> TestResult {
     let workspace = Workspace::new()?;
-    let mut sessions = Vec::new();
-    for _ in 0..2 {
-        let mut client = workspace.migrator()?;
-        client
-            .batch_execute("SET default_transaction_isolation = 'repeatable read'")
-            .map_err(safe("set the default isolation level"))?;
-        let pid: i32 = client
-            .query_one("SELECT pg_backend_pid()", &[])
-            .map_err(safe("identify a migrator session"))?
-            .try_get(0)
-            .map_err(safe("read the migrator session id"))?;
-        sessions.push((client, pid));
-    }
+    let mut config = workspace.migrator_config();
+    config.options(
+        "-c default_transaction_isolation=repeatable\\ read -c default_transaction_read_only=on",
+    );
     let mut holder = workspace.migrator()?;
     let mut observer = workspace.admin()?;
     let schema = workspace.schema.as_str();
@@ -316,17 +363,17 @@ fn concurrent_migrators_with_repeatable_read_defaults_serialize() -> TestResult 
                 "LOCK TABLE {schema}.migration_lock IN EXCLUSIVE MODE"
             ))
             .map_err(safe("hold the migration lock"))?;
-        let (pids, workers): (Vec<_>, Vec<_>) = sessions
-            .into_iter()
-            .map(|(mut client, pid)| (pid, scope.spawn(move || migrate(&mut client, schema))))
-            .unzip();
+        let workers: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| migrate(&config, NoTls, schema)))
+            .collect();
         let deadline = Instant::now() + Duration::from_secs(3);
         let both_waited = loop {
             let waiting: bool = observer
                 .query_one(
-                    "SELECT bool_and(cardinality(pg_blocking_pids(pid)) > 0) \
-                     FROM unnest($1::int[]) AS pid",
-                    &[&pids],
+                    "SELECT pg_catalog.count(*) = 2 FROM pg_catalog.pg_locks \
+                     WHERE relation = $1::pg_catalog.text::pg_catalog.regclass \
+                       AND locktype = 'relation' AND mode = 'ExclusiveLock' AND NOT granted",
+                    &[&format!("{schema}.migration_lock")],
                 )
                 .map_err(safe("check both migrators are waiting"))?
                 .try_get(0)
@@ -356,28 +403,41 @@ fn a_contended_migration_times_out_and_can_retry() -> TestResult {
     let workspace = Workspace::new()?;
     let schema = workspace.schema.as_str();
     let mut holder = workspace.migrator()?;
-    let mut waiter = workspace.migrator()?;
-    waiter
-        .batch_execute("SET statement_timeout = '10s'")
-        .map_err(safe("bound the contention test"))?;
+    let mut config = workspace.migrator_config();
+    config.options("-c statement_timeout=10s");
+    holder
+        .batch_execute("CREATE TEMP TABLE caller_rows (value integer)")
+        .map_err(safe("create the lock holder scratch table"))?;
     let mut guard = holder
         .transaction()
         .map_err(safe("start the lock holder"))?;
     guard
         .batch_execute(&format!(
-            "LOCK TABLE {schema}.migration_lock IN EXCLUSIVE MODE"
+            "INSERT INTO caller_rows VALUES (1); LOCK TABLE {schema}.migration_lock IN EXCLUSIVE MODE"
         ))
         .map_err(safe("hold the migration lock"))?;
     assert!(
-        migrate(&mut waiter, schema) == Err(MigrateError::LockTimeout),
+        migrate(&config, NoTls, schema) == Err(MigrateError::LockTimeout),
         "a contended migration must return a retryable lock error"
     );
+    guard
+        .batch_execute("INSERT INTO caller_rows VALUES (2)")
+        .map_err(safe("use the caller transaction after a migration timeout"))?;
     guard.commit().map_err(safe("release the migration lock"))?;
+    let kept_both_rows: bool = holder
+        .query_one("SELECT pg_catalog.count(*) = 2 FROM caller_rows", &[])
+        .map_err(safe("check the caller rows after commit"))?
+        .try_get(0)
+        .map_err(safe("read the caller row check"))?;
     assert!(
-        tables(&mut waiter, schema)?.is_empty(),
+        kept_both_rows,
+        "the migration timeout changed the caller's work"
+    );
+    assert!(
+        tables(&mut holder, schema)?.is_empty(),
         "a timed out migration wrote tables"
     );
-    migrate(&mut waiter, schema)?;
+    migrate(&config, NoTls, schema)?;
     Ok(())
 }
 
@@ -406,7 +466,7 @@ fn an_error_at_commit_has_an_unknown_outcome() -> TestResult {
         ))
         .map_err(safe("set up the deferred commit failure"))?;
     assert!(
-        migrate(&mut migrator, schema)
+        migrate(&workspace.migrator_config(), NoTls, schema)
             == Err(MigrateError::CommitOutcomeUnknown {
                 sqlstate: Some("23503".into())
             }),
@@ -429,7 +489,7 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
         )
         .map_err(safe("set version 2"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
-    let result = migrate(&mut migrator, &workspace.schema);
+    let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
     assert!(
         result == Err(MigrateError::Newer { found: 2 }),
         "migration did not refuse the newer version"
@@ -444,8 +504,7 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
 #[test]
 fn the_runtime_role_cannot_migrate() -> TestResult {
     let workspace = Workspace::new()?;
-    let mut runtime = workspace.runtime()?;
-    let result = migrate(&mut runtime, &workspace.schema);
+    let result = migrate(&workspace.runtime_config(), NoTls, &workspace.schema);
     let denied = MigrateError::Database {
         sqlstate: Some("42501".to_owned()),
     };
@@ -466,7 +525,7 @@ fn a_session_that_cannot_use_the_workspace_schema_is_refused() -> TestResult {
         .admin()?
         .batch_execute(&revoke)
         .map_err(safe("revoke usage"))?;
-    let result = migrate(&mut workspace.runtime()?, &workspace.schema);
+    let result = migrate(&workspace.runtime_config(), NoTls, &workspace.schema);
     assert!(
         result == Err(MigrateError::SchemaNotCurrent),
         "migration did not refuse an inaccessible schema"
@@ -501,7 +560,7 @@ fn a_runtime_role_cannot_lock_a_workspace_migration_table() -> TestResult {
             );
             attempt.rollback().map_err(safe("end the lock attempt"))?;
         }
-        migrate(&mut target.migrator()?, schema)?;
+        migrate(&target.migrator_config(), NoTls, schema)?;
         transaction
             .rollback()
             .map_err(safe("end the runtime transaction"))?;
@@ -2076,6 +2135,63 @@ fn harness_references_preserve_utf8_with_nul() -> TestResult {
     assert!(
         stored == harness_ref.as_bytes(),
         "the harness reference lost bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn message_received_index_rejects_raw_nul_channels() -> TestResult {
+    let workspace = migrated()?;
+    let mut runtime = workspace.runtime()?;
+    let schema = &workspace.schema;
+    let recipient = AgentId::new().to_string();
+    let message = MessageId::new();
+    let item = ItemId::Task(board_core::TaskId::new()).to_string();
+    runtime
+        .batch_execute(&insert_agent(schema, &recipient, "agent", 1))
+        .map_err(safe("insert the recipient"))?;
+    let data = format!(
+        r#"{{"message":{{"id":"{message}","recipient":"{recipient}","kind":"direct",
+            "created_at":1,"ref":{{"item":"{item}","channel":"chn_123"}}}}}}"#
+    );
+    let projection = InboxEventBody::decode(
+        "message_received",
+        data.parse().map_err(|_| "invalid test JSON")?,
+    )
+    .map_err(|_| "invalid test message summary")?;
+    assert!(
+        matches!(projection, Some(InboxEventBody::MessageReceived { message })
+            if message.reference.as_ref().and_then(|reference| reference.channel.as_deref()) == Some("chn_123")),
+        "the test message must have a valid channel"
+    );
+    let insert = format!(
+        "INSERT INTO {schema}.inbox_events (recipient, seq, tag, at, kind, data) \
+         VALUES ($1, 1, 1, 1, 'message_received', $2)"
+    );
+    let bad_channel = data.replace("chn_123", r"chn_\u0000bad");
+    let payload = |data: &str| format!(r#"{{"kind":"message_received","data":{data}}}"#);
+    let result = runtime.execute(&insert, &[&recipient, &payload(&bad_channel)]);
+    assert!(
+        sqlstate(result).as_deref() == Some("SQLSTATE 22P05"),
+        "PostgreSQL accepted a raw NUL channel"
+    );
+    runtime
+        .execute(&insert, &[&recipient, &payload(&data)])
+        .map_err(safe("insert a validated message summary"))?;
+    let stored: String = runtime
+        .query_one(
+            &format!(
+                "SELECT data::pg_catalog.jsonb OPERATOR(pg_catalog.#>>) '{{data,message,ref,item}}' \
+                 FROM {schema}.inbox_events WHERE kind = 'message_received'"
+            ),
+            &[],
+        )
+        .map_err(safe("extract the indexed item"))?
+        .try_get(0)
+        .map_err(safe("read the indexed item"))?;
+    assert!(
+        stored == item,
+        "the indexed item differs from the message reference"
     );
     Ok(())
 }

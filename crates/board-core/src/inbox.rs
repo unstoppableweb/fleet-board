@@ -187,7 +187,7 @@ impl Topic {
 }
 
 /// The board, item, comment, and source event associated with a message.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MessageRef {
     /// Stable board id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,9 +209,57 @@ pub struct MessageRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentId>,
     /// Delivery channel id a `delivery_degraded` or `delivery_recovered`
-    /// notice is about.
+    /// notice is about. It must be nonempty and at most 256 bytes, with no
+    /// control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+}
+
+impl MessageRef {
+    /// Checks the delivery channel associated with this reference, if any.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(channel) = &self.channel
+            && (channel.is_empty() || channel.len() > 256 || channel.chars().any(char::is_control))
+        {
+            return Err(CoreError::invalid(
+                "channel",
+                "must contain 1 to 256 bytes and no control characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MessageRefInput {
+    board: Option<BoardId>,
+    item: Option<ItemId>,
+    comment: Option<CommentId>,
+    seq: Option<Seq>,
+    instruction_version: Option<u64>,
+    agent: Option<AgentId>,
+    channel: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for MessageRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let input = MessageRefInput::deserialize(deserializer)?;
+        let reference = Self {
+            board: input.board,
+            item: input.item,
+            comment: input.comment,
+            seq: input.seq,
+            instruction_version: input.instruction_version,
+            agent: input.agent,
+            channel: input.channel,
+        };
+        reference.validate().map_err(serde::de::Error::custom)?;
+        Ok(reference)
+    }
 }
 
 /// One durable message row for one recipient.
@@ -2062,6 +2110,33 @@ impl From<&ItemTitle> for MessageSubject {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn message_reference_validates_channel_on_input() {
+        for (channel, valid) in [
+            ("chn_\0bad".to_owned(), false),
+            ("chn_\nbad".to_owned(), false),
+            ("chn_\u{85}bad".to_owned(), false),
+            (String::new(), false),
+            ("é".repeat(128), true),
+            ("é".repeat(129), false),
+            ("chn_123".to_owned(), true),
+        ] {
+            let reference = MessageRef {
+                channel: Some(channel),
+                ..MessageRef::default()
+            };
+            let json = serde_json::to_string(&reference).unwrap();
+            assert!(
+                reference.validate().is_ok() == valid,
+                "wrong channel validation result"
+            );
+            assert!(
+                serde_json::from_str::<MessageRef>(&json).is_ok() == valid,
+                "wrong channel deserialization result"
+            );
+        }
+    }
+
     use super::*;
     use crate::agent::AgentName;
     use crate::board::BoardSlug;
