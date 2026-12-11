@@ -439,6 +439,7 @@ mod tests {
         let agent = store
             .register_agent(
                 &WriteCtx {
+                    admin_grants_only: false,
                     actor: ActorRef::LocalAdmin,
                     now: Timestamp(1),
                     idempotency: None,
@@ -459,6 +460,7 @@ mod tests {
             .await?
             .value;
         let ctx = WriteCtx {
+            admin_grants_only: false,
             actor: ActorRef::Agent {
                 agent: AgentRef::from(&agent),
                 token_digest: digest,

@@ -18,6 +18,7 @@ import { TextArea, TextField } from "../ui/Field";
 import { Select, SelectMany, type SelectManyOption, type SelectOption } from "../ui/Select";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { isApiError, newIdempotencyKey } from "../api/client";
+import { allowsBoardSelfJoinAfterRefusal } from "../features";
 import type { Agent, ItemCard, ItemKind, Label, Status, StatusId } from "../api/types";
 import type { ProjectOption } from "../store/board";
 import { agentLabel } from "../store/agents";
@@ -174,8 +175,9 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       const failure = result.error;
       if (isApiError(failure) && failure.code === "unauthorized") props.onUnauthorized();
       else if (result.notMember) {
-        setNeedsJoin(props.selfJoinAllowed);
-        setError(props.selfJoinAllowed
+        const selfJoinAllowed = allowsBoardSelfJoinAfterRefusal(props.selfJoinAllowed, failure);
+        setNeedsJoin(selfJoinAllowed);
+        setError(selfJoinAllowed
           ? `Join the board to create a ${noun}; your draft is kept.`
           : "Ask a board administrator for access. Your draft is kept.");
       }

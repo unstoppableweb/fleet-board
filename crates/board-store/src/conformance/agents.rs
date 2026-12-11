@@ -24,6 +24,7 @@ fn new_agent(name: &str) -> Result<NewAgent, StoreError> {
 }
 fn admin() -> WriteCtx {
     WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(1),
         idempotency: None,
@@ -99,6 +100,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
         Some(agent.clone())
     );
     let ctx = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef {
                 id: agent.id,
@@ -196,6 +198,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
         let registered = store
             .register_agent(
                 &WriteCtx {
+                    admin_grants_only: false,
                     actor: ActorRef::LocalAdmin,
                     now: Timestamp(60_001),
                     idempotency: None,
@@ -206,6 +209,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             )
             .await?;
         let ctx = WriteCtx {
+            admin_grants_only: false,
             actor: ActorRef::Agent {
                 agent: AgentRef::from(&registered.value),
                 token_digest,
@@ -415,6 +419,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
 pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     let now = 100;
     let admin = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,
@@ -451,6 +456,7 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Invalid(_))
     ));
     let parent_ctx = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&parent),
             token_digest: parent_digest,
@@ -522,6 +528,7 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(second_page.next.is_none());
 
     let child_ctx = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&first),
             token_digest: first_digest,
@@ -622,6 +629,7 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     let swept = store
         .expire_agents(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: expires_at,
                 idempotency: None,
@@ -821,6 +829,7 @@ pub async fn stale_credential_writes_contract(store: Arc<dyn Store>) -> CaseResu
             token_digest: old_digest,
         };
         let mut ctx = WriteCtx {
+            admin_grants_only: false,
             actor,
             now: Timestamp(2),
             idempotency: None,
@@ -923,6 +932,7 @@ pub async fn stale_credential_writes_contract(store: Arc<dyn Store>) -> CaseResu
         );
         if !disable {
             let fresh_ctx = WriteCtx {
+                admin_grants_only: false,
                 actor: ActorRef::Agent {
                     agent: AgentRef::from(&registered),
                     token_digest: new_digest,

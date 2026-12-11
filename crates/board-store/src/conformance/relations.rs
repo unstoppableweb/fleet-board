@@ -163,6 +163,7 @@ pub async fn duplicate_mark_and_reopen_contract(store: Arc<dyn Store>) -> CaseRe
     store
         .disable_agent(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now: actor.now,
                 idempotency: None,

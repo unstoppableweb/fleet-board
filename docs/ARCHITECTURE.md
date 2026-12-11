@@ -247,7 +247,8 @@ messages and enforces ownership.
   version, so it starts with the process it must follow. Hosted read scoping
   disables self-service `join_board` and announces `board.join_requires_grant`
   in the manifest. An administrator can grant access with
-  `add_member`. Leaving or being removed does not release claims, change item
+  `add_member`. MCP omits `board_join` when the feature is present. Leaving or
+  being removed does not release claims, change item
   ownership or remove item subscriptions;
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
@@ -270,6 +271,10 @@ messages and enforces ownership.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
+  With hosted read scoping, automatic enrollment requires a board or local
+  administrator. This check runs in the write transaction. It also covers
+  mentions, wait targets, and item moves. Ordinary members can still assign or
+  subscribe agents who already belong to the board.
 - `update_board { instructions }` bumps `instructions_version`.
   `append_instructions` appends a paragraph in the write transaction instead
   (one blank line between, ending with a newline; whitespace-only text is

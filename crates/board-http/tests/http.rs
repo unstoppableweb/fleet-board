@@ -2874,6 +2874,88 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriber_membership_grants_require_admin_only_in_hosted_mode() -> TestResult {
+    for hosted in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":"subscribers"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":"subscribers","title":"Task"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, registered) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"register_agent","params":{"name":"prospective-subscriber"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let target = &registered["result"]["agent"]["id"];
+        let token = registered["result"]["token"]
+            .as_str()
+            .ok_or("missing agent token")?;
+        let (status, _) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"register_agent","params":{"name":"board-admin"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = h.rpc_as(false, None, json!({"method":"add_member","params":{"board":"subscribers","agent":"board-admin","role":"admin"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = h.rpc_as(false, None, json!({"method":"add_member","params":{"board":"subscribers","agent":"test-agent","role":"member"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let subscribe =
+            json!({"method":"add_subscribers","params":{"item":"subscribers#1","agents":[target]}});
+        let (status, result) = h.rpc_as(true, Some(&h.token), subscribe.clone()).await?;
+        if hosted {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(result["error"]["details"]["reason"], "admin_required");
+            for request in [
+                json!({"method":"set_owner","params":{"item":"subscribers#1","owner":target}}),
+                json!({"method":"create_item","params":{"kind":"task","board":"subscribers","title":"New task","subscribers":[target]}}),
+                json!({"method":"set_waiting","params":{"item":"subscribers#1","agent":target,"question":"Any update?"}}),
+                json!({"method":"add_comment","params":{"item":"subscribers#1","body":format!("cc @{}", "prospective-subscriber")}}),
+            ] {
+                let method = request["method"].clone();
+                let (status, result) = h.rpc_as(true, Some(&h.token), request).await?;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+                assert_eq!(
+                    result["error"]["details"]["reason"], "admin_required",
+                    "{method}"
+                );
+            }
+            let (status, _) = h
+                .rpc_as(
+                    true,
+                    Some(token),
+                    json!({"method":"get_board","params":{"board":"subscribers"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _) = h
+                .rpc_as(
+                    false,
+                    None,
+                    json!({"method":"add_member","params":{"board":"subscribers","agent":target}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = h.rpc_as(true, Some(&h.token), subscribe).await?;
+            assert_eq!(status, StatusCode::OK);
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = h.rpc_as(true, Some(token), json!({"method":"add_comment","params":{"item":"subscribers#1","body":"Already enrolled"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_moved_item_aliases_require_membership_of_both_boards() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     for slug in ["move-source", "move-target"] {
@@ -3584,6 +3666,7 @@ async fn credential_revocation_closes_streams_and_preserves_attribution() -> Tes
         .store()
         .register_agent(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(expires_at.0.saturating_sub(60_000)),
                 idempotency: None,
@@ -5272,6 +5355,24 @@ async fn mcp_requires_an_agent_token_on_both_listeners() -> TestResult {
         }
     }
     h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_discovery_omits_join_when_membership_requires_a_grant() -> TestResult {
+    for hosted in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, hosted)
+            .await?;
+        let reply = h.mcp(true, Some(&h.token), &mcp_list(1)).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        let tools = reply.body["result"]["tools"].as_array().ok_or("tools")?;
+        assert!(tools.iter().any(|tool| tool["name"] == "board_get"));
+        assert_eq!(
+            tools.iter().any(|tool| tool["name"] == "board_join"),
+            !hosted
+        );
+        h.finish().await?;
+    }
+    Ok(())
 }
 
 /// A6, H3 to H6: with a token, `/mcp` serves the tool registry on both

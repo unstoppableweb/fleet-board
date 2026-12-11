@@ -2456,16 +2456,11 @@ fn board_with_statuses(conn: &rusqlite::Connection, board: BoardId) -> Result<Bo
 fn join(m: &mut Mutation<'_>, board: BoardId, agent: AgentId, auto: bool) -> Result<()> {
     let identity = db::active_agent(m.conn, agent)?;
     let _: Board = db::one(m.conn, "boards", board, "board")?;
-    let exists: bool = m
-        .conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=?)",
-            params![board.to_string(), agent.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(db::error)?;
-    if exists {
+    if db::is_board_member(m.conn, board, agent)? {
         return Ok(());
+    }
+    if auto && m.ctx.admin_grants_only {
+        db::require_admin(m.conn, m.ctx, board)?;
     }
     let count: u64 = m
         .conn
@@ -3491,6 +3486,7 @@ impl Store for SqliteStore {
         let excluded = serde_json::to_string(excluded).map_err(db::json_error)?;
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -3511,6 +3507,7 @@ impl Store for SqliteStore {
         let batch = batch.clone();
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -3529,6 +3526,7 @@ impl Store for SqliteStore {
         let batch = batch.clone();
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -3568,6 +3566,7 @@ impl Store for SqliteStore {
     async fn maintain_deliveries(&self, now: Timestamp) -> Result<()> {
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -3586,6 +3585,7 @@ impl Store for SqliteStore {
     ) -> Result<Vec<board_store::ChannelProbe>> {
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -3615,6 +3615,7 @@ impl Store for SqliteStore {
         let channel = channel.to_owned();
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -3635,6 +3636,7 @@ impl Store for SqliteStore {
         let channel = channel.to_owned();
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -4176,6 +4178,7 @@ impl Store for SqliteStore {
     ) -> Result<bool> {
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -4196,6 +4199,7 @@ impl Store for SqliteStore {
     ) -> Result<bool> {
         self.write(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now,
                 idempotency: None,
@@ -4210,6 +4214,7 @@ impl Store for SqliteStore {
     }
     async fn touch_agent(&self, id: board_core::AgentId, now: Timestamp) -> Result<()> {
         let ctx = WriteCtx {
+            admin_grants_only: false,
             actor: board_core::ActorRef::LocalAdmin,
             now,
             idempotency: None,
@@ -7022,6 +7027,7 @@ impl Store for SqliteStore {
     }
     async fn finish_blob_erasures(&self, done: Vec<board_store::BlobErasure>) -> Result<()> {
         let ctx = WriteCtx {
+            admin_grants_only: false,
             actor: board_core::ActorRef::LocalAdmin,
             now: board_core::Timestamp::now(),
             idempotency: None,
@@ -7141,6 +7147,7 @@ impl Store for SqliteStore {
     }
     async fn record_blob_erasure(&self, key: String) -> Result<()> {
         let ctx = WriteCtx {
+            admin_grants_only: false,
             actor: board_core::ActorRef::LocalAdmin,
             now: board_core::Timestamp::now(),
             idempotency: None,

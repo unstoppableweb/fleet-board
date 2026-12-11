@@ -56,6 +56,9 @@ pub struct WriteCtx {
     /// The client surface the request came through, stamped on the
     /// events and comments it writes; `None` for internal writes.
     pub surface: Option<board_core::Surface>,
+    /// Only board or local administrators may enroll non-members as a side
+    /// effect of a write. The store checks the role in the write transaction.
+    pub admin_grants_only: bool,
 }
 
 impl WriteCtx {
@@ -1078,7 +1081,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         set: SetOwner,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Adds subscribers atomically, with auto-membership.
+    /// Adds subscribers atomically, with auto-membership subject to the write context.
     async fn add_subscribers(
         &self,
         ctx: &WriteCtx,

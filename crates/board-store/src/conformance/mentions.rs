@@ -46,6 +46,7 @@ pub async fn mentions_resolution_bounds_contract(store: Arc<dyn Store>) -> CaseR
     let expiring = store
         .register_agent(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(3),
                 idempotency: None,
@@ -1278,6 +1279,7 @@ pub async fn creator_subscription_contract(store: Arc<dyn Store>) -> CaseResult 
     store.join_board(&creator, board.board.id).await?;
     store.join_board(&commenter, board.board.id).await?;
     let admin = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(3),
         idempotency: None,

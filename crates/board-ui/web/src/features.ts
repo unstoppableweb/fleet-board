@@ -3,12 +3,21 @@
 // loaded panel's module into the entry chunk (docs/agents/web.md, "Bundle
 // budget").
 import { ATTACHMENTS_FEATURE, SUBSCRIPTION_LEVELS_FEATURE, type Manifest } from "./api/types";
+import { isApiError } from "./api/client";
 
 /** The manifest feature behind task dependencies and the blocked badge. */
 export const DEPENDENCIES_FEATURE = "task.dependencies";
 
 export function allowsBoardSelfJoin(features?: readonly string[]): boolean {
   return !features?.includes("board.join_requires_grant");
+}
+
+export function boardMembershipGuidance(local: string, selfJoinAllowed: boolean, refusal?: unknown): string {
+  return allowsBoardSelfJoinAfterRefusal(selfJoinAllowed, refusal) ? local : "Ask a board administrator for access.";
+}
+
+export function allowsBoardSelfJoinAfterRefusal(selfJoinAllowed: boolean, refusal: unknown): boolean {
+  return selfJoinAllowed && (!isApiError(refusal) || refusal.details?.self_join_allowed !== false);
 }
 
 export function hasDependencies(manifest: Manifest | null): boolean {

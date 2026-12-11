@@ -226,6 +226,7 @@ async fn context_as(store: &dyn Store, name: &str, now: i64) -> CaseResult<Write
         Ok(a) => a,
         Err(StoreError::NotFound { .. }) => {
             let admin = WriteCtx {
+                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(now),
                 idempotency: None,
@@ -258,6 +259,7 @@ async fn context_as(store: &dyn Store, name: &str, now: i64) -> CaseResult<Write
         Err(e) => return Err(e),
     };
     Ok(WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef {
                 id: agent.id,

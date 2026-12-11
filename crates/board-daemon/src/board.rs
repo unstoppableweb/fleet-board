@@ -955,6 +955,7 @@ impl Board {
         #[cfg(not(feature = "test-support"))]
         let now = Timestamp::now();
         let ctx = WriteCtx {
+            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now,
             idempotency: None,
@@ -1234,6 +1235,7 @@ impl Board {
         };
         let key_fingerprint = keyed_create.then_some(fingerprint).flatten();
         let ctx = WriteCtx {
+            admin_grants_only: self.hosted_read_scope,
             actor: effective_actor,
             now: Timestamp::now(),
             idempotency,
@@ -6111,6 +6113,7 @@ mod tests {
         let board = Board::new(Arc::clone(&store), metadata());
         // `events_after` needs an agent (the event streams read as one).
         let admin = WriteCtx {
+            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now: Timestamp(0),
             idempotency: None,
@@ -6174,6 +6177,7 @@ mod tests {
         );
         let board = Board::new(Arc::clone(&store), metadata());
         let admin = WriteCtx {
+            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now: Timestamp(0),
             idempotency: None,
@@ -6234,6 +6238,7 @@ mod tests {
         );
         let board = Board::new(Arc::clone(&store), metadata());
         let admin = WriteCtx {
+            admin_grants_only: false,
             actor: ActorRef::LocalAdmin,
             now: Timestamp(0),
             idempotency: None,
@@ -6289,6 +6294,7 @@ mod tests {
         let registered = store
             .register_agent(
                 &WriteCtx {
+                    admin_grants_only: false,
                     actor: ActorRef::LocalAdmin,
                     now: Timestamp(0),
                     idempotency: None,

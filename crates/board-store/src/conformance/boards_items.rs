@@ -235,6 +235,7 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
     assert_eq!(joined.value.task_statuses.len(), 6);
     assert_eq!(joined.value.project_statuses.len(), 5);
     let admin = WriteCtx {
+        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp(4),
         idempotency: None,
@@ -316,11 +317,35 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
         .value
         .item;
     let item_ref = ItemRef::Id(item.id);
-    let member = id(&context_as(store.as_ref(), "scoped-reader", 13).await?)?;
+    let mut reader = context_as(store.as_ref(), "scoped-reader", 13).await?;
+    reader.admin_grants_only = true;
+    let member = id(&reader)?;
     assert_scoped_reads_denied(store.as_ref(), source, &item_ref, member).await;
     store
         .add_member(&admin, source, AgentLookup::Id(member), None)
         .await?;
+    let subscriber = id(&context_as(store.as_ref(), "scoped-subscriber", 13).await?)?;
+    assert!(matches!(
+        store
+            .add_subscribers(&reader, item.id, vec![subscriber], None, Precondition::default())
+            .await,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::AdminRequired { board })) if board == source
+    ));
+    assert!(!store.is_board_member(source, subscriber).await?);
+    let grant = WriteCtx {
+        admin_grants_only: true,
+        ..admin.clone()
+    };
+    store
+        .add_subscribers(
+            &grant,
+            item.id,
+            vec![subscriber],
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert!(store.is_board_member(source, subscriber).await?);
 
     let board = store.get_board_for_member(source, member).await?;
     assert_eq!(board.value.board.id, source);
@@ -514,6 +539,7 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
     store
         .disable_agent(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now: Timestamp(5),
                 idempotency: None,
@@ -1464,6 +1490,7 @@ pub async fn board_roles_last_admin_contract(store: Arc<dyn Store>) -> CaseResul
     let expiring_agent = store
         .register_agent(
             &WriteCtx {
+                admin_grants_only: false,
                 actor: board_core::ActorRef::LocalAdmin,
                 now: Timestamp(50_000),
                 idempotency: None,
@@ -1540,6 +1567,7 @@ pub async fn board_roles_last_admin_contract(store: Arc<dyn Store>) -> CaseResul
     store.join_board(&successor_a, transfer.board.id).await?;
     store.join_board(&successor_b, transfer.board.id).await?;
     let local_admin = WriteCtx {
+        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp(25),
         idempotency: None,
@@ -3074,6 +3102,7 @@ pub async fn atomic_key_replay_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(replay.cursor, remembered.cursor);
     assert!(replay.replayed);
     let admin = WriteCtx {
+        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp(2),
         idempotency: None,

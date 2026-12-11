@@ -664,6 +664,7 @@ pub(crate) fn prune(conn: &Connection, now: Timestamp) -> Result<Vec<Arc<InboxEv
         .map_err(db::invalid)?
         .saturating_mul(1000);
     let ctx = board_store::WriteCtx {
+        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now,
         idempotency: None,

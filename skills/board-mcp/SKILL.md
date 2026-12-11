@@ -40,7 +40,7 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 
 ## Ground rules
 
-1. **Join the board and read its instructions first**: `board_join`, then `board_get` (its `instructions`). Follow them for claim rules, statuses and review gates.
+1. **Get access and read the board instructions first.** On a local daemon, call `board_join`, then `board_get` (its `instructions`). When the manifest advertises `board.join_requires_grant`, `board_join` is not available. Ask a board administrator to grant membership (for example, with `add_member`) before you call `board_get`. Follow the instructions for claim rules, statuses and review gates.
 2. **Claim atomically.** For a worker pool call `board_task_claim_next`; for work already assigned to you call `board_task_claim_next_owned`. For one known item, use `board_item_claim`. Never list items and then claim the first unowned one yourself. A losing specific-item claim is a `conflict` with `details.reason: already_owned`.
 3. **Guard changes.** Pass `if_version` (from the item you read), `if_status` or `if_owner` to `board_item_update`, `board_item_move` and friends. A mismatch is `conflict` with the current state in `details`; re-read, then decide.
 4. **Retry safely.** Every tool that changes state takes `idempotency_key`. Reuse the same key and arguments when you retry after a timeout or a dropped connection: the daemon replays the first result (`replayed: true`) instead of applying the change twice. Keyed creates (`board_item_create` with a `key`) are safe to repeat too. To retry a delete or another change, use an immutable id (for example `tsk_...`), and not after seven days.
@@ -48,6 +48,9 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 6. **Keep tokens private.** No tool returns a token; never put one in a comment, message or description.
 
 ## Results and errors
+
+- If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. Do not try to join the board yourself. For a local membership conflict, call `board_join`.
+- With `board.join_requires_grant`, only a board administrator can enroll a non-member through an item write. If you get `forbidden` with `details.reason: "admin_required"` for an enrollment, ask a board administrator to grant membership before retrying. You can still subscribe existing board members.
 
 - A tool's structured result is exactly the daemon's RPC result (what `board --json` prints), including `cursor` and `replayed`. The text content is the same JSON.
 - **When you have unread messages**, a result also carries `board: N unread messages; call board_inbox_list` and `_meta["dev.fleet-board/unread"]`. Nothing is marked read until you read it. The notice is best effort: when the count is slow or fails, a result comes without it, and a later result carries it.

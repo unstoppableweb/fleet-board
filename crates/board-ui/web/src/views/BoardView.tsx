@@ -18,7 +18,7 @@ import { Column } from "./Column";
 import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
 import { waitingEntry, type Identity } from "../session";
-import { allowsBoardSelfJoin, hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
+import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
 import { FindPr, hasPullRequests } from "./PullRequests";
 import { filtersActive, matchesFilters, sortByActivity, STALE_OPTIONS, STATUS_CATEGORIES, type CardFilters } from "../filters";
 import { minuteNow } from "./clock";
@@ -203,7 +203,7 @@ export function BoardView(props: {
   onUnauthorized: () => void;
 }): JSX.Element {
   const kind = props.kind;
-  const selfJoinAllowed = allowsBoardSelfJoin(props.client.manifest?.features);
+  const [selfJoinAllowed, setSelfJoinAllowed] = createSignal(allowsBoardSelfJoin(props.client.manifest?.features));
   const presence = props.presence ?? null;
   const section = (): string | null => props.settings?.() ?? null;
   const settingsOpen = (): boolean => section() !== null;
@@ -296,6 +296,7 @@ export function BoardView(props: {
     view,
     kind,
     presence,
+    get selfJoinAllowed() { return selfJoinAllowed(); },
     create: (status) => openCreate(status),
     pickPriority: (id, anchor) => picker.pick("priority", ctx, id, anchor),
     rpc: props.client.rpc,
@@ -658,7 +659,7 @@ export function BoardView(props: {
   });
 
   const join = (): void => {
-    if (!selfJoinAllowed || joining()) return;
+    if (!selfJoinAllowed() || joining()) return;
     setJoining(true);
     controller.join().then(
       () => setJoining(false),
@@ -702,7 +703,10 @@ export function BoardView(props: {
   const move = (task: string, status: string, position: Position, label: string, message?: string): void => {
     void controller.move(task, status, position, message).then((result) => {
       if (result.ok || store.boardDeleted || controller.isDisposed) return;
-      if (result.notMember) notify(selfJoinAllowed ? `Join this board to move ${label}.` : "Ask a board administrator for access.");
+      if (result.notMember) {
+        setSelfJoinAllowed(allowsBoardSelfJoinAfterRefusal(selfJoinAllowed(), result.error));
+        notify(boardMembershipGuidance(`Join this board to move ${label}.`, selfJoinAllowed()));
+      }
       else if (errorReason(result.error) === "mark_duplicate_required") notify(`Use “Mark as duplicate of…” in ${label}'s panel to close it as a duplicate.`);
       else if (result.ownerOnly !== undefined) {
         const owner = result.ownerOnly.owner;
@@ -1074,7 +1078,7 @@ export function BoardView(props: {
             <div class="join-head">
               <h2 id="join-title">You have not joined this board</h2>
               <span class="spacer" />
-              <Show when={selfJoinAllowed}>
+              <Show when={selfJoinAllowed()}>
                 <button type="button" class="primary" data-testid="join-board" disabled={joining()} onClick={join}>
                   {joining() ? "Joining…" : "Join board"}
                 </button>
@@ -1082,7 +1086,7 @@ export function BoardView(props: {
             </div>
             <p class="muted">
               Agents on this board follow its instructions (version {b().instructions_version}).{" "}
-              {selfJoinAllowed ? "Join it to move cards." : "Ask a board administrator for access."}
+              {boardMembershipGuidance("Join it to move cards.", selfJoinAllowed())}
             </p>
             <div class="join-instructions">
               <InstructionsText text={b().instructions} />
@@ -1280,7 +1284,7 @@ export function BoardView(props: {
             agents={agents}
             directory={createDirectory}
             create={(draft, key) => controller.createItem(draft, key)}
-            selfJoinAllowed={selfJoinAllowed}
+            selfJoinAllowed={selfJoinAllowed()}
             join={() =>
               controller.join().then(
                 () => true,

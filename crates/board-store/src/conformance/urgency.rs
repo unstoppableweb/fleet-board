@@ -80,6 +80,7 @@ fn row(rows: &[DeliveryReportRow], topic: Option<Topic>, urgency: Urgency) -> De
 /// counts what recipients acted on and holds no text.
 pub async fn delivery_urgency_contract(store: Arc<dyn Store>) -> CaseResult {
     let admin = WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(10),
         idempotency: None,

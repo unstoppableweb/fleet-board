@@ -26,6 +26,7 @@ fn at(ctx: &WriteCtx, now: i64) -> WriteCtx {
 
 fn admin(now: i64) -> WriteCtx {
     WriteCtx {
+        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,
