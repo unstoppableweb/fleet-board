@@ -1672,8 +1672,8 @@ pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
 /// Runs on the writer connection under the job savepoint. The same transaction
 /// observes credential revocation and applies the mutation, so a request cannot
 /// outlive the authority of the token it originally authenticated with.
-pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
-    authorize_actor(conn, &ctx.actor, ctx.now)?;
+pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx, now: Timestamp) -> Result<()> {
+    authorize_actor(conn, &ctx.actor, now)?;
     if ctx
         .idempotency
         .as_ref()

@@ -3129,16 +3129,23 @@ fn feed(&self) -> EventFeed;
      comparisons on strings are bytewise (no locale collation); slug and
      status-name uniqueness is ASCII case-insensitive and enforced by the
      backend;
-  7. timestamps are integer milliseconds supplied by `WriteCtx.now` (the
-     backend never reads the clock, so tests are deterministic);
+  7. ordinary mutation timestamps are integer milliseconds supplied by
+     `WriteCtx.now`. For wiki reads, sample trusted time after acquiring the
+     reader. For wiki writes and board deletes, sample it after acquiring the
+     writer. Check expiry against the later of that time and the request
+     timestamp. This prevents a request that waited for a connection from
+     returning wiki text or counts, applying an edit, or replaying after expiry;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with.
-- **Conformance suite.** `board_store::conformance::run_all(factory)` is a
-  set of async test functions that take a fresh store from a factory. Each
-  backend has one integration test that calls it. It covers every method,
-  every conflict reason, the semantics above, and a concurrency test
+- **Conformance suite.** `board_store::conformance::run_all(factory)` and
+  `conformance_tests!` run the common cases on fresh stores, including wiki
+  limits, keyed replay and the nonempty vault guard. The macro generates
+  independent tests in the backend integration binary. The suite also
+  checks the semantics above and includes a concurrency test
   (N tasks, M concurrent claimers, every task claimed exactly once).
-  One agreed exception: the `query_items` time budget (`QueryBudget`) and
+  Wiki expiry and rollback cases use shared assertions but run separately.
+  They need backend fixtures for a deterministic transaction clock and an
+  event append failure. The `query_items` time budget (`QueryBudget`) and
   capacity wait (`QueryBusy`) have backend tests, not conformance cases,
   because no backend-neutral case can force them. §4 "Query items" gives
   the reason and names the tests.

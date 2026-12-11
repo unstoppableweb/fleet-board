@@ -4584,7 +4584,7 @@ impl Store for SqliteStore {
     async fn delete_board(&self, ctx: &WriteCtx, id: BoardId) -> Result<Written<u64>> {
         // A delete removes text: it runs alone in its
         // writer batch, as a comment delete does.
-        self.write_alone(ctx, move |m| {
+        self.write_job(ctx.clone(), true, db::authorize_write, move |m| {
             let _: Board = db::one(m.conn, "boards", id, "board")?;
             db::require_admin(m.conn, m.ctx, id)?;
             crate::wiki::require_empty(m.conn, id)?;

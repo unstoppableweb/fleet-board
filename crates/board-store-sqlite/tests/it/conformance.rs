@@ -18,8 +18,7 @@ use std::{
 use board_store::{
     StoreError,
     conformance::{
-        wiki_board_delete_contract, wiki_revision_byte_limits_contract,
-        wiki_revision_expiry_contract, wiki_revision_keyed_replay_contract,
+        wiki_board_delete_expiry_contract, wiki_revision_expiry_contract,
         wiki_revision_rollback_contract,
     },
 };
@@ -45,41 +44,31 @@ board_store::conformance_tests!(
 );
 
 #[tokio::test(flavor = "multi_thread")]
-async fn wiki_revision_keyed_replay() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
-    wiki_revision_keyed_replay_contract(store).await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn wiki_revision_expiry() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    let set_transaction_time = wiki_transaction_clock(&store);
+    wiki_revision_expiry_contract(store, set_transaction_time).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_board_delete_expiry() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    let set_transaction_time = wiki_transaction_clock(&store);
+    wiki_board_delete_expiry_contract(store, set_transaction_time).await?;
+    Ok(())
+}
+
+fn wiki_transaction_clock(store: &SqliteStore) -> impl FnMut(board_core::Timestamp) + use<> {
     let now = Arc::new(AtomicI64::new(0));
     let clock = Arc::clone(&now);
     board_store_sqlite::test_support::set_writer_clock(
-        &store,
+        store,
         Arc::new(move || board_core::Timestamp(clock.load(Ordering::SeqCst))),
     );
-    wiki_revision_expiry_contract(store, |at| now.store(at.0, Ordering::SeqCst)).await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn wiki_revision_byte_limits() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
-    wiki_revision_byte_limits_contract(store).await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn wiki_revision_board_delete_guard() -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
-    wiki_board_delete_contract(store).await?;
-    Ok(())
+    move |at| now.store(at.0, Ordering::SeqCst)
 }
 
 #[tokio::test(flavor = "multi_thread")]

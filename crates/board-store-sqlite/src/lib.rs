@@ -519,7 +519,7 @@ impl SqliteStore {
         self.write_job(
             ctx.clone(),
             false,
-            |conn, ctx, _| db::authorize_write(conn, ctx),
+            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
             f,
         )
         .await
@@ -537,7 +537,7 @@ impl SqliteStore {
         self.write_job(
             ctx.clone(),
             true,
-            |conn, ctx, _| db::authorize_write(conn, ctx),
+            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
             f,
         )
         .await

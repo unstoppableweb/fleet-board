@@ -941,6 +941,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Deletes a board and returns the number of deleted items. An authorized
     /// delete refuses a nonempty paired wiki vault without purging any pages.
+    /// Check credential expiry at transaction time before returning a wiki page count.
     async fn delete_board(
         &self,
         ctx: &WriteCtx,

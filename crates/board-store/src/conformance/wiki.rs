@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use board_core::{
-    ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, BoardId, ConflictReason, Cursor,
-    Fingerprint, IdempotencyKey, NewAgent, Timestamp, TokenDigest, WikiLimits, WikiPath,
+    ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, BoardId, BoardRole, ConflictReason,
+    Cursor, Fingerprint, IdempotencyKey, NewAgent, Timestamp, TokenDigest, WikiLimits, WikiPath,
     id::WikiPageId,
 };
 
 use super::{CaseResult, context, context_as, make_board};
-use crate::{EventFilter, Idempotency, Store, StoreError, WikiPageHead, WriteCtx, Written};
+use crate::{
+    EventFilter, ForbiddenReason, Idempotency, Store, StoreError, WikiPageHead, WriteCtx, Written,
+};
 
 struct Fixture {
     board: BoardId,
@@ -398,32 +400,22 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
     Ok(())
 }
 
-/// Requests stamped before expiry must fail if the transaction starts at expiry.
-#[doc(hidden)]
-pub async fn wiki_revision_expiry_contract(
-    store: Arc<dyn Store>,
-    mut set_transaction_time: impl FnMut(Timestamp),
-) -> CaseResult {
-    let request_time = Timestamp(5);
-    set_transaction_time(request_time);
-    let limits = WikiLimits::default();
-    let fixture = fixture(&store, "wiki-expiry-contract", limits).await?;
-    let Fixture {
-        board,
-        admin,
-        created,
-    } = &fixture;
-    let (board, page) = (*board, created.id);
+async fn expiring_context(
+    store: &dyn Store,
+    name: &str,
+    now: Timestamp,
+) -> CaseResult<(WriteCtx, Timestamp)> {
     let digest = TokenDigest::new([92; 32]);
     let editor = store
         .register_agent(
             &WriteCtx {
                 actor: ActorRef::LocalAdmin,
-                now: request_time,
-                ..admin.clone()
+                now,
+                idempotency: None,
+                surface: None,
             },
             NewAgent {
-                name: AgentName::parse("wiki-expiring-writer")?,
+                name: AgentName::parse(name)?,
                 parent: None,
                 ttl_secs: Some(60),
                 kind: AgentKind::Agent,
@@ -439,15 +431,32 @@ pub async fn wiki_revision_expiry_contract(
     let expires = editor
         .expires_at
         .ok_or_else(|| StoreError::Internal("wiki test agent has no expiry".into()))?;
-    let fresh = WriteCtx {
+    let ctx = WriteCtx {
         actor: ActorRef::Agent {
             agent: AgentRef::from(&editor),
             token_digest: digest,
         },
-        now: request_time,
+        now,
         idempotency: None,
         surface: None,
     };
+    Ok((ctx, expires))
+}
+
+/// Requests stamped before expiry must fail if the transaction starts at expiry.
+#[doc(hidden)]
+pub async fn wiki_revision_expiry_contract(
+    store: Arc<dyn Store>,
+    mut set_transaction_time: impl FnMut(Timestamp),
+) -> CaseResult {
+    let request_time = Timestamp(5);
+    set_transaction_time(request_time);
+    let limits = WikiLimits::default();
+    let fixture = fixture(&store, "wiki-expiry-contract", limits).await?;
+    let Fixture { board, created, .. } = &fixture;
+    let (board, page) = (*board, created.id);
+    let (fresh, expires) =
+        expiring_context(store.as_ref(), "wiki-expiring-writer", request_time).await?;
     store.join_board(&fresh, board).await?;
     let retry = keyed(fresh.clone(), "wiki.update", "expiry-edit", 22)?;
     let committed = store
@@ -506,6 +515,62 @@ pub async fn wiki_revision_expiry_contract(
         &[(1, "alpha")],
     )
     .await?;
+    Ok(())
+}
+
+/// Only a board admin with a current credential can receive the vault page count.
+#[doc(hidden)]
+pub async fn wiki_board_delete_expiry_contract(
+    store: Arc<dyn Store>,
+    mut set_transaction_time: impl FnMut(Timestamp),
+) -> CaseResult {
+    let request_time = Timestamp(5);
+    set_transaction_time(request_time);
+    let fixture = fixture(&store, "wiki-delete-expiry", WikiLimits::default()).await?;
+    let board = fixture.board;
+    let (expiring, expires) =
+        expiring_context(store.as_ref(), "wiki-expiring-admin", request_time).await?;
+    store.join_board(&expiring, board).await?;
+    assert!(matches!(
+        store.delete_board(&expiring, board).await,
+        Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { board: denied })) if denied == board
+    ));
+    let agent = expiring.actor.id().ok_or(StoreError::Unauthorized)?;
+    store
+        .add_member(
+            &fixture.admin,
+            board,
+            AgentLookup::Id(agent),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    let before = store.head().await?;
+    let with_key = keyed(expiring.clone(), "delete_board", "wiki-expiry-delete", 23)?;
+    for ctx in [&expiring, &with_key] {
+        assert!(matches!(
+            store.delete_board(ctx, board).await,
+            Err(StoreError::Conflict(ConflictReason::WikiVaultNotEmpty { board: denied, pages: 1 })) if denied == board
+        ));
+    }
+
+    set_transaction_time(expires);
+    let refused = [
+        matches!(
+            store.delete_board(&expiring, board).await,
+            Err(StoreError::Unauthorized)
+        ),
+        matches!(
+            store.delete_board(&with_key, board).await,
+            Err(StoreError::Unauthorized)
+        ),
+    ];
+    assert_eq!(
+        refused,
+        [true, true],
+        "expiry refusals for unkeyed and keyed delete"
+    );
+    assert_eq!(store.head().await?, before);
+    assert_state(store.as_ref(), &fixture, (&fixture.created, "alpha"), &[]).await?;
     Ok(())
 }
 
