@@ -14,9 +14,14 @@ use board_core::{
 use board_protocol::inbox::{
     ListInboxParams, MarkReadParams, ReadMessagesParams, SendMessageParams, SetSettingsParams,
 };
-use board_protocol::rpc::{SendMessageMethod, SetSettingsMethod};
+use board_protocol::rpc::{
+    GetCommentMethod, GetCommentParams, SendMessageMethod, SetSettingsMethod,
+};
 use futures::StreamExt as _;
 use std::collections::HashMap;
+use tokio::time::{Instant, timeout_at};
+
+const MENTION_PREVIEW_BUDGET: Duration = Duration::from_secs(5);
 
 fn params(app: &App, list: InboxList) -> ListInboxParams {
     ListInboxParams {
@@ -85,6 +90,7 @@ pub(super) async fn run(
             if app.json {
                 println!("{}", serde_json::to_string(&result)?);
             } else {
+                let preview_deadline = Instant::now() + MENTION_PREVIEW_BUDGET;
                 let mut senders = HashMap::new();
                 for message in result.messages {
                     let summary = MessageSummary::from(&message);
@@ -102,11 +108,29 @@ pub(super) async fn run(
                         "{}",
                         frame(&sender_name(client, message.sender, &mut senders).await)
                     );
-                    if comment.is_some()
-                        && message.topic == Some(Topic::Comment)
-                        && let Some(preview) = notification_body_preview(message.body.as_str())
-                    {
-                        println!("  Preview: {preview}");
+                    if let Some(comment) = comment {
+                        let preview = match message.topic {
+                            Some(Topic::Comment) => {
+                                notification_body_preview(message.body.as_str())
+                            }
+                            Some(Topic::Mentioned) if Instant::now() < preview_deadline => {
+                                match timeout_at(
+                                    preview_deadline,
+                                    client.call::<GetCommentMethod>(GetCommentParams { comment }),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(source)) if !source.is_deleted() && !source.redacted => {
+                                        notification_body_preview(source.body.as_str())
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(preview) = preview {
+                            println!("  Preview: {preview}");
+                        }
                     }
                     println!("{}", output::safe_block(message.body.as_str(), "  "));
                     if let Some(instructions) = message.instructions {
