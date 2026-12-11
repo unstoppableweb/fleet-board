@@ -1613,9 +1613,12 @@ combined encoded values of these headers, `Content-Type`, and `Content-Length`
 must not exceed 8,192 bytes. The server decodes the path once, then validates
 the decoded path.
 
-The route authenticates an agent before it reads the body. It checks the
-configured byte cap while reading, even without `Content-Length`. A body over
-the cap returns HTTP 413. No Store transaction stays open during the read.
+The route authenticates an agent before it reads the body. It refuses a
+declared length over the cap without reading the body. Without a declared
+length, it stops as soon as the bytes exceed the cap. Both cases return HTTP
+413. The body must arrive within 10 seconds or the route returns HTTP 408.
+Daemon shutdown cancels the read with HTTP 503. No Store transaction stays
+open during the read.
 The Store checks credentials and membership before it checks the revision or
 returns a keyed result. A non-member gets the existing `not_a_member` conflict.
 The Store checks the resulting page and vault byte caps, and
@@ -1624,8 +1627,10 @@ the body as the full page. `append` adds the body exactly, with no separator.
 A retry key binds the operation, board, target, expected revision, and body.
 An equal authorized retry returns the first result and writes no event.
 Success returns HTTP 200 with `{"ok":true,"result":{"id":"…","revision":2,"cursor":"…","replayed":false}}`.
-No response includes the path or Markdown. Only an authorized caller can
-receive the current revision in a revision conflict.
+No response includes the path or Markdown. An unrelated text deletion does
+not replace a successful wiki reply. A replay still checks the credential at
+handoff. Only an authorized caller can receive the current revision in a
+revision conflict.
 
 The manifest has an optional `limits.wiki_max_page_bytes` field for the active
 body and page cap. Set the daemon's limits at startup:
@@ -6212,6 +6217,9 @@ default is a later step.
     matches. The work is linear, and text with nothing that can start a
     token skips it. The web uses the same rules, and both sides run the
     shared vectors in `crates/board-core/tests/vectors/token-shape.json`.
+  - **Wiki writes:** The daemon checks the decoded page path, Markdown body,
+    and retry key. The Store also checks the assembled Markdown for append
+    before it saves the page or a revision.
   - **The error:** `invalid_request`, not retryable, `details: {"reason":
     "token_in_text", "field": "<path>"}`, and a message that names the field
     and says what to do (remove the token; if it is real, rotate it). The

@@ -5088,7 +5088,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Conflict(_) => "conflict",
         StoreError::Forbidden(_) => "forbidden",
         StoreError::LocalAdminRequired => "local_admin_required",
-        StoreError::Invalid(_) => "invalid",
+        StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
         StoreError::QueryBudget(_) => "query_budget",
@@ -5111,6 +5111,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         ),
         StoreError::LocalAdminRequired => admin_required(),
         StoreError::Invalid(message) => ApiError::invalid_request(message),
+        StoreError::TokenInText { field } => ApiError::token_in_text(field),
         StoreError::SnapshotRequired => {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }

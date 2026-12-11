@@ -165,7 +165,32 @@ pub async fn wiki_append_contract(store: Arc<dyn Store>) -> CaseResult {
         (&write.value, winning_text),
         &[(1, "alpha")],
     )
-    .await
+    .await?;
+
+    let limits = WikiLimits::default();
+    let path = WikiPath::parse("append-text-guard.md")?;
+    let initial = store
+        .create_wiki_page(winner, board, path.clone(), "bat_".into(), limits)
+        .await?;
+    let suffix = "aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dypq";
+    assert!(!board_core::holds_token(suffix));
+    assert!(board_core::holds_token(&format!("bat_{suffix}")));
+    let refused = store
+        .append_wiki_page(winner, board, initial.value.id, 1, suffix.into(), limits)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(StoreError::TokenInText {
+            field: "wiki.markdown"
+        })
+    ));
+    assert_eq!(store.head().await?, initial.cursor);
+    let current = store
+        .read_wiki_page(&winner.actor, board, &path, winner.now)
+        .await?;
+    assert_eq!(current.value.head.revision, 1);
+    assert_eq!(current.value.markdown, "bat_");
+    Ok(())
 }
 
 /// Two members edit one revision; only the winner can replay it, and only while authorized.

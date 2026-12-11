@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 
 use board_core::{EventBody, WikiLimits, WikiPath, limits::MAX_WIKI_PAGE_BYTES};
+use futures::StreamExt;
 use http::request::Builder;
 
 use super::*;
@@ -149,6 +150,94 @@ async fn raw_limit_with_and_without_content_length() -> TestResult {
             }
         }
     }
+    harness.finish().await
+}
+
+async fn refuse_unfinished_upload(chunked: bool) -> TestResult {
+    let harness = Harness::start().await?;
+    let board = create_board(&harness, "wiki-early-limit").await?;
+    let limit = usize::try_from(harness.board.wiki_limits().max_page_bytes())?;
+    let head = harness.board.store().head().await?;
+    let mut request = create(&board, "unfinished.md").header("Authorization", &harness.bearer);
+    let frames = if chunked {
+        vec![
+            Ok::<_, Infallible>(Frame::data(Bytes::from(vec![b'x'; limit]))),
+            Ok(Frame::data(Bytes::from_static(b"x"))),
+        ]
+    } else {
+        request = request.header("Content-Length", (limit + 1).to_string());
+        Vec::new()
+    };
+    let body = StreamBody::new(stream::iter(frames).chain(stream::pending()));
+    let response =
+        tokio::time::timeout(Duration::from_secs(5), harness.uds_raw(request.body(body)?))
+            .await
+            .map_err(|_| "the route waited for the rest of the oversized body")??;
+    let error = reply(response, StatusCode::PAYLOAD_TOO_LARGE).await?;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(harness.board.store().head().await?, head);
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn oversized_content_length_is_refused_before_reading_body() -> TestResult {
+    refuse_unfinished_upload(false).await
+}
+
+#[tokio::test]
+async fn oversized_chunked_body_is_refused_before_end_of_stream() -> TestResult {
+    refuse_unfinished_upload(true).await
+}
+
+#[tokio::test]
+async fn credential_shaped_wiki_inputs_are_refused_without_a_write() -> TestResult {
+    let harness = Harness::start().await?;
+    let board = create_board(&harness, "wiki-token-guard").await?;
+    let token = guard_token("plain");
+    let encoded_path = format!("b%2561t%255F{GUARD_BODY}.md");
+    let created = send_write(&harness, create(&board, "safe.md"), b"bat_").await?;
+    let page = created["result"]["id"].as_str().ok_or("missing page id")?;
+    for (request, markdown, field) in [
+        (create(&board, &encoded_path), "safe", "wiki.path"),
+        (create(&board, "new.md"), token.as_str(), "wiki.markdown"),
+        (
+            edit(&board, "replace", page, 1),
+            token.as_str(),
+            "wiki.markdown",
+        ),
+        (
+            edit(&board, "append", page, 1),
+            token.as_str(),
+            "wiki.markdown",
+        ),
+        (
+            create(&board, "key.md").header(KEY, &token),
+            "safe",
+            "idempotency_key",
+        ),
+        (
+            edit(&board, "append", page, 1).header(KEY, "guarded-append"),
+            GUARD_BODY,
+            "wiki.markdown",
+        ),
+    ] {
+        let head = harness.board.store().head().await?;
+        let response = harness
+            .uds(request.body(Full::new(Bytes::copy_from_slice(markdown.as_bytes())))?)
+            .await?;
+        let status = response.status();
+        let error: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_token_refused(status, &error, field, "wiki write");
+        assert_eq!(harness.board.store().head().await?, head);
+    }
+    let accepted = send_write(
+        &harness,
+        edit(&board, "append", page, 1).header(KEY, "guarded-append"),
+        b"example",
+    )
+    .await?;
+    assert_eq!(accepted["result"]["revision"], 2);
     harness.finish().await
 }
 

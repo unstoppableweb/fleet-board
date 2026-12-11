@@ -188,6 +188,11 @@ pub(crate) fn edit(
                 .map_err(db::error)?;
             check_page_bytes(text.len().saturating_add(suffix.len()), limits)?;
             text.push_str(suffix);
+            if board_core::holds_token(text.trim()) {
+                return Err(StoreError::TokenInText {
+                    field: "wiki.markdown",
+                });
+            }
             Cow::Owned(text)
         }
     };

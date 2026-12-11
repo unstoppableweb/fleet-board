@@ -2,9 +2,9 @@ use board_core::{
     BoardId, Fingerprint, IdempotencyKey, Surface, Timestamp, WikiPath, id::WikiPageId,
 };
 use board_protocol::{ApiError, wiki::WikiWriteResult};
-use board_store::{Idempotency, WriteCtx};
+use board_store::{Idempotency, StoreError, WriteCtx};
 
-use crate::{Authenticated, Board, map_store_error};
+use crate::{Authenticated, Board, board::token_refused, map_store_error};
 
 /// The page and revision addressed by a wiki write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,20 @@ impl Board {
             WikiWriteTarget::Replace(_, _) => "wiki.update",
             WikiWriteTarget::Append(_, _) => "wiki.append",
         };
+        if let WikiWriteTarget::Create(path) = &target
+            && board_core::holds_token(path.as_str())
+        {
+            return Err(token_refused(method, "wiki.path"));
+        }
+        if board_core::holds_token(markdown.trim()) {
+            return Err(token_refused(method, "wiki.markdown"));
+        }
+        if key
+            .as_ref()
+            .is_some_and(|key| board_core::holds_token(key.as_str()))
+        {
+            return Err(token_refused(method, "idempotency_key"));
+        }
         let context = WriteCtx {
             actor: auth.actor(),
             now: Timestamp::now(),
@@ -63,7 +77,10 @@ impl Board {
                     .await
             }
         }
-        .map_err(map_store_error)?;
+        .map_err(|error| match error {
+            StoreError::TokenInText { field } => token_refused(method, field),
+            error => map_store_error(error),
+        })?;
         Ok(WikiWriteResult {
             id: written.value.id,
             revision: written.value.revision,

@@ -2479,6 +2479,12 @@ pub enum StoreError {
     /// The request or its cross-entity references are invalid.
     #[error("invalid request: {0}")]
     Invalid(String),
+    /// A stored text field would contain an agent token.
+    #[error("remove the agent token from {field}")]
+    TokenInText {
+        /// Fixed schema field name, never caller text.
+        field: &'static str,
+    },
     /// The requested event cursor cannot be served; take a new snapshot.
     #[error("snapshot required")]
     SnapshotRequired,

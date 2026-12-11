@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Extension, Json,
@@ -44,21 +45,28 @@ pub(super) async fn write(
             "wiki page limit cannot fit on this platform",
         ));
     };
-    let markdown = match read_markdown(body, page_bytes, metadata.content_length).await {
+    let markdown = match receive_markdown(
+        body,
+        page_bytes,
+        metadata.content_length,
+        state.board.shutdown_receiver(),
+    )
+    .await
+    {
         Ok(markdown) => markdown,
         Err((status, error)) => return (status, Json(RpcResponse::Err(error))).into_response(),
     };
-    let store = state.board.store();
-    let generation = store.redaction_generation().finished;
-    let (result, note) = board_store::commit_note::scope(state.board.write_wiki(
-        &auth,
-        metadata.board,
-        metadata.target,
-        markdown,
-        metadata.key,
-        client_surface(&headers),
-    ))
-    .await;
+    let result = state
+        .board
+        .write_wiki(
+            &auth,
+            metadata.board,
+            metadata.target,
+            markdown,
+            metadata.key,
+            client_surface(&headers),
+        )
+        .await;
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;
     }
@@ -66,25 +74,22 @@ pub(super) async fn write(
         Ok(result) => result,
         Err(error) => return api_error(error),
     };
-    let last = if result.replayed {
+    if result.replayed {
         if let Some(gate) = &state.egress {
             gate.reply_held().await;
         }
         if let Err(error) = state.board.still_valid(&auth).await {
             return api_error(error);
         }
-        LastCheck::Replay(generation)
-    } else {
-        LastCheck::Committed {
-            expected: note.expected().unwrap_or(generation),
-            method: "wiki_write",
-        }
-    };
+    }
+    let replayed = result.replayed;
     let Ok(value) = serde_json::to_value(result) else {
         return api_error(ApiError::internal("response encoding failed"));
     };
     let mut response = Json(RpcResponse::Ok(value)).into_response();
-    response.extensions_mut().insert(last);
+    if replayed {
+        response.extensions_mut().insert(LastCheck::Credential);
+    }
     response
 }
 
@@ -184,6 +189,29 @@ fn parse_metadata(headers: &HeaderMap) -> Result<WriteMetadata, ApiError> {
         key,
         content_length,
     })
+}
+
+async fn receive_markdown(
+    body: Body,
+    limit: usize,
+    declared: Option<usize>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<String, InputError> {
+    tokio::select! {
+        biased;
+        () = super::wait_shutdown(shutdown) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::unavailable("the board daemon is shutting down", true),
+        )),
+        () = tokio::time::sleep(Duration::from_secs(10)) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            ApiError::new(
+                board_protocol::ErrorCode::Timeout,
+                "the request body did not arrive before the deadline",
+            ),
+        )),
+        result = read_markdown(body, limit, declared) => result,
+    }
 }
 
 async fn read_markdown(
