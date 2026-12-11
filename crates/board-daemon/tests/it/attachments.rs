@@ -1362,7 +1362,6 @@ async fn a_comment_delete_erases_its_exclusive_attachment_files() -> TestResult 
         .store()
         .delete_comment(
             &board_store::WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp::now(),
                 idempotency: None,
@@ -2356,7 +2355,6 @@ async fn a_file_published_before_a_failed_attachment_commit_is_erased() -> TestR
         .store()
         .delete_comment(
             &board_store::WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: Timestamp::now(),
                 idempotency: None,
@@ -2898,7 +2896,6 @@ async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult
         .store()
         .add_comment(
             &board_store::WriteCtx {
-                admin_grants_only: false,
                 actor: actor.clone(),
                 now: later,
                 idempotency: Some(board_store::Idempotency {

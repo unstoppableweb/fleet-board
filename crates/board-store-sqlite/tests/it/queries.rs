@@ -93,14 +93,12 @@ async fn waiting_order_pages_read_the_waiting_index()
     let store = SqliteStore::open(&path)?;
     let actor = crate::backend::test_actor(&store).await?;
     let ctx = |now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
         surface: None,
     };
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(1),
         idempotency: None,
@@ -302,14 +300,12 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
     let store = SqliteStore::open(&dir.path().join("merge.db"))?;
     let actor = crate::backend::test_actor(&store).await?;
     let ctx = |now| WriteCtx {
-        admin_grants_only: false,
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
         surface: None,
     };
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(1),
         idempotency: None,

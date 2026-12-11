@@ -177,7 +177,6 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
     ids.dedup();
     assert_eq!(ids.len(), 4);
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(300),
         idempotency: None,
@@ -311,7 +310,6 @@ pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
     ));
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(106),
         idempotency: None,
@@ -1263,7 +1261,6 @@ pub async fn inbox_notifications_contract(store: Arc<dyn Store>) -> CaseResult {
     let mut settings = store.get_settings().await?.value;
     settings.inbox.notify_self = true;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(200),
         idempotency: None,
@@ -1740,7 +1737,6 @@ pub(super) async fn human_context(store: &dyn Store, name: &str, now: i64) -> Ca
         bytes
     });
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,
@@ -1764,7 +1760,6 @@ pub(super) async fn human_context(store: &dyn Store, name: &str, now: i64) -> Ca
         .await?
         .value;
     Ok(WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef {
                 id: agent.id,
@@ -3766,7 +3761,6 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
     ));
 
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(550),
         idempotency: None,
@@ -4757,7 +4751,6 @@ async fn expiring_context(
     bytes[31] ^= tag;
     let token_digest = TokenDigest::new(bytes);
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,
@@ -4781,7 +4774,6 @@ async fn expiring_context(
         .await?
         .value;
     Ok(WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef {
                 id: agent.id,
@@ -5027,7 +5019,6 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     let before_card = store.get_item(active_task.id).await?.value.card;
     let admin_sweep = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: expires_at,
         idempotency: None,
@@ -5228,7 +5219,6 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
     store.mark_read(&asker_human, None).await?;
     let before_human_card = store.get_item(human_task.id).await?.value.card;
     let admin_human_sweep = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: human_expires_at,
         idempotency: None,
@@ -5345,7 +5335,6 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
     let before_field_refused = store.get_item(field_refused_task.id).await?.value.card;
 
     let admin_sweep = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: expires_at,
         idempotency: None,
@@ -5473,7 +5462,6 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         .board;
     store.join_board(&asker, board.id).await?;
     let admin_sweep = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: expires_at,
         idempotency: None,
@@ -6156,7 +6144,6 @@ pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResu
     let mut settings = store.get_settings().await?.value;
     settings.inbox.read_retention = 3600;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(100),
         idempotency: None,
@@ -6414,7 +6401,6 @@ pub async fn inbox_races_contract(store: Arc<dyn Store>) -> CaseResult {
     let a = context(store.as_ref(), 10).await?;
     let board = make_board(&store, "inbox-races", 10).await?;
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(20),
         idempotency: None,
@@ -6565,7 +6551,6 @@ pub async fn inbox_keyed_replay_and_settings_patch_contract(store: Arc<dyn Store
     );
 
     let admin = WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(100),
         idempotency: None,
@@ -6719,7 +6704,6 @@ pub async fn wait_target_expired_delivery_contract(store: Arc<dyn Store>) -> Cas
         store.join_board(member, board.id).await?;
     }
     let admin = |now: i64| WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
         idempotency: None,

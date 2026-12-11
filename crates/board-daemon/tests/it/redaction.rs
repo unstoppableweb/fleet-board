@@ -24,7 +24,6 @@ async fn agent(store: &dyn Store, name: &str, digest: u8) -> TestResult<WriteCtx
     let agent = store
         .register_agent(
             &WriteCtx {
-                admin_grants_only: false,
                 actor: ActorRef::LocalAdmin,
                 now: Timestamp(1),
                 idempotency: None,
@@ -45,7 +44,6 @@ async fn agent(store: &dyn Store, name: &str, digest: u8) -> TestResult<WriteCtx
         .await?
         .value;
     Ok(WriteCtx {
-        admin_grants_only: false,
         actor: ActorRef::Agent {
             agent: AgentRef::from(&agent),
             token_digest: TokenDigest::new([digest; 32]),

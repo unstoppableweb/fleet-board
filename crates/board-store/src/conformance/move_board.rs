@@ -1505,7 +1505,6 @@ pub async fn move_board_people_notifications_contract(store: Arc<dyn Store>) -> 
         )
         .await?;
     let local_admin = WriteCtx {
-        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp(73),
         idempotency: None,
@@ -1558,7 +1557,6 @@ async fn register_expiring_agent(
         bytes[index % bytes.len()] ^= byte;
     }
     let ctx = WriteCtx {
-        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp(50),
         idempotency: None,
@@ -1856,7 +1854,6 @@ pub async fn move_board_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         .cloned()
         .ok_or(StoreError::Unauthorized)?;
     let local_admin = WriteCtx {
-        admin_grants_only: false,
         actor: board_core::ActorRef::LocalAdminOnBehalfOf {
             agent: attributed_agent.clone(),
         },

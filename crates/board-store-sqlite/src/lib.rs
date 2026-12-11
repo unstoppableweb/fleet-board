@@ -50,7 +50,7 @@ const QUERY_READERS: usize = 2;
 const STATS_READERS: usize = 1;
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
-type Work = Box<dyn FnOnce(&Connection) -> Result<Outcome> + Send>;
+type Work = Box<dyn FnOnce(&Connection, bool) -> Result<Outcome> + Send>;
 struct Job {
     work: Work,
     now: i64,
@@ -214,6 +214,7 @@ struct Outcome {
 pub struct SqliteStore {
     store_id: StoreId,
     path: PathBuf,
+    admin_grants_only: Arc<AtomicBool>,
     sender: Option<mpsc::Sender<Job>>,
     writer: Option<thread::JoinHandle<()>>,
     feed: broadcast::Sender<Arc<Event>>,
@@ -348,6 +349,8 @@ impl SqliteStore {
             vacuum == db::PendingVacuum::Truncate,
             Arc::clone(&compaction),
         );
+        let admin_grants_only = Arc::new(AtomicBool::new(false));
+        let writer_grants = Arc::clone(&admin_grants_only);
         let writer = thread::Builder::new()
             .name("board-sqlite-writer".into())
             .spawn(move || {
@@ -359,6 +362,7 @@ impl SqliteStore {
                     &writer_probe,
                     &writer_redaction,
                     &writer_membership_revocation,
+                    &writer_grants,
                     writer_truncate,
                     writer_compaction,
                 );
@@ -371,6 +375,7 @@ impl SqliteStore {
             writer: Some(writer),
             feed,
             inbox_feed,
+            admin_grants_only,
             readers: Arc::new(Mutex::new(readers)),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
@@ -549,7 +554,7 @@ impl SqliteStore {
         let store_id = self.store_id;
         let writer_clock = self.writer_clock.clone();
         let (reply, receive) = oneshot::channel();
-        let work = Box::new(move |conn: &Connection| {
+        let work = Box::new(move |conn: &Connection, admin_grants_only| {
             db::authorize_write(conn, &ctx)?;
             if let Some(outcome) = db::replay(conn, &ctx)? {
                 return Ok(outcome);
@@ -558,6 +563,7 @@ impl SqliteStore {
             let mut mutation = db::Mutation {
                 conn,
                 ctx: &ctx,
+                admin_grants_only,
                 now_at_write,
                 events: Vec::new(),
                 inbox_events: Vec::new(),
@@ -651,6 +657,7 @@ fn writer_loop(
     commit_probe: &CommitProbeSlot,
     redaction: &RedactionCounters,
     membership_revocation: &RedactionCounters,
+    admin_grants_only: &AtomicBool,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
 ) {
@@ -690,6 +697,7 @@ fn writer_loop(
             }
             continue;
         }
+        let grants_require_admin = admin_grants_only.load(Ordering::Relaxed);
         let batch_now = batch.iter().map(|job| job.now).max();
         // Retention uses caller-supplied time, never wall-clock time, and
         // precedes replay lookup so an expired key can be used afresh.
@@ -710,7 +718,7 @@ fn writer_loop(
             continue;
         }
         let pruning = if let Some(now) = prune_at {
-            inbox::prune(conn, Timestamp(now))
+            inbox::prune(conn, Timestamp(now), grants_require_admin)
         } else {
             Ok(Vec::new())
         };
@@ -733,7 +741,7 @@ fn writer_loop(
                 fatal = Some(error.to_string());
                 Err(db::error(error))
             } else {
-                let result = (job.work)(conn);
+                let result = (job.work)(conn, grants_require_admin);
                 let cleanup = if result.is_ok() {
                     "RELEASE job"
                 } else {

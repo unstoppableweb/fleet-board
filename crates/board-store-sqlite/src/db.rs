@@ -1772,6 +1772,7 @@ pub(crate) fn remember(conn: &Connection, ctx: &WriteCtx, result: &Outcome) -> R
 pub(crate) struct Mutation<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) ctx: &'a WriteCtx,
+    pub(crate) admin_grants_only: bool,
     /// Writer-side timestamp computed when the job starts (`max(ctx.now, clock)`).
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
