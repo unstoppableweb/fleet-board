@@ -501,7 +501,7 @@ fn agent_names_fold_ascii_case_only_on_both_backends() -> TestResult {
 // PostgreSQL migration follows. Both backends state each table as the same
 // one-line facts: the columns in order (name, type, null rule, default,
 // identity, collation), the primary key, the foreign keys (with actions and
-// deferral), the indexes (name or constraint, uniqueness, keys with order,
+// deferral), the indexes (name or constraint, uniqueness, key order and collation,
 // predicate), the checks and the trigger count.
 
 /// `(SQLite, PostgreSQL)` text pairs, after [`norm`], that state the same
@@ -516,7 +516,7 @@ const EQUIVALENT: &[(&str, &str)] = &[
     ("redactedin0,1", "redacted=anyarray[0,1]"),
     (
         "json_extractdata,'$.data.message.ref.item'",
-        "data#>>'{data,message,ref,item}'",
+        "data::jsonb#>>'{data,message,ref,item}'",
     ),
 ];
 
@@ -549,35 +549,63 @@ fn differing_kinds(actual: &Facts, expected: &Facts) -> String {
     kinds.join(", ")
 }
 
-/// Lowercase SQL syntax without casts, white space, parentheses or identifier
-/// quotes. Preserve single-quoted literals, including doubled quotes.
+fn scalar_literal(token: &str) -> bool {
+    token.starts_with('\'') || token.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+fn cast_follows_literal(tokens: &[&str]) -> bool {
+    if let [prefix @ .., "(", value, ")"] = tokens {
+        return scalar_literal(value)
+            && prefix
+                .last()
+                .is_none_or(|&token| matches!(token, "(" | "[" | "," | "=" | "<" | ">"));
+    }
+    let Some((&last, before)) = tokens.split_last() else {
+        return false;
+    };
+    if last != "]" {
+        return scalar_literal(last);
+    }
+    let Some(open) = before.iter().rposition(|&token| token == "[") else {
+        return false;
+    };
+    open > 0
+        && before[open - 1].eq_ignore_ascii_case("ARRAY")
+        && before[open + 1..]
+            .iter()
+            .all(|token| *token == "," || scalar_literal(token))
+}
+
+/// Lowercase SQL syntax without literal casts, white space, parentheses or
+/// identifier quotes. Preserve single-quoted literals and expression casts.
 fn norm(text: &str) -> String {
     let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            quoted = !quoted;
-            out.push(c);
-        } else if quoted {
-            out.push(c);
-        } else if c == ':' && chars.peek() == Some(&':') {
-            chars.next();
-            while chars
-                .peek()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                chars.next();
-            }
-            // An array type ends in `[]`. A lone `]` closes an ARRAY literal,
-            // so it stays.
-            let mut rest = chars.clone();
-            if rest.next() == Some('[') && rest.next() == Some(']') {
-                chars = rest;
-            }
-        } else if !c.is_whitespace() && !matches!(c, '(' | ')' | '"') {
-            out.extend(c.to_lowercase());
+    let mut tokens: Vec<_> = ddl_tokens(text, false).map(|(_, token)| token).collect();
+    let mut at = 0;
+    while let Some(&token) = tokens.get(at) {
+        if let [":", ":", kind, rest @ ..] = &tokens[at..]
+            && kind
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && cast_follows_literal(&tokens[..at])
+        {
+            let length = if rest.starts_with(&["[", "]"]) { 5 } else { 3 };
+            drop(tokens.drain(at..at + length));
+            continue;
         }
+        match token {
+            "(" | ")" => (),
+            _ if token.starts_with('\'') => out.push_str(token),
+            _ => {
+                out.extend(
+                    token
+                        .chars()
+                        .filter(|&character| character != '"')
+                        .flat_map(char::to_lowercase),
+                );
+            }
+        }
+        at += 1;
     }
     out
 }
@@ -596,7 +624,7 @@ fn sorted(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
-const SQLITE_AUTOINCREMENT: &str = " increment=1 min=1 max=9223372036854775807 cycle=false";
+const SQLITE_AUTOINCREMENT: &str = " increment=1 min=1 max=9223372036854775807 cycle=false cache=1";
 
 fn column_line(
     name: &str,
@@ -639,12 +667,12 @@ fn postgres_foreign_key(row: &[String]) -> String {
     foreign_key_line(&row[..5], row[5] == "true", row[6] == "true")
 }
 
-/// One index key in a common form: normalized, with ` desc` kept.
-fn index_key(text: &str) -> String {
+/// Normalize the expression and keep its order and effective collation.
+fn index_key(text: &str, collation: &str) -> String {
     let (base, order) = text
         .strip_suffix(" desc")
         .map_or((text, ""), |base| (base, " desc"));
-    format!("{}{order}", as_sqlite(base))
+    format!("{}{order} collation={collation}", as_sqlite(base))
 }
 
 fn index_line(label: &str, unique: bool, keys: &[String], predicate: &str) -> String {
@@ -736,7 +764,11 @@ fn sqlite_checks(sql: &str) -> Vec<String> {
 }
 
 /// Tokens and byte offsets of SQLite DDL, excluding comments and white space.
-fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = (usize, &str)> {
+fn sqlite_ddl_tokens(sql: &str) -> impl Iterator<Item = (usize, &str)> {
+    ddl_tokens(sql, true)
+}
+
+fn ddl_tokens(mut sql: &str, bracket_identifiers: bool) -> impl Iterator<Item = (usize, &str)> {
     let length = sql.len();
     std::iter::from_fn(move || {
         loop {
@@ -764,7 +796,7 @@ fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = (usize, &str)> {
                         }
                     }
                 }
-                '[' => sql.find(']')? + 1,
+                '[' if bracket_identifiers => sql.find(']')? + 1,
                 _ if word(head) => sql.find(|character| !word(character)).unwrap_or(sql.len()),
                 _ => head.len_utf8(),
             };
@@ -942,15 +974,17 @@ fn sqlite_facts(
         .collect();
     let mut facts = Facts::new();
 
-    let mut columns = Vec::new();
-    for row in sqlite_rows(
+    let column_rows = sqlite_rows(
         db,
         "SELECT name, upper(type), \
                 CASE WHEN \"notnull\" OR pk > 0 THEN 'not null' ELSE 'null' END, \
                 coalesce(dflt_value, '') \
          FROM pragma_table_xinfo(?1) WHERE hidden = 0 ORDER BY cid",
         table,
-    )? {
+    )?;
+    let mut columns = Vec::new();
+    let mut text_columns = BTreeSet::new();
+    for row in &column_rows {
         let kind = match (table, row[0].as_str(), row[1].as_str()) {
             // Store the UTF-8 bytes because PostgreSQL text cannot hold NUL bytes.
             ("agents", "harness_ref", "TEXT") => "bytea",
@@ -960,6 +994,9 @@ fn sqlite_facts(
             (_, _, "BLOB") => "bytea",
             _ => return Err("unmapped SQLite column type".into()),
         };
+        if kind == "text" {
+            text_columns.insert(row[0].as_str());
+        }
         let tokens = declarations
             .get(&row[0].to_ascii_lowercase())
             .ok_or("missing SQLite column declaration")?;
@@ -1036,17 +1073,19 @@ fn sqlite_facts(
         )?;
         let mut keys = Vec::new();
         for key in &rows {
-            let base = match (key[0].as_str(), key[3].as_str()) {
+            let (base, collation) = match (key[0].as_str(), key[1].as_str(), key[3].as_str()) {
                 // shortcut: an expression key is read from the written list,
                 // so only a one-key expression index is supported. Another
                 // shape fails this test; split the list when one appears.
-                ("-2", _) if rows.len() == 1 => written.to_owned(),
-                ("-2", _) => return Err(format!("unsupported expression index {name}").into()),
-                (_, "NOCASE") => format!("lower({} COLLATE \"C\")", key[1]),
-                _ => key[1].clone(),
+                ("-2", _, _) if rows.len() == 1 => (written, ""),
+                ("-2", _, _) => return Err(format!("unsupported expression index {name}").into()),
+                (_, "name", "NOCASE") if table == "agents" => ("lower(name COLLATE \"C\")", ""),
+                (_, name, "BINARY") if text_columns.contains(name) => (name, "C"),
+                (_, name, "BINARY") => (name, ""),
+                (_, name, collation) => (name, collation),
             };
             let order = if key[2] == "1" { " desc" } else { "" };
-            keys.push(index_key(&format!("{base}{order}")));
+            keys.push(index_key(&format!("{base}{order}"), collation));
         }
         let label = if row[2] == "c" {
             named.insert(name.clone());
@@ -1091,7 +1130,8 @@ fn postgres_facts(
                 coalesce(pg_get_expr(d.adbin, d.adrelid), ''), \
                 a.attidentity::text, coalesce(co.collname::text, ''), \
                 coalesce(' increment=' || s.seqincrement || ' min=' || s.seqmin || \
-                         ' max=' || s.seqmax || ' cycle=' || s.seqcycle::text, '') \
+                         ' max=' || s.seqmax || ' cycle=' || s.seqcycle::text || \
+                         ' cache=' || s.seqcache, '') \
          FROM pg_attribute a \
          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
          LEFT JOIN pg_collation co ON co.oid = a.attcollation \
@@ -1152,9 +1192,13 @@ fn postgres_facts(
                 array_to_string(ARRAY( \
                     SELECT coalesce(a.attname::text, pg_get_indexdef(i.indexrelid, k, true)) \
                            || CASE WHEN (i.indoption[k - 1] & 1) = 1 THEN ' desc' ELSE '' END \
+                           || chr(9) || coalesce(co.collname::text, '') \
                     FROM generate_series(1, i.indnkeyatts) AS k \
                     LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid \
                          AND a.attnum = i.indkey[k - 1] AND a.attnum <> 0 \
+                    LEFT JOIN unnest(i.indcollation::oid[]) WITH ORDINALITY AS ic(oid, ord) \
+                         ON ic.ord = k AND a.attnum IS NOT NULL \
+                    LEFT JOIN pg_catalog.pg_collation co ON co.oid = ic.oid \
                     ORDER BY k), '|') \
          FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
          WHERE i.indrelid = $1 AND NOT i.indisprimary",
@@ -1166,7 +1210,13 @@ fn postgres_facts(
         } else {
             "(constraint)"
         };
-        let keys: Vec<String> = row[3].split('|').map(index_key).collect();
+        let keys: Vec<_> = row[3]
+            .split('|')
+            .map(|key| {
+                let (text, collation) = key.rsplit_once('\t').unwrap_or((key, ""));
+                index_key(text, collation)
+            })
+            .collect();
         index_line(label, row[1] == "true", &keys, &row[2])
     });
     facts.insert("indexes", sorted(indexes.collect()));
@@ -1177,10 +1227,10 @@ fn postgres_facts(
          WHERE conrelid = $1 AND contype = 'c'",
         relation,
     )?;
-    let checks = checks.concat().into_iter().map(|text| {
-        let text = norm(&text);
-        as_sqlite(text.strip_prefix("check").unwrap_or(&text))
-    });
+    let checks = checks
+        .concat()
+        .into_iter()
+        .map(|text| as_sqlite(text.strip_prefix("CHECK").unwrap_or(&text)));
     facts.insert("checks", sorted(checks.collect()));
 
     let triggers = postgres_rows(
@@ -1202,6 +1252,30 @@ fn parity_preserves_case_and_escapes_in_sql_literals() {
         norm("TOPIC = 'A ''B'' (::text)'") == "topic='A ''B'' (::text)'",
         "parity changed the contents of a quoted literal"
     );
+}
+
+#[test]
+fn parity_removes_only_literal_casts() {
+    for (cast, plain) in [
+        ("expires_at::integer IS NOT NULL", "expires_at IS NOT NULL"),
+        ("(expires_at + 1)::integer", "expires_at + 1"),
+        ("length('active')::integer", "length('active')"),
+        ("values_at[1]::integer", "values_at[1]"),
+        ("ARRAY[expires_at]::integer[]", "ARRAY[expires_at]"),
+    ] {
+        assert!(norm(cast) != norm(plain), "parity hid an expression cast");
+    }
+    for (cast, plain) in [
+        ("state = 'active'::text", "state = 'active'"),
+        (
+            "ARRAY['cli'::text, 'web'::text]::text[]",
+            "ARRAY['cli', 'web']",
+        ),
+        ("ARRAY[(0)::bigint, (1)::bigint]", "ARRAY[0, 1]"),
+        ("0::bigint", "0"),
+    ] {
+        assert!(norm(cast) == norm(plain), "parity kept a literal cast");
+    }
 }
 
 #[test]
@@ -1309,6 +1383,7 @@ fn parity_distinguishes_postgres_identity_sequence_options() -> TestResult {
         ("MINVALUE 0", "MINVALUE 1"),
         ("MAXVALUE 100", "MAXVALUE 9223372036854775807"),
         ("CYCLE", "NO CYCLE"),
+        ("CACHE 10", "CACHE 1"),
     ] {
         let alter = format!("ALTER TABLE {schema}.messages ALTER COLUMN seq SET");
         migrator
@@ -1325,6 +1400,45 @@ fn parity_distinguishes_postgres_identity_sequence_options() -> TestResult {
         assert!(
             postgres_facts(&mut migrator, schema, "messages", &named)? == expected,
             "the restored identity sequence does not match SQLite AUTOINCREMENT"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_index_key_collation_and_predicate_casts() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "agents")?;
+    assert!(
+        postgres_facts(&mut migrator, schema, "agents", &named)? == expected,
+        "agent facts do not match before the index changes"
+    );
+    for (keys, expiry, failure) in [
+        (
+            "expires_at, id COLLATE \"default\"",
+            "expires_at",
+            "parity missed a change to the index key collation",
+        ),
+        (
+            "expires_at, id",
+            "expires_at::integer",
+            "parity missed a narrowing cast in the index predicate",
+        ),
+    ] {
+        migrator
+            .batch_execute(&format!(
+                "DROP INDEX {schema}.agents_expiry_due; \
+                 CREATE INDEX agents_expiry_due ON {schema}.agents ({keys}) \
+                 WHERE state = 'active' AND {expiry} IS NOT NULL"
+            ))
+            .map_err(safe("replace the agent expiry index"))?;
+        let actual = postgres_facts(&mut migrator, schema, "agents", &named)?;
+        assert!(
+            differing_kinds(&actual, &expected) == "indexes",
+            "{failure}"
         );
     }
     Ok(())
