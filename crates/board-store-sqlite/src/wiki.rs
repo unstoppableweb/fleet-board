@@ -143,6 +143,7 @@ pub(crate) fn create(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Edit<'a> {
     Replace(&'a str),
     Append(&'a str),
