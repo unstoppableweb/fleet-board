@@ -61,7 +61,26 @@ BEGIN
 END;
 $guard$;
 
-REVOKE EXECUTE ON FUNCTION "__workspace__".guard_board_slug() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION "__workspace__".guard_board_slug() FROM PUBLIC CASCADE;
+
+DO $$
+DECLARE
+    grantee pg_catalog.name;
+BEGIN
+    FOR grantee IN
+        SELECT DISTINCT roles.rolname
+        FROM pg_catalog.pg_proc AS guard
+        CROSS JOIN LATERAL pg_catalog.aclexplode(guard.proacl) AS acl
+        JOIN pg_catalog.pg_roles AS roles ON roles.oid OPERATOR(pg_catalog.=) acl.grantee
+        WHERE guard.oid OPERATOR(pg_catalog.=) '"__workspace__".guard_board_slug()'::pg_catalog.regprocedure
+          AND acl.grantee OPERATOR(pg_catalog.<>) guard.proowner
+    LOOP
+        EXECUTE pg_catalog.format(
+            'REVOKE EXECUTE ON FUNCTION "__workspace__".guard_board_slug() FROM %I CASCADE', grantee
+        );
+    END LOOP;
+END;
+$$;
 
 CREATE TRIGGER boards_slug_not_alias_insert
 BEFORE INSERT ON "__workspace__".boards

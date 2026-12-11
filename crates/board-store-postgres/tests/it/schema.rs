@@ -961,7 +961,7 @@ fn current_workspaces_refuse_a_changed_slug_function() -> TestResult {
 }
 
 #[test]
-fn slug_locks_do_not_inherit_runtime_table_privileges() -> TestResult {
+fn slug_guards_do_not_inherit_runtime_privileges() -> TestResult {
     let workspace = Workspace::new()?;
     let schema = &workspace.schema;
     let mut runtime = workspace.runtime()?;
@@ -974,7 +974,9 @@ fn slug_locks_do_not_inherit_runtime_table_privileges() -> TestResult {
         .migrator()?
         .batch_execute(&format!(
             "ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} \
-             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role}, PUBLIC"
+             GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {role}, PUBLIC; \
+             ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} \
+             GRANT EXECUTE ON FUNCTIONS TO {role}"
         ))
         .map_err(safe("set workspace default grants"))?;
     migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -997,6 +999,17 @@ fn slug_locks_do_not_inherit_runtime_table_privileges() -> TestResult {
             "the runtime role accessed the internal slug locks"
         );
     }
+    runtime
+        .batch_execute("CREATE TEMP TABLE guard_fixture (slug pg_catalog.text)")
+        .map_err(safe("create the runtime temporary table"))?;
+    let attach = runtime.batch_execute(&format!(
+        "CREATE TRIGGER guard_fixture BEFORE INSERT ON pg_temp.guard_fixture \
+         FOR EACH ROW EXECUTE FUNCTION {schema}.guard_board_slug()"
+    ));
+    assert!(
+        sqlstate(attach).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+        "the runtime role attached the workspace guard function to a temporary table"
+    );
     Ok(())
 }
 
@@ -1004,6 +1017,27 @@ fn slug_locks_do_not_inherit_runtime_table_privileges() -> TestResult {
 fn current_workspaces_refuse_non_owner_slug_lock_privileges() -> TestResult {
     assert_current_workspace_refuses("GRANT DELETE ON {schema}.board_slug_locks TO PUBLIC")?;
     assert_current_workspace_refuses("GRANT UPDATE (slug) ON {schema}.board_slug_locks TO PUBLIC")
+}
+
+#[test]
+fn current_workspaces_refuse_non_owner_slug_guard_execute() -> TestResult {
+    assert_current_workspace_refuses(
+        "GRANT EXECUTE ON FUNCTION {schema}.guard_board_slug() TO PUBLIC",
+    )
+}
+
+#[test]
+fn current_workspaces_require_slug_guard_definer_privileges() -> TestResult {
+    for change in [
+        "REVOKE SELECT ON {schema}.board_slug_locks FROM CURRENT_USER",
+        "REVOKE INSERT ON {schema}.board_slug_locks FROM CURRENT_USER",
+        "REVOKE UPDATE ON {schema}.board_slug_locks FROM CURRENT_USER",
+        "REVOKE SELECT ON {schema}.boards FROM CURRENT_USER",
+        "REVOKE SELECT ON {schema}.board_aliases FROM CURRENT_USER",
+    ] {
+        assert_current_workspace_refuses(change)?;
+    }
+    Ok(())
 }
 
 fn assert_current_workspace_refuses(change: &str) -> TestResult {

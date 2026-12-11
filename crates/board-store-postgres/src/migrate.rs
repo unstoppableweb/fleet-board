@@ -176,12 +176,30 @@ SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text,
               AND p.prokind OPERATOR(pg_catalog.=) 'f'::pg_catalog."char"
               AND p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog."char"
               AND p.proparallel OPERATOR(pg_catalog.=) 'u'::pg_catalog."char"
+              AND p.proowner OPERATOR(pg_catalog.=) n.nspowner
+              AND p.proowner OPERATOR(pg_catalog.=) locks.relowner
+              AND pg_catalog.has_table_privilege(p.proowner, locks.oid, 'SELECT')
+              AND pg_catalog.has_table_privilege(p.proowner, locks.oid, 'INSERT')
+              AND pg_catalog.has_table_privilege(p.proowner, locks.oid, 'UPDATE')
+              AND pg_catalog.has_table_privilege(p.proowner, boards.oid, 'SELECT')
+              AND pg_catalog.has_table_privilege(p.proowner, aliases.oid, 'SELECT')
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.aclexplode(coalesce(
+                      p.proacl, pg_catalog.acldefault('f'::pg_catalog."char", p.proowner)
+                  )) AS acl WHERE acl.grantee OPERATOR(pg_catalog.<>) p.proowner
+              )
               AND p.prosrc COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) $2::pg_catalog.text
               AND coalesce(p.proconfig OPERATOR(pg_catalog.=)
                            ARRAY['search_path=""']::pg_catalog.text[], false))::pg_catalog.text]
 FROM pg_catalog.pg_proc p
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace
 JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang
+JOIN pg_catalog.pg_class locks ON locks.relnamespace OPERATOR(pg_catalog.=) n.oid
+  AND locks.relname OPERATOR(pg_catalog.=) 'board_slug_locks'::pg_catalog.name
+JOIN pg_catalog.pg_class boards ON boards.relnamespace OPERATOR(pg_catalog.=) n.oid
+  AND boards.relname OPERATOR(pg_catalog.=) 'boards'::pg_catalog.name
+JOIN pg_catalog.pg_class aliases ON aliases.relnamespace OPERATOR(pg_catalog.=) n.oid
+  AND aliases.relname OPERATOR(pg_catalog.=) 'board_aliases'::pg_catalog.name
 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
   AND p.proname OPERATOR(pg_catalog.=) 'guard_board_slug'::pg_catalog.name
 UNION ALL
