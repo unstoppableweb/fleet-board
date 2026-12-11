@@ -66,6 +66,7 @@ export function WaitingSection(p: {
   controller: ItemController;
   track: () => void;
   write: Write;
+  beginWrite: () => () => void;
   agents: Accessor<Agent[] | undefined>;
   self: string | null;
   account: Identity;
@@ -311,6 +312,7 @@ export function WaitingSection(p: {
                 openAttachment={p.openAttachment}
                 closed={() => entry()?.why ?? closedWhy()}
                 compactClosed
+                beginWrite={p.beginWrite}
                 submit={async (answers, key) => {
                   // The form never sends without the group's id (it is the guard); kept typed here too.
                   if (h.waitId === undefined) throw new Error("These questions have no wait id.");

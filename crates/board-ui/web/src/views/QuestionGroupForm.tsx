@@ -40,6 +40,8 @@ export interface QuestionGroupFormProps {
   asker?: string;
   /** Sends the answers with an idempotency key; resolves once written, throws on a refusal. */
   submit: (answers: WaitAnswer[], key: string) => Promise<void>;
+  /** Keeps the item pane open through the answer and its inline result. */
+  beginWrite?: () => () => void;
   /**
    * Why the form is closed, when the wait was answered, cleared or replaced
    * meanwhile ("Answered by @x"); null while it can be answered.
@@ -133,6 +135,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
     const key = keys.for(`${p.waitId ?? ""}\n${draftText(p.questions, draft())}`);
     setBusy(true);
     setError(null);
+    const done = p.beginWrite?.();
     p.submit(answers, key).then(
       () => {
         keys.settle();
@@ -151,7 +154,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
         }
         setError(err instanceof Error && err.message !== "" ? redactText(`Could not send the answers: ${err.message}`) : "Could not send the answers.");
       },
-    );
+    ).finally(done);
   };
 
   const fields = (): JSX.Element => (

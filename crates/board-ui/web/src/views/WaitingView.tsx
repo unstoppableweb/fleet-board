@@ -399,6 +399,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       if (toPane) toPaneFocus();
       return;
     }
+    if (paneWork() > 0) return;
     const { key, hash } = rowAddress(row.card);
     pick = { key, card: row.card };
     // Narrow, the item takes the page: the focus goes with it. Opening it from the list adds a history

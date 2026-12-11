@@ -289,6 +289,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
   const [writing, setWriting] = createSignal(0);
   props.busy?.(() => writing() + controller.uploadCount);
+  const beginWrite = (): (() => void) => {
+    setWriting((n) => n + 1);
+    return () => void setWriting((n) => n - 1);
+  };
   const [now, setNow] = createSignal(Date.now());
   const [notice, setNotice] = createSignal<string | null>(null);
   const [retrying, setRetrying] = createSignal(false);
@@ -523,7 +527,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     const mark = props.membershipMark();
     setNotice(null);
     busy(true);
-    setWriting((n) => n + 1);
+    const done = beginWrite();
     return run()
       .then(
         () => true,
@@ -534,7 +538,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       )
       .finally(() => {
         busy(false);
-        setWriting((n) => n - 1);
+        done();
       });
   };
 
@@ -806,6 +810,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     controller={controller}
                     track={track}
                     write={write}
+                    beginWrite={beginWrite}
                     agents={props.agents}
                     self={props.self}
                     account={props.account ?? "signed-in"}
