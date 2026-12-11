@@ -2134,6 +2134,12 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   await expect(panel.locator('[data-testid="comment"]')).toHaveCount(105);
   // Older comments were prepended above the newest page.
   await expect(panel.locator('[data-testid="comment-body"]').last()).toHaveText(firstPage[firstPage.length - 1] ?? "");
+  // The comment list pages on its own cursor (50 a page): Load older stays until its last page is in.
+  for (let extra = 0; extra < 2; extra += 1) {
+    // Idle (enabled) or gone: the button may leave while the last page loads.
+    await expect.poll(() => more.evaluateAll((els) => els.length === 0 || els[0]?.getAttribute("aria-disabled") !== "true")).toBe(true);
+    if ((await more.count()) > 0) await more.click({ timeout: 2000 }).catch(() => undefined);
+  }
   await expect(more).toHaveCount(0);
   await expect(panel.locator('[data-testid="comment-post"]')).toBeEnabled();
   expect(commentWrites).toBe(0);
