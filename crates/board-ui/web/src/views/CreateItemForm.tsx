@@ -45,6 +45,7 @@ export interface CreateItemFormProps {
   /** The `@` autocomplete for the description, when the daemon parses mentions. */
   directory: MentionDirectory | undefined;
   create: (draft: CreateDraft, key: string) => Promise<CreateResult>;
+  selfJoinAllowed: boolean;
   /** Joins the board (the view's join), so a non-member can create without leaving the form. */
   join: () => Promise<boolean>;
   onCreated: (item: ItemCard) => void;
@@ -173,8 +174,10 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       const failure = result.error;
       if (isApiError(failure) && failure.code === "unauthorized") props.onUnauthorized();
       else if (result.notMember) {
-        setNeedsJoin(true);
-        setError(`Join the board to create a ${noun}; your draft is kept.`);
+        setNeedsJoin(props.selfJoinAllowed);
+        setError(props.selfJoinAllowed
+          ? `Join the board to create a ${noun}; your draft is kept.`
+          : "Ask a board administrator for access. Your draft is kept.");
       }
       // The app shows its own "not allowed" toast for every 403.
       else if (isApiError(failure) && failure.code === "forbidden") setError(`You are not allowed to create a ${noun} here.`);
@@ -215,7 +218,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
           {(message) => (
             <p class="notice error" role="alert" data-testid="create-error">
               {message()}{" "}
-              <Show when={needsJoin()}>
+              <Show when={needsJoin() && props.selfJoinAllowed}>
                 <button
                   type="button"
                   class="tool"

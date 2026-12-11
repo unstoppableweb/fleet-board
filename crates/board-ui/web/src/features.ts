@@ -7,6 +7,10 @@ import { ATTACHMENTS_FEATURE, SUBSCRIPTION_LEVELS_FEATURE, type Manifest } from 
 /** The manifest feature behind task dependencies and the blocked badge. */
 export const DEPENDENCIES_FEATURE = "task.dependencies";
 
+export function allowsBoardSelfJoin(features?: readonly string[]): boolean {
+  return !features?.includes("board.join_requires_grant");
+}
+
 export function hasDependencies(manifest: Manifest | null): boolean {
   return manifest?.features.includes(DEPENDENCIES_FEATURE) ?? false;
 }

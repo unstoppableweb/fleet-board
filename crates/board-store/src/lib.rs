@@ -1222,10 +1222,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Reads an item and its detail from one consistent snapshot.
     async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>, StoreError>;
 
-    /// Reads an item and checks membership of its board in the same snapshot.
+    /// Resolves and reads an item in one snapshot. Requires membership of
+    /// its current board and, for a board-qualified reference, the named board.
     async fn get_item_for_member(
         &self,
-        item: ItemId,
+        item: &ItemRef,
         member: AgentId,
     ) -> Result<Snapshot<ItemDetail>, StoreError> {
         let _ = (item, member);
@@ -1603,11 +1604,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Comment>, StoreError>;
 
-    /// Lists comments in the requested order if the agent is a member of the
-    /// item's board. The membership check and page use the same snapshot.
+    /// Resolves an item and lists comments in the same snapshot. Requires
+    /// membership of the current board and any board named in the reference.
     async fn list_comments_for_member(
         &self,
-        item: ItemId,
+        item: &ItemRef,
         page: PageRequest,
         newest_first: bool,
         member: AgentId,

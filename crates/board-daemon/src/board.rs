@@ -567,14 +567,21 @@ impl Board {
         }
     }
 
-    async fn resolve_hosted_read_item(&self, item: &ItemRef) -> Result<ItemId, ApiError> {
-        self.store
-            .resolve_item(item)
-            .await
-            .map_err(|error| match error {
-                StoreError::Invalid(_) => map_store_error(StoreError::NotFound { what: "item" }),
-                error => map_hosted_read_error(error, "item"),
-            })
+    /// Gives hosted agents the same membership guidance for RPC and uploads.
+    pub fn membership_error(&self, actor: &ActorRef, mut error: ApiError) -> ApiError {
+        if self.hosted_read_member(actor).is_some()
+            && matches!(
+                error.conflict_reason(),
+                Some(board_core::ConflictReason::NotAMember { .. })
+            )
+        {
+            error.message =
+                "agent is not a member of the board; ask a board administrator for access".into();
+            if let Some(Value::Object(details)) = &mut error.details {
+                details.insert("self_join_allowed".into(), Value::Bool(false));
+            }
+        }
+        error
     }
 
     /// Whether `/mcp` is served.
@@ -653,6 +660,11 @@ impl Board {
         }
         if self.mcp_events {
             manifest.features.push(feature::MCP_EVENTS.to_owned());
+        }
+        if self.hosted_read_scope {
+            manifest
+                .features
+                .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
         manifest
     }
@@ -1261,20 +1273,11 @@ impl Board {
         // Boxed: the method match is the largest state in this future, and
         // every transport awaits `dispatch` (clippy::large_futures).
         let result = Box::pin(self.dispatch_body(body, &ctx, key_fingerprint)).await;
-        let result = result.map_err(|mut error| {
-            if is_mutating
-                && self.hosted_read_member(&ctx.actor).is_some()
-                && matches!(
-                    error.conflict_reason(),
-                    Some(board_core::ConflictReason::NotAMember { .. })
-                )
-            {
-                error.message =
-                    "agent is not a member of the board; ask a board administrator for access"
-                        .into();
-            }
-            error
-        });
+        let result = if is_mutating {
+            result.map_err(|error| self.membership_error(&ctx.actor, error))
+        } else {
+            result
+        };
         let result = result.map(|mut value| {
             if matches!(
                 method.as_str(),
@@ -3026,9 +3029,8 @@ impl Board {
             }
             RequestBody::GetItem(params) => {
                 let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
-                    let item = self.resolve_hosted_read_item(&params.item).await?;
                     self.store
-                        .get_item_for_member(item, member)
+                        .get_item_for_member(&params.item, member)
                         .await
                         .map_err(|error| map_hosted_read_error(error, "item"))?
                 } else {
@@ -3914,9 +3916,8 @@ impl Board {
             RequestBody::ListComments(params) => {
                 let comments = if let Some(member) = self.hosted_read_member(&ctx.actor) {
                     let page = page_request(params.limit, params.after)?;
-                    let item = self.resolve_hosted_read_item(&params.item).await?;
                     self.store
-                        .list_comments_for_member(item, page, params.newest_first, member)
+                        .list_comments_for_member(&params.item, page, params.newest_first, member)
                         .await
                         .map_err(|error| map_hosted_read_error(error, "item"))?
                 } else {

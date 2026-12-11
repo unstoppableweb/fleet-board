@@ -5727,11 +5727,15 @@ impl Store for SqliteStore {
     }
     async fn get_item_for_member(
         &self,
-        id: ItemId,
+        item: &ItemRef,
         member: AgentId,
     ) -> Result<Snapshot<ItemDetail>> {
-        self.read(move |conn, store| queries::item_snapshot(conn, store, id, Some(member)))
-            .await
+        let item = item.clone();
+        self.read(move |conn, store| {
+            let id = queries::item_for_member(conn, &item, member)?;
+            queries::item_snapshot(conn, store, id, Some(member))
+        })
+        .await
     }
     async fn find_items(
         &self,
@@ -6776,12 +6780,14 @@ impl Store for SqliteStore {
     }
     async fn list_comments_for_member(
         &self,
-        id: ItemId,
+        item: &ItemRef,
         page: PageRequest,
         newest_first: bool,
         member: AgentId,
     ) -> Result<Page<Comment>> {
+        let item = item.clone();
         self.read(move |conn, store| {
+            let id = queries::item_for_member(conn, &item, member)?;
             if newest_first {
                 queries::comments_newest_first(conn, store, id, &page, Some(member))
             } else {

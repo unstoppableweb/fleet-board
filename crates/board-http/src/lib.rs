@@ -1268,7 +1268,7 @@ async fn upload_attachment(
             }
             response
         }
-        Err(error) => attachment_upload_error(error),
+        Err(error) => attachment_upload_error(state.board.membership_error(&actor, error)),
     }
 }
 

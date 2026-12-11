@@ -62,9 +62,31 @@ pub(crate) fn status(
         .ok_or(StoreError::NotFound { what: "status" })
 }
 pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
+    item_with_board(conn, reference).map(|(id, _)| id)
+}
+
+pub(crate) fn item_for_member(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    if let ItemRef::Id(id) = reference {
+        return Ok(*id);
+    }
+    let (id, board) = item_with_board(conn, reference).map_err(|error| match error {
+        StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
+        error => error,
+    })?;
+    if let Some(board) = board {
+        db::require_board_member(conn, board, member)?;
+    }
+    Ok(id)
+}
+
+fn item_with_board(conn: &Connection, reference: &ItemRef) -> Result<(ItemId, Option<BoardId>)> {
     if let ItemRef::Id(id) = reference {
         let _: ItemDetail = db::one(conn, "items", id, "item")?;
-        return Ok(*id);
+        return Ok((*id, None));
     }
     if let ItemRef::Number(board, number) = reference {
         // The board resolves as every ref's does (`resolve_board`); the
@@ -84,6 +106,7 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
         return id
             .ok_or(StoreError::NotFound { what: "item" })?
             .parse()
+            .map(|id| (id, Some(board)))
             .map_err(db::invalid);
     }
     if let ItemRef::Key(board, key) = reference {
@@ -100,6 +123,7 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
         return id
             .ok_or(StoreError::NotFound { what: "item" })?
             .parse()
+            .map(|id| (id, Some(board)))
             .map_err(db::invalid);
     }
     Err(StoreError::Internal(

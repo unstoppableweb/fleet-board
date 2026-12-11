@@ -53,6 +53,7 @@ import type { PropertyTarget } from "./properties/target";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
 import { countEdits, registerDraft } from "../navGuard";
+import { allowsBoardSelfJoin } from "../features";
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
@@ -278,6 +279,7 @@ function itemNotice(item: string, text: string): void {
 }
 
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
+  const selfJoinAllowed = (): boolean => allowsBoardSelfJoin(props.features);
   const ref = `${props.boardId}#${props.number}`;
   const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
   const store = controller.store;
@@ -504,7 +506,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
     if (isNotMember(error)) {
       props.refusedNotMember(mark);
-      setNotice(`Join this board to ${what}.`);
+      setNotice(selfJoinAllowed() ? `Join this board to ${what}.` : "Ask a board administrator for access.");
       return;
     }
     if (errorReason(error) === "admin_required" || errorReason(error) === "owner_only") props.refusedNotAdmin?.(mark);
@@ -616,7 +618,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       }
       if (isNotMember(error)) {
         props.refusedNotMember(props.membershipMark());
-        setNotice("Join this board to attach files.");
+        setNotice(selfJoinAllowed() ? "Join this board to attach files." : "Ask a board administrator for access.");
         return true;
       }
       // The app shows its "Not allowed" toast for a 403.
@@ -765,10 +767,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         </Show>
         <Show when={props.member() === false}>
           <div class="notice join item-join" data-testid="item-join">
-            <span>Join this board to edit, comment on or subscribe to this item.</span>
-            <Button variant="primary" size="sm" disabled={props.joining()} onClick={() => props.join()}>
-              {props.joining() ? "Joining…" : "Join board"}
-            </Button>
+            <span>{selfJoinAllowed() ? "Join this board to edit, comment on or subscribe to this item." : "Ask a board administrator for access."}</span>
+            <Show when={selfJoinAllowed()}>
+              <Button variant="primary" size="sm" disabled={props.joining()} onClick={() => props.join()}>
+                {props.joining() ? "Joining…" : "Join board"}
+              </Button>
+            </Show>
           </div>
         </Show>
         <Switch>

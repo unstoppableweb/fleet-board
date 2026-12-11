@@ -2824,6 +2824,7 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(denied["error"]["details"]["reason"], "not_a_member");
         assert_eq!(denied["error"]["details"]["board"], board_id.as_str());
+        assert_eq!(denied["error"]["details"]["self_join_allowed"], false);
         assert_eq!(
             denied["error"]["message"],
             "agent is not a member of the board; ask a board administrator for access"
@@ -2873,9 +2874,77 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_moved_item_aliases_require_membership_of_both_boards() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    for slug in ["move-source", "move-target"] {
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, created) = h
+        .rpc(json!({"method":"create_item","params":{"kind":"task","board":"move-source","title":"Moved item","key":"moved"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let item = created["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":item,"to_board":"move-target"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, registered) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"alias-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let agent = &registered["result"]["agent"]["id"];
+    let token = registered["result"]["token"]
+        .as_str()
+        .ok_or("missing agent token")?;
+    let grant = |board: &str| json!({"method":"add_member","params":{"board":board,"agent":agent}});
+    let (status, _) = h.rpc_as(false, None, grant("move-target")).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let reads = |item: &str| {
+        [
+            json!({"method":"get_item","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item,"newest_first":true}}),
+        ]
+    };
+    for request in reads(item) {
+        let (status, _) = h.rpc_as(true, Some(token), request).await?;
+        assert_eq!(status, StatusCode::OK);
+    }
+    for alias in ["move-source#1", "move-source/moved"] {
+        for (restricted, absent) in reads(alias).into_iter().zip(reads("move-source/absent")) {
+            let denied = h.rpc_as(true, Some(token), restricted).await?;
+            let missing = h.rpc_as(true, Some(token), absent).await?;
+            assert_eq!(denied.0, StatusCode::NOT_FOUND);
+            assert_eq!(denied, missing);
+        }
+    }
+    let (status, _) = h.rpc_as(false, None, grant("move-source")).await?;
+    assert_eq!(status, StatusCode::OK);
+    for alias in ["move-source#1", "move-source/moved"] {
+        for request in reads(alias) {
+            let (status, _) = h.rpc_as(true, Some(token), request).await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_read_scope_preserves_local_authority_and_default_reads() -> TestResult {
     for scoped in [false, true] {
-        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, scoped).await?;
+        let h = Harness::start_gated(Some(1024), None, "127.0.0.1:0", McpMode::Off, None, scoped)
+            .await?;
         let (status, registered) = h
             .rpc_as(
                 false,
@@ -2890,6 +2959,19 @@ async fn direct_read_scope_preserves_local_authority_and_default_reads() -> Test
         let token = registered["result"]["token"]
             .as_str()
             .ok_or("missing agent token")?;
+        let bearer = format!("Bearer {token}");
+        let hello = h
+            .tcp("/api/v1/hello", &[("Authorization", &bearer)])
+            .await?;
+        assert_eq!(hello.status(), StatusCode::OK);
+        let hello: Welcome =
+            serde_json::from_slice(&hello.into_body().collect().await?.to_bytes())?;
+        assert_eq!(
+            hello
+                .manifest
+                .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT),
+            scoped
+        );
         let (status, _) = h
             .rpc(json!({"method":"create_board","params":{"slug":"local-reads"}}))
             .await?;
@@ -2916,16 +2998,41 @@ async fn direct_read_scope_preserves_local_authority_and_default_reads() -> Test
             let (status, _) = h.rpc_as(false, None, on_behalf).await?;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
-        if !scoped {
-            let (status, denied) = h
-                .rpc_as(
-                    true,
-                    Some(token),
-                    json!({"method":"add_comment","params":{"item":"local-reads#1","body":"Local comment"}}),
-                )
-                .await?;
-            assert_eq!(status, StatusCode::CONFLICT);
-            assert_eq!(denied["error"]["details"]["reason"], "not_a_member");
+        let (status, denied) = h
+            .rpc_as(
+                true,
+                Some(token),
+                json!({"method":"add_comment","params":{"item":"local-reads#1","body":"Local comment"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(denied["error"]["details"]["reason"], "not_a_member");
+        let mut upload = upload_request(
+            "local-reads#1",
+            "test.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?;
+        upload
+            .headers_mut()
+            .insert("Host", h.address.to_string().parse()?);
+        upload
+            .headers_mut()
+            .insert("Authorization", bearer.parse()?);
+        let rejected = send(TcpStream::connect(h.address).await?, upload).await?;
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let rejected: Value =
+            serde_json::from_slice(&rejected.into_body().collect().await?.to_bytes())?;
+        assert_eq!(rejected, denied);
+        if scoped {
+            assert_eq!(denied["error"]["details"]["self_join_allowed"], false);
+        } else {
+            assert!(
+                denied["error"]["details"]
+                    .get("self_join_allowed")
+                    .is_none()
+            );
             let board_id = denied["error"]["details"]["board"]
                 .as_str()
                 .ok_or("missing board id in conflict")?;
