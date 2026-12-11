@@ -108,8 +108,9 @@ impl Workspace {
     pub(crate) fn grant_runtime_access(&self) -> Result<(), String> {
         self.migrator()?
             .batch_execute(&format!(
-                "GRANT SELECT ON {schema}.meta TO {runtime}; \
-                 GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.agents, \
+                "GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO {runtime}; \
+                 REVOKE SELECT ON {schema}.migration_lock FROM {runtime}; \
+                 GRANT INSERT, UPDATE, DELETE ON {schema}.agents, \
                      {schema}.events, {schema}.messages, {schema}.inbox_events TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,

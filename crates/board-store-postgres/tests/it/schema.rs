@@ -12,7 +12,7 @@ use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId};
 use board_store_postgres::{
     CURRENT_VERSION, MigrateError, RuntimeOpenError, migrate, open_runtime,
 };
-use postgres::{Client, Config, NoTls};
+use postgres::{Client, Config, NoTls, error::SqlState};
 
 use crate::{
     fixture::{Workspace, sqlstate},
@@ -708,6 +708,49 @@ fn concurrent_migrators_override_repeatable_read_and_read_only_defaults() -> Tes
 }
 
 #[test]
+fn runtime_open_rejects_ddl_committed_while_it_waits() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let meta = format!("{schema}.meta");
+    let mut holder = workspace.migrator()?;
+    let mut runtime = workspace.runtime()?;
+    runtime
+        .batch_execute("SET default_transaction_isolation TO 'repeatable read'")
+        .map_err(safe("set the runtime isolation default"))?;
+    thread::scope(|scope| -> TestResult {
+        let mut ddl = holder.transaction().map_err(safe("start schema change"))?;
+        ddl.batch_execute(&format!("ALTER TABLE {meta} DROP CONSTRAINT meta_pkey"))
+            .map_err(safe("drop the metadata primary key"))?;
+        let open = scope.spawn(move || open_runtime(&mut runtime, schema));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let waited = loop {
+            let waiting: bool = ddl
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                     WHERE relation = $1::pg_catalog.text::pg_catalog.regclass \
+                       AND locktype = 'relation' AND mode = 'AccessShareLock' AND NOT granted)",
+                    &[&meta],
+                )
+                .map_err(safe("check whether runtime open is waiting"))?
+                .try_get(0)
+                .map_err(safe("read the runtime lock check"))?;
+            if waiting || open.is_finished() || Instant::now() >= deadline {
+                break waiting;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        ddl.commit().map_err(safe("commit the schema change"))?;
+        assert!(waited, "runtime open did not wait for the schema change");
+        assert_eq!(
+            open.join().map_err(|_| "the runtime open thread stopped")?,
+            Err(RuntimeOpenError::MetadataUnreadable),
+            "runtime open accepted the schema after the primary key was dropped"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn a_contended_migration_times_out_and_can_retry() -> TestResult {
     let workspace = Workspace::new()?;
     let schema = workspace.schema.as_str();
@@ -975,15 +1018,32 @@ fn runtime_open_checks_the_explicit_workspace_and_preserves_session_settings() -
         open_runtime(&mut workspace.runtime()?, schema),
         Ok(expected)
     );
+    let denied = runtime
+        .query_one(&format!("SELECT count(*) FROM {}.meta", other.schema), &[])
+        .err()
+        .ok_or("the other workspace allowed the runtime to read its metadata")?;
+    assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+    let server_message = denied
+        .as_db_error()
+        .ok_or("the permission error did not come from PostgreSQL")?
+        .message();
+    let error = open_runtime(&mut runtime, &other.schema)
+        .expect_err("runtime open accepted a workspace without access");
+    assert_eq!(error, RuntimeOpenError::MetadataUnreadable);
+    let rendered = format!("{error:?} {error}");
+    assert!(
+        !rendered.contains(&other.schema),
+        "error exposed the schema name"
+    );
+    assert!(
+        !rendered.contains(server_message),
+        "error exposed the server message"
+    );
+    assert!(error.source().is_none(), "error exposed a driver source");
     assert_eq!(
-        open_runtime(&mut runtime, &other.schema),
+        open_runtime(&mut runtime, &format!("{schema}_missing")),
         Err(RuntimeOpenError::MetadataUnreadable)
     );
-    let missing = format!("{schema}_missing");
-    let error = open_runtime(&mut runtime, &missing).expect_err("a missing schema was accepted");
-    assert_eq!(error, RuntimeOpenError::MetadataUnreadable);
-    assert!(!format!("{error:?} {error}").contains(&missing));
-    assert!(error.source().is_none());
     assert_eq!(
         open_runtime(&mut runtime, "invalid.schema"),
         Err(RuntimeOpenError::InvalidSchemaName)

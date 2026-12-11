@@ -13,5 +13,8 @@ defend against a hostile owner. Rules, policies, table access method, and
 inheritance are controlled by the owner.
 
 `open_runtime` uses the same verifier in a read-only transaction. It checks
-one explicit workspace and returns its stored identity. It does not run
-migrations or require access to the migration lock table.
+one explicit workspace and returns its stored identity. The runtime role
+needs read access to the workspace tables. The verifier takes `ACCESS SHARE`
+locks on those tables before it reads the catalog and metadata, so it sees
+changes from any `ACCESS EXCLUSIVE` lock holder it had to wait for. It does
+not run migrations or require access to the migration lock table.

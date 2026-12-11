@@ -606,6 +606,8 @@ table|labels|r|p|false|false
 table|statuses|r|p|false|false
 "#;
 
+const SCHEMA_FACTS: [&str; 3] = [V1_FACTS, V2_FACTS, V3_FACTS];
+
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
 /// idempotent migration after a commit error.
@@ -885,16 +887,31 @@ pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result
     Ok(())
 }
 
+pub(crate) fn lock_runtime_tables(
+    transaction: &mut Transaction<'_>,
+    schema: &str,
+) -> Result<(), MigrateError> {
+    let tables = SCHEMA_FACTS
+        .iter()
+        .flat_map(|facts| facts.lines())
+        .filter_map(|fact| fact.strip_prefix("table|")?.split_once('|'))
+        .map(|(table, _)| format!("ONLY \"{schema}\".\"{table}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    transaction.batch_execute(&format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"))?;
+    Ok(())
+}
+
 pub(crate) fn verify_schema(
     transaction: &mut Transaction<'_>,
     schema: &str,
     meta: &str,
     version: &str,
 ) -> Result<StoreId, MigrateError> {
-    let (query, version_two, version_three) = match version {
-        "1" => (V1_CATALOG_FACTS, "", ""),
-        "2" => (V2_CATALOG_FACTS, V2_FACTS, ""),
-        "3" => (V3_CATALOG_FACTS, V2_FACTS, V3_FACTS),
+    let (query, facts) = match version {
+        "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
+        "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
+        "3" => (V3_CATALOG_FACTS, &SCHEMA_FACTS[..]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let rows = transaction.query(query, &[&schema])?;
@@ -902,11 +919,9 @@ pub(crate) fn verify_schema(
         .iter()
         .map(|row| row.try_get::<_, Vec<String>>(0))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut expected: Vec<Vec<&str>> = V1_FACTS
-        .trim()
-        .lines()
-        .chain(version_two.trim().lines())
-        .chain(version_three.trim().lines())
+    let mut expected: Vec<Vec<&str>> = facts
+        .iter()
+        .flat_map(|facts| facts.trim().lines())
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();

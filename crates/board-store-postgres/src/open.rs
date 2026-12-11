@@ -6,8 +6,8 @@ use board_core::StoreId;
 use postgres::{Client, IsolationLevel};
 
 use crate::migrate::{
-    CURRENT_VERSION, MigrateError, check_server_settings, set_verifier_settings, valid_schema_name,
-    verify_schema,
+    CURRENT_VERSION, MigrateError, check_server_settings, lock_runtime_tables,
+    set_verifier_settings, valid_schema_name, verify_schema,
 };
 
 /// Why a runtime session could not read a current workspace's identity.
@@ -45,7 +45,9 @@ impl std::error::Error for RuntimeOpenError {}
 /// Supply an idle PostgreSQL 17 connection to a UTF8 database as the
 /// provisioned runtime role. The notice callback must not log server text.
 /// Run this blocking check off Tokio worker threads. It uses a read-only
-/// transaction and does not change session settings or run migrations.
+/// transaction and does not change session settings or run migrations. It
+/// locks the workspace tables against exclusive DDL before taking fresh
+/// catalog and metadata snapshots. It needs read access to those tables.
 ///
 /// The verifier detects accidental changes to the workspace. It does not
 /// defend against a hostile schema owner or establish writer ownership.
@@ -61,7 +63,7 @@ pub fn open_runtime(client: &mut Client, schema: &str) -> Result<StoreId, Runtim
 
     let mut transaction = client
         .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
+        .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(true)
         .start()
         .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
@@ -71,6 +73,8 @@ pub fn open_runtime(client: &mut Client, schema: &str) -> Result<StoreId, Runtim
         _ => RuntimeOpenError::MetadataUnreadable,
     })?;
     set_verifier_settings(&mut transaction).map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
+    lock_runtime_tables(&mut transaction, schema)
+        .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
     let store_id = verify_schema(
         &mut transaction,
         schema,
