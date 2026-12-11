@@ -1892,6 +1892,24 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(wiki::unavailable())
     }
 
+    /// Appends exact UTF-8 bytes, with no separator, at the required revision.
+    /// The update authorization, retention, size and event rules apply to the
+    /// resulting page. Check the revision and join the text inside the write
+    /// transaction. A retry is bound to the append operation and its suffix,
+    /// not the resulting page text.
+    async fn append_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        expected_revision: u64,
+        suffix: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>, StoreError> {
+        let _ = (ctx, board, page, expected_revision, suffix, limits);
+        Err(wiki::unavailable())
+    }
+
     /// Reads current Markdown by exact path in one board vault. Check the
     /// credential and current board read access in the same snapshot before
     /// returning the page. Local task reads do not require membership. Check

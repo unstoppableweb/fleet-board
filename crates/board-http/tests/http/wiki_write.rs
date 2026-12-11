@@ -1,0 +1,326 @@
+use std::convert::Infallible;
+
+use board_core::{EventBody, WikiLimits, WikiPath, limits::MAX_WIKI_PAGE_BYTES};
+use http::request::Builder;
+
+use super::*;
+
+const PATH: &str = "/api/v1/wiki/write";
+const OPERATION: &str = "X-Board-Wiki-Operation";
+const BOARD: &str = "X-Board-Wiki-Board";
+const PAGE_PATH: &str = "X-Board-Wiki-Path";
+const PAGE: &str = "X-Board-Wiki-Page";
+const REVISION: &str = "X-Board-Wiki-Expected-Revision";
+const KEY: &str = "X-Board-Idempotency-Key";
+
+fn write(board: &str, operation: &str) -> Builder {
+    Request::builder()
+        .method("POST")
+        .uri(PATH)
+        .header("Host", "localhost")
+        .header("Content-Type", "text/markdown")
+        .header(OPERATION, operation)
+        .header(BOARD, board)
+}
+
+fn create(board: &str, path: &str) -> Builder {
+    write(board, "create").header(PAGE_PATH, path)
+}
+
+fn edit(board: &str, operation: &str, page: &str, revision: u64) -> Builder {
+    write(board, operation)
+        .header(PAGE, page)
+        .header(REVISION, revision.to_string())
+}
+
+async fn create_board(harness: &Harness, slug: &str) -> TestResult<String> {
+    let (status, reply) = harness
+        .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(reply["result"]["board"]["id"]
+        .as_str()
+        .ok_or("missing board id")?
+        .to_owned())
+}
+
+async fn reply(response: Response<Incoming>, expected: StatusCode) -> TestResult<Value> {
+    assert_eq!(response.status(), expected);
+    Ok(serde_json::from_slice(
+        &response.into_body().collect().await?.to_bytes(),
+    )?)
+}
+
+async fn send_write(
+    harness: &Harness,
+    request: Builder,
+    markdown: &'static [u8],
+) -> TestResult<Value> {
+    reply(
+        harness
+            .uds(request.body(Full::new(Bytes::from_static(markdown)))?)
+            .await?,
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn refuse(
+    harness: &Harness,
+    request: Builder,
+    markdown: &'static [u8],
+    status: StatusCode,
+) -> TestResult<Value> {
+    let head = harness.board.store().head().await?;
+    let response = harness
+        .uds(request.body(Full::new(Bytes::from_static(markdown)))?)
+        .await?;
+    let error = reply(response, status).await?;
+    assert_eq!(error["ok"], false);
+    assert_eq!(harness.board.store().head().await?, head);
+    Ok(error)
+}
+
+#[tokio::test]
+async fn raw_limit_with_and_without_content_length() -> TestResult {
+    let defaults = WikiLimits::default();
+    let limits = WikiLimits::new(
+        MAX_WIKI_PAGE_BYTES,
+        defaults.max_prior_revisions(),
+        defaults.max_vault_bytes(),
+        defaults.max_import_pages(),
+    )?;
+    let harness =
+        Harness::start_configured(None, None, "127.0.0.1:0", McpMode::Off, None, limits).await?;
+    let welcome = harness.uds(get("/api/v1/hello")?).await?;
+    assert_eq!(welcome.status(), StatusCode::OK);
+    let welcome: Welcome =
+        serde_json::from_slice(&welcome.into_body().collect().await?.to_bytes())?;
+    assert!(welcome.manifest.has_feature("wiki.write"));
+    assert_eq!(
+        welcome
+            .manifest
+            .limits
+            .and_then(|limits| limits.wiki_max_page_bytes),
+        Some(MAX_WIKI_PAGE_BYTES)
+    );
+    let board = create_board(&harness, "wiki-limit").await?;
+    let limit = usize::try_from(MAX_WIKI_PAGE_BYTES)?;
+    for chunked in [false, true] {
+        for extra in [0, 1] {
+            let head = harness.board.store().head().await?;
+            let mut bytes = "é".repeat(limit / 2).into_bytes();
+            bytes.extend(std::iter::repeat_n(b'x', extra));
+            let bytes = Bytes::from(bytes);
+            let builder = create(&board, &format!("limit-{chunked}-{extra}.md"));
+            let response = if chunked {
+                let split = limit / 2 + 1;
+                let frames = [
+                    Ok::<_, Infallible>(Frame::data(bytes.slice(..split))),
+                    Ok(Frame::data(bytes.slice(split..))),
+                ];
+                harness
+                    .uds_raw(
+                        builder
+                            .header("Authorization", &harness.bearer)
+                            .body(StreamBody::new(stream::iter(frames)))?,
+                    )
+                    .await?
+            } else {
+                harness
+                    .uds(
+                        builder
+                            .header("Content-Length", bytes.len().to_string())
+                            .body(Full::new(bytes))?,
+                    )
+                    .await?
+            };
+            if extra == 0 {
+                assert_eq!(
+                    reply(response, StatusCode::OK).await?["result"]["revision"],
+                    1
+                );
+            } else {
+                assert_eq!(
+                    reply(response, StatusCode::PAYLOAD_TOO_LARGE).await?["error"]["code"],
+                    "invalid_request"
+                );
+                assert_eq!(harness.board.store().head().await?, head);
+            }
+        }
+    }
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn shared_rpc_limit_is_unchanged() -> TestResult {
+    let harness = Harness::start().await?;
+    let head = harness.board.store().head().await?;
+    for (length, status) in [
+        (2_097_152, StatusCode::OK),
+        (2_097_153, StatusCode::BAD_REQUEST),
+    ] {
+        let mut bytes = br#"{"method":"whoami","params":{}}"#.to_vec();
+        bytes.resize(length, b' ');
+        let response = harness
+            .uds(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Host", "localhost")
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(bytes)))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        assert_eq!(harness.board.store().head().await?, head);
+    }
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn metadata_and_access_refusals_do_not_write() -> TestResult {
+    let harness = Harness::start().await?;
+    let board = create_board(&harness, "wiki-metadata").await?;
+    let head = harness.board.store().head().await?;
+    let body = StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>());
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness.uds_raw(create(&board, "auth.md").body(body)?),
+    )
+    .await??;
+    reply(response, StatusCode::UNAUTHORIZED).await?;
+    assert_eq!(harness.board.store().head().await?, head);
+
+    for request in [
+        create(&board, "duplicate.md").header(PAGE_PATH, "different.md"),
+        create(&board, "mixed.md").header(REVISION, "1"),
+        create(&board, "malformed%GG.md"),
+        create(&board, &"m".repeat(8 * 1024)),
+    ] {
+        refuse(&harness, request, b"valid text", StatusCode::BAD_REQUEST).await?;
+    }
+    refuse(
+        &harness,
+        create(&board, "invalid.md"),
+        b"\xff",
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+
+    let (_, registered) = harness
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"wiki-outsider"}}),
+        )
+        .await?;
+    let token = registered["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?;
+    let denied = refuse(
+        &harness,
+        create(&board, "outside.md").header("Authorization", format!("Bearer {token}")),
+        b"valid text",
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(denied["error"]["details"]["reason"], "not_a_member");
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn create_replace_and_append_use_guarded_keyed_writes() -> TestResult {
+    let harness = Harness::start().await?;
+    let board = create_board(&harness, "wiki-writing").await?;
+    let other = create_board(&harness, "wiki-other").await?;
+    let before = harness.board.store().head().await?;
+    let created = send_write(&harness, create(&board, "caf%C3%A9%252Fnotes.md"), b"first").await?;
+    let page = created["result"]["id"].as_str().ok_or("missing page id")?;
+    assert_eq!(created["result"]["revision"], 1);
+    assert!(created["result"].get("path").is_none());
+    let replaced = send_write(&harness, edit(&board, "replace", page, 1), b"second\n").await?;
+    assert_eq!(replaced["result"]["revision"], 2);
+
+    let append = || edit(&board, "append", page, 2).header(KEY, "wiki-append");
+    let appended = send_write(&harness, append(), b"third\n").await?;
+    assert_eq!(appended["result"]["revision"], 3);
+    assert_eq!(appended["result"]["replayed"], false);
+    assert!(appended["result"].get("markdown").is_none());
+    let head = harness.board.store().head().await?;
+    let replay = send_write(&harness, append(), b"third\n").await?;
+    assert_eq!(replay["result"]["revision"], 3);
+    assert_eq!(replay["result"]["cursor"], appended["result"]["cursor"]);
+    assert_eq!(replay["result"]["replayed"], true);
+    assert_eq!(harness.board.store().head().await?, head);
+
+    let changed = refuse(&harness, append(), b"different\n", StatusCode::CONFLICT).await?;
+    assert_eq!(
+        changed["error"]["details"]["reason"],
+        "idempotency_key_reused"
+    );
+    let changed_operation = refuse(
+        &harness,
+        edit(&board, "replace", page, 2).header(KEY, "wiki-append"),
+        b"third\n",
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(
+        changed_operation["error"]["details"]["reason"],
+        "idempotency_key_reused"
+    );
+    let stale = refuse(
+        &harness,
+        edit(&board, "replace", page, 1),
+        b"stale",
+        StatusCode::CONFLICT,
+    )
+    .await?;
+    assert_eq!(
+        stale["error"]["details"]["reason"],
+        "wiki_revision_mismatch"
+    );
+    assert_eq!(stale["error"]["details"]["current_revision"], 3);
+    let wrong_board = refuse(
+        &harness,
+        edit(&other, "append", page, 3),
+        b"wrong",
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    assert!(wrong_board["error"]["details"]["current_revision"].is_null());
+
+    let actor = harness.board.authenticate(&harness.token).await?.actor();
+    let path = WikiPath::parse("café%2Fnotes.md")?;
+    let snapshot = harness
+        .board
+        .store()
+        .read_wiki_page(&actor, board.parse()?, &path, Timestamp::now())
+        .await?;
+    assert_eq!(snapshot.value.markdown, "second\nthird\n");
+    let events = harness
+        .board
+        .store()
+        .events_after(&before, &EventFilter::default(), 10)
+        .await?;
+    assert_eq!(events.len(), 3);
+    assert!(matches!(
+        events[0].body,
+        EventBody::WikiPageCreated { revision: 1, .. }
+    ));
+    assert!(matches!(
+        events[1].body,
+        EventBody::WikiPageUpdated { revision: 2, .. }
+    ));
+    assert!(matches!(
+        events[2].body,
+        EventBody::WikiPageUpdated { revision: 3, .. }
+    ));
+
+    let (status, _) = harness.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let revoked = refuse(&harness, append(), b"third\n", StatusCode::UNAUTHORIZED).await?;
+    assert!(revoked.get("result").is_none());
+    harness.finish().await
+}

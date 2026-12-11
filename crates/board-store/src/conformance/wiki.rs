@@ -118,6 +118,56 @@ async fn assert_edit_event(
     Ok(())
 }
 
+/// Two appenders start at one revision. Only one suffix fits and commits.
+#[doc(hidden)]
+pub async fn wiki_append_contract(store: Arc<dyn Store>) -> CaseResult {
+    let limits = WikiLimits::new(7, 1, 100, 10)?;
+    let fixture = fixture(&store, "wiki-append-contract", limits).await?;
+    let board = fixture.board;
+    let page = fixture.created.id;
+    let first = context_as(store.as_ref(), "wiki-first-appender", 3).await?;
+    let second = context_as(store.as_ref(), "wiki-second-appender", 3).await?;
+    store.join_board(&first, board).await?;
+    store.join_board(&second, board).await?;
+    let before = store.head().await?;
+    let (first_result, second_result) = tokio::join!(
+        store.append_wiki_page(&first, board, page, 1, "é".into(), limits),
+        store.append_wiki_page(&second, board, page, 1, "ø".into(), limits),
+    );
+    let (winner, winning_text, write, stale) = match (first_result, second_result) {
+        (Ok(write), stale) => (&first, "alphaé", write, stale),
+        (stale, Ok(write)) => (&second, "alphaø", write, stale),
+        _ => return Err(StoreError::Internal("neither wiki append succeeded".into())),
+    };
+    assert!(matches!(
+        stale,
+        Err(StoreError::Conflict(ConflictReason::WikiRevisionMismatch {
+            current_revision: 2
+        }))
+    ));
+    assert_edit_event(
+        store.as_ref(),
+        before,
+        &write,
+        board,
+        winner,
+        ["alpha", winning_text],
+    )
+    .await?;
+    let over_limit = store
+        .append_wiki_page(winner, board, page, 2, "!".into(), limits)
+        .await;
+    assert!(matches!(over_limit, Err(StoreError::Invalid(_))));
+    assert_eq!(store.head().await?, write.cursor);
+    assert_state(
+        store.as_ref(),
+        &fixture,
+        (&write.value, winning_text),
+        &[(1, "alpha")],
+    )
+    .await
+}
+
 /// Two members edit one revision; only the winner can replay it, and only while authorized.
 #[doc(hidden)]
 pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseResult {
