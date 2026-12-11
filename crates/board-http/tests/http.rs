@@ -109,6 +109,7 @@ impl Harness {
             "127.0.0.1:0",
             McpMode::Events,
             Some(gate),
+            false,
         ))
     }
 
@@ -124,6 +125,7 @@ impl Harness {
             "127.0.0.1:0",
             McpMode::EventsTuned(tuning),
             Some(gate),
+            false,
         ))
     }
 
@@ -202,6 +204,7 @@ impl Harness {
             "127.0.0.1:0",
             McpMode::Off,
             Some(gate),
+            false,
         ))
     }
 
@@ -211,7 +214,15 @@ impl Harness {
         bind: &str,
         mcp: McpMode,
     ) -> TestResult<Self> {
-        Self::start_gated(attachment_max_bytes, presence_window, bind, mcp, None).await
+        Self::start_gated(
+            attachment_max_bytes,
+            presence_window,
+            bind,
+            mcp,
+            None,
+            false,
+        )
+        .await
     }
 
     async fn start_gated(
@@ -220,6 +231,7 @@ impl Harness {
         bind: &str,
         mcp: McpMode,
         egress: Option<Arc<board_http::test_support::EgressGate>>,
+        hosted_read_scope: bool,
     ) -> TestResult<Self> {
         let temp = tempfile::Builder::new()
             .prefix("fb-http-")
@@ -244,6 +256,9 @@ impl Harness {
             Some(window) => Board::with_presence_window(store, meta, window),
             None => Board::new(store, meta),
         };
+        if hosted_read_scope {
+            board = board.with_hosted_read_scope(true);
+        }
         let upload_admitted = UploadHold::default();
         if let Some(max_bytes) = attachment_max_bytes {
             let blobs = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
@@ -2636,6 +2651,217 @@ async fn delivery_report_is_local_administrator_only() -> TestResult {
     assert_eq!(status, StatusCode::OK, "delivery_report failed");
     assert_eq!(result["result"]["acted_window_secs"], 600);
     h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (status, registered) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"direct-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let agent = registered["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("missing agent id")?;
+    let token = registered["result"]["token"]
+        .as_str()
+        .ok_or("missing agent token")?;
+
+    let mut board_id = Value::Null;
+    for slug in ["a-ungranted", "z-granted"] {
+        let (status, board) = h
+            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        board_id = board["result"]["board"]["id"].clone();
+        let (status, _) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":slug,"title":"Test item"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({
+                "method":"add_member","params":{"board":"z-granted","agent":agent}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    for member in [Value::Null, json!(false), json!(true)] {
+        let (status, listed) = h
+            .rpc_as(
+                true,
+                Some(token),
+                json!({
+                    "method":"list_boards","params":{"limit":1,"member":member}
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["result"]["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(listed["result"]["items"][0]["id"], board_id);
+        assert!(listed["result"]["next"].is_null());
+    }
+
+    let write =
+        |item: &str| json!({"method":"add_comment","params":{"item":item,"body":"Member comment"}});
+    let mut spoofed = write("z-granted#1");
+    spoofed["meta"] = json!({"on_behalf_of":agent});
+    let (status, _) = h.rpc_as(true, Some(token), spoofed).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, added) = h.rpc_as(true, Some(token), write("z-granted#1")).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(added["result"]["comment"]["author"]["id"], agent);
+
+    let reads = |slug: &str| {
+        let item = format!("{slug}#1");
+        [
+            json!({"method":"get_board","params":{"board":slug}}),
+            json!({"method":"get_item","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item,"newest_first":true}}),
+        ]
+    };
+    for (index, request) in reads("z-granted").into_iter().enumerate() {
+        let (status, result) = h.rpc_as(true, Some(token), request).await?;
+        assert_eq!(status, StatusCode::OK);
+        match index {
+            0 => assert_eq!(result["result"]["board"]["id"], board_id),
+            1 => assert_eq!(result["result"]["item"]["title"], "Test item"),
+            _ => {
+                let comments = result["result"]["items"]
+                    .as_array()
+                    .ok_or("missing comments")?;
+                assert_eq!(comments.len(), 1);
+                assert_eq!(comments[0]["id"], added["result"]["comment"]["id"]);
+                assert_eq!(comments[0]["author"]["id"], agent);
+                assert_eq!(comments[0]["body"], "Member comment");
+            }
+        }
+    }
+    for slug in ["a-ungranted", "z-granted"] {
+        if slug == "z-granted" {
+            let (status, _) = h
+                .rpc_as(
+                    false,
+                    None,
+                    json!({
+                        "method":"remove_member","params":{"board":slug,"agent":agent}
+                    }),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+        for request in reads(slug).into_iter().chain([write(&format!("{slug}#1"))]) {
+            let (status, denied) = h.rpc_as(true, Some(token), request).await?;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(denied["error"]["details"]["reason"], "not_a_member");
+        }
+    }
+    let (status, listed) = h
+        .rpc_as(
+            true,
+            Some(token),
+            json!({"method":"list_boards","params":{}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["result"]["items"], json!([]));
+
+    let (status, _) = h
+        .rpc(json!({"method":"delete_board","params":{"board":"z-granted"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    for board in [json!("z-granted"), board_id] {
+        let (status, _) = h
+            .rpc_as(
+                true,
+                Some(token),
+                json!({"method":"get_board","params":{"board":board}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"disable_agent","params":{"agent":agent}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    for request in reads("a-ungranted")
+        .into_iter()
+        .chain([write("a-ungranted#1")])
+    {
+        let (status, _) = h.rpc_as(true, Some(token), request).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_read_scope_preserves_local_authority_and_default_reads() -> TestResult {
+    for scoped in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, scoped).await?;
+        let (status, registered) = h
+            .rpc_as(
+                false,
+                None,
+                json!({
+                    "method":"register_agent","params":{"name":"local-reader"}
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let agent = &registered["result"]["agent"]["id"];
+        let token = registered["result"]["token"]
+            .as_str()
+            .ok_or("missing agent token")?;
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":"local-reads"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":"local-reads","title":"Local item"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        for request in [
+            json!({"method":"list_boards","params":{}}),
+            json!({"method":"get_board","params":{"board":"local-reads"}}),
+            json!({"method":"get_item","params":{"item":"local-reads#1"}}),
+            json!({"method":"list_comments","params":{"item":"local-reads#1"}}),
+        ] {
+            if !scoped {
+                let (status, result) = h.rpc_as(true, Some(token), request.clone()).await?;
+                assert_eq!(status, StatusCode::OK);
+                if request["method"] == "list_boards" {
+                    assert_eq!(result["result"]["items"][0]["slug"], "local-reads");
+                }
+            }
+            let (status, _) = h.rpc_as(false, None, request.clone()).await?;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let mut on_behalf = request;
+            on_behalf["meta"] = json!({"on_behalf_of":agent});
+            let (status, _) = h.rpc_as(false, None, on_behalf).await?;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, result) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"get_agent","params":{"agent":agent},"meta":{"on_behalf_of":agent}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["result"]["agent"]["id"], *agent);
+        h.finish().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10060,6 +10286,7 @@ async fn start_reply_gated(
         "127.0.0.1:0",
         McpMode::Off,
         Some(Arc::clone(&gate)),
+        false,
     )
     .await?;
     Ok((h, gate))

@@ -69,6 +69,9 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
     let other = context_as(store.as_ref(), "other", 2).await?;
     let b = make_board(&store, "members", 1).await?;
     let board = b.board.id;
+    assert!(store.is_board_member(board, id(&ctx)?).await?);
+    assert!(!store.is_board_member(board, id(&other)?).await?);
+    assert!(!store.is_board_member(board, AgentId::new()).await?);
     let blocked = store
         .create_item(
             &other,
@@ -122,6 +125,7 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
         )
         .await?;
     assert_eq!(owned.value.owner.as_ref().map(|a| a.id), Some(id(&other)?));
+    assert!(store.is_board_member(board, id(&other)?).await?);
     assert!(
         owned
             .events
@@ -204,6 +208,7 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
         .await?;
     assert_eq!((switched.value.subscriber_ids).len(), 0);
     store.leave_board(&ctx, board).await?;
+    assert!(!store.is_board_member(board, id(&ctx)?).await?);
     assert_eq!(
         store
             .get_item(item.id)

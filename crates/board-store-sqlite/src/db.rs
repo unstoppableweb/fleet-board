@@ -1574,18 +1574,28 @@ pub(crate) fn active_agent_at(conn: &Connection, id: AgentId, now: Timestamp) ->
 pub(crate) fn member(conn: &Connection, ctx: &WriteCtx, board: BoardId) -> Result<()> {
     let _: Board = one(conn, "boards", board, "board")?;
     let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=?)",
-            params![board.to_string(), agent.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(error)?;
-    if exists {
+    require_board_member(conn, board, agent)
+}
+
+pub(crate) fn require_board_member(
+    conn: &Connection,
+    board: BoardId,
+    agent: AgentId,
+) -> Result<()> {
+    if is_board_member(conn, board, agent)? {
         Ok(())
     } else {
         Err(StoreError::Conflict(ConflictReason::NotAMember { board }))
     }
+}
+
+pub(crate) fn is_board_member(conn: &Connection, board: BoardId, agent: AgentId) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=?)",
+        params![board.to_string(), agent.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(error)
 }
 
 /// A board's estimate scale, read in the caller's transaction. The

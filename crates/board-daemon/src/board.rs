@@ -25,7 +25,7 @@ use board_core::{
     },
     limits,
 };
-use board_core::{ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
+use board_core::{BoardId, ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
 use board_protocol::{
     ApiError, Manifest, ManifestLimits,
     event::EventEnvelope,
@@ -88,6 +88,7 @@ pub struct Board {
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
     mcp_events: bool,
+    hosted_read_scope: bool,
     /// The test hooks (`crate::test_support`); built only with
     /// `test-support`.
     #[cfg(feature = "test-support")]
@@ -425,6 +426,7 @@ impl Board {
             attachments: None,
             mcp_http: false,
             mcp_events: false,
+            hosted_read_scope: false,
             #[cfg(feature = "test-support")]
             hooks: Arc::default(),
         }
@@ -544,6 +546,43 @@ impl Board {
     pub fn with_mcp_http(mut self, enabled: bool) -> Self {
         self.mcp_http = enabled;
         self
+    }
+
+    /// Scopes agent calls to `list_boards`, `get_board`, `get_item` and
+    /// `list_comments` by board membership. This does not scope other reads.
+    /// Disabled by default.
+    #[must_use]
+    pub fn with_hosted_read_scope(mut self, enabled: bool) -> Self {
+        self.hosted_read_scope = enabled;
+        self
+    }
+
+    fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
+        match actor {
+            ActorRef::Agent { agent, .. } if self.hosted_read_scope => Some(agent.id),
+            ActorRef::Agent { .. }
+            | ActorRef::LocalAdmin
+            | ActorRef::LocalAdminOnBehalfOf { .. } => None,
+        }
+    }
+
+    async fn require_hosted_read_membership(
+        &self,
+        board: BoardId,
+        actor: &ActorRef,
+    ) -> Result<(), ApiError> {
+        if let Some(member) = self.hosted_read_member(actor)
+            && !self
+                .store
+                .is_board_member(board, member)
+                .await
+                .map_err(map_store_error)?
+        {
+            return Err(map_store_error(StoreError::Conflict(
+                board_core::ConflictReason::NotAMember { board },
+            )));
+        }
+        Ok(())
     }
 
     /// Whether `/mcp` is served.
@@ -2027,7 +2066,9 @@ impl Board {
                 let page = page_request(params.limit, params.after)?;
                 // Only an authenticated agent reaches here (the local-admin
                 // transport may not list boards), so the filter is its own.
-                let member = if params.member.unwrap_or(false) {
+                let member = if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                    Some(member)
+                } else if params.member.unwrap_or(false) {
                     Some(
                         ctx.actor
                             .id()
@@ -2051,6 +2092,8 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let snapshot = self.store.get_board(board).await.map_err(map_store_error)?;
+                self.require_hosted_read_membership(board, &ctx.actor)
+                    .await?;
                 value(&rpc::BoardInfo {
                     board: snapshot.value.board,
                     task_statuses: snapshot.value.task_statuses,
@@ -2974,6 +3017,8 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let snapshot = self.store.get_item(item).await.map_err(map_store_error)?;
+                self.require_hosted_read_membership(snapshot.value.card.board_id, &ctx.actor)
+                    .await?;
                 value(&ItemInfo {
                     item: snapshot.value,
                     cursor: snapshot.cursor,
@@ -3854,7 +3899,11 @@ impl Board {
                     .map_err(map_store_error)?;
                 let page = page_request(params.limit, params.after)?;
                 value(
-                    &if params.newest_first {
+                    &if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                        self.store
+                            .list_comments_for_member(item, page, params.newest_first, member)
+                            .await
+                    } else if params.newest_first {
                         self.store.list_comments_newest_first(item, page).await
                     } else {
                         self.store.list_comments(item, page).await

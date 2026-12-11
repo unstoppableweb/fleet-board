@@ -990,6 +990,14 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         agent: AgentId,
         page: PageRequest,
     ) -> Result<Page<board_core::BoardWatch>, StoreError>;
+    /// Looks up one board membership by key, without listing members.
+    /// Returns false if there is no membership row for the board and agent.
+    async fn is_board_member(&self, board: BoardId, agent: AgentId) -> Result<bool, StoreError> {
+        let _ = (board, agent);
+        Err(StoreError::Unavailable(
+            "board membership lookup is not supported by this store".into(),
+        ))
+    }
     /// Lists board members by agent id. It has no reader, so no member
     /// carries a `delivery` summary.
     async fn list_members(
@@ -1570,6 +1578,21 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         item: ItemId,
         page: PageRequest,
     ) -> Result<Page<Comment>, StoreError>;
+
+    /// Lists comments in the requested order if the agent is a member of the
+    /// item's board. The membership check and page use the same snapshot.
+    async fn list_comments_for_member(
+        &self,
+        item: ItemId,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Comment>, StoreError> {
+        let _ = (item, page, newest_first, member);
+        Err(StoreError::Unavailable(
+            "scoped comment reads are not supported by this store".into(),
+        ))
+    }
 
     /// Lists the replies to one root comment in creation order.
     async fn list_thread(

@@ -811,13 +811,22 @@ pub(crate) fn board_view(
         cursor: db::head(conn, timeline)?,
     })
 }
+fn check_comment_item(conn: &Connection, item: ItemId, member: Option<AgentId>) -> Result<()> {
+    let item: ItemDetail = db::one(conn, "items", item, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, item.card.board_id, member)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn comments(
     conn: &Connection,
     board: StoreId,
     item: ItemId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    check_comment_item(conn, item, member)?;
     let after: Option<(i64, String)> = token(request)?;
     let (at, id) = after.unwrap_or((i64::MIN, String::new()));
     let mut rows = db::rows(
@@ -855,8 +864,9 @@ pub(crate) fn comments_newest_first(
     board: StoreId,
     item: ItemId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    check_comment_item(conn, item, member)?;
     let before: Option<(i64, String)> = newest_token(request, NewestRead::Comments, item, None)?;
     let sql = comments_newest_first_sql(before.is_some());
     let mut values: Vec<Value> = vec![item.to_string().into()];

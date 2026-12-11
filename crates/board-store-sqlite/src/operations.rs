@@ -4985,6 +4985,11 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn is_board_member(&self, board: BoardId, agent: AgentId) -> Result<bool> {
+        self.read(move |conn, _| db::is_board_member(conn, board, agent))
+            .await
+    }
+
     async fn list_members(
         &self,
         board: BoardId,
@@ -6747,7 +6752,7 @@ impl Store for SqliteStore {
         .await
     }
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
-        self.read(move |c, b| queries::comments(c, b, id, &page))
+        self.read(move |c, b| queries::comments(c, b, id, &page, None))
             .await
     }
     async fn list_comments_newest_first(
@@ -6755,8 +6760,24 @@ impl Store for SqliteStore {
         id: ItemId,
         page: PageRequest,
     ) -> Result<Page<Comment>> {
-        self.read(move |c, b| queries::comments_newest_first(c, b, id, &page))
+        self.read(move |c, b| queries::comments_newest_first(c, b, id, &page, None))
             .await
+    }
+    async fn list_comments_for_member(
+        &self,
+        id: ItemId,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Comment>> {
+        self.read(move |conn, store| {
+            if newest_first {
+                queries::comments_newest_first(conn, store, id, &page, Some(member))
+            } else {
+                queries::comments(conn, store, id, &page, Some(member))
+            }
+        })
+        .await
     }
     async fn edit_comment(
         &self,
