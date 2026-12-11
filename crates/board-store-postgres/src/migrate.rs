@@ -606,6 +606,8 @@ table|labels|r|p|false|false
 table|statuses|r|p|false|false
 "#;
 
+const SCHEMA_FACTS: [&str; 3] = [V1_FACTS, V2_FACTS, V3_FACTS];
+
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
 /// idempotent migration after a commit error.
@@ -741,19 +743,7 @@ where
         .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(false)
         .start()?;
-    let settings = transaction.query_one(
-        "SELECT pg_catalog.current_setting('server_version_num'), \
-                pg_catalog.current_setting('server_encoding') \
-                OPERATOR(pg_catalog.=) 'UTF8'::pg_catalog.text",
-        &[],
-    )?;
-    if !supported_server_version(settings.try_get(0)?) {
-        return Err(MigrateError::UnsupportedServerVersion);
-    }
-    let utf8: bool = settings.try_get(1)?;
-    if !utf8 {
-        return Err(MigrateError::UnsupportedEncoding);
-    }
+    check_server_settings(&mut transaction)?;
     transaction.batch_execute("SET LOCAL lock_timeout = '5s'")?;
     let exists: bool = transaction
         .query_one(
@@ -780,9 +770,7 @@ where
     transaction.batch_execute(&format!(
         "LOCK TABLE ONLY \"{schema}\".migration_lock IN EXCLUSIVE MODE"
     ))?;
-    transaction.batch_execute(
-        "SET LOCAL search_path TO pg_catalog, pg_temp; SET LOCAL quote_all_identifiers TO off",
-    )?;
+    set_verifier_settings(&mut transaction)?;
 
     // Every catalog read and `meta` write names the workspace schema.
     let meta = format!("\"{schema}\".meta");
@@ -875,16 +863,55 @@ fn supported_server_version(version: &str) -> bool {
         .is_ok_and(|number| (170_000..180_000).contains(&number))
 }
 
-fn verify_schema(
+pub(crate) fn check_server_settings(transaction: &mut Transaction<'_>) -> Result<(), MigrateError> {
+    let settings = transaction.query_one(
+        "SELECT pg_catalog.current_setting('server_version_num'), \
+                pg_catalog.current_setting('server_encoding') \
+                OPERATOR(pg_catalog.=) 'UTF8'::pg_catalog.text",
+        &[],
+    )?;
+    if !supported_server_version(settings.try_get(0)?) {
+        return Err(MigrateError::UnsupportedServerVersion);
+    }
+    let utf8: bool = settings.try_get(1)?;
+    if !utf8 {
+        return Err(MigrateError::UnsupportedEncoding);
+    }
+    Ok(())
+}
+
+pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result<(), MigrateError> {
+    transaction.batch_execute(
+        "SET LOCAL search_path TO pg_catalog, pg_temp; SET LOCAL quote_all_identifiers TO off",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn lock_runtime_tables(
+    transaction: &mut Transaction<'_>,
+    schema: &str,
+) -> Result<(), MigrateError> {
+    let tables = SCHEMA_FACTS
+        .iter()
+        .flat_map(|facts| facts.lines())
+        .filter_map(|fact| fact.strip_prefix("table|")?.split_once('|'))
+        .map(|(table, _)| format!("ONLY \"{schema}\".\"{table}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    transaction.batch_execute(&format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"))?;
+    Ok(())
+}
+
+pub(crate) fn verify_schema(
     transaction: &mut Transaction<'_>,
     schema: &str,
     meta: &str,
     version: &str,
-) -> Result<(), MigrateError> {
-    let (query, version_two, version_three) = match version {
-        "1" => (V1_CATALOG_FACTS, "", ""),
-        "2" => (V2_CATALOG_FACTS, V2_FACTS, ""),
-        "3" => (V3_CATALOG_FACTS, V2_FACTS, V3_FACTS),
+) -> Result<StoreId, MigrateError> {
+    let (query, facts) = match version {
+        "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
+        "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
+        "3" => (V3_CATALOG_FACTS, &SCHEMA_FACTS[..]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let rows = transaction.query(query, &[&schema])?;
@@ -892,11 +919,9 @@ fn verify_schema(
         .iter()
         .map(|row| row.try_get::<_, Vec<String>>(0))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut expected: Vec<Vec<&str>> = V1_FACTS
-        .trim()
-        .lines()
-        .chain(version_two.trim().lines())
-        .chain(version_three.trim().lines())
+    let mut expected: Vec<Vec<&str>> = facts
+        .iter()
+        .flat_map(|facts| facts.trim().lines())
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();
@@ -910,28 +935,29 @@ fn verify_schema(
         return Err(MigrateError::SchemaCorrupt);
     }
     let rows = transaction.query(
-        &format!("SELECT key, value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
-            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', 'postgres_schema']::pg_catalog.text[])"),
-        &[],
+        &format!(
+            "SELECT key, value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
+            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', $1::pg_catalog.text])"
+        ),
+        &[&VERSION_KEY],
     )?;
-    let (mut store_id_valid, mut sqlite_schema_valid, mut postgres_schema_valid) =
-        (false, false, false);
+    let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {
         match (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) {
-            (Ok("store_id"), Ok(value)) => store_id_valid = value.parse::<StoreId>().is_ok(),
+            (Ok("store_id"), Ok(value)) => store_id = value.parse::<StoreId>().ok(),
             (Ok("sqlite_schema"), Ok("43")) => sqlite_schema_valid = true,
-            (Ok("postgres_schema"), Ok(value)) => postgres_schema_valid = value == version,
+            (Ok(VERSION_KEY), Ok(value)) => postgres_schema_valid = value == version,
             _ => (),
         }
     }
-    if rows.len() != 3 || !store_id_valid || !sqlite_schema_valid || !postgres_schema_valid {
+    if rows.len() != 3 || !sqlite_schema_valid || !postgres_schema_valid {
         return Err(MigrateError::SchemaCorrupt);
     }
-    Ok(())
+    store_id.ok_or(MigrateError::SchemaCorrupt)
 }
 
 /// A plain lowercase identifier that needs no escape inside double quotes.
-fn valid_schema_name(schema: &str) -> bool {
+pub(crate) fn valid_schema_name(schema: &str) -> bool {
     let mut chars = schema.chars();
     chars.next().is_some_and(|first| first.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')

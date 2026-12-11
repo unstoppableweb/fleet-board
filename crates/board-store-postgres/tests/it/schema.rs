@@ -9,8 +9,10 @@ use std::{
 };
 
 use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId};
-use board_store_postgres::{CURRENT_VERSION, MigrateError, migrate};
-use postgres::{Client, Config, NoTls};
+use board_store_postgres::{
+    CURRENT_VERSION, MigrateError, RuntimeOpenError, migrate, open_runtime,
+};
+use postgres::{Client, Config, NoTls, error::SqlState};
 
 use crate::{
     fixture::{Workspace, sqlstate},
@@ -202,6 +204,10 @@ fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
     assert!(
         migrate(&config, NoTls, "workspace") == Err(MigrateError::UnsupportedEncoding),
         "migration must reject a database without UTF8 encoding"
+    );
+    assert_eq!(
+        open_runtime(&mut client, "workspace"),
+        Err(RuntimeOpenError::UnsupportedEncoding)
     );
     assert!(
         tables(&mut client, "workspace")?.is_empty(),
@@ -580,6 +586,11 @@ fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
         migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
         "migration accepted a current workspace with a missing table"
     );
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema),
+        Err(RuntimeOpenError::MetadataUnreadable),
+        "runtime open accepted a current workspace with a missing table"
+    );
     assert!(
         tables(&mut migrator, schema)?
             .iter()
@@ -610,6 +621,10 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             MigrateError::VersionUnreadable,
         ),
         (
+            "DELETE FROM {meta} WHERE key = 'postgres_schema'",
+            MigrateError::VersionUnreadable,
+        ),
+        (
             "UPDATE {meta} SET value = '03' WHERE key = 'postgres_schema'",
             MigrateError::SchemaCorrupt,
         ),
@@ -624,6 +639,11 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
         assert!(
             migrate(&workspace.migrator_config(), NoTls, schema) == Err(expected),
             "migration did not reject corrupt metadata"
+        );
+        assert_eq!(
+            open_runtime(&mut workspace.runtime()?, schema),
+            Err(RuntimeOpenError::MetadataUnreadable),
+            "runtime open accepted corrupt metadata"
         );
         assert!(
             meta(&mut migrator, schema)? == before,
@@ -685,6 +705,49 @@ fn concurrent_migrators_override_repeatable_read_and_read_only_defaults() -> Tes
         "the ported tables are incomplete"
     );
     Ok(())
+}
+
+#[test]
+fn runtime_open_rejects_ddl_committed_while_it_waits() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let meta = format!("{schema}.meta");
+    let mut holder = workspace.migrator()?;
+    let mut runtime = workspace.runtime()?;
+    runtime
+        .batch_execute("SET default_transaction_isolation TO 'repeatable read'")
+        .map_err(safe("set the runtime isolation default"))?;
+    thread::scope(|scope| -> TestResult {
+        let mut ddl = holder.transaction().map_err(safe("start schema change"))?;
+        ddl.batch_execute(&format!("ALTER TABLE {meta} DROP CONSTRAINT meta_pkey"))
+            .map_err(safe("drop the metadata primary key"))?;
+        let open = scope.spawn(move || open_runtime(&mut runtime, schema));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let waited = loop {
+            let waiting: bool = ddl
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                     WHERE relation = $1::pg_catalog.text::pg_catalog.regclass \
+                       AND locktype = 'relation' AND mode = 'AccessShareLock' AND NOT granted)",
+                    &[&meta],
+                )
+                .map_err(safe("check whether runtime open is waiting"))?
+                .try_get(0)
+                .map_err(safe("read the runtime lock check"))?;
+            if waiting || open.is_finished() || Instant::now() >= deadline {
+                break waiting;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        ddl.commit().map_err(safe("commit the schema change"))?;
+        assert!(waited, "runtime open did not wait for the schema change");
+        assert_eq!(
+            open.join().map_err(|_| "the runtime open thread stopped")?,
+            Err(RuntimeOpenError::MetadataUnreadable),
+            "runtime open accepted the schema after the primary key was dropped"
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -790,6 +853,10 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
         result == Err(MigrateError::Newer { found: 4 }),
         "migration did not refuse the newer version"
     );
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, &workspace.schema),
+        Err(RuntimeOpenError::MetadataUnreadable)
+    );
     assert!(
         meta(&mut migrator, &workspace.schema)? == before,
         "a refused migration changed meta"
@@ -800,6 +867,10 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
 #[test]
 fn the_runtime_role_cannot_migrate() -> TestResult {
     let workspace = Workspace::new()?;
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, &workspace.schema),
+        Err(RuntimeOpenError::MetadataUnreadable)
+    );
     let result = migrate(&workspace.runtime_config(), NoTls, &workspace.schema);
     let denied = MigrateError::Database {
         sqlstate: Some("42501".to_owned()),
@@ -922,6 +993,78 @@ fn the_runtime_role_reaches_only_its_own_workspace_and_runs_no_ddl() -> TestResu
             "runtime DDL was not refused"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn runtime_open_checks_the_explicit_workspace_and_preserves_session_settings() -> TestResult {
+    let workspace = migrated()?;
+    let other = migrated()?;
+    let schema = &workspace.schema;
+    let expected: StoreId = meta(&mut workspace.migrator()?, schema)?
+        .remove("store_id")
+        .ok_or("no store_id")?
+        .parse()
+        .map_err(|_| "store_id is not valid")?;
+    let mut runtime = workspace.runtime()?;
+    runtime
+        .batch_execute(&format!(
+            "SET search_path TO {schema}; SET quote_all_identifiers TO on; \
+             SET default_transaction_read_only TO on"
+        ))
+        .map_err(safe("set runtime session options"))?;
+    assert_eq!(open_runtime(&mut runtime, schema), Ok(expected));
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema),
+        Ok(expected)
+    );
+    let denied = runtime
+        .query_one(&format!("SELECT count(*) FROM {}.meta", other.schema), &[])
+        .err()
+        .ok_or("the other workspace allowed the runtime to read its metadata")?;
+    assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+    let server_message = denied
+        .as_db_error()
+        .ok_or("the permission error did not come from PostgreSQL")?
+        .message();
+    let error = open_runtime(&mut runtime, &other.schema)
+        .expect_err("runtime open accepted a workspace without access");
+    assert_eq!(error, RuntimeOpenError::MetadataUnreadable);
+    let rendered = format!("{error:?} {error}");
+    assert!(
+        !rendered.contains(&other.schema),
+        "error exposed the schema name"
+    );
+    assert!(
+        !rendered.contains(server_message),
+        "error exposed the server message"
+    );
+    assert!(error.source().is_none(), "error exposed a driver source");
+    assert_eq!(
+        open_runtime(&mut runtime, &format!("{schema}_missing")),
+        Err(RuntimeOpenError::MetadataUnreadable)
+    );
+    assert_eq!(
+        open_runtime(&mut runtime, "invalid.schema"),
+        Err(RuntimeOpenError::InvalidSchemaName)
+    );
+    let row = runtime
+        .query_one(
+            "SELECT pg_catalog.current_setting('search_path'), \
+                    pg_catalog.current_setting('quote_all_identifiers')",
+            &[],
+        )
+        .map_err(safe("read runtime session options"))?;
+    assert_eq!(
+        row.try_get::<_, &str>(0)
+            .map_err(safe("read search path"))?,
+        schema.as_str()
+    );
+    assert_eq!(
+        row.try_get::<_, &str>(1)
+            .map_err(safe("read quote option"))?,
+        "on"
+    );
     Ok(())
 }
 
