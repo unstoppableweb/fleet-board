@@ -108,8 +108,13 @@ impl Workspace {
     pub(crate) fn grant_runtime_access(&self) -> Result<(), String> {
         self.migrator()?
             .batch_execute(&format!(
-                "GRANT SELECT ON {schema}.meta TO {runtime}; \
-                 GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.agents, \
+                "GRANT SELECT ON {schema}.agents, {schema}.board_aliases, {schema}.board_members, \
+                     {schema}.board_watches, {schema}.boards, {schema}.deliveries, \
+                     {schema}.delivery_channels, {schema}.events, {schema}.hook_cursors, \
+                     {schema}.idempotency, {schema}.inbox_events, {schema}.inbox_overflow_items, \
+                     {schema}.inbox_overflow_topics, {schema}.instruction_revisions, {schema}.labels, \
+                     {schema}.messages, {schema}.meta, {schema}.settings, {schema}.statuses TO {runtime}; \
+                 GRANT INSERT, UPDATE, DELETE ON {schema}.agents, \
                      {schema}.events, {schema}.messages, {schema}.inbox_events, \
                      {schema}.boards, {schema}.board_aliases TO {runtime};",
                 schema = self.schema,

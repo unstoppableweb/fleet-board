@@ -106,4 +106,4 @@ A daemon started with `boardd --mcp-events` also serves the MCP Events draft (pi
 - `board_item_create` needs `kind` (`task` or `project`) as well as `board` and `title`.
 - `if_owner` is an agent ref object `{id, name}` (as items show their owner), or `null` to require an unowned item.
 - Ownership changes and stealing (`steal: true`) are marked destructive; take over someone's claim only when the board's instructions allow it.
-- A tool missing from `tools/list` is either outside your toolsets or not supported by this daemon.
+- A tool missing from `tools/list` is either outside your toolsets or not supported by this daemon. The list follows the connection but cannot exceed the startup manifest. After a reconnect to an older daemon, it drops what that daemon lacks. A later reconnect can restore a tool that the startup manifest allowed. A client that kept the list sees the change on its next list request.

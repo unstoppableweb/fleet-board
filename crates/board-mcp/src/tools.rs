@@ -743,6 +743,17 @@ pub(crate) fn all() -> &'static [ToolSpec] {
     &TOOLS
 }
 
+/// The manifest that `tools/list` is built from: what both the startup
+/// manifest and the manifest of the current connection announce.
+pub(crate) fn listed_manifest(startup: &Manifest, current: &Manifest) -> Manifest {
+    let mut listed = startup.clone();
+    listed.methods.retain(|method| current.has_method(method));
+    listed
+        .features
+        .retain(|feature| current.has_feature(feature));
+    listed
+}
+
 /// The tools listed for `toolsets` against a daemon's manifest, in order.
 pub(crate) fn listed(
     toolsets: Toolsets,

@@ -120,7 +120,8 @@ struct StdioBackend {
     agent_id: AgentId,
     request_timeout: Option<std::time::Duration>,
     unread: UnreadCount,
-    /// Fixed at startup, so `tools/list` never varies within a session.
+    /// Fixed at startup: it gates the tool arguments and the calls.
+    /// `tools/list` also reads the manifest of the connection held now.
     manifest: Manifest,
     state: Mutex<Connection>,
     /// Counts credential changes (a re-read token): an open events stream
@@ -335,6 +336,13 @@ impl StdioBackend {
 impl Backend for StdioBackend {
     fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// The manifest of the installed client, read from the connection state:
+    /// it changes only when a reconnect installs a new client, and reading it
+    /// never connects.
+    async fn current_manifest(&self) -> Manifest {
+        self.state.lock().await.client.welcome().manifest.clone()
     }
 
     async fn call(
