@@ -893,8 +893,12 @@ pub(crate) fn thread(
     store_id: StoreId,
     root_id: CommentId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
     let root: Comment = db::one(conn, "comments", root_id, "comment")?;
+    if member.is_some() {
+        check_comment_item(conn, root.item_id, member)?;
+    }
     if let Some(root) = root.reply_to {
         return Err(StoreError::Invalid(format!(
             "thread id must name a root comment; root is {root}"
@@ -1062,9 +1066,17 @@ pub(crate) const WAIT_BOUND_SQL: &str =
 pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
 
 /// `get_wait`: the latest wait of an item.
-pub(crate) fn wait_read(conn: &Connection, timeline: StoreId, item: ItemId) -> Result<WaitRead> {
+pub(crate) fn wait_read(
+    conn: &Connection,
+    timeline: StoreId,
+    item: ItemId,
+    member: Option<AgentId>,
+) -> Result<WaitRead> {
     let detail: ItemDetail = db::one(conn, "items", item, "item")?;
     let card = detail.card;
+    if let Some(member) = member {
+        db::require_board_member(conn, card.board_id, member)?;
+    }
     let view = |state, wait_id, snapshot: WaitingSnapshot| WaitView {
         state,
         wait_id,

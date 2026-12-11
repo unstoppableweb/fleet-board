@@ -2807,6 +2807,295 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestResult {
+    let h = Harness::start_gated(Some(1024), None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (status, reader) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"scope-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let token = reader["result"]["token"]
+        .as_str()
+        .ok_or("missing reader token")?;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"scope-wait-target"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    for (slug, title) in [("a-private", "Alpha"), ("z-shared", "Bravo")] {
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = h
+            .rpc(
+                json!({"method":"create_item","params":{"kind":"task","board":slug,"title":title}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (status, _) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":"z-shared","title":"Charlie"}})).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let query = |params| json!({"method":"query_items","params":params});
+    let (status, empty) = h
+        .rpc_as(
+            true,
+            Some(token),
+            query(json!({"all_boards":true,"kind":"task","filter":""})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        empty["result"]["items"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    assert!(empty["result"]["next"].is_null());
+
+    let (status, _) = h.rpc_as(false, None, json!({"method":"add_member","params":{"board":"z-shared","agent":reader["result"]["agent"]["id"]}})).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    for (slug, expected) in [
+        ("z-shared", StatusCode::OK),
+        ("a-private", StatusCode::CONFLICT),
+    ] {
+        let item = format!("{slug}#1");
+        let (status, comment) = h
+            .rpc(json!({"method":"add_comment","params":{"item":item,"body":"Root comment"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let root = comment["result"]["comment"]["id"]
+            .as_str()
+            .ok_or("missing root id")?;
+        let (status, _) = h.rpc(json!({"method":"add_comment","params":{"item":item,"body":"Thread reply","reply_to":root}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = h.rpc(json!({"method":"set_waiting","params":{"item":item,"agent":"scope-wait-target","question":"Ready?"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        let attachment = upload_to_comment(
+            &h,
+            &item,
+            root,
+            "read.txt",
+            Bytes::from_static(b"attachment contents"),
+        )
+        .await?;
+
+        for (method, params, result_field) in [
+            ("list_items", json!({"board":slug,"kind":"task"}), "items"),
+            (
+                "query_items",
+                json!({"boards":[slug],"kind":"task","filter":""}),
+                "items",
+            ),
+            (
+                "get_board_view",
+                json!({"board":slug,"kind":"task"}),
+                "columns",
+            ),
+            (
+                "list_statuses",
+                json!({"board":slug,"kind":"task"}),
+                "statuses",
+            ),
+            ("list_thread", json!({"root":root}), "items"),
+            (
+                "list_attachments",
+                json!({"item":item,"comment":root}),
+                "items",
+            ),
+            (
+                "get_attachment",
+                json!({"attachment":attachment}),
+                "attachment",
+            ),
+            ("get_wait", json!({"item":item}), "wait"),
+            ("list_members", json!({"board":slug}), "items"),
+        ] {
+            let (status, reply) = h
+                .rpc_as(true, Some(token), json!({"method":method,"params":params}))
+                .await?;
+            assert_eq!(status, expected, "{method} on {slug}");
+            if expected == StatusCode::OK {
+                let result = &reply["result"][result_field];
+                assert!(
+                    !result.is_null() && result != &json!([]),
+                    "{method} gave no data"
+                );
+            } else {
+                assert_eq!(
+                    reply["error"]["details"]["reason"], "not_a_member",
+                    "{method}"
+                );
+                assert!(reply["result"].is_null(), "{method} returned data");
+            }
+        }
+
+        let response = h
+            .tcp(
+                &format!("/api/v1/attachments/{attachment}/content"),
+                &[("Authorization", &format!("Bearer {token}"))],
+            )
+            .await?;
+        assert_eq!(response.status(), expected, "attachment download on {slug}");
+        let body = response.into_body().collect().await?.to_bytes();
+        if expected == StatusCode::OK {
+            assert_eq!(body, "attachment contents");
+        } else {
+            let reply: Value = serde_json::from_slice(&body)?;
+            assert_eq!(reply["error"]["details"]["reason"], "not_a_member");
+            let local = h.uds_without_auth(download_request(&attachment)?).await?;
+            assert_eq!(local.status(), StatusCode::OK);
+            assert_eq!(
+                local.into_body().collect().await?.to_bytes(),
+                "attachment contents"
+            );
+        }
+    }
+
+    let mut params = json!({"all_boards":true,"kind":"task","filter":"","order":"title","limit":1});
+    for title in ["Bravo", "Charlie"] {
+        let (status, page) = h.rpc_as(true, Some(token), query(params.clone())).await?;
+        assert_eq!(status, StatusCode::OK);
+        let items = page["result"]["items"]
+            .as_array()
+            .ok_or("missing query page")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], title);
+        params["after"] = page["result"]["next"].clone();
+        assert_eq!(params["after"].is_string(), title == "Bravo");
+    }
+    let (status, grouped) = h
+        .rpc_as(
+            true,
+            Some(token),
+            query(
+                json!({"all_boards":true,"kind":"task","filter":"","group_by":"board","limit":1}),
+            ),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let groups = grouped["result"]["groups"]
+        .as_array()
+        .ok_or("missing board groups")?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["name"], "z-shared");
+    assert_eq!(groups[0]["total"], 2);
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(token),
+            query(json!({
+                "all_boards":true,"kind":"task","filter":"","group_by":"board","limit":1,
+                "group":groups[0]["key"],"after":groups[0]["next"],
+            })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["items"][0]["title"], "Charlie");
+    assert!(page["result"]["next"].is_null());
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_direct_item_detail_hides_links_to_ungranted_boards() -> TestResult {
+    for scoped in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, scoped).await?;
+        let (status, reader) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"register_agent","params":{"name":"link-reader"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let token = reader["result"]["token"]
+            .as_str()
+            .ok_or("missing reader token")?;
+        let agent = &reader["result"]["agent"]["id"];
+        for slug in ["links-home", "links-shared", "links-private"] {
+            let (status, _) = h
+                .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+            if slug != "links-private" {
+                let (status, _) = h
+                    .rpc_as(
+                        false,
+                        None,
+                        json!({"method":"add_member","params":{"board":slug,"agent":agent}}),
+                    )
+                    .await?;
+                assert_eq!(status, StatusCode::OK);
+            }
+            for suffix in ["first", "second"] {
+                let (status, _) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":slug,"title":format!("{slug} {suffix}")}})).await?;
+                assert_eq!(status, StatusCode::OK);
+            }
+        }
+        let item = "links-home#1";
+        let (status, _) = h.rpc(json!({"method":"update_item","params":{"item":item,"add_dependencies":["links-home#2","links-shared#1","links-private#1"]}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        for slug in ["links-home", "links-shared", "links-private"] {
+            let (status, _) = h
+                .rpc(json!({"method":"relate_items","params":{"a":item,"b":format!("{slug}#2")}}))
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+            if slug != "links-home" {
+                let (status, _) = h.rpc(json!({"method":"update_item","params":{"item":format!("{slug}#2"),"add_dependencies":[item]}})).await?;
+                assert_eq!(status, StatusCode::OK);
+            }
+        }
+        let (status, _) = h
+            .rpc(json!({"method":"mark_duplicate","params":{"item":item,"of":"links-private#1"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "mark_duplicate");
+        let request = json!({"method":"get_item","params":{"item":item}});
+        let (status, reply) = h.rpc_as(true, Some(token), request.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let detail = &reply["result"]["item"];
+        assert_eq!(detail["duplicate_of"].is_null(), scoped);
+        assert_eq!(detail["relations"]["duplicate_of"].is_null(), scoped);
+        for (links, suffix, home) in [
+            (&detail["relations"]["related"], "second", true),
+            (&detail["dependencies"], "first", true),
+            (&detail["dependents"], "second", false),
+        ] {
+            let links = links.as_array().ok_or("missing links")?;
+            for (slug, expected) in [
+                ("links-home", home),
+                ("links-shared", true),
+                ("links-private", !scoped),
+            ] {
+                let suffix = if slug == "links-home" {
+                    "second"
+                } else {
+                    suffix
+                };
+                assert_eq!(
+                    links
+                        .iter()
+                        .any(|link| link["title"] == format!("{slug} {suffix}")),
+                    expected
+                );
+            }
+        }
+        let mut local = request;
+        local["meta"] = json!({"on_behalf_of":agent});
+        let (status, _) = h.rpc_as(false, None, local).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_read_scope_preserves_local_authority_and_default_reads() -> TestResult {
     for scoped in [false, true] {
         let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, scoped).await?;

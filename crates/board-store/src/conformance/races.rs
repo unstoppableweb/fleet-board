@@ -2017,6 +2017,7 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         .query_items_in_scope(
             CatalogQuery {
                 boards: None,
+                member: None,
                 statuses: true,
                 labels: false,
             },
@@ -2044,7 +2045,11 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         "the events after the cursor name the new board and its card"
     );
 
-    // One board: a rename of the status that the filter names.
+    // One board: a rename of the status and removal of the reader.
+    let reader = super::context_as(store.as_ref(), "snap-reader", 190).await?;
+    store.join_board(&reader, first.board.id).await?;
+    let member = reader.actor.id();
+    let board_id = first.board.id;
     let writer = Arc::clone(&store);
     let change = async move {
         let ctx = context(writer.as_ref(), 200).await?;
@@ -2058,6 +2063,7 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
             .update_status(&ctx, review, rename("Checked")?)
             .await?;
         writer.update_status(&ctx, todo, rename("Review")?).await?;
+        writer.leave_board(&reader, board_id).await?;
         Ok(())
     };
     let head = store.head().await?;
@@ -2065,6 +2071,7 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         .query_items_in_scope(
             CatalogQuery {
                 boards: Some(vec![BoardRef::Slug(BoardSlug::parse("snap-one")?)]),
+                member,
                 statuses: true,
                 labels: false,
             },
@@ -2086,6 +2093,17 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         .filter(|event| event.body.kind() == EventKind::StatusUpdated)
         .count();
     assert_eq!(renames, 2, "the events after the cursor name both renames");
+    let scoped = store
+        .filter_catalog(CatalogQuery {
+            boards: Some(vec![BoardRef::Id(board_id)]),
+            member,
+            statuses: false,
+            labels: false,
+        })
+        .await;
+    assert!(
+        matches!(scoped, Err(StoreError::Conflict(board_core::ConflictReason::NotAMember { board })) if board == board_id)
+    );
     Ok(())
 }
 

@@ -5408,7 +5408,16 @@ impl Store for SqliteStore {
             .await
     }
     async fn get_wait(&self, id: ItemId) -> Result<board_core::WaitRead> {
-        self.read(move |c, b| queries::wait_read(c, b, id)).await
+        self.read(move |c, b| queries::wait_read(c, b, id, None))
+            .await
+    }
+    async fn get_wait_for_member(
+        &self,
+        id: ItemId,
+        member: AgentId,
+    ) -> Result<board_core::WaitRead> {
+        self.read(move |c, b| queries::wait_read(c, b, id, Some(member)))
+            .await
     }
     async fn answer_wait(
         &self,
@@ -6850,7 +6859,16 @@ impl Store for SqliteStore {
         .await
     }
     async fn list_thread(&self, root: CommentId, page: PageRequest) -> Result<Page<Comment>> {
-        self.read(move |conn, store_id| queries::thread(conn, store_id, root, &page))
+        self.read(move |conn, store_id| queries::thread(conn, store_id, root, &page, None))
+            .await
+    }
+    async fn list_thread_for_member(
+        &self,
+        root: CommentId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Comment>> {
+        self.read(move |conn, store_id| queries::thread(conn, store_id, root, &page, Some(member)))
             .await
     }
     async fn resolve_thread(
@@ -6973,8 +6991,22 @@ impl Store for SqliteStore {
         comment: Option<CommentId>,
         page: PageRequest,
     ) -> Result<Page<board_core::Attachment>> {
-        self.read(move |conn, store_id| attachments::list(conn, store_id, item, comment, &page))
-            .await
+        self.read(move |conn, store_id| {
+            attachments::list(conn, store_id, item, comment, &page, None)
+        })
+        .await
+    }
+    async fn list_attachments_for_member(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<board_core::Attachment>> {
+        self.read(move |conn, store_id| {
+            attachments::list(conn, store_id, item, comment, &page, Some(member))
+        })
+        .await
     }
     async fn get_attachment(
         &self,

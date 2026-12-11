@@ -1317,6 +1317,7 @@ pub async fn grouped_scope_snapshot_contract(store: Arc<dyn Store>) -> CaseResul
     };
     let every_board = CatalogQuery {
         boards: None,
+        member: None,
         statuses: false,
         labels: false,
     };
@@ -1390,6 +1391,7 @@ pub async fn grouped_scope_snapshot_contract(store: Arc<dyn Store>) -> CaseResul
         boards: Some(vec![BoardRef::Slug(
             BoardSlug::parse("gs-one").map_err(internal)?,
         )]),
+        member: None,
         statuses: true,
         labels: false,
     };

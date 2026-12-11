@@ -719,6 +719,14 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?
         .value;
+    assert!(matches!(
+        store.list_attachments_for_member(item.id, None, PageRequest::first(), agent_id(&outsider)?).await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { board: id })) if id == board.board.id
+    ));
+    let visible = store
+        .list_attachments_for_member(item.id, None, PageRequest::first(), agent_id(&member)?)
+        .await?;
+    assert_eq!(visible.items.as_slice(), std::slice::from_ref(&attachment));
     let wrong_owner_guard = store
         .add_attachment(
             &uploader,

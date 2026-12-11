@@ -2229,13 +2229,18 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
     let mut catalog = ScopeCatalog::default();
     match &query.boards {
         None => {
-            let mut statement = conn
-                .prepare_cached("SELECT id,slug FROM boards ORDER BY slug COLLATE BINARY")
-                .map_err(db::error)?;
+            let sql = if query.member.is_some() {
+                "SELECT b.id,b.slug FROM board_members m JOIN boards b ON b.id=m.board_id \
+                 WHERE m.agent_id=? ORDER BY b.slug COLLATE BINARY"
+            } else {
+                "SELECT id,slug FROM boards ORDER BY slug COLLATE BINARY"
+            };
+            let mut statement = conn.prepare_cached(sql).map_err(db::error)?;
             let rows = statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
+                .query_map(
+                    rusqlite::params_from_iter(query.member.map(|member| member.to_string())),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
                 .map_err(db::error)?;
             for row in rows {
                 let (id, slug) = row.map_err(db::error)?;
@@ -2250,6 +2255,9 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
                 let board = scope_board(conn, reference)?;
                 // A board named two times (or by slug and id) is one board.
                 if catalog.boards.iter().all(|known| known.id != board.id) {
+                    if let Some(member) = query.member {
+                        db::require_board_member(conn, board.id, member)?;
+                    }
                     catalog.boards.push(board);
                 }
             }

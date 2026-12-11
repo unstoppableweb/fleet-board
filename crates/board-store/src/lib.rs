@@ -1120,6 +1120,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// cleared wait is read from the newest events of the item
     /// ([`board_core::limits::WAIT_LOOKUP_EVENTS`]).
     async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError>;
+    /// Reads the wait and checks membership of the item's board in one snapshot.
+    async fn get_wait_for_member(
+        &self,
+        item: ItemId,
+        member: AgentId,
+    ) -> Result<board_core::WaitRead, StoreError> {
+        let _ = (item, member);
+        Err(StoreError::Unavailable(
+            "scoped wait reads are not supported by this store".into(),
+        ))
+    }
     /// Stores one structured answer comment and clears its wait atomically.
     /// A cleared wait that [`Store::get_wait`] reads as cleared can still be
     /// answered: the comment and the answers are recorded the same way.
@@ -1606,6 +1617,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         ))
     }
 
+    /// Lists replies and checks membership of the root's item board in one snapshot.
+    async fn list_thread_for_member(
+        &self,
+        root: CommentId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Comment>, StoreError> {
+        let _ = (root, page, member);
+        Err(StoreError::Unavailable(
+            "scoped thread reads are not supported by this store".into(),
+        ))
+    }
+
     /// Resolves one root thread, optionally with a reply as its answer.
     async fn resolve_thread(
         &self,
@@ -1818,6 +1842,20 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         comment: Option<CommentId>,
         page: PageRequest,
     ) -> Result<Page<Attachment>, StoreError>;
+
+    /// Lists attachments and checks membership of the item's board in one snapshot.
+    async fn list_attachments_for_member(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Attachment>, StoreError> {
+        let _ = (item, comment, page, member);
+        Err(StoreError::Unavailable(
+            "scoped attachment lists are not supported by this store".into(),
+        ))
+    }
 
     /// Reads attachment metadata from one consistent snapshot.
     async fn get_attachment(
@@ -2121,6 +2159,9 @@ pub struct StatsQuery {
 pub struct CatalogQuery {
     /// These boards (ids or slugs), in this order. `None` means every board.
     pub boards: Option<Vec<BoardRef>>,
+    /// Limits an all-board catalog to this agent's boards. An explicit list
+    /// that names a board the agent has not joined returns `NotAMember`.
+    pub member: Option<AgentId>,
     /// Also read the statuses of the boards.
     pub statuses: bool,
     /// Also read the labels of the boards.

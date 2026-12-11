@@ -1958,6 +1958,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
         let read = store
             .filter_catalog(CatalogQuery {
                 boards: Some(refs.clone()),
+                member: None,
                 statuses,
                 labels,
             })
@@ -1979,6 +1980,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let all = store
         .filter_catalog(CatalogQuery {
             boards: None,
+            member: None,
             statuses: true,
             labels: true,
         })
@@ -2003,12 +2005,40 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let bare = store
         .filter_catalog(CatalogQuery {
             boards: None,
+            member: None,
             statuses: false,
             labels: false,
         })
         .await?;
     assert_eq!(bare.boards, all.boards);
     assert!(bare.statuses.is_empty() && bare.labels.is_empty());
+
+    let reader = super::context_as(store.as_ref(), "catalog-reader", 2).await?;
+    let member = reader.actor.id();
+    let scoped = CatalogQuery {
+        boards: None,
+        member,
+        statuses: true,
+        labels: true,
+    };
+    assert_eq!(
+        store.filter_catalog(scoped.clone()).await?,
+        ScopeCatalog::default()
+    );
+    store.join_board(&reader, boards[1].board.id).await?;
+    assert_eq!(
+        store.filter_catalog(scoped.clone()).await?,
+        expected(&[1], true, true).await?
+    );
+    let refused = store
+        .filter_catalog(CatalogQuery {
+            boards: Some(vec![slug(1)?, slug(0)?]),
+            ..scoped
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(board_core::ConflictReason::NotAMember { board })) if board == boards[0].board.id)
+    );
 
     // An unknown reference.
     let unknown = store
@@ -2017,6 +2047,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
                 slug(0)?,
                 BoardRef::Slug(board_core::BoardSlug::parse("cat-none")?),
             ]),
+            member: None,
             statuses: false,
             labels: false,
         })
@@ -2028,6 +2059,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let unknown_id = store
         .filter_catalog(CatalogQuery {
             boards: Some(vec![BoardRef::Id(BoardId::new())]),
+            member: None,
             statuses: true,
             labels: true,
         })
@@ -2040,6 +2072,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let many = store
         .filter_catalog(CatalogQuery {
             boards: Some(vec![slug(0)?; board_core::limits::MAX_UNIFIED_BOARDS + 1]),
+            member: None,
             statuses: false,
             labels: false,
         })
@@ -2061,6 +2094,7 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let former = store
         .filter_catalog(CatalogQuery {
             boards: Some(vec![slug(1)?, BoardRef::Id(boards[1].board.id)]),
+            member: None,
             statuses: true,
             labels: false,
         })

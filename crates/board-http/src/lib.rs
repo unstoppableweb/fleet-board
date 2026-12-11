@@ -940,10 +940,8 @@ async fn last_check(
             generation,
             attachment,
         } => {
-            store
-                .get_attachment(attachment)
-                .await
-                .map_err(map_store_error)?;
+            let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
+            state.board.read_attachment(attachment, &actor).await?;
             if let Some(gate) = &state.egress {
                 gate.row_held().await;
             }
@@ -1283,16 +1281,12 @@ async fn download_attachment(
     let Some(id) = id else {
         return api_error(ApiError::malformed_request(Some("id")));
     };
-    let Some(attachments) = state.board.attachments() else {
-        return api_error(ApiError::unsupported(
-            "attachment storage is not configured",
-        ));
-    };
+    let actor = identity.actor();
     let store = state.board.store();
     let mut runs = 0;
     let (attachment, object, generation) = loop {
         let generation = store.redaction_generation().finished;
-        let (attachment, object) = match attachments.download(id).await {
+        let (attachment, object) = match state.board.download_attachment(id, &actor).await {
             Ok(download) => download,
             Err(error) => return api_error(error),
         };

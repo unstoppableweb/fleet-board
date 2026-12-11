@@ -4524,6 +4524,7 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         .query_items_in_scope(
             board_store::CatalogQuery {
                 boards: None,
+                member: None,
                 statuses: false,
                 labels: false,
             },
@@ -5386,6 +5387,7 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     // The catalog read of each scoped read is inside the budget.
     let every_board = board_store::CatalogQuery {
         boards: None,
+        member: None,
         statuses: false,
         labels: false,
     };
@@ -5894,6 +5896,7 @@ async fn query_items_scope_reads_no_board_record() -> TestResult {
 
     let scoped = |boards: Option<Vec<board_core::BoardRef>>| board_store::CatalogQuery {
         boards,
+        member: None,
         statuses: true,
         labels: true,
     };
