@@ -4,30 +4,32 @@
 -- At READ COMMITTED, the check after the lock sees the committed write and
 -- reports FB001 (slug_reserved) if another board owns the slug.
 
-CREATE TABLE board_slug_locks (
-    slug text COLLATE "C" PRIMARY KEY
+CREATE TABLE "__workspace__".board_slug_locks (
+    slug pg_catalog.text COLLATE pg_catalog."C" PRIMARY KEY
 );
 
-CREATE FUNCTION guard_board_slug() RETURNS trigger
+CREATE FUNCTION "__workspace__".guard_board_slug() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path FROM CURRENT
-AS $$
+SET search_path TO ''
+AS $guard$
 DECLARE
-    folded_slug text := lower(NEW.slug COLLATE "C");
-    reserved boolean;
+    folded_slug pg_catalog.text := pg_catalog.lower(NEW.slug COLLATE pg_catalog."C");
+    reserved pg_catalog.bool;
 BEGIN
-    INSERT INTO board_slug_locks (slug) VALUES (folded_slug)
+    INSERT INTO "__workspace__".board_slug_locks (slug) VALUES (folded_slug)
     ON CONFLICT (slug) DO UPDATE SET slug = EXCLUDED.slug;
 
-    IF TG_TABLE_NAME = 'boards' THEN
+    IF TG_TABLE_NAME OPERATOR(pg_catalog.=) 'boards'::pg_catalog.name THEN
         SELECT EXISTS (
-            SELECT 1 FROM board_aliases
-            WHERE lower(slug COLLATE "C") = folded_slug AND board_id <> NEW.id
+            SELECT 1 FROM "__workspace__".board_aliases
+            WHERE pg_catalog.lower(slug COLLATE pg_catalog."C") OPERATOR(pg_catalog.=) folded_slug
+              AND board_id OPERATOR(pg_catalog.<>) NEW.id
         ) INTO reserved;
     ELSE
         SELECT EXISTS (
-            SELECT 1 FROM boards
-            WHERE lower(slug COLLATE "C") = folded_slug AND id <> NEW.board_id
+            SELECT 1 FROM "__workspace__".boards
+            WHERE pg_catalog.lower(slug COLLATE pg_catalog."C") OPERATOR(pg_catalog.=) folded_slug
+              AND id OPERATOR(pg_catalog.<>) NEW.board_id
         ) INTO reserved;
     END IF;
 
@@ -36,32 +38,34 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
-$$;
+$guard$;
 
-REVOKE EXECUTE ON FUNCTION guard_board_slug() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION "__workspace__".guard_board_slug() FROM PUBLIC;
 
 CREATE TRIGGER boards_slug_not_alias_insert
-BEFORE INSERT ON boards
-FOR EACH ROW EXECUTE FUNCTION guard_board_slug();
+BEFORE INSERT ON "__workspace__".boards
+FOR EACH ROW EXECUTE FUNCTION "__workspace__".guard_board_slug();
 
 CREATE TRIGGER boards_slug_not_alias_update
-BEFORE UPDATE OF slug ON boards
-FOR EACH ROW EXECUTE FUNCTION guard_board_slug();
+BEFORE UPDATE OF slug ON "__workspace__".boards
+FOR EACH ROW EXECUTE FUNCTION "__workspace__".guard_board_slug();
 
 CREATE TRIGGER board_aliases_not_current_slug_insert
-BEFORE INSERT ON board_aliases
-FOR EACH ROW EXECUTE FUNCTION guard_board_slug();
+BEFORE INSERT ON "__workspace__".board_aliases
+FOR EACH ROW EXECUTE FUNCTION "__workspace__".guard_board_slug();
 
 CREATE TRIGGER board_aliases_not_current_slug_update
-BEFORE UPDATE OF slug, board_id ON board_aliases
-FOR EACH ROW EXECUTE FUNCTION guard_board_slug();
+BEFORE UPDATE OF slug, board_id ON "__workspace__".board_aliases
+FOR EACH ROW EXECUTE FUNCTION "__workspace__".guard_board_slug();
 
 DO $$
 BEGIN
     IF EXISTS (
-        SELECT 1 FROM boards
-        JOIN board_aliases ON lower(board_aliases.slug COLLATE "C") = lower(boards.slug COLLATE "C")
-        WHERE board_aliases.board_id <> boards.id
+        SELECT 1 FROM "__workspace__".boards AS board
+        JOIN "__workspace__".board_aliases AS alias
+          ON pg_catalog.lower(alias.slug COLLATE pg_catalog."C")
+             OPERATOR(pg_catalog.=) pg_catalog.lower(board.slug COLLATE pg_catalog."C")
+        WHERE alias.board_id OPERATOR(pg_catalog.<>) board.id
     ) THEN
         RAISE EXCEPTION USING ERRCODE = 'FB001', MESSAGE = 'slug_reserved';
     END IF;
