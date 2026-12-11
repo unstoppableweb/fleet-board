@@ -567,6 +567,16 @@ impl Board {
         }
     }
 
+    async fn resolve_hosted_read_item(&self, item: &ItemRef) -> Result<ItemId, ApiError> {
+        self.store
+            .resolve_item(item)
+            .await
+            .map_err(|error| match error {
+                StoreError::Invalid(_) => map_store_error(StoreError::NotFound { what: "item" }),
+                error => map_hosted_read_error(error, "item"),
+            })
+    }
+
     /// Whether `/mcp` is served.
     pub fn mcp_http(&self) -> bool {
         self.mcp_http
@@ -1251,6 +1261,20 @@ impl Board {
         // Boxed: the method match is the largest state in this future, and
         // every transport awaits `dispatch` (clippy::large_futures).
         let result = Box::pin(self.dispatch_body(body, &ctx, key_fingerprint)).await;
+        let result = result.map_err(|mut error| {
+            if is_mutating
+                && self.hosted_read_member(&ctx.actor).is_some()
+                && matches!(
+                    error.conflict_reason(),
+                    Some(board_core::ConflictReason::NotAMember { .. })
+                )
+            {
+                error.message =
+                    "agent is not a member of the board; ask a board administrator for access"
+                        .into();
+            }
+            error
+        });
         let result = result.map(|mut value| {
             if matches!(
                 method.as_str(),
@@ -2077,11 +2101,13 @@ impl Board {
                     .await
                     .map_err(map_store_error)?;
                 let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
-                    self.store.get_board_for_member(board, member).await
+                    self.store
+                        .get_board_for_member(board, member)
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "board"))?
                 } else {
-                    self.store.get_board(board).await
-                }
-                .map_err(map_store_error)?;
+                    self.store.get_board(board).await.map_err(map_store_error)?
+                };
                 value(&rpc::BoardInfo {
                     board: snapshot.value.board,
                     task_statuses: snapshot.value.task_statuses,
@@ -2999,17 +3025,20 @@ impl Board {
                 }
             }
             RequestBody::GetItem(params) => {
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
                 let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
-                    self.store.get_item_for_member(item, member).await
+                    let item = self.resolve_hosted_read_item(&params.item).await?;
+                    self.store
+                        .get_item_for_member(item, member)
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "item"))?
                 } else {
-                    self.store.get_item(item).await
-                }
-                .map_err(map_store_error)?;
+                    let item = self
+                        .store
+                        .resolve_item(&params.item)
+                        .await
+                        .map_err(map_store_error)?;
+                    self.store.get_item(item).await.map_err(map_store_error)?
+                };
                 value(&ItemInfo {
                     item: snapshot.value,
                     cursor: snapshot.cursor,
@@ -3883,24 +3912,28 @@ impl Board {
                 })
             }
             RequestBody::ListComments(params) => {
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
-                let page = page_request(params.limit, params.after)?;
-                value(
-                    &if let Some(member) = self.hosted_read_member(&ctx.actor) {
-                        self.store
-                            .list_comments_for_member(item, page, params.newest_first, member)
-                            .await
-                    } else if params.newest_first {
+                let comments = if let Some(member) = self.hosted_read_member(&ctx.actor) {
+                    let page = page_request(params.limit, params.after)?;
+                    let item = self.resolve_hosted_read_item(&params.item).await?;
+                    self.store
+                        .list_comments_for_member(item, page, params.newest_first, member)
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "item"))?
+                } else {
+                    let item = self
+                        .store
+                        .resolve_item(&params.item)
+                        .await
+                        .map_err(map_store_error)?;
+                    let page = page_request(params.limit, params.after)?;
+                    if params.newest_first {
                         self.store.list_comments_newest_first(item, page).await
                     } else {
                         self.store.list_comments(item, page).await
                     }
-                    .map_err(map_store_error)?,
-                )
+                    .map_err(map_store_error)?
+                };
+                value(&comments)
             }
             RequestBody::ListThread(params) => {
                 let page = page_request(params.limit, params.after)?;
@@ -5108,6 +5141,16 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
         StoreError::Internal(_) => "internal",
+    }
+}
+
+fn map_hosted_read_error(error: StoreError, what: &'static str) -> ApiError {
+    match error {
+        StoreError::NotFound { .. }
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            map_store_error(StoreError::NotFound { what })
+        }
+        error => map_store_error(error),
     }
 }
 
