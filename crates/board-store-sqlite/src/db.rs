@@ -1793,6 +1793,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
+        erasure: None,
         value: decode_replayed_result(&method, &result)?,
         events: vec![],
         inbox_events: vec![],

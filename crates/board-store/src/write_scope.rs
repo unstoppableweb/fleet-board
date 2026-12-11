@@ -1,6 +1,7 @@
 //! Reference checks for one hosted agent dispatch. The writer rechecks every
 //! resolved target with the mutation, including when the write finds a replay.
 
+use crate::StoreError;
 use board_core::{AgentId, AttachmentId, BoardId, BoardRef, CommentId, ItemId, ItemRef};
 use std::{cell::RefCell, future::Future};
 
@@ -90,7 +91,20 @@ pub fn agent() -> Option<AgentId> {
     SCOPE.try_with(|scope| scope.agent).ok()
 }
 
+/// Returns the error for a hosted agent job without a dispatch scope.
+pub fn missing_scope() -> StoreError {
+    StoreError::Internal("hosted agent write has no request scope".into())
+}
+
 impl Scope {
+    /// Checks that the captured request belongs to this actor.
+    pub fn check_agent(&self, agent: AgentId) -> Result<(), StoreError> {
+        if self.agent != agent {
+            return Err(missing_scope());
+        }
+        Ok(())
+    }
+
     /// Copies the resolved reference bindings.
     pub fn references(&self) -> References {
         self.references.borrow().clone()

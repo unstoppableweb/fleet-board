@@ -372,7 +372,7 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
         || new.blob.size > new.total_quota_bytes.saturating_sub(total_used)
     {
         return Err(StoreError::Conflict(ConflictReason::StorageFull {
-            used: total_used,
+            used: Some(total_used),
             limit: new.total_quota_bytes,
         }));
     }
@@ -487,10 +487,13 @@ pub(crate) fn delete(
         .owner
         .as_ref()
         .is_some_and(|value| value.id == actor);
-    if !uploader && !owner && !board_admin(mutation.conn, attachment.board_id, actor)? {
-        return Err(StoreError::Forbidden(ForbiddenReason::AttachmentRemoval {
-            board: attachment.board_id,
-        }));
+    if !uploader && !owner {
+        if !board_admin(mutation.conn, attachment.board_id, actor)? {
+            return Err(StoreError::Forbidden(ForbiddenReason::AttachmentRemoval {
+                board: attachment.board_id,
+            }));
+        }
+        mutation.replay_admin_board = Some(attachment.board_id);
     }
     crate::operations::precondition(
         &item.card,

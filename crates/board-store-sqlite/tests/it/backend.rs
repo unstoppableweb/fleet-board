@@ -2702,9 +2702,7 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
     );
     assert!(matches!(
         store.get_board_for_member(board, removed).await,
-        Err(StoreError::Conflict(
-            board_core::ConflictReason::NotAMember { .. }
-        ))
+        Err(StoreError::NotFound { what: "board" })
     ));
     store.close().await?;
     Ok(())
@@ -2915,17 +2913,13 @@ async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResu
     assert_eq!(comments?.items.len(), 1);
     assert!(matches!(
         store.get_item_for_member(&alias, reader).await,
-        Err(StoreError::Conflict(
-            board_core::ConflictReason::NotAMember { .. }
-        ))
+        Err(StoreError::NotFound { what: "item" })
     ));
     assert!(matches!(
         store
             .list_comments_for_member(&alias, page, false, reader)
             .await,
-        Err(StoreError::Conflict(
-            board_core::ConflictReason::NotAMember { .. }
-        ))
+        Err(StoreError::NotFound { what: "item" })
     ));
     store.close().await?;
     Ok(())

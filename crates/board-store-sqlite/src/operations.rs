@@ -4290,6 +4290,9 @@ impl Store for SqliteStore {
         fingerprint: &Fingerprint,
         now: Timestamp,
     ) -> Result<Option<StoredResult>> {
+        if self.admin_grants_only() {
+            return Err(board_store::write_scope::missing_scope());
+        }
         let key = key.clone();
         let method = method.to_owned();
         let fingerprint = fingerprint.clone();
@@ -4305,15 +4308,30 @@ impl Store for SqliteStore {
         now: Timestamp,
     ) -> Result<Option<String>> {
         let key = key.clone();
-        self.read(move |connection, _| queries::idempotency_method(connection, agent, &key, now))
-            .await
+        let scope = self
+            .admin_grants_only()
+            .then(|| {
+                board_store::write_scope::capture()
+                    .ok_or_else(board_store::write_scope::missing_scope)
+            })
+            .transpose()?;
+        self.read(move |conn, _| {
+            if let Some(scope) = scope {
+                scope.check_agent(agent)?;
+                crate::hosted::HostedGate::new(conn, agent).authorize(&scope)?;
+            }
+            queries::idempotency_method(conn, agent, &key, now)
+        })
+        .await
     }
     async fn lookup_scoped_idempotency(&self, ctx: &WriteCtx) -> Result<Option<StoredResult>> {
         let ctx = ctx.clone();
-        let scope = board_store::write_scope::capture().ok_or(StoreError::Unauthorized)?;
+        let scope = board_store::write_scope::capture()
+            .ok_or_else(board_store::write_scope::missing_scope)?;
         self.read(move |conn, _| {
             db::authorize_write(conn, &ctx, ctx.now)?;
             let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            scope.check_agent(member)?;
             crate::hosted::HostedGate::new(conn, member).replay(&ctx, &scope)
         })
         .await
@@ -4331,8 +4349,25 @@ impl Store for SqliteStore {
         self.read(move |c, _| queries::resolve_board(c, &r)).await
     }
     async fn resolve_status(&self, p: BoardId, kind: ItemKind, r: &StatusRef) -> Result<StatusId> {
+        use board_store::write_scope::Target;
         let r = r.clone();
-        self.read(move |c, _| queries::status(c, p, kind, &r)).await
+        let scope = board_store::write_scope::capture();
+        let member = board_store::write_scope::agent();
+        self.read(move |conn, _| {
+            if let Some((member, scope)) = member.zip(scope) {
+                let gate = crate::hosted::HostedGate::new(conn, member);
+                gate.authorize(&scope)?;
+                if let Target::Item(item, _) | Target::Relation(item, _) = &scope.target
+                    && gate.item_board(gate.item(item)?)? != p
+                {
+                    return Err(StoreError::NotFound { what: "item" });
+                }
+                gate.board(p)
+                    .map_err(|error| queries::hosted_target_error(error, "board"))?;
+            }
+            queries::status(conn, p, kind, &r)
+        })
+        .await
     }
     async fn resolve_item(&self, r: &ItemRef) -> Result<ItemId> {
         let r = r.clone();
@@ -5774,7 +5809,8 @@ impl Store for SqliteStore {
     }
 
     async fn get_item(&self, id: ItemId) -> Result<Snapshot<ItemDetail>> {
-        self.read(move |conn, store| queries::item_snapshot(conn, store, id, None))
+        let member = board_store::write_scope::agent();
+        self.read(move |conn, store| queries::item_snapshot(conn, store, id, member))
             .await
     }
     async fn get_item_for_member(

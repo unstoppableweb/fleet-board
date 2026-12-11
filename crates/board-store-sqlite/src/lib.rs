@@ -198,6 +198,7 @@ impl std::fmt::Debug for CommitProbeSlot {
     }
 }
 struct Outcome {
+    erasure: Option<board_store::ErasureSource>,
     value: serde_json::Value,
     events: Vec<Arc<Event>>,
     inbox_events: Vec<Arc<board_core::InboxEvent>>,
@@ -568,7 +569,11 @@ impl SqliteStore {
             let now_at_write = ctx.now.max(writer_clock.now());
             authorize(conn, &ctx, now_at_write)?;
             let hosted = match (&ctx.actor, &scope) {
-                (board_core::ActorRef::Agent { agent, .. }, Some(scope)) if admin_grants_only => {
+                (board_core::ActorRef::Agent { agent, .. }, scope) if admin_grants_only => {
+                    let scope = scope
+                        .as_ref()
+                        .ok_or_else(board_store::write_scope::missing_scope)?;
+                    scope.check_agent(agent.id)?;
                     Some((hosted::HostedGate::new(conn, agent.id), scope))
                 }
                 _ => None,
@@ -576,6 +581,7 @@ impl SqliteStore {
             let proof = if let Some((gate, scope)) = &hosted {
                 if let Some(stored) = gate.replay(&ctx, scope)? {
                     return Ok(Outcome {
+                        erasure: stored.erasure,
                         value: stored.value,
                         cursor: stored.cursor,
                         inbox_cursor: stored.inbox_cursor,
@@ -643,6 +649,7 @@ impl SqliteStore {
                 value = gate.finish(scope.method, Ok(value))?;
             }
             let outcome = Outcome {
+                erasure: None,
                 inbox_cursor,
                 value,
                 cursor: db::head(conn, store_id)?,
@@ -676,6 +683,7 @@ impl SqliteStore {
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
         board_store::commit_note::record(result.generation, result.checkpoint);
         Ok(Written {
+            erasure: result.erasure,
             value: serde_json::from_value(result.value).map_err(db::json_error)?,
             events: result.events,
             cursor: result.cursor,

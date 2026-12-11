@@ -61,7 +61,7 @@ impl<'a> HostedGate<'a> {
         Ok(item)
     }
 
-    fn item_board(&self, item: ItemId) -> Result<BoardId> {
+    pub(crate) fn item_board(&self, item: ItemId) -> Result<BoardId> {
         let board: String = self
             .conn
             .query_row(
@@ -427,9 +427,17 @@ impl<'a> HostedGate<'a> {
             .map_err(|error| queries::hosted_target_error(error, "item"))?;
         self.item(&ItemRef::Id(card.id))?;
         let live = queries::item_detail(self.conn, card.id, Some(self.member))?.card;
+        card.project_id = match card.project_id {
+            Some(project) if !self.visible(project.into())? => None,
+            project => project,
+        };
         card.duplicate_of = live.duplicate_of;
         card.dep_count = live.dep_count;
         card.open_deps = live.open_deps;
+        card.parent_id = match card.parent_id {
+            Some(parent) if !self.visible(parent.into())? => None,
+            parent => parent,
+        };
         Ok(())
     }
 
@@ -438,6 +446,12 @@ impl<'a> HostedGate<'a> {
             && !db::is_board_member(self.conn, *board, self.member)?
         {
             return Ok(StoreError::Conflict(ConflictReason::SlugTaken));
+        }
+        if let StoreError::Conflict(ConflictReason::StorageFull { limit, .. }) = error {
+            return Ok(StoreError::Conflict(ConflictReason::StorageFull {
+                used: None,
+                limit,
+            }));
         }
         let item = match &error {
             StoreError::Conflict(ConflictReason::KeyExists { item }) => Some(*item),

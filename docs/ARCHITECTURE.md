@@ -1518,7 +1518,8 @@ unauthenticated local-administrator Unix socket.
   current owner or null), `has_children` (with a count), `has_tasks` (with a
   count), `slug_taken`, `slug_reserved` (with the owning board), `name_taken`,
   `dependency_cycle` (with the dependency), `quota_exceeded` (with `used` and
-  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `used` and `limit`),
+  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `limit` and,
+  in local mode, `used`),
   `too_many_attachments` (with `limit`), `duplicate_chain` (with the
   canonical to use instead), `duplicate_status`, `too_many_relations` (with
   `limit`), `mark_duplicate_required` (with the role status).

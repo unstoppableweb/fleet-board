@@ -2556,6 +2556,33 @@ async fn unknown_enum_values_in_requests_are_refused() -> TestResult {
 }
 
 impl Harness {
+    async fn fixture_agent(&self, name: &str) -> TestResult<(String, String)> {
+        let (status, reply) = self
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"register_agent","params":{"name":name}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let field = |value: &Value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("missing agent field")
+        };
+        Ok((
+            field(&reply["result"]["agent"]["id"])?,
+            field(&reply["result"]["token"])?,
+        ))
+    }
+
+    async fn fixture_membership(&self, method: &str, board: &str, agent: &str) -> TestResult {
+        let request = json!({"method":method,"params":{"board":board,"agent":agent}});
+        assert_eq!(self.rpc_as(false, None, request).await?.0, StatusCode::OK);
+        Ok(())
+    }
+
     async fn create_fixture_board(&self, slug: &str) -> TestResult<(StatusCode, Value)> {
         let request = json!({"method":"create_board","params":{"slug":slug}});
         if !self.board.store().admin_grants_only() {
@@ -2672,20 +2699,8 @@ async fn delivery_report_is_local_administrator_only() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
-    let (status, registered) = h
-        .rpc_as(
-            false,
-            None,
-            json!({"method":"register_agent","params":{"name":"direct-reader"}}),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::OK);
-    let agent = registered["result"]["agent"]["id"]
-        .as_str()
-        .ok_or("missing agent id")?;
-    let token = registered["result"]["token"]
-        .as_str()
-        .ok_or("missing agent token")?;
+    let (agent, token) = h.fixture_agent("direct-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
 
     let mut boards = Vec::new();
     for slug in ["a-ungranted", "z-granted"] {
@@ -2704,16 +2719,8 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
         boards.push((slug, board_id, item_id));
     }
     let granted_board = boards[1].1.as_str();
-    let (status, _) = h
-        .rpc_as(
-            false,
-            None,
-            json!({
-                "method":"add_member","params":{"board":"z-granted","agent":agent}
-            }),
-        )
+    h.fixture_membership("add_member", "z-granted", agent)
         .await?;
-    assert_eq!(status, StatusCode::OK);
 
     for request in [
         json!({"method":"create_board","params":{"slug":"agent-created"}}),
@@ -2842,16 +2849,7 @@ async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResul
     for (slug, board_id, item_id) in &boards {
         let slug = *slug;
         if slug == "z-granted" {
-            let (status, _) = h
-                .rpc_as(
-                    false,
-                    None,
-                    json!({
-                        "method":"remove_member","params":{"board":slug,"agent":agent}
-                    }),
-                )
-                .await?;
-            assert_eq!(status, StatusCode::OK);
+            h.fixture_membership("remove_member", slug, agent).await?;
             let (status, replay) = h.rpc_as(true, Some(token), keyed_comment.clone()).await?;
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert_eq!(replay, missing[1]);
@@ -2944,18 +2942,8 @@ async fn subscriber_membership_grants_require_admin_only_in_hosted_mode() -> Tes
         assert_eq!(status, StatusCode::OK);
         let (status, _) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":"subscribers","title":"Task"}})).await?;
         assert_eq!(status, StatusCode::OK);
-        let (status, registered) = h
-            .rpc_as(
-                false,
-                None,
-                json!({"method":"register_agent","params":{"name":"prospective-subscriber"}}),
-            )
-            .await?;
-        assert_eq!(status, StatusCode::OK);
-        let target = &registered["result"]["agent"]["id"];
-        let token = registered["result"]["token"]
-            .as_str()
-            .ok_or("missing agent token")?;
+        let (target, token) = h.fixture_agent("prospective-subscriber").await?;
+        let (target, token) = (target.as_str(), token.as_str());
         let (status, _) = h
             .rpc_as(
                 false,
@@ -2996,14 +2984,8 @@ async fn subscriber_membership_grants_require_admin_only_in_hosted_mode() -> Tes
                 )
                 .await?;
             assert_eq!(status, StatusCode::NOT_FOUND);
-            let (status, _) = h
-                .rpc_as(
-                    false,
-                    None,
-                    json!({"method":"add_member","params":{"board":"subscribers","agent":target}}),
-                )
+            h.fixture_membership("add_member", "subscribers", target)
                 .await?;
-            assert_eq!(status, StatusCode::OK);
             let (status, _) = h.rpc_as(true, Some(&h.token), subscribe).await?;
             assert_eq!(status, StatusCode::OK);
         } else {
@@ -3035,18 +3017,8 @@ async fn hosted_moved_item_aliases_require_membership_of_both_boards() -> TestRe
         .await?;
     assert_eq!(status, StatusCode::OK);
 
-    let (status, registered) = h
-        .rpc_as(
-            false,
-            None,
-            json!({"method":"register_agent","params":{"name":"alias-reader"}}),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::OK);
-    let agent = &registered["result"]["agent"]["id"];
-    let token = registered["result"]["token"]
-        .as_str()
-        .ok_or("missing agent token")?;
+    let (agent, token) = h.fixture_agent("alias-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
     let grant = |board: &str| json!({"method":"add_member","params":{"board":board,"agent":agent}});
     let (status, _) = h.rpc_as(false, None, grant("move-target")).await?;
     assert_eq!(status, StatusCode::OK);
@@ -3181,29 +3153,10 @@ async fn hosted_item_detail_hides_relations_after_grant_removal() -> TestResult 
         let method = request["method"].clone();
         assert_eq!(h.rpc(request).await?.0, StatusCode::OK, "{method}");
     }
-    let (status, registration) = h
-        .rpc_as(
-            false,
-            None,
-            json!({"method":"register_agent","params":{"name":"relation-reader"}}),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::OK);
-    let agent = &registration["result"]["agent"]["id"];
-    let token = registration["result"]["token"]
-        .as_str()
-        .ok_or("missing token")?;
+    let (agent, token) = h.fixture_agent("relation-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
     for board in ["visible", "restricted"] {
-        assert_eq!(
-            h.rpc_as(
-                false,
-                None,
-                json!({"method":"add_member","params":{"board":board,"agent":agent}})
-            )
-            .await?
-            .0,
-            StatusCode::OK
-        );
+        h.fixture_membership("add_member", board, agent).await?;
     }
     let get = |item| json!({"method":"get_item","params":{"item":item}});
     let (status, visible) = h.rpc_as(true, Some(token), get("visible#1")).await?;
@@ -3216,16 +3169,8 @@ async fn hosted_item_detail_hides_relations_after_grant_removal() -> TestResult 
     let (status, before) = h.rpc_as(true, Some(token), update.clone()).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(before["result"]["item"]["dep_count"], 1);
-    assert_eq!(
-        h.rpc_as(
-            false,
-            None,
-            json!({"method":"remove_member","params":{"board":"restricted","agent":agent}})
-        )
-        .await?
-        .0,
-        StatusCode::OK
-    );
+    h.fixture_membership("remove_member", "restricted", agent)
+        .await?;
     let (status, filtered) = h.rpc_as(true, Some(token), get("visible#1")).await?;
     assert_eq!(status, StatusCode::OK);
     let item = &filtered["result"]["item"];
@@ -3266,23 +3211,12 @@ async fn hosted_item_detail_hides_relations_after_grant_removal() -> TestResult 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_duplicate_replies_omit_ungranted_dependents() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
-    let admin = |request| h.rpc_as(false, None, request);
-    let (status, registration) =
-        admin(json!({"method":"register_agent","params":{"name":"duplicate-reader"}})).await?;
-    assert_eq!(status, StatusCode::OK);
-    let agent = &registration["result"]["agent"]["id"];
-    let token = registration["result"]["token"]
-        .as_str()
-        .ok_or("missing token")?;
+    let (agent, token) = h.fixture_agent("duplicate-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
     let run = |request| h.rpc_as(true, Some(token), request);
     for board in ["shared", "hidden"] {
         assert_eq!(h.create_fixture_board(board).await?.0, StatusCode::OK);
-        assert_eq!(
-            admin(json!({"method":"add_member","params":{"board":board,"agent":agent}}))
-                .await?
-                .0,
-            StatusCode::OK
-        );
+        h.fixture_membership("add_member", board, agent).await?;
     }
     for title in ["First duplicate", "Canonical", "Second duplicate"] {
         assert_eq!(h.rpc(json!({"method":"create_item","params":{"board":"shared","kind":"task","title":title}})).await?.0, StatusCode::OK);
@@ -3300,12 +3234,8 @@ async fn hosted_duplicate_replies_omit_ungranted_dependents() -> TestResult {
     assert_eq!(status, StatusCode::OK);
     let transferred = &before["result"]["repointed"][0];
     assert_eq!(transferred["title"], "Private transferred");
-    assert_eq!(
-        admin(json!({"method":"remove_member","params":{"board":"hidden","agent":agent}}))
-            .await?
-            .0,
-        StatusCode::OK
-    );
+    h.fixture_membership("remove_member", "hidden", agent)
+        .await?;
 
     for (request, replayed) in [(first, true), (mark("shared#3"), false)] {
         let (status, reply) = run(request).await?;
@@ -3329,18 +3259,8 @@ async fn hosted_duplicate_replies_omit_ungranted_dependents() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_replays_require_current_grants_and_original_admin_role() -> TestResult {
     let h = Harness::start_gated(Some(1024), None, "127.0.0.1:0", McpMode::Off, None, true).await?;
-    let (status, registration) = h
-        .rpc_as(
-            false,
-            None,
-            json!({"method":"register_agent","params":{"name":"replay-reader"}}),
-        )
-        .await?;
-    assert_eq!(status, StatusCode::OK);
-    let agent = &registration["result"]["agent"]["id"];
-    let token = registration["result"]["token"]
-        .as_str()
-        .ok_or("missing token")?;
+    let (agent, token) = h.fixture_agent("replay-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
     let run = |request| h.rpc_as(true, Some(token), request);
     for board in ["replay-source", "replay-private"] {
         assert_eq!(h.create_fixture_board(board).await?.0, StatusCode::OK);
@@ -3379,6 +3299,20 @@ async fn hosted_replays_require_current_grants_and_original_admin_role() -> Test
     let (status, claimed) = run(claim.clone()).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&claimed["result"]["task"]["id"], item);
+    assert_eq!(run(json!({"method":"create_item","params":{"board":board,"kind":"task","title":"Delete candidate","parent":item}})).await?.0, StatusCode::OK);
+    let update = keyed(
+        "update_item",
+        json!({"item":"replay-source#2","title":"Child"}),
+    );
+    let (status, saved) = run(update.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&saved["result"]["item"]["parent_id"], item);
+    assert_eq!(
+        run(json!({"method":"update_item","params":{"item":"replay-source#2","parent":null}}))
+            .await?
+            .0,
+        StatusCode::OK
+    );
     assert_eq!(
         h.rpc(
             json!({"method":"move_item_board","params":{"item":item,"to_board":"replay-private"}})
@@ -3387,34 +3321,41 @@ async fn hosted_replays_require_current_grants_and_original_admin_role() -> Test
         .0,
         StatusCode::OK
     );
-    assert_eq!(
-        h.rpc_as(
-            false,
-            None,
-            json!({"method":"remove_member","params":{"board":"replay-private","agent":agent}})
-        )
-        .await?
-        .0,
-        StatusCode::OK
-    );
+    h.fixture_membership("remove_member", "replay-private", agent)
+        .await?;
     assert_eq!(run(claim).await?.0, StatusCode::NOT_FOUND);
-
-    let (status, _) = run(json!({"method":"create_item","params":{"board":board,"kind":"task","title":"Delete candidate"}})).await?;
+    let (status, replay) = run(update).await?;
     assert_eq!(status, StatusCode::OK);
-    let mut upload = upload_request(
-        "replay-source#2",
-        "removed.txt",
-        "text/plain",
-        Some(1),
-        Full::new(Bytes::from_static(b"x")),
-    )?;
-    upload
-        .headers_mut()
-        .insert("Host", h.address.to_string().parse()?);
-    upload
-        .headers_mut()
-        .insert("Authorization", format!("Bearer {token}").parse()?);
-    let response = send(TcpStream::connect(h.address).await?, upload).await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    assert!(replay["result"]["item"].get("parent_id").is_none());
+    assert_eq!(
+        replay["result"]["item"]["version"],
+        saved["result"]["item"]["version"]
+    );
+    assert_eq!(replay["result"]["cursor"], saved["result"]["cursor"]);
+
+    let (status, comment) = h.rpc(json!({"method":"add_comment","params":{"item":"replay-source#2","body":"Another author's comment"}})).await?;
+    assert_eq!(status, StatusCode::OK);
+    let comment = &comment["result"]["comment"]["id"];
+    let purge = keyed("purge_comment_revisions", json!({"comment":comment}));
+    let delete_comment = keyed("delete_comment", json!({"comment":comment}));
+    let upload = || async {
+        let mut request = upload_request(
+            "replay-source#2",
+            "removed.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?;
+        request
+            .headers_mut()
+            .insert("Host", h.address.to_string().parse()?);
+        request
+            .headers_mut()
+            .insert("Authorization", h.bearer.parse()?);
+        send(TcpStream::connect(h.address).await?, request).await
+    };
+    let response = upload().await?;
     assert_eq!(response.status(), StatusCode::OK);
     let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     let delete_attachment = keyed(
@@ -3422,34 +3363,70 @@ async fn hosted_replays_require_current_grants_and_original_admin_role() -> Test
         json!({"attachment":reply["result"]["attachment"]["id"]}),
     );
     let delete = keyed("delete_item", json!({"item":"replay-source#2"}));
-    for request in [delete_attachment, delete] {
+    for request in [&purge, &delete_comment, &delete_attachment] {
         for replayed in [false, true] {
-            let (status, reply) = run(request.clone()).await?;
+            let (status, reply) = run((*request).clone()).await?;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(reply["result"]["replayed"], replayed);
         }
     }
 
     assert_eq!(h.rpc_as(false, None, json!({"method":"set_member_role","params":{"board":board,"agent":agent,"role":"member"}})).await?.0, StatusCode::OK);
+    for request in [purge, delete_comment, delete_attachment] {
+        assert_eq!(run(request).await?.0, StatusCode::FORBIDDEN);
+    }
     for request in &edits[..2] {
         assert_eq!(run(request.clone()).await?.0, StatusCode::FORBIDDEN);
     }
     for request in &edits[2..] {
         assert_eq!(run(request.clone()).await?.0, StatusCode::OK);
     }
-    assert_eq!(
-        h.rpc_as(
-            false,
-            None,
-            json!({"method":"remove_member","params":{"board":board,"agent":agent}})
+    assert_eq!(upload().await?.status(), StatusCode::OK);
+    let store = h.board.store();
+    let reference = "replay-source#2".parse()?;
+    let item = store.resolve_item(&reference).await?;
+    let actor = h.board.authenticate(token).await?.actor();
+    let member = actor.id().ok_or("missing agent")?;
+    let ctx = WriteCtx {
+        actor,
+        now: Timestamp::now(),
+        idempotency: Some(board_store::Idempotency {
+            key: "delete_item".parse()?,
+            method: "delete_item".into(),
+            fingerprint: serde_json::from_value::<board_protocol::rpc::Request>(delete.clone())?
+                .fingerprint(),
+        }),
+        surface: None,
+    };
+    let erase = || {
+        board_store::write_scope::run(
+            member,
+            "delete_item",
+            board_store::write_scope::Target::Item(reference.clone(), None),
+            store.delete_item(
+                &ctx,
+                item,
+                false,
+                false,
+                board_core::input::Precondition::default(),
+            ),
         )
-        .await?
-        .0,
-        StatusCode::OK
-    );
+    };
+    assert!(!erase().await?.replayed);
+    let replay = erase().await?;
+    assert!(replay.replayed);
+    let source = board_store::ErasureSource::Item(item);
+    assert_eq!(replay.erasure, Some(source));
+    assert_eq!(store.delete_blob_erasures(source).await?.len(), 1);
+    h.fixture_membership("remove_member", board, agent).await?;
     for request in edits {
         assert_eq!(run(request).await?.0, StatusCode::NOT_FOUND);
     }
+    assert_eq!(run(delete.clone()).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(store.delete_blob_erasures(source).await?.len(), 1);
+    h.fixture_membership("add_member", board, agent).await?;
+    assert_eq!(run(delete).await?.0, StatusCode::OK);
+    assert_eq!(store.delete_blob_erasures(source).await?.len(), 0);
     h.finish().await
 }
 
@@ -3458,20 +3435,8 @@ async fn direct_read_scope_preserves_local_authority_and_default_reads() -> Test
     for scoped in [false, true] {
         let h = Harness::start_gated(Some(1024), None, "127.0.0.1:0", McpMode::Off, None, scoped)
             .await?;
-        let (status, registered) = h
-            .rpc_as(
-                false,
-                None,
-                json!({
-                    "method":"register_agent","params":{"name":"local-reader"}
-                }),
-            )
-            .await?;
-        assert_eq!(status, StatusCode::OK);
-        let agent = &registered["result"]["agent"]["id"];
-        let token = registered["result"]["token"]
-            .as_str()
-            .ok_or("missing agent token")?;
+        let (agent, token) = h.fixture_agent("local-reader").await?;
+        let (agent, token) = (agent.as_str(), token.as_str());
         let bearer = format!("Bearer {token}");
         let hello = h
             .tcp("/api/v1/hello", &[("Authorization", &bearer)])
@@ -3601,7 +3566,47 @@ async fn direct_read_scope_preserves_local_authority_and_default_reads() -> Test
             )
             .await?;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(result["result"]["agent"]["id"], *agent);
+        assert_eq!(result["result"]["agent"]["id"], agent);
+        if scoped {
+            h.fixture_membership("add_member", "local-reads", agent)
+                .await?;
+        }
+        assert_eq!(
+            h.create_fixture_board("quota-source").await?.0,
+            StatusCode::OK
+        );
+        let limit = board_core::limits::ATTACHMENT_TOTAL_BYTES_DEFAULT;
+        board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?
+            .execute(
+                "UPDATE boards SET attachment_bytes=? WHERE slug='quota-source'",
+                [i64::try_from(limit)?],
+            )?;
+        let mut request = upload_request(
+            "local-reads#1",
+            "space.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?;
+        request
+            .headers_mut()
+            .insert("Host", h.address.to_string().parse()?);
+        request
+            .headers_mut()
+            .insert("Authorization", bearer.parse()?);
+        let response = send(TcpStream::connect(h.address).await?, request).await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let refusal: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        let error = &refusal["error"];
+        assert_eq!(error["details"]["reason"], "storage_full");
+        assert_eq!(error["details"]["limit"], limit);
+        if scoped {
+            assert!(error["details"].get("used").is_none());
+            assert_eq!(error["message"], "daemon attachment storage full");
+        } else {
+            assert_eq!(error["details"]["used"], limit);
+        }
         h.finish().await?;
     }
     Ok(())

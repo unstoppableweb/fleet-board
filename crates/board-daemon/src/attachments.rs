@@ -1056,7 +1056,9 @@ impl AttachmentService {
             || requested_bytes > self.limits.total_quota_bytes.saturating_sub(total_used)
         {
             return Err(ApiError::conflict(ConflictReason::StorageFull {
-                used: total_used,
+                used: board_store::write_scope::agent()
+                    .is_none()
+                    .then_some(total_used),
                 limit: self.limits.total_quota_bytes,
             }));
         }

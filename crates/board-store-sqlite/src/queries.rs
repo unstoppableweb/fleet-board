@@ -72,7 +72,7 @@ pub(crate) fn item_for_member(
 ) -> Result<ItemId> {
     item_lookup(conn, reference, Some(member)).map_err(|error| match error {
         StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
-        error => error,
+        error => hosted_target_error(error, "item"),
     })
 }
 
@@ -174,7 +174,8 @@ pub(crate) fn board_snapshot(
 ) -> Result<Snapshot<BoardWithStatuses>> {
     let board = db::one(conn, "boards", id, "board")?;
     if let Some(member) = member {
-        db::require_board_member(conn, id, member)?;
+        db::require_board_member(conn, id, member)
+            .map_err(|error| hosted_target_error(error, "board"))?;
     }
     Ok(Snapshot {
         value: BoardWithStatuses {
@@ -648,7 +649,8 @@ pub(crate) fn item_detail(
     detail.dependencies.clear();
     detail.dependents.clear();
     if let Some(member) = member {
-        db::require_board_member(conn, detail.card.board_id, member)?;
+        db::require_board_member(conn, detail.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
     }
     db::project_item_detail(conn, &mut detail)?;
     detail.mentions = db::item_mentions(conn, id)?;
@@ -950,7 +952,8 @@ pub(crate) fn board_view(
 fn check_comment_item(conn: &Connection, item: ItemId, member: Option<AgentId>) -> Result<()> {
     let item: ItemDetail = db::one(conn, "items", item, "item")?;
     if let Some(member) = member {
-        db::require_board_member(conn, item.card.board_id, member)?;
+        db::require_board_member(conn, item.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
     }
     Ok(())
 }

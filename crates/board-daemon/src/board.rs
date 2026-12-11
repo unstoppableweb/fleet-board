@@ -3796,7 +3796,10 @@ impl Board {
                 // descendants go before the answer (#112). A writer-level
                 // replay finds its item from the delete's own event (R3-D05).
                 let deleted = if written.replayed {
-                    ReplayedDelete::FromEvent(board_store::DeletedKind::Item)
+                    written.erasure.map_or(
+                        ReplayedDelete::FromEvent(board_store::DeletedKind::Item),
+                        ReplayedDelete::Named,
+                    )
                 } else {
                     ReplayedDelete::Named(board_store::ErasureSource::Item(item))
                 };
@@ -5755,6 +5758,7 @@ fn restored<T: serde::de::DeserializeOwned>(stored: StoredResult) -> Result<Writ
         ApiError::internal("stored result could not be decoded")
     })?;
     Ok(Written {
+        erasure: stored.erasure,
         value: decoded,
         events: Vec::new(),
         cursor: stored.cursor,

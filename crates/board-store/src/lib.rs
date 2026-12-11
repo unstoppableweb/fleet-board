@@ -172,6 +172,8 @@ pub struct StoredResult {
 /// A mutation result, its committed events, and the cursor after the write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written<T> {
+    /// Trusted erasure source for a hosted delete replay.
+    pub erasure: Option<ErasureSource>,
     /// The command's result value.
     pub value: T,
     /// Events committed by this operation; empty for a no-op or replay.

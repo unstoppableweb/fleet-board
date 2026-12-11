@@ -3315,7 +3315,7 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
         (
             "storage_full",
             ConflictReason::StorageFull {
-                used: 4096,
+                used: Some(4096),
                 limit: 8192,
             },
         ),

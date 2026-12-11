@@ -193,7 +193,7 @@ fn save_revision(conn: &Connection, comment: &Comment, revision: u64) -> Result<
 
 /// The comment's author, a board admin or the local administrator; the same
 /// rule for agents and humans.
-fn require_delete_access(m: &Mutation<'_>, comment: &Comment, item: &ItemDetail) -> Result<()> {
+fn require_delete_access(m: &mut Mutation<'_>, comment: &Comment, item: &ItemDetail) -> Result<()> {
     let board = item.card.board_id;
     if m.ctx.actor.is_local_admin() {
         return Ok(());
@@ -212,6 +212,7 @@ fn require_delete_access(m: &Mutation<'_>, comment: &Comment, item: &ItemDetail)
         )
         .map_err(db::error)?;
     if admin {
+        m.replay_admin_board = Some(board);
         Ok(())
     } else {
         Err(StoreError::Forbidden(
