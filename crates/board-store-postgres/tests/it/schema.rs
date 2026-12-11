@@ -263,6 +263,29 @@ fn current_workspaces_refuse_a_workspace_collation() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn current_workspaces_refuse_row_level_security() -> TestResult {
+    assert_current_workspace_refuses("ALTER TABLE {schema}.messages ENABLE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.messages FORCE ROW LEVEL SECURITY")
+}
+
+#[test]
+fn current_workspaces_refuse_disabled_foreign_key_triggers() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    workspace
+        .admin()?
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.messages DISABLE TRIGGER ALL"
+        ))
+        .map_err(safe("disable foreign key triggers"))?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted disabled foreign key triggers"
+    );
+    Ok(())
+}
+
 fn assert_current_workspace_refuses(change: &str) -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
@@ -443,30 +466,37 @@ fn a_contended_migration_times_out_and_can_retry() -> TestResult {
 
 #[test]
 fn an_error_at_commit_has_an_unknown_outcome() -> TestResult {
-    let workspace = migrated()?;
+    let workspace = Workspace::new()?;
     let schema = workspace.schema.as_str();
-    let mut migrator = workspace.migrator()?;
-    migrator
+    let fixture = Workspace::new()?;
+    let fault = fixture.schema.as_str();
+    let mut admin = fixture.admin()?;
+    admin
         .batch_execute(&format!(
-            "CREATE TABLE {schema}.commit_parent (id integer PRIMARY KEY);
-             CREATE TABLE {schema}.commit_child (
-                 parent_id integer REFERENCES {schema}.commit_parent(id)
+            "CREATE TABLE {fault}.commit_parent (id integer PRIMARY KEY);
+             CREATE TABLE {fault}.commit_child (
+                 parent_id integer REFERENCES {fault}.commit_parent(id)
                      DEFERRABLE INITIALLY DEFERRED
              );
-             CREATE FUNCTION {schema}.defer_failure() RETURNS boolean LANGUAGE plpgsql AS $$
+             CREATE FUNCTION {fault}.defer_failure() RETURNS event_trigger
+                 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog AS $$
              BEGIN
-                 INSERT INTO {schema}.commit_child VALUES (1);
-                 RETURN true;
+                 IF EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger_ddl_commands()
+                            WHERE objid = pg_catalog.to_regclass('{schema}.meta')::pg_catalog.oid) THEN
+                     INSERT INTO {fault}.commit_child VALUES (1);
+                 END IF;
              END;
              $$;
-             CREATE POLICY defer_failure ON {schema}.meta FOR SELECT
-                 USING ({schema}.defer_failure());
-             ALTER TABLE {schema}.meta ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE {schema}.meta FORCE ROW LEVEL SECURITY;"
+             CREATE EVENT TRIGGER {fault} ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+                 EXECUTE FUNCTION {fault}.defer_failure();"
         ))
         .map_err(safe("set up the deferred commit failure"))?;
+    let result = migrate(&workspace.migrator_config(), NoTls, schema);
+    admin
+        .batch_execute(&format!("DROP EVENT TRIGGER IF EXISTS {fault}"))
+        .map_err(safe("drop the commit failure event trigger"))?;
     assert!(
-        migrate(&workspace.migrator_config(), NoTls, schema)
+        result
             == Err(MigrateError::CommitOutcomeUnknown {
                 sqlstate: Some("23503".into())
             }),
@@ -2161,7 +2191,8 @@ fn message_received_index_rejects_raw_nul_channels() -> TestResult {
     .map_err(|_| "invalid test message summary")?;
     assert!(
         matches!(projection, Some(InboxEventBody::MessageReceived { message })
-            if message.reference.as_ref().and_then(|reference| reference.channel.as_deref()) == Some("chn_123")),
+            if message.reference.as_ref().is_some_and(|reference|
+                reference.channel.as_deref() == Some("chn_123") && reference.validate().is_ok())),
         "the test message must have a valid channel"
     );
     let insert = format!(
@@ -2169,6 +2200,16 @@ fn message_received_index_rejects_raw_nul_channels() -> TestResult {
          VALUES ($1, 1, 1, 1, 'message_received', $2)"
     );
     let bad_channel = data.replace("chn_123", r"chn_\u0000bad");
+    let projection = InboxEventBody::decode(
+        "message_received",
+        bad_channel.parse().map_err(|_| "invalid test JSON")?,
+    )
+    .map_err(|_| "could not decode a legacy message summary")?;
+    assert!(
+        matches!(projection, Some(InboxEventBody::MessageReceived { message })
+            if message.reference.as_ref().is_some_and(|reference| reference.validate().is_err())),
+        "write validation accepted a NUL channel"
+    );
     let payload = |data: &str| format!(r#"{{"kind":"message_received","data":{data}}}"#);
     let result = runtime.execute(&insert, &[&recipient, &payload(&bad_channel)]);
     assert!(

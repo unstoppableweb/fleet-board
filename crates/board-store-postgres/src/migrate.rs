@@ -49,7 +49,8 @@ SELECT EXISTS (
 
 const V1_CATALOG_FACTS: &str = r#"
 WITH ported AS (
-    SELECT c.oid, c.relname::pg_catalog.text AS name, c.relkind, c.relpersistence, c.relnamespace
+    SELECT c.oid, c.relname::pg_catalog.text AS name, c.relkind, c.relpersistence, c.relnamespace,
+           c.relrowsecurity, c.relforcerowsecurity
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
     WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
@@ -60,7 +61,8 @@ WITH ported AS (
     FROM pg_catalog.pg_collation c
     JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.collnamespace
 )
-SELECT ARRAY['table', p.name, p.relkind::pg_catalog.text, p.relpersistence::pg_catalog.text]
+SELECT ARRAY['table', p.name, p.relkind::pg_catalog.text, p.relpersistence::pg_catalog.text,
+             p.relrowsecurity::pg_catalog.text, p.relforcerowsecurity::pg_catalog.text]
 FROM ported p
 UNION ALL
 SELECT ARRAY['column', p.name, a.attnum::pg_catalog.text, a.attname::pg_catalog.text,
@@ -98,6 +100,13 @@ SELECT ARRAY['constraint', p.name, c.conname::pg_catalog.text, c.contype::pg_cat
              CASE WHEN t.oid IS NOT NULL THEN c.confmatchtype::pg_catalog.text ELSE '' END]
 FROM ported p JOIN pg_catalog.pg_constraint c ON c.conrelid OPERATOR(pg_catalog.=) p.oid
 LEFT JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) c.confrelid
+UNION ALL
+SELECT ARRAY['fk_triggers', p.name, c.conname::pg_catalog.text, pg_catalog.count(*)::pg_catalog.text,
+             pg_catalog.bool_and(t.tgenabled OPERATOR(pg_catalog.=) 'O'::pg_catalog."char")::pg_catalog.text]
+FROM ported p JOIN pg_catalog.pg_constraint c ON c.conrelid OPERATOR(pg_catalog.=) p.oid
+JOIN pg_catalog.pg_trigger t ON t.tgconstraint OPERATOR(pg_catalog.=) c.oid AND t.tgisinternal
+WHERE c.contype OPERATOR(pg_catalog.=) 'f'::pg_catalog."char"
+GROUP BY p.name, c.conname
 UNION ALL
 SELECT ARRAY['index', p.name, c.relname::pg_catalog.text, am.amname::pg_catalog.text,
              i.indisunique::pg_catalog.text, i.indisprimary::pg_catalog.text,
@@ -196,6 +205,11 @@ constraint|messages|messages_id_key|u|{2}|true|false|false|||||||
 constraint|messages|messages_pkey|p|{1}|true|false|false|||||||
 constraint|messages|messages_recipient_fkey|f|{3}|true|false|false||agents|true|{1}|a|a|s
 constraint|meta|meta_pkey|p|{1}|true|false|false|||||||
+fk_triggers|agents|agents_parent_fkey|4|true
+fk_triggers|events|events_actor_fkey|4|true
+fk_triggers|events|events_actor_parent_fkey|4|true
+fk_triggers|inbox_events|inbox_events_recipient_fkey|4|true
+fk_triggers|messages|messages_recipient_fkey|4|true
 index|agents|agents_expiry_due|btree|false|false|true|17 1|2 0||((state = 'active'::text) AND (expires_at IS NOT NULL))
 index|agents|agents_last_seen|btree|false|false|true|10|2||
 index|agents|agents_name_nocase|btree|true|false|true|0|2|lower((name COLLATE "C"))|
@@ -274,11 +288,11 @@ index key|messages|messages_unread|1|pg_catalog.C|pg_catalog|text_ops
 index key|messages|messages_unread|3|pg_catalog.C|pg_catalog|text_ops
 index key|meta|meta_pkey|1|pg_catalog.C|pg_catalog|text_ops
 sequence|messages|seq|1|1|1|9223372036854775807|1|false
-table|agents|r|p
-table|events|r|p
-table|inbox_events|r|p
-table|messages|r|p
-table|meta|r|p
+table|agents|r|p|false|false
+table|events|r|p|false|false
+table|inbox_events|r|p|false|false
+table|messages|r|p|false|false
+table|meta|r|p|false|false
 "#;
 
 /// An error returned by the migrator. Errors before commit leave the schema
@@ -292,6 +306,8 @@ table|meta|r|p
 pub enum MigrateError {
     /// The workspace schema name is not a plain lowercase identifier.
     InvalidSchemaName,
+    /// The server is not PostgreSQL 17.
+    UnsupportedServerVersion,
     /// The database server encoding is not UTF8.
     UnsupportedEncoding,
     /// The workspace schema does not exist.
@@ -327,6 +343,7 @@ impl fmt::Display for MigrateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSchemaName => f.write_str("the workspace schema name is not valid"),
+            Self::UnsupportedServerVersion => f.write_str("PostgreSQL 17 is required"),
             Self::UnsupportedEncoding => f.write_str("the database encoding must be UTF8"),
             Self::SchemaMissing => f.write_str("the workspace schema does not exist"),
             Self::SchemaNotEmpty => f.write_str("the workspace schema is not empty"),
@@ -387,11 +404,16 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 /// transaction. A fresh schema also gets its `store_id`. A schema at the
 /// current version is left unchanged.
 ///
-/// Opens a dedicated connection with `config` and `tls`. The database must
-/// use UTF8 encoding. Provision the schema with an empty `migration_lock`
+/// Opens a dedicated connection with `config` and `tls`. Requires PostgreSQL
+/// 17 and UTF8 encoding. Provision the schema with an empty `migration_lock`
 /// table owned by the migrator. Do not grant any privileges on that table to
 /// runtime roles or `PUBLIC`. The 5 s lock timeout bounds each lock wait,
 /// not total lock hold time. A lock wait can return [`MigrateError::LockTimeout`].
+///
+/// The schema owner (the migrating role) is trusted. The v1 verifier detects
+/// accidental schema changes that would break the store at runtime. It does
+/// not defend against a hostile owner. Rules, policies, table access method,
+/// and inheritance are controlled by the owner.
 pub fn migrate<T>(config: &Config, tls: T, schema: &str) -> Result<(), MigrateError>
 where
     T: MakeTlsConnect<Socket> + 'static + Send,
@@ -408,13 +430,16 @@ where
         .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(false)
         .start()?;
-    let utf8: bool = transaction
-        .query_one(
-            "SELECT pg_catalog.current_setting('server_encoding') \
-             OPERATOR(pg_catalog.=) 'UTF8'::pg_catalog.text",
-            &[],
-        )?
-        .try_get(0)?;
+    let settings = transaction.query_one(
+        "SELECT pg_catalog.current_setting('server_version_num'), \
+                pg_catalog.current_setting('server_encoding') \
+                OPERATOR(pg_catalog.=) 'UTF8'::pg_catalog.text",
+        &[],
+    )?;
+    if !supported_server_version(settings.try_get(0)?) {
+        return Err(MigrateError::UnsupportedServerVersion);
+    }
+    let utf8: bool = settings.try_get(1)?;
     if !utf8 {
         return Err(MigrateError::UnsupportedEncoding);
     }
@@ -517,6 +542,12 @@ where
         })
 }
 
+fn supported_server_version(version: &str) -> bool {
+    version
+        .parse::<u32>()
+        .is_ok_and(|number| (170_000..180_000).contains(&number))
+}
+
 fn verify_v1_schema(
     transaction: &mut Transaction<'_>,
     schema: &str,
@@ -569,4 +600,23 @@ fn valid_schema_name(schema: &str) -> bool {
     chars.next().is_some_and(|first| first.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         && schema.len() <= 63
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_postgres_17_is_supported() {
+        for version in ["170000", "170011", "179999"] {
+            assert!(supported_server_version(version));
+        }
+        for version in ["160004", "169999", "180000", "180001", "", "not a number"] {
+            assert!(!supported_server_version(version));
+        }
+        let error = MigrateError::UnsupportedServerVersion;
+        assert_eq!(error.to_string(), "PostgreSQL 17 is required");
+        assert_eq!(format!("{error:?}"), "UnsupportedServerVersion");
+        assert!(std::error::Error::source(&error).is_none());
+    }
 }

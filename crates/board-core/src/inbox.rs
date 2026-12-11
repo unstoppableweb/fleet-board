@@ -187,7 +187,7 @@ impl Topic {
 }
 
 /// The board, item, comment, and source event associated with a message.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRef {
     /// Stable board id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,14 +209,14 @@ pub struct MessageRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentId>,
     /// Delivery channel id a `delivery_degraded` or `delivery_recovered`
-    /// notice is about. It must be nonempty and at most 256 bytes, with no
-    /// control characters.
+    /// notice is about. On write, it must be nonempty and at most 256 bytes,
+    /// with no control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
 }
 
 impl MessageRef {
-    /// Checks the delivery channel associated with this reference, if any.
+    /// Checks the delivery channel before writing a new message.
     pub fn validate(&self) -> Result<(), CoreError> {
         if let Some(channel) = &self.channel
             && (channel.is_empty() || channel.len() > 256 || channel.chars().any(char::is_control))
@@ -227,38 +227,6 @@ impl MessageRef {
             ));
         }
         Ok(())
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct MessageRefInput {
-    board: Option<BoardId>,
-    item: Option<ItemId>,
-    comment: Option<CommentId>,
-    seq: Option<Seq>,
-    instruction_version: Option<u64>,
-    agent: Option<AgentId>,
-    channel: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for MessageRef {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let input = MessageRefInput::deserialize(deserializer)?;
-        let reference = Self {
-            board: input.board,
-            item: input.item,
-            comment: input.comment,
-            seq: input.seq,
-            instruction_version: input.instruction_version,
-            agent: input.agent,
-            channel: input.channel,
-        };
-        reference.validate().map_err(serde::de::Error::custom)?;
-        Ok(reference)
     }
 }
 
@@ -2111,7 +2079,7 @@ impl From<&ItemTitle> for MessageSubject {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn message_reference_validates_channel_on_input() {
+    fn message_reference_validates_channel_on_write_only() {
         for (channel, valid) in [
             ("chn_\0bad".to_owned(), false),
             ("chn_\nbad".to_owned(), false),
@@ -2130,11 +2098,33 @@ mod tests {
                 reference.validate().is_ok() == valid,
                 "wrong channel validation result"
             );
-            assert!(
-                serde_json::from_str::<MessageRef>(&json).is_ok() == valid,
-                "wrong channel deserialization result"
+            assert_eq!(
+                serde_json::from_str::<MessageRef>(&json).unwrap(),
+                reference
             );
         }
+    }
+
+    #[test]
+    fn stored_messages_and_events_accept_legacy_channels() {
+        let recipient = AgentId::new();
+        let channel = "chn_\0\nbad";
+        let message = serde_json::json!({
+            "id": MessageId::new(), "recipient": recipient, "kind": "direct",
+            "created_at": 1, "body": "stored message", "ref": {"channel": channel},
+        });
+        let stored: Message = serde_json::from_str(&message.to_string()).unwrap();
+        assert_eq!(stored.reference.unwrap().channel.as_deref(), Some(channel));
+
+        let event = serde_json::json!({
+            "recipient": recipient, "seq": 1, "tag": 1, "at": 1,
+            "kind": "message_received", "data": {"message": message},
+        });
+        let stored: InboxEvent = serde_json::from_str(&event.to_string()).unwrap();
+        let InboxEventBody::MessageReceived { message } = stored.body else {
+            panic!("expected a stored message event");
+        };
+        assert_eq!(message.reference.unwrap().channel.as_deref(), Some(channel));
     }
 
     use super::*;
