@@ -85,14 +85,13 @@ export function matchBoard(query: FuzzyQuery, name: string, slug?: string): { sc
  * Boards returned by the board list (`list_boards` via `allBoards`), plus Unified (`#/unified`),
  * matched fuzzily by name and slug. Loaded once when the palette opens, for its life.
  */
-export function boards(id: string, client: Pick<ApiClient, "rpc">): PaletteProvider {
+export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: AbortSignal): PaletteProvider {
   let cached: readonly BoardSummary[] | null | undefined;
-  const ready = allBoards(client).then(
+  const ready = allBoards(client, signal).then(
     (list) => (cached = list),
     () => (cached = null),
   );
   const match = (query: string, list: readonly BoardSummary[] | null): PaletteResult[] => {
-    if (list === null) return [];
     const prepared = prepare(query);
     if (prepared === null) return [];
     const results: PaletteResult[] = [];
@@ -100,18 +99,20 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">): PaletteProvi
     if (unified !== null) {
       results.push({ id: "board:unified", label: "Unified", spans: unified.spans, detail: "All boards", score: unified.score, run: () => setHash(UNIFIED_HASH) });
     }
-    for (const board of list) {
-      const name = redactText(board.name);
-      const found = matchBoard(prepared, name, board.slug);
-      if (found === null) continue;
-      results.push({
-        id: `board:${board.id}`,
-        label: name,
-        spans: found.spans,
-        detail: name === board.slug ? undefined : board.slug,
-        score: found.score,
-        run: () => setHash(boardHash(board.slug, "task")),
-      });
+    if (list !== null) {
+      for (const board of list) {
+        const name = redactText(board.name);
+        const found = matchBoard(prepared, name, board.slug);
+        if (found === null) continue;
+        results.push({
+          id: `board:${board.id}`,
+          label: name,
+          spans: found.spans,
+          detail: name === board.slug ? undefined : board.slug,
+          score: found.score,
+          run: () => setHash(boardHash(board.slug, "task")),
+        });
+      }
     }
     results.sort((a, b) => b.score - a.score);
     return results.slice(0, PROVIDER_LIMIT);
