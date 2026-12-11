@@ -13,10 +13,10 @@ use std::{
 };
 
 use board_core::{
-    AgentId, BoardId, BoardRef, BoardSlug, Color, CommentBody, CommentKind, ConflictReason, Cursor,
-    Event, EventBody, EventKind, EventTag, Fingerprint, IdempotencyKey, ItemId, ItemKey, ItemRef,
-    MoveReason, OwnerFilter, PageRequest, Priority, Seq, StatusCategory, StatusId, StatusName,
-    StatusRef, StoreId, TaskId, Timestamp,
+    AgentId, BoardId, BoardRef, BoardSlug, ClaimNextOwner, Color, CommentBody, CommentKind,
+    ConflictReason, Cursor, Event, EventBody, EventKind, EventTag, Fingerprint, IdempotencyKey,
+    ItemId, ItemKey, ItemRef, MoveReason, OwnerFilter, PageRequest, Priority, Seq, StatusCategory,
+    StatusId, StatusName, StatusRef, StoreId, TaskId, Timestamp,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, NewBoard, NewItem,
         NewStatus, Position, Precondition, ReleaseItem, SetOwner,
@@ -186,6 +186,12 @@ pub use relations::{
     duplicate_dependency_repoint_contract, duplicate_mark_and_reopen_contract,
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
+};
+mod wiki;
+pub use wiki::{
+    wiki_board_delete_contract, wiki_board_delete_expiry_contract,
+    wiki_revision_byte_limits_contract, wiki_revision_expiry_contract,
+    wiki_revision_keyed_replay_contract, wiki_revision_rollback_contract,
 };
 
 type CaseResult<T = ()> = Result<T, StoreError>;
@@ -1774,7 +1780,7 @@ pub async fn default_categories_contract(store: Arc<dyn Store>) -> CaseResult {
                 &context(store.as_ref(), 803).await?,
                 ClaimNext { project:None,message:None,
                     board: board.board.id,
-                    owner: owner(store.as_ref(),"agent:missing-queued").await?,
+                    owner: ClaimNextOwner::Unowned(owner(store.as_ref(),"agent:missing-queued").await?),
                     from: Vec::new(),
                     to_status: None,
                     labels: Vec::new(),
@@ -1786,6 +1792,87 @@ pub async fn default_categories_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Invalid(message))
             if message.contains("queued") || message.contains("active")
     ));
+
+    let ctx = context(store.as_ref(), 804).await?;
+    let caller = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    for (slug, queued, backlog, source) in [
+        ("named-backlog", false, StatusCategory::Backlog, Some(1)),
+        ("queued-first", true, StatusCategory::Backlog, Some(3)),
+        ("no-named-backlog", false, StatusCategory::Review, None),
+    ] {
+        let mut statuses = vec![
+            status_input("Triage", StatusCategory::Backlog)?,
+            status_input("bAcKLoG", backlog)?,
+            status_input("Working", StatusCategory::Active)?,
+        ];
+        if queued {
+            statuses.push(status_input("Ready", StatusCategory::Queued)?);
+            statuses.push(status_input("Later", StatusCategory::Queued)?);
+        }
+        let board = store
+            .create_board(&ctx, board_input(slug, Some(statuses))?)
+            .await?
+            .value;
+        for mode in [ClaimNextOwner::Unowned(caller), ClaimNextOwner::Mine] {
+            let mut candidates = Vec::new();
+            for (index, status) in board.task_statuses.iter().enumerate() {
+                let mut request = item_input(
+                    board.board.id,
+                    Some(status.id),
+                    "Defaults candidate",
+                    Position::Bottom,
+                    None,
+                    None,
+                )?;
+                request.owner = (mode == ClaimNextOwner::Mine).then_some(caller);
+                request.priority = if index == 0 {
+                    Priority::Urgent
+                } else {
+                    Priority::High
+                };
+                candidates.push(store.create_item(&ctx, request, None).await?.value.item.id);
+            }
+            let claim = ClaimNext {
+                board: board.board.id,
+                owner: mode,
+                from: Vec::new(),
+                to_status: None,
+                project: None,
+                labels: Vec::new(),
+                min_priority: None,
+                message: None,
+                reopen: false,
+            };
+            let result = store.claim_next_task(&ctx, claim.clone()).await;
+            if let Some(source) = source {
+                assert_eq!(
+                    result?.value.map(|task| task.item.id),
+                    Some(candidates[source])
+                );
+                if queued {
+                    let second = store.claim_next_task(&ctx, claim.clone()).await?;
+                    assert_eq!(
+                        second.value.map(|task| task.item.id),
+                        Some(candidates[source + 1])
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(result, Err(StoreError::Invalid(message)) if message.contains("--from"))
+                );
+            }
+            let explicit = store
+                .claim_next_task(
+                    &ctx,
+                    ClaimNext {
+                        from: vec![board.task_statuses[0].id],
+                        ..claim
+                    },
+                )
+                .await?;
+            assert_eq!(explicit.value.map(|task| task.item.id), Some(candidates[0]));
+        }
+    }
     Ok(())
 }
 
@@ -1937,7 +2024,7 @@ pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
         project: None,
         message: None,
         board: board.board.id,
-        owner: owner(store.as_ref(), "agent:ordering-claimer").await?,
+        owner: ClaimNextOwner::Unowned(owner(store.as_ref(), "agent:ordering-claimer").await?),
         from: vec![queued, later_queued.id],
         to_status: Some(active),
         labels: selected_labels,
@@ -1989,6 +2076,106 @@ pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
         store.get_item(missing_label_id).await?.value.card.owner,
         None
     );
+
+    let mut ctx = context_as(store.as_ref(), "agent:ordering-claimer", 824).await?;
+    let owner = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    let backlog = board.task_statuses[0].id;
+    let done = board.task_statuses[5].id;
+    let before = store.get_item(high_top_id).await?.value.card;
+    assert_eq!(before.owner.as_ref().map(|agent| agent.id), Some(owner));
+    assert!(before.claimed_at.is_some());
+    store
+        .move_item(
+            &ctx,
+            high_top_id,
+            MoveTo {
+                status: backlog,
+                position: Position::Top,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let blocker = make_item(&store, board.board.id, None, "next-blocker", 825).await?;
+    let mut blocked = item_input(
+        board.board.id,
+        Some(backlog),
+        "blocked-owned",
+        Position::Top,
+        None,
+        None,
+    )?;
+    blocked.priority = Priority::Urgent;
+    blocked.owner = Some(owner);
+    let ItemId::Task(blocker) = blocker.item.id else {
+        return Err(StoreError::Internal("expected a task dependency".into()));
+    };
+    blocked.dependencies.push(blocker);
+    store.create_item(&ctx, blocked, None).await?;
+    let mut done_task = item_input(
+        board.board.id,
+        Some(done),
+        "done-owned",
+        Position::Top,
+        None,
+        None,
+    )?;
+    done_task.priority = Priority::Urgent;
+    done_task.owner = Some(owner);
+    store.create_item(&ctx, done_task, None).await?;
+    let mut other = item_input(
+        board.board.id,
+        Some(backlog),
+        "other-owned",
+        Position::Top,
+        None,
+        None,
+    )?;
+    other.priority = Priority::Urgent;
+    other.owner = Some(self::owner(store.as_ref(), "agent:other-claimer").await?);
+    store.create_item(&ctx, other, None).await?;
+
+    let mine = ClaimNext {
+        board: board.board.id,
+        owner: ClaimNextOwner::Mine,
+        from: vec![backlog, active, done],
+        to_status: Some(active),
+        project: None,
+        labels: Vec::new(),
+        min_priority: None,
+        message: Some(board_core::StatusMessage::parse("Starting work")?),
+        reopen: false,
+    };
+    ctx.now = Timestamp(826);
+    ctx.idempotency = Some(Idempotency {
+        key: IdempotencyKey::parse("next-mine")?,
+        method: "claim_next_owned_task".into(),
+        fingerprint: Fingerprint::from_bytes([42; 32]),
+    });
+    let result = store.claim_next_task(&ctx, mine.clone()).await?;
+    let moved = result
+        .value
+        .ok_or_else(|| StoreError::Internal("expected an owned task".into()))?
+        .item;
+    assert_eq!(moved.id, high_top_id);
+    assert_eq!(moved.status_id, active);
+    assert_eq!(moved.owner, before.owner);
+    assert_eq!(moved.claimed_at, before.claimed_at);
+    assert_eq!(result.events.len(), 1);
+    assert!(
+        matches!(&result.events[0].body, EventBody::ItemMoved { item, from_status, message: Some(message), .. }
+        if item == &moved && *from_status == backlog && message.as_str() == "Starting work")
+    );
+    let retry = store.claim_next_task(&ctx, mine.clone()).await?;
+    assert!(retry.replayed);
+    assert_eq!(retry.cursor, result.cursor);
+    assert_eq!(retry.value.map(|transition| transition.item), Some(moved));
+    assert_eq!(retry.events.len(), 0);
+    assert_eq!(store.head().await?, result.cursor);
+    ctx.idempotency = None;
+    let no_match = store.claim_next_task(&ctx, mine).await?;
+    assert_eq!(no_match.value, None);
+    assert_eq!(no_match.events.len(), 0);
     Ok(())
 }
 
@@ -2042,7 +2229,7 @@ pub async fn claim_next_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
                             project: None,
                             message: None,
                             board: board_id,
-                            owner: worker_actor,
+                            owner: ClaimNextOwner::Unowned(worker_actor),
                             from: Vec::new(),
                             to_status: None,
                             labels: Vec::new(),
@@ -2451,6 +2638,9 @@ where
     Box::pin(item_key_precondition_contract(factory().await)).await?;
     idempotency_contract(factory().await).await?;
     idempotency_lookup_contract(factory().await).await?;
+    wiki_board_delete_contract(factory().await).await?;
+    wiki_revision_byte_limits_contract(factory().await).await?;
+    Box::pin(wiki_revision_keyed_replay_contract(factory().await)).await?;
     Ok(())
 }
 
@@ -3748,6 +3938,27 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_member_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_board_delete_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_board_delete_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_byte_limits_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_revision_byte_limits_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_keyed_replay_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::wiki_revision_keyed_replay_contract($store)).await
             }
         }
     };

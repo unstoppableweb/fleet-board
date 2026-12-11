@@ -98,7 +98,11 @@ not fail), `unicode-general-category` and `unicode-normalization`.
   and every required feature. The three thread tools require `comment.threads`.
   Arguments can also require a feature. `board_comment_add.reply_to` requires
   `comment.threads` when non-null. A missing feature returns `unsupported`.
-  `tools/list` is in a deterministic order and `listChanged` is `false`.
+  `tools/list` is in a deterministic order and `listChanged` is `false`. The
+  stdio server lists what its startup manifest and its current connection
+  both announce. So the list cannot exceed the startup manifest. A reconnect
+  to an older daemon narrows it, and a later reconnect can restore a tool
+  that the startup manifest allowed. A client sees this on its next request.
 - **Annotations:** `readOnlyHint` on reads; `destructiveHint` on deletes,
   purges, `remove_member` and the tools that take `steal`;
   `openWorldHint: false` on every tool.
@@ -111,7 +115,8 @@ A toolset controls only what is **listed**; it grants nothing. The daemon
 authorizes every call exactly as it authorizes the RPC (§4's access matrix
 and board roles). `core` is the default; the others are opt-in with
 `board mcp --toolsets core,items,…` or `/mcp?toolsets=…`. The URL is fixed
-per client configuration, so `tools/list` never varies per connection.
+per client configuration, so the toolsets in `tools/list` never vary per
+connection.
 
 **`core` (default, 42 tools)**
 

@@ -311,11 +311,13 @@ messages and enforces ownership.
   | Blocked | `blocked` | Done | `done` |
   | Done | `done` | | |
 
-- **Category defaults** are unchanged:
+- **Category defaults**:
   - a new item goes to the first `backlog` status of its kind, else the
     first;
   - claims move to the first `active` status;
-  - `claim_next_task` takes from every `queued` task status.
+  - Both next-task methods take from every `queued` task status. When none
+    exist, they use the `backlog`-category task status named `Backlog`
+    (case-insensitive). Otherwise they require explicit `from`.
 
   A missing category is `invalid_request` naming the parameter to pass.
 
@@ -380,9 +382,8 @@ that duplicate's board.
     with the current owner. Assigning the same owner is a no-op. Releasing
     an unowned item is a no-op unless `to_status` moves it.
   - Claiming an item in a `done`-category status requires `reopen: true`,
-    including a claim by its existing owner. `claim_next_task` excludes done
-    sources even when explicitly named by `from`, unless `reopen` is true;
-    its default sources remain queued statuses.
+    including a claim by its existing owner. Both next-task methods exclude
+    done sources even when explicitly named by `from`, unless `reopen` is true.
   - `add_subscribers` and `remove_subscribers` take agent refs; `subscribe` and
     `unsubscribe` are the caller's shorthand. `add_subscribers { level? }`
     defaults new subscribers to `status` and changes an existing subscriber's
@@ -833,6 +834,9 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
 - **Comments** (`cmt_…`) belong to an item of either kind: `author` (agent),
   `body` (markdown ≤ 16 KiB). The author is immutable. The body changes
   only by an edit or a delete (below).
+  `get_comment {comment}` reads one current comment by its full id. It uses
+  the same read access and deleted-comment tombstone as `list_comments`.
+  The CLI exposes this read as `board comment show <comment>`.
   There is one kind of comment (maintainer decision). The wire
   keeps `kind` (`comment` | `progress`; absent means `comment`) and the store
   keeps `CommentKind::Progress` for compatibility: older clients may still
@@ -1509,7 +1513,7 @@ unauthenticated local-administrator Unix socket.
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
 | Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
-| Comments | `add_comment`, `list_comments` (on items of either kind), `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
+| Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
 | Events | `events_after` (poll; the SSE stream is the push path) |
 | Attachments | `list_attachments`, `get_attachment`, `delete_attachment` (manifest feature `attachments`; upload and download are HTTP routes, below) |
@@ -1535,6 +1539,8 @@ always send it.
 The manifest feature `item.owner_guard` announces optional `steal` on
 `set_owner` and `release_item`, optional `reopen` on `claim_item` and
 `claim_next_task` (all default false), and optional `message` on `set_owner`.
+The manifest lists `claim_next_owned_task` separately from `claim_next_task`.
+Clients never fall back to an unowned claim when the owned method is absent.
 The feature `board.roles` announces board member roles, the `set_member_role`
 method and owner-only move policies. The feature
 `board.members_admin` announces the admin-only `add_member` and `remove_member`
@@ -1949,6 +1955,7 @@ loaded on the first hover or focus of a badge, so a task opens without it.
 | `settings_changed` | `key`, `value` | payload (daemon-wide) |
 | `board_created`, `board_updated` | `board` (without the instructions text), `fields`, `changes?`, `instructions_version` | payload; instruction changes say so in `fields`, and `board_updated` changes carry structured values; renames also carry optional `previous_slug` (the new slug is `board.slug`); alias release carries `fields: ["aliases"]` and optional `released_alias` (with `changes` omitted) |
 | `board_deleted` | `board_id` | payload |
+| `wiki_page_created`, `wiki_page_updated` | `page_id`, `revision`; the envelope identifies the board | payload; no Markdown, path or page name |
 | `member_joined`, `member_left` | `board_id`, `agent`, `auto` (joined by being made owner or subscriber), optional `admin` (admin-made membership change) | payload; the event envelope identifies the acting admin |
 | `member_role_changed` | `board_id`, `agent`, `role`, `previous_role`, `auto` | payload; `auto: true` marks a promotion during disable or expiry |
 | `board_watch_changed` | `board_id`, `agent`, `level` (`new`, `all`, `none`, or `null` on removal) | payload |
@@ -2621,6 +2628,11 @@ The measured cost is in §6 "SQLite backend" ("Compaction after deletes").
 
 ### What an item or board delete clears
 
+For the local wiki, `delete_board` first refuses a nonempty paired vault in
+the same write transaction, after authorizing the caller. The conflict names
+the board identifying the vault and its page count. Board deletion never
+purges wiki pages or their revisions; it can proceed once the vault is empty.
+
 An item delete (`delete_item`, with the post-order delete of its
 descendants, `--cascade`) and a board delete (`delete_board`) remove the
 text of every deleted item **with the comment-delete rules above**
@@ -3120,16 +3132,23 @@ fn feed(&self) -> EventFeed;
      comparisons on strings are bytewise (no locale collation); slug and
      status-name uniqueness is ASCII case-insensitive and enforced by the
      backend;
-  7. timestamps are integer milliseconds supplied by `WriteCtx.now` (the
-     backend never reads the clock, so tests are deterministic);
+  7. ordinary mutation timestamps are integer milliseconds supplied by
+     `WriteCtx.now`. For wiki reads, sample trusted time after acquiring the
+     reader. For wiki writes and board deletes, sample it after acquiring the
+     writer. Check expiry against the later of that time and the request
+     timestamp. This prevents a request that waited for a connection from
+     returning wiki text or counts, applying an edit, or replaying after expiry;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with.
-- **Conformance suite.** `board_store::conformance::run_all(factory)` is a
-  set of async test functions that take a fresh store from a factory. Each
-  backend has one integration test that calls it. It covers every method,
-  every conflict reason, the semantics above, and a concurrency test
+- **Conformance suite.** `board_store::conformance::run_all(factory)` and
+  `conformance_tests!` run the common cases on fresh stores, including wiki
+  limits, keyed replay and the nonempty vault guard. The macro generates
+  independent tests in the backend integration binary. The suite also
+  checks the semantics above and includes a concurrency test
   (N tasks, M concurrent claimers, every task claimed exactly once).
-  One agreed exception: the `query_items` time budget (`QueryBudget`) and
+  Wiki expiry and rollback cases use shared assertions but run separately.
+  They need backend fixtures for a deterministic transaction clock and an
+  event append failure. The `query_items` time budget (`QueryBudget`) and
   capacity wait (`QueryBusy`) have backend tests, not conformance cases,
   because no backend-neutral case can force them. §4 "Query items" gives
   the reason and names the tests.
@@ -3592,7 +3611,14 @@ One database file `$BOARD_HOME/board.db`.
     and while a `role_changed` notice is unread. It releases the pending
     digest rows at once, closes the retry interval of the retrying and
     in-flight rows and drops the column: see "43 → 42" below.
-    `CURRENT_SCHEMA_VERSION = 43` (exported as
+  - `0044` (local wiki) adds `wiki_pages`, `wiki_revisions` and
+    `wiki_vault_usage`. The migration preserves data, the `store_id` and
+    cursors. Each accepted page create or update records one metadata-only
+    event (§5). A keyed result uses the existing `idempotency` table.
+    The Store binds the fingerprint to the operation and its page arguments.
+    It checks the credential and board access in the same transaction before
+    replay. The downgrade refuses any wiki data, events or retry results.
+    `CURRENT_SCHEMA_VERSION = 44` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -3680,6 +3706,44 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **44 → 43 downgrade (local wiki).** Stop the daemon and every agent that
+  can start it. Keep the backup from before the upgrade. Use the file-based
+  procedure above. This step does not purge wiki data. If the step refuses,
+  fix forward or restore the backup from that upgrade with its matching
+  attachments. The number in `board.db.pre-N.bak` is the starting schema
+  version plus one. A direct 42 → 44 upgrade creates `board.db.pre-43.bak`.
+  Use `board.db.pre-44.bak` only if the upgrade started at schema 43.
+  Restoring that backup loses all writes after the backup, on every board.
+  A refusal does not change the database. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 44 → 43: remove the empty wiki tables.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 44" CHECK (v=44));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_wiki_guard (
+    data_empty INTEGER NOT NULL CONSTRAINT "wiki data must be absent" CHECK (data_empty=1),
+    events_empty INTEGER NOT NULL CONSTRAINT "wiki events must be absent" CHECK (events_empty=1),
+    keys_empty INTEGER NOT NULL CONSTRAINT "wiki retry results must be absent" CHECK (keys_empty=1));
+  INSERT INTO downgrade_wiki_guard SELECT
+    NOT EXISTS (SELECT 1 FROM wiki_pages)
+      AND NOT EXISTS (SELECT 1 FROM wiki_revisions)
+      AND NOT EXISTS (SELECT 1 FROM wiki_vault_usage),
+    NOT EXISTS (SELECT 1 FROM events WHERE kind GLOB 'wiki_*'),
+    NOT EXISTS (SELECT 1 FROM idempotency WHERE method GLOB 'wiki.*');
+  DROP TABLE wiki_revisions;
+  DROP TABLE wiki_pages;
+  DROP TABLE wiki_vault_usage;
+  PRAGMA user_version=43;
+  DROP TABLE downgrade_wiki_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -3970,8 +4034,8 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 43 → 42, 42 → 41, 41 → 40,
-  40 → 39 and 39 → 38 (above), then 38 → 37. For an older
+  above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
+  41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
   SQLite 3.35 or later, run each step as a file as described above, and
@@ -4394,14 +4458,31 @@ under the lock.
 
 ### Postgres later
 
+The [Phase 02 storage contract](decisions/0004-hosted-federation.md)
+defines the planned PostgreSQL and object storage requirements.
+
 An additive `board-store-postgres` crate implementing the same trait and
-passing the same suite. Notes recorded now so the trait does not foreclose
-it: claims via `SELECT … FOR UPDATE SKIP LOCKED`; event `seq` allocation must
-be serialised so commit order equals `seq` order (a transaction-scoped
-advisory lock around the event insert, or a single writer task), and the feed
-is fed by `LISTEN/NOTIFY` carrying the seq, with the durable log as the
-source of truth; `store_id` lives in a `meta` table; the read snapshot for
-`get_board_view` is a `REPEATABLE READ` transaction.
+passing the same suite. If claims use `SELECT … FOR UPDATE SKIP LOCKED`,
+a lock on the highest-ranked eligible row must not by itself permit a
+lower-ranked claim. See the
+[Phase 02 write guards](decisions/0004-hosted-federation.md#write-guards)
+and their conformance case.
+
+Other notes recorded now so the trait does not foreclose the backend:
+event `seq` allocation must be serialised so commit order equals `seq` order
+(a transaction-scoped advisory lock around the event insert, or a single
+writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
+the durable log as the source of truth; `store_id` lives in a `meta` table;
+the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
+
+#### PostgreSQL migrations
+
+PostgreSQL migrations (`crates/board-store-postgres/migrations/`) have their
+own sequence. It is separate from the SQLite sequence, starts at `0001` and
+gets the next number in merge order. Each migration file names the SQLite
+schema version and the tables it matches. A migration is never edited after
+it ships. Each real upgrade gets a test from the previous version once it
+exists, and a clean install is tested from the first migration.
 
 ## 7. Agent coordination semantics
 
@@ -4422,15 +4503,18 @@ source of truth; `store_id` lives in a `meta` table; the read snapshot for
   `conflict/already_owned` unless `steal` is set; the previous owner is then
   notified (`owner` topic). A done item requires `reopen`, even when already
   owned by the claimant; claiming your own non-done item is a no-op success.
-- **Claim the next task**: `claim_next_task { board, owner (default: the
-  caller), from (default: every `queued` task status), to_status, project?,
-  labels, min_priority, message?, reopen }`. It picks the unowned task with the
-  highest priority, then the lowest column position, then the lowest rank,
-  and assigns and moves it in one transaction. Returns `{"task": null}` when
-  nothing matches (the CLI exits 6). Two agents can never receive the same
-  task. Done sources are excluded, even with explicit `from`, unless
-  `reopen` is true; the default remains queued sources. Blocked tasks
-  (`open_deps > 0`) are never picked.
+- **Claim the next task**: `claim_next_task { board, owner?, from?, to_status?,
+  project?, labels?, min_priority?, message?, reopen? }` selects an unowned
+  task, assigns it to `owner` (default: the caller), and moves it in one
+  transaction. `claim_next_owned_task` accepts the same filters but no
+  `owner`: it selects only tasks owned by the authenticated caller and skips
+  the destination. It uses the normal move transition (`item_moved`), keeping
+  ownership and `claimed_at`. Both order by descending priority, then by
+  column position and rank, skip tasks with open dependencies, and exclude
+  explicitly named done sources unless `reopen` is true. With no `from`, use
+  all queued task statuses, or, if none exist, the Backlog-category task
+  status named `Backlog` (case-insensitive). If neither exists, require
+  `from`. Both return `{"task": null}` when nothing matches (CLI exit 6).
 - **Release**: `release_item { item, to_status?, message?, if_version,
   if_owner?, steal }` clears the owner. Releasing another agent's item
   requires `steal`; releasing an unowned item changes nothing unless it
@@ -4535,7 +4619,7 @@ board task show <t> | history <t> | purge-revisions <t> --yes | delete <t> [--ca
 board task wait <t> (--status S | --category C) [--timeout D]   # exit 2 when the condition holds (§8.5)
 board task move <t> <status> [--message M|-] [--top|--bottom|--before T|--after T] [--if-version V] [--if-status S]
 board task claim <t> [--to S] [--message M] [--steal] [--reopen] [--if-version V] | release <t> [--to S] [--message M] [--steal]
-board task next [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
+board task next [--mine|--owner A] [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
 board task own <t> <agent|--none> [--steal] [--message M] | subscribe <t> [--agent A]... | unsubscribe <t> [--agent A]...
 board project create|list|show|history|update|delete|move|claim|release|own|subscribe|unsubscribe ...   # same verbs
 board label create <name> [--color C] [--description D] [--group G] [--applies-to task|project|any]
@@ -4875,7 +4959,13 @@ its 250 ms budget is left out of that reply).
   (`meta.on_behalf_of` is never settable). Schemas are derived from the
   `board-protocol` types (`schemars`, feature `json-schema`) and pinned by a
   `tools/list` golden. A tool is listed only when the manifest lists its
-  method; `tools/list` is deterministic.
+  method; `tools/list` is deterministic for a connection. The stdio server
+  lists a method or an argument only when both its startup manifest and the
+  manifest of its current connection announce it. So the list cannot exceed
+  the startup manifest. A reconnect to an older daemon narrows the list, and
+  a later reconnect can restore a tool that the startup manifest allowed. A
+  client sees the change on its next list request (`listChanged` stays
+  false).
 - **Toolsets.** `core` by default (boards, items, claims, owners,
   subscribers, waiting, comments, inbox, cursors, inline waits); `items`,
   `board_admin` and `agents` are opt-in (`board mcp --toolsets`,
@@ -5114,7 +5204,8 @@ channel with `format=json`, receive the JSON envelope: the agent, message
 ids, unread count, and senders, kinds, topics and refs. A `fleet` channel
 by default receives a **text prompt** instead (at most 64 KiB): the same
 untrusted-input frame, one line per message (sender name, topic, `board#n`
-and title, and `From → To` for status notices), and a ready-to-run
+and title, `From → To` for status notices, and the full comment id for
+mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
 transitions when it freezes the batch.
 Whether it carries **text** depends on the channel's `content` setting:
@@ -5127,7 +5218,12 @@ Whether it carries **text** depends on the channel's `content` setting:
 
 In `notice` mode the text prompt carries titles and refs but no message
 subject or body; in `summary` mode it adds the newest subject and body
-excerpt inside the frame. A channel's optional `quiet_secs` (CLI `quiet=N`,
+excerpt inside the frame. Only the newest message can have a first-line
+preview, derived from that same excerpt when it is a `comment` notice
+with a comment reference and the first line is nonblank. The summary labels
+the preview with the message id and the comment id. The preview escapes
+controls and fits in 128 UTF-8 bytes. It omits redaction placeholders and
+is not part of the JSON envelope. A channel's optional `quiet_secs` (CLI `quiet=N`,
 at most 3,600) holds its next unfrozen batch until that long after the
 batch's first message, so later messages join it; the window is fixed (not
 reset by each arrival) and never shortens a retry delay, and frozen batches
@@ -6125,6 +6221,9 @@ default is a later step.
       agent reference (an object with an agent id and its name): a copy of
       the agent name, counted in place 18 as `items.created_by_name` and
       `comments.author_name`.
+      The count includes wiki paths and current and retained Markdown
+      (place 27). It does not require wiki tables in copies from before
+      schema 44.
     - *What is counted.* For each place: the rows read, the rows that hold
       a token and their bytes. JSON is parsed, and each string value and
       object key is read on its own. Then a scan of the bytes of the
@@ -6143,7 +6242,8 @@ default is a later step.
       opened descriptor before any byte is read, and the byte scan reads
       through that descriptor); and a file that is not a board database
       of a schema version that it knows (no `store_id` in `meta`, an
-      unknown `user_version`, or a table that `COLUMNS` names is missing).
+      unknown `user_version`, or a table that `COLUMNS` requires for
+      that version is missing).
       A usage error prints a fixed usage text that holds no argument.
     - *How the copy is opened.* After the refusals, read-only and immutable
       (`immutable=1`: no lock, and no `-wal` or `-shm` file is made, also

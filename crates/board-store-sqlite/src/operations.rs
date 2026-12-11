@@ -6,17 +6,17 @@ use crate::{
 use async_trait::async_trait;
 use board_core::{
     AgentId, AgentRef, AnswerWait, Board, BoardChange, BoardId, BoardRef, BoardRole, BoardWatch,
-    BoardWatchLevel, ClearedItemAssociations, ClearedRelation, Comment, CommentBody, CommentId,
-    CommentKind, ConflictReason, Cursor, DeliveryReach, DependencyTransfer, Description,
-    DuplicateOf, Event, EventBody, Fingerprint, HandOffReason, IdempotencyKey, ItemBoard,
-    ItemBoardMoved, ItemBoardPosition, ItemBoardSource, ItemCard, ItemChange, ItemDetail, ItemId,
-    ItemKind, ItemRef, ItemSnapshot, Label, LabelAppliesTo, LabelId, LabelRef, LabelSnapshot,
-    MarkDuplicate, MentionListItem, MovePolicy, MoveReason, NotRepointed, NotSubscribedRelation,
-    Page, PageRequest, PresenceState, ProjectId, Rank, RelatedItem, Relation, RelationChangeReason,
-    RelationKind, RelationRecord, RelationRecordKind, RelationSubscriberReason, ReleaseDetail,
-    RepointReason, Status, StatusCategory, StatusId, StatusMessage, StatusRef, StatusRole,
-    StatusSnapshot, StoreId, StructuredWaitAnswers, SubscriptionLevel, SubscriptionRef, TaskId,
-    Timestamp, WaitId, WaitingSnapshot,
+    BoardWatchLevel, ClaimNextOwner, ClearedItemAssociations, ClearedRelation, Comment,
+    CommentBody, CommentId, CommentKind, ConflictReason, Cursor, DeliveryReach, DependencyTransfer,
+    Description, DuplicateOf, Event, EventBody, Fingerprint, HandOffReason, IdempotencyKey,
+    ItemBoard, ItemBoardMoved, ItemBoardPosition, ItemBoardSource, ItemCard, ItemChange,
+    ItemDetail, ItemId, ItemKind, ItemRef, ItemSnapshot, Label, LabelAppliesTo, LabelId, LabelRef,
+    LabelSnapshot, MarkDuplicate, MentionListItem, MovePolicy, MoveReason, NotRepointed,
+    NotSubscribedRelation, Page, PageRequest, PresenceState, ProjectId, Rank, RelatedItem,
+    Relation, RelationChangeReason, RelationKind, RelationRecord, RelationRecordKind,
+    RelationSubscriberReason, ReleaseDetail, RepointReason, Status, StatusCategory, StatusId,
+    StatusMessage, StatusRef, StatusRole, StatusSnapshot, StoreId, StructuredWaitAnswers,
+    SubscriptionLevel, SubscriptionRef, TaskId, Timestamp, WaitId, WaitingSnapshot,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MoveTo, NewBoard,
         NewItem, NewLabel, NewStatus, Position, Precondition, ReleaseItem, SetOwner, SetWaiting,
@@ -4584,9 +4584,10 @@ impl Store for SqliteStore {
     async fn delete_board(&self, ctx: &WriteCtx, id: BoardId) -> Result<Written<u64>> {
         // A delete removes text: it runs alone in its
         // writer batch, as a comment delete does.
-        self.write_alone(ctx, move |m| {
+        self.write_job(ctx.clone(), true, db::authorize_write, move |m| {
             let _: Board = db::one(m.conn, "boards", id, "board")?;
             db::require_admin(m.conn, m.ctx, id)?;
+            crate::wiki::require_empty(m.conn, id)?;
             let start = crate::item_redaction::Start::read(m.conn)?;
             let count = m
                 .conn
@@ -6217,62 +6218,8 @@ impl Store for SqliteStore {
         message: Option<StatusMessage>,
         pre: Precondition,
     ) -> Result<Written<ItemTransition>> {
-        self.write(ctx, move |m| {
-            let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
-            db::project_item_detail(m.conn, &mut t)?;
-            db::member(m.conn, m.ctx, t.card.board_id)?;
-            precondition(&t.card, pre)?;
-            enforce_move_policy(m, &t.card, false)?;
-            let old = t.card.clone();
-            let old_open = is_open(m.conn, old.status_id)?;
-            let status = target(
-                m,
-                t.card.board_id,
-                t.card.kind,
-                Some(to.status),
-                StatusCategory::Backlog,
-            )?;
-            guard_duplicate_entry(m, &t.card, old.status_id, &status)?;
-            relocate(m, &mut t, &status, to.position)?;
-            let cleared_relation = if old_open && !is_open(m.conn, t.card.status_id)? {
-                None
-            } else if !old_open && is_open(m.conn, t.card.status_id)? {
-                clear_duplicate_relation(m, &mut t, RelationChangeReason::Reopened)?
-            } else {
-                None
-            };
-            // Rank generation can re-space the column, including this item.
-            // Compare with that persisted state rather than its stale old rank.
-            let persisted: ItemDetail = db::one(m.conn, "items", id, "item")?;
-            if t.card.status_id != persisted.card.status_id || t.card.rank != persisted.card.rank {
-                changed(m, &mut t)?;
-                let mut changes =
-                    status_changes(m.conn, old.status_id, t.card.status_id)?.unwrap_or_default();
-                append_transition_changes(&mut changes, cleared_relation.as_ref());
-                m.emit(
-                    t.card.board_id,
-                    Some(id),
-                    EventBody::ItemMoved {
-                        item: t.card.clone(),
-                        from_status: old.status_id,
-                        changes: (!changes.is_empty()).then_some(changes),
-                        reason: MoveReason::Move,
-                        message,
-                        cleared_relation: cleared_relation.clone(),
-                    },
-                )?;
-                if old_open != is_open(m.conn, t.card.status_id)?
-                    && let ItemId::Task(task) = id
-                {
-                    refresh_dependents(m, [task])?;
-                }
-            }
-            Ok(ItemTransition {
-                item: t.card,
-                cleared_relation,
-            })
-        })
-        .await
+        self.write(ctx, move |m| move_one(m, id, to, message, pre))
+            .await
     }
     async fn move_item_board(
         &self,
@@ -6316,10 +6263,17 @@ impl Store for SqliteStore {
         self.write(ctx, move |m| {
             let claim=claim.validate().map_err(db::invalid)?;
             db::member(m.conn,m.ctx,claim.board)?;
-            db::active_agent(m.conn,claim.owner)?;
+            let owner = match claim.owner {
+                ClaimNextOwner::Unowned(owner) => owner,
+                ClaimNextOwner::Mine => match &m.ctx.actor {
+                    board_core::ActorRef::Agent { agent, .. } => agent.id,
+                    _ => return Err(StoreError::Unauthorized),
+                },
+            };
+            let mine = claim.owner == ClaimNextOwner::Mine;
+            db::active_agent(m.conn,owner)?;
             project_check(m,claim.board,claim.project)?;
             let statuses = db::statuses(m.conn, claim.board, ItemKind::Task)?;
-            let to = target(m, claim.board, ItemKind::Task, claim.to_status, StatusCategory::Active)?;
             let labels = &claim.labels;
             for id in labels {
                 let label:Label=db::one(m.conn,"labels",*id,"label")?;
@@ -6327,23 +6281,31 @@ impl Store for SqliteStore {
             }
             if claim.min_priority==Some(board_core::Priority::Unknown) { return Err(StoreError::Invalid("unknown priority".into())); }
             let from = if claim.from.is_empty() {
-                let ids = statuses.iter().filter(|s| s.category == StatusCategory::Queued).map(|s| s.id).collect::<Vec<_>>();
-                if ids.is_empty() { return Err(StoreError::Invalid("board has no queued status; specify from".into())); }
+                let mut ids = statuses.iter().filter(|status| status.category == StatusCategory::Queued).map(|status| status.id).collect::<Vec<_>>();
+                if ids.is_empty() {
+                    let backlog = statuses.iter().find(|status| {
+                        status.category == StatusCategory::Backlog && status.name.as_str().eq_ignore_ascii_case("Backlog")
+                    }).ok_or_else(|| StoreError::Invalid("board has no queued task status or Backlog-category task status named Backlog; specify --from".into()))?;
+                    ids.push(backlog.id);
+                }
                 ids
             } else { claim.from };
             if from.iter().any(|id| !statuses.iter().any(|s| s.id == *id)) {
                 return Err(StoreError::Invalid("from status belongs to another board".into()));
             }
+            let to = target(m, claim.board, ItemKind::Task, claim.to_status, StatusCategory::Active)?;
             let mut best: Option<ItemCard> = None;
-            // Each column contributes at most one candidate from the partial
-            // unassigned priority index. Iteration is already in column order,
+            // Each column contributes at most one candidate in column order,
             // so equal priorities retain the earliest column.
             for status in statuses.iter().filter(|s| {
                 from.contains(&s.id)
+                    && (!mine || s.id != to.id)
                     && (claim.reopen || s.category != StatusCategory::Done)
             }) {
-                let mut sql = String::from("SELECT card FROM items WHERE board_id=? AND status_id=? AND kind='task' AND owner IS NULL AND open_deps=0");
+                let mut sql = String::from("SELECT card FROM items WHERE board_id=? AND status_id=? AND kind='task' AND open_deps=0");
                 let mut values = vec![rusqlite::types::Value::Text(claim.board.to_string()),status.id.to_string().into()];
+                if mine { sql.push_str(" AND owner=?"); values.push(owner.to_string().into()); }
+                else { sql.push_str(" AND owner IS NULL"); }
                 if let Some(priority) = claim.min_priority { sql.push_str(" AND priority>=?"); values.push(priority.level().into()); }
                 for label in labels {
                     sql.push_str(" AND EXISTS(SELECT 1 FROM item_labels l WHERE l.item_id=items.id AND l.label_id=?)");
@@ -6356,7 +6318,13 @@ impl Store for SqliteStore {
                     best = Some(candidate);
                 }
             }
-            best.map(|item| claim_one(m,item.id,ClaimItem { owner: claim.owner,to_status:Some(to.id),steal:false,reopen:claim.reopen,message:claim.message },Precondition::default())).transpose()
+            best.map(|item| {
+                if mine {
+                    move_one(m,item.id,MoveTo { status:to.id,position:Position::Bottom },claim.message,Precondition::default())
+                } else {
+                    claim_one(m,item.id,ClaimItem { owner,to_status:Some(to.id),steal:false,reopen:claim.reopen,message:claim.message },Precondition::default())
+                }
+            }).transpose()
         }).await
     }
 
@@ -6779,6 +6747,17 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn get_comment(&self, id: CommentId) -> Result<Comment> {
+        self.read(move |conn, _| {
+            let mut comment = db::one(conn, "comments", id, "comment")?;
+            let comments = std::slice::from_mut(&mut comment);
+            attachments::hydrate_comments(conn, comments)?;
+            crate::comment_edits::hydrate_reactions(conn, comments)?;
+            Ok(comment)
+        })
+        .await
+    }
+
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
         self.read(move |c, b| queries::comments(c, b, id, &page))
             .await
@@ -7173,6 +7152,87 @@ impl Store for SqliteStore {
         self.read(|connection, _| attachments::total_bytes(connection))
             .await
     }
+    async fn create_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        path: board_core::WikiPath,
+        markdown: String,
+        limits: board_core::WikiLimits,
+    ) -> Result<Written<board_store::WikiPageHead>> {
+        let ctx = crate::wiki::bind_key(
+            ctx,
+            board,
+            crate::wiki::ReplayTarget::Create(&path),
+            &markdown,
+        );
+        self.write_job(
+            ctx,
+            false,
+            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.create", now),
+            move |m| crate::wiki::create(m, board, path, &markdown, limits),
+        )
+        .await
+    }
+    async fn update_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        expected_revision: u64,
+        markdown: String,
+        limits: board_core::WikiLimits,
+    ) -> Result<Written<board_store::WikiPageHead>> {
+        let ctx = crate::wiki::bind_key(
+            ctx,
+            board,
+            crate::wiki::ReplayTarget::Update(page, expected_revision),
+            &markdown,
+        );
+        self.write_job(
+            ctx,
+            false,
+            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.update", now),
+            move |m| crate::wiki::update(m, board, page, expected_revision, &markdown, limits),
+        )
+        .await
+    }
+    async fn read_wiki_page(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        path: &board_core::WikiPath,
+        now: Timestamp,
+    ) -> Result<Snapshot<board_store::WikiPage>> {
+        let (actor, path) = (actor.clone(), path.clone());
+        let clock = self.writer_clock.clone();
+        self.read(move |conn, store| {
+            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
+            Ok(Snapshot {
+                value: crate::wiki::read(conn, board, path)?,
+                cursor: db::head(conn, store)?,
+            })
+        })
+        .await
+    }
+    async fn list_wiki_revisions(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        now: Timestamp,
+    ) -> Result<Snapshot<Vec<board_store::WikiRevision>>> {
+        let actor = actor.clone();
+        let clock = self.writer_clock.clone();
+        self.read(move |conn, store| {
+            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
+            Ok(Snapshot {
+                value: crate::wiki::history(conn, board, page)?,
+                cursor: db::head(conn, store)?,
+            })
+        })
+        .await
+    }
     async fn backup(&self, dest: &std::path::Path) -> Result<Vec<board_core::BlobDigest>> {
         let path = self.path.clone();
         let dest = dest.to_owned();
@@ -7220,6 +7280,68 @@ impl Store for SqliteStore {
         .await
     }
 }
+fn move_one(
+    m: &mut Mutation<'_>,
+    id: ItemId,
+    to: MoveTo,
+    message: Option<StatusMessage>,
+    pre: Precondition,
+) -> Result<ItemTransition> {
+    let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
+    db::project_item_detail(m.conn, &mut t)?;
+    db::member(m.conn, m.ctx, t.card.board_id)?;
+    precondition(&t.card, pre)?;
+    enforce_move_policy(m, &t.card, false)?;
+    let old = t.card.clone();
+    let old_open = is_open(m.conn, old.status_id)?;
+    let status = target(
+        m,
+        t.card.board_id,
+        t.card.kind,
+        Some(to.status),
+        StatusCategory::Backlog,
+    )?;
+    guard_duplicate_entry(m, &t.card, old.status_id, &status)?;
+    relocate(m, &mut t, &status, to.position)?;
+    let cleared_relation = if old_open && !is_open(m.conn, t.card.status_id)? {
+        None
+    } else if !old_open && is_open(m.conn, t.card.status_id)? {
+        clear_duplicate_relation(m, &mut t, RelationChangeReason::Reopened)?
+    } else {
+        None
+    };
+    // Rank generation can re-space the column, including this item.
+    // Compare with that persisted state rather than its stale old rank.
+    let persisted: ItemDetail = db::one(m.conn, "items", id, "item")?;
+    if t.card.status_id != persisted.card.status_id || t.card.rank != persisted.card.rank {
+        changed(m, &mut t)?;
+        let mut changes =
+            status_changes(m.conn, old.status_id, t.card.status_id)?.unwrap_or_default();
+        append_transition_changes(&mut changes, cleared_relation.as_ref());
+        m.emit(
+            t.card.board_id,
+            Some(id),
+            EventBody::ItemMoved {
+                item: t.card.clone(),
+                from_status: old.status_id,
+                changes: (!changes.is_empty()).then_some(changes),
+                reason: MoveReason::Move,
+                message,
+                cleared_relation: cleared_relation.clone(),
+            },
+        )?;
+        if old_open != is_open(m.conn, t.card.status_id)?
+            && let ItemId::Task(task) = id
+        {
+            refresh_dependents(m, [task])?;
+        }
+    }
+    Ok(ItemTransition {
+        item: t.card,
+        cleared_relation,
+    })
+}
+
 fn claim_one(
     m: &mut Mutation<'_>,
     id: ItemId,

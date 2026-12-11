@@ -725,8 +725,16 @@ pub(crate) enum Task {
     Unrelate { a: String, b: String },
     /// Atomically claim the next eligible task; exit 6 when empty.
     Next {
+        /// Assign an unowned task to this agent (default: the caller).
         #[arg(long)]
         owner: Option<AgentLookup>,
+        /// Move the next task you already own, without changing its claim age.
+        #[arg(long, conflicts_with = "owner")]
+        mine: bool,
+        /// Source task status (repeatable). The default is all Queued-category
+        /// task columns. If none exist, use the Backlog-category column named
+        /// Backlog, with a case-insensitive match. If neither default exists,
+        /// pass --from.
         #[arg(long)]
         from: Vec<StatusRef>,
         #[arg(long)]
@@ -1269,6 +1277,8 @@ pub(crate) enum Comment {
         #[command(flatten)]
         page: Page,
     },
+    /// Show one comment by its exact ID.
+    Show { comment: CommentId },
     /// Resolve one comment thread.
     Resolve {
         root: CommentId,

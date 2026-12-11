@@ -365,6 +365,25 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       },
       "message": "the wait was already answered, cleared or replaced",
       "retryable": false
+    },
+    "wiki_revision_mismatch": {
+      "code": "conflict",
+      "details": {
+        "current_revision": 3,
+        "reason": "wiki_revision_mismatch"
+      },
+      "message": "revision mismatch: the wiki page is at revision 3",
+      "retryable": false
+    },
+    "wiki_vault_not_empty": {
+      "code": "conflict",
+      "details": {
+        "board": "brd_00000000000000000000000000",
+        "pages": 2,
+        "reason": "wiki_vault_not_empty"
+      },
+      "message": "wiki vault for board brd_00000000000000000000000000 contains 2 pages",
+      "retryable": false
     }
   },
   "daemon_info": {
@@ -2555,6 +2574,34 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "item": "tsk_0000000000000000000000000g",
       "kind": "thread_resolved",
       "seq": 38
+    },
+    "wiki_page_created": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.45.0000002d",
+      "data": {
+        "page_id": "wpg_00000000000000000000000000",
+        "revision": 1
+      },
+      "kind": "wiki_page_created",
+      "seq": 45
+    },
+    "wiki_page_updated": {
+      "actor": "agt_00000000000000000000000000",
+      "actor_name": "protocol-agent",
+      "actor_parent": "agt_00000000000000000000000004",
+      "at": 1800000000123,
+      "board": "brd_00000000000000000000000000",
+      "cursor": "dbs_00000000000000000000000000.46.0000002e",
+      "data": {
+        "page_id": "wpg_00000000000000000000000000",
+        "revision": 2
+      },
+      "kind": "wiki_page_updated",
+      "seq": 46
     }
   },
   "handoff_reasons": [
@@ -2760,6 +2807,25 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "message": "Taking this",
         "reopen": true,
         "steal": true,
+        "to_status": "In Progress"
+      }
+    },
+    "claim_next_owned_task": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "claim_next_owned_task",
+      "params": {
+        "board": "web",
+        "from": [
+          "Backlog"
+        ],
+        "labels": [
+          "Protocol"
+        ],
+        "message": "Starting assigned work",
+        "min_priority": "medium",
+        "project": "web#7",
         "to_status": "In Progress"
       }
     },
@@ -3096,6 +3162,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "board": "web",
         "kind": "project",
         "per_status": 30
+      }
+    },
+    "get_comment": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "get_comment",
+      "params": {
+        "comment": "cmt_0000000000000000000000000o"
       }
     },
     "get_description_revision": {
@@ -4400,6 +4475,58 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "replayed": false
       }
     },
+    "claim_next_owned_task": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "replayed": false,
+        "task": {
+          "attachment_count": 2,
+          "board_id": "brd_00000000000000000000000000",
+          "child_count": 1,
+          "claimed_at": 1799999950000,
+          "comment_count": 2,
+          "created_at": 1799999900000,
+          "created_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "due": "2026-11-20",
+          "estimate": 3,
+          "fields": {
+            "brief": "docs/brief.md",
+            "fleet.session": "ses_abc123"
+          },
+          "id": "tsk_0000000000000000000000000g",
+          "key": "release/42",
+          "kind": "task",
+          "labels": [
+            "lbl_00000000000000000000000000"
+          ],
+          "number": 42,
+          "open_child_count": 1,
+          "owner": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "owner_active_at": 1799999950000,
+          "parent_id": "tsk_00000000000000000000000008",
+          "priority": "high",
+          "project_id": "prj_00000000000000000000000000",
+          "rank": "a0",
+          "status_category": "active",
+          "status_changed_at": 1800000000000,
+          "status_id": "sts_00000000000000000000000008",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_00000000000000000000000004"
+          ],
+          "title": "Ship the protocol",
+          "updated_at": 1800000000123,
+          "version": 5
+        }
+      }
+    },
     "claim_next_task": {
       "ok": true,
       "result": {
@@ -5222,6 +5349,48 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "version": 2
           }
         ]
+      }
+    },
+    "get_comment": {
+      "ok": true,
+      "result": {
+        "attachments": [
+          {
+            "board_id": "brd_00000000000000000000000000",
+            "comment_id": "cmt_0000000000000000000000000o",
+            "content_type": "application/pdf",
+            "created_at": 1800000000123,
+            "id": "att_00000000000000000000000000",
+            "item_id": "tsk_0000000000000000000000000g",
+            "name": "protocol.pdf",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 1234,
+            "uploader": {
+              "id": "agt_00000000000000000000000000",
+              "name": "protocol-agent"
+            }
+          }
+        ],
+        "author": {
+          "id": "agt_00000000000000000000000000",
+          "name": "protocol-agent"
+        },
+        "body": "@protocol-agent",
+        "created_at": 1800000000123,
+        "id": "cmt_0000000000000000000000000o",
+        "item_id": "tsk_0000000000000000000000000g",
+        "kind": "progress",
+        "mentions": [
+          {
+            "agent": {
+              "id": "agt_00000000000000000000000000",
+              "name": "protocol-agent"
+            },
+            "len": 15,
+            "start": 0
+          }
+        ],
+        "surface": "web"
       }
     },
     "get_description_revision": {
@@ -7746,7 +7915,9 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "storage_full",
         "wait_cleared",
         "comment_deleted",
-        "revision_mismatch"
+        "revision_mismatch",
+        "wiki_revision_mismatch",
+        "wiki_vault_not_empty"
       ],
       "events": [
         "board_created",
@@ -7790,6 +7961,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment_revisions_purged",
         "reaction_added",
         "reaction_removed",
+        "wiki_page_created",
+        "wiki_page_updated",
         "message_received",
         "messages_read",
         "messages_removed",
@@ -7951,6 +8124,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "remove_subscribers",
         "claim_item",
         "claim_next_task",
+        "claim_next_owned_task",
         "release_item",
         "heartbeat_item",
         "delete_item",
@@ -7986,7 +8160,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "purge_comment_revisions",
         "react",
         "unreact",
-        "list_reactions"
+        "list_reactions",
+        "get_comment"
       ],
       "reactions": [
         "+1",

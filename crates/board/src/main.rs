@@ -1696,6 +1696,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
             command:
                 Task::Next {
                     owner,
+                    mine,
                     from,
                     to,
                     project,
@@ -1704,24 +1705,31 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     message: raw,
                     reopen,
                 },
-        } => (
-            value::<ClaimNextTaskMethod>(
-                client,
-                ClaimNextTaskParams {
-                    board: app.board()?,
-                    owner,
-                    from,
-                    to_status: to,
-                    project: app.optional_item(project.as_deref())?,
-                    labels,
-                    min_priority,
-                    message: message(raw).await?,
-                    reopen,
-                },
-            )
-            .await?,
-            "next",
-        ),
+        } => {
+            let params = rpc::ClaimNextOwnedTaskParams {
+                board: app.board()?,
+                from,
+                to_status: to,
+                project: app.optional_item(project.as_deref())?,
+                labels,
+                min_priority,
+                message: message(raw).await?,
+                reopen,
+            };
+            let claimed = if mine {
+                value::<rpc::ClaimNextOwnedTaskMethod>(client, params).await?
+            } else {
+                value::<ClaimNextTaskMethod>(
+                    client,
+                    ClaimNextTaskParams {
+                        owner,
+                        ..params.into()
+                    },
+                )
+                .await?
+            };
+            (claimed, "next")
+        }
         Command::Task {
             command: Task::PurgeRevisions { item, yes: _ },
         } => (
@@ -1770,6 +1778,10 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 )
                 .await?,
                 "comments",
+            ),
+            Comment::Show { comment } => (
+                value::<rpc::GetCommentMethod>(client, rpc::GetCommentParams { comment }).await?,
+                "comment-shown",
             ),
             Comment::Resolve { root, answer } => (
                 value::<ResolveThreadMethod>(client, ResolveThreadParams { root, answer }).await?,

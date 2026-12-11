@@ -174,7 +174,7 @@ export function WaitingSection(p: {
     if (before !== null && answered() !== (before.waitId ?? "")) {
       const by = answeredBy(before.waitId);
       // Each replaced group keeps its form, however often the asker replaces: none is lost.
-      const why = by !== undefined ? `Answered by @${by}.` : "The questions were replaced: your draft stays here, read-only. Answer the new ones below.";
+      const why = by !== undefined ? `Answered by @${by}.` : "The questions were replaced. Answer the new questions below.";
       setReplaced((list) => [...list, { held: before, why }]);
     }
     setHeld({ waitId, questions: q, asker: card()?.waiting_by?.name });
@@ -192,7 +192,7 @@ export function WaitingSection(p: {
     if (c?.waiting_on?.id === p.self && c?.wait_id === h.waitId && questions() !== undefined) return null;
     const by = answeredBy(h.waitId);
     if (by !== undefined) return `Answered by @${by}.`;
-    if (c?.waiting_on?.id === p.self && questions() === undefined) return "The questions were replaced by a plain question: your draft stays here, read-only.";
+    if (c?.waiting_on?.id === p.self && questions() === undefined) return "The questions were replaced by a plain question.";
     if (c?.wait_id !== undefined && c.wait_id !== h.waitId) return "The questions were replaced.";
     return "This wait was answered or cleared.";
   };
@@ -310,6 +310,7 @@ export function WaitingSection(p: {
                 storeKey={`${p.self ?? ""}\npanel\n${card()?.id ?? ""}\n${h.waitId ?? ""}`}
                 openAttachment={p.openAttachment}
                 closed={() => entry()?.why ?? closedWhy()}
+                compactClosed
                 submit={async (answers, key) => {
                   // The form never sends without the group's id (it is the guard); kept typed here too.
                   if (h.waitId === undefined) throw new Error("These questions have no wait id.");

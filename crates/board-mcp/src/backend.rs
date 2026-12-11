@@ -18,6 +18,14 @@ pub trait Backend: Send + Sync + 'static {
     /// The daemon's manifest: a tool is listed only when it lists the method.
     fn manifest(&self) -> &Manifest;
 
+    /// The manifest of the connection that the backend holds now.
+    /// `tools/list` offers a method or an argument only when this and
+    /// [`Backend::manifest`] both announce it. It never connects. The default
+    /// is [`Backend::manifest`].
+    fn current_manifest(&self) -> impl Future<Output = Manifest> + Send {
+        std::future::ready(self.manifest().clone())
+    }
+
     /// Calls one method as the agent and returns its `result` unchanged.
     fn call(
         &self,

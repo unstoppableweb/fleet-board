@@ -1177,7 +1177,7 @@ pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> C
             &ctx,
             ClaimNext {
                 board: board.board.id,
-                owner: actor_id,
+                owner: board_core::ClaimNextOwner::Unowned(actor_id),
                 from: vec![backlog],
                 to_status: Some(active),
                 project: None,
@@ -1772,7 +1772,7 @@ pub async fn claim_next_dependencies_contract(store: Arc<dyn Store>) -> CaseResu
                     },
                     ClaimNext {
                         board: board.board.id,
-                        owner,
+                        owner: board_core::ClaimNextOwner::Unowned(owner),
                         from: vec![queued],
                         to_status: Some(board.task_statuses[2].id),
                         project: None,

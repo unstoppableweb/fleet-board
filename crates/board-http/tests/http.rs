@@ -741,6 +741,7 @@ async fn hello_mutations_conflicts_and_idempotent_results() -> TestResult {
     let hello: Welcome = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     assert_eq!(hello.protocol, 4);
     assert!(hello.manifest.has_method("claim_next_task"));
+    assert!(hello.manifest.has_method("claim_next_owned_task"));
     let (status, _) = h
         .rpc(json!({"method":"create_board","params":{"slug":"web"}}))
         .await?;
@@ -7378,6 +7379,11 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         (
             false,
             json!({"method":"claim_next_task","params":{"board":"guard","message":marked("plain")}}),
+            "message",
+        ),
+        (
+            false,
+            json!({"method":"claim_next_owned_task","params":{"board":"guard","message":marked("plain")}}),
             "message",
         ),
         (

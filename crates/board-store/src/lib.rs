@@ -24,8 +24,9 @@ use board_core::{
     ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, NewAgent, NotRepointed,
     NotSubscribedRelation, Page, PageRequest, PageToken, PresenceState, ProjectId, PullRequestRef,
     ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, Sha256Hex, Status,
-    StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest,
+    StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest, WikiLimits, WikiPath,
     filter::{QueryOrder, ResolvedFilter},
+    id::WikiPageId,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
         NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -34,6 +35,8 @@ use board_core::{
 
 mod inbox;
 pub use inbox::*;
+mod wiki;
+pub use wiki::{WikiPage, WikiPageHead, WikiRevision};
 
 pub mod commit_note;
 #[cfg(feature = "conformance")]
@@ -869,6 +872,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Unknown or expired keys return `None`. A live key with another method
     /// or fingerprint returns `Conflict(IdempotencyKeyReused)`. Mutations must
     /// still perform their own transactional replay check to close races.
+    /// Wiki results must not be returned through this lookup: replay them
+    /// only through the wiki mutation that rechecks current access.
     async fn lookup_idempotency(
         &self,
         agent: AgentId,
@@ -934,7 +939,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         alias: BoardSlug,
     ) -> Result<Written<BoardWithStatuses>, StoreError>;
 
-    /// Deletes a board and returns the number of deleted items.
+    /// Deletes a board and returns the number of deleted items. An authorized
+    /// delete refuses a nonempty paired wiki vault without purging any pages.
+    /// Check credential expiry at transaction time before returning a wiki page count.
     async fn delete_board(
         &self,
         ctx: &WriteCtx,
@@ -1553,7 +1560,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         pre: Precondition,
     ) -> Result<Written<CommentAdded>, StoreError>;
 
-    /// Lists a item's comments in creation order.
+    /// Gets one comment by id. A deleted comment returns its tombstone.
+    async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError>;
+
+    /// Lists an item's comments in creation order.
     async fn list_comments(
         &self,
         item: ItemId,
@@ -1829,6 +1839,88 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Returns attachment bytes counted across all boards.
     async fn attachment_bytes_total(&self) -> Result<u64, StoreError>;
+
+    /// Creates revision 1 in the board's paired vault; refuses an existing exact path.
+    /// The authorization, size and keyed replay rules of [`Store::update_wiki_page`]
+    /// apply. A create has no prior revision and appends one metadata-only
+    /// creation event in the insert transaction.
+    async fn create_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        path: WikiPath,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>, StoreError> {
+        let _ = (ctx, board, path, markdown, limits);
+        Err(wiki::unavailable())
+    }
+
+    /// Replaces Markdown at the required revision, retaining the page's id and path.
+    /// Revalidate the credential and board write access in the transaction,
+    /// before resolving or disclosing a current revision or a cached result.
+    /// Check expiry against trusted time sampled after acquiring the writer.
+    /// Agent writes require membership; local administration uses explicit authority.
+    /// A page id addressed through another board is not found.
+    ///
+    /// An authorized keyed replay returns the original value and cursor, even when
+    /// the original expected revision is now stale. It writes and publishes nothing.
+    /// Bind the fingerprint to the actual operation, board, target, expected
+    /// revision and exact Markdown in the existing caller/key namespace.
+    /// Reject a mismatch, even if the caller supplies the original fingerprint.
+    /// Only a fresh write checks `expected_revision`; a mismatch returns
+    /// `Conflict(WikiRevisionMismatch)` without changing anything.
+    ///
+    /// Check the page's Markdown byte cap and projected vault total (current and
+    /// retained Markdown after pruning the edited page's oldest prior revisions).
+    /// Refuse an over-limit edit without changing existing content. For an accepted
+    /// edit, save the previous revision, advance the current revision, prune,
+    /// update indexes, append one `wiki_page_updated` event, and save any keyed
+    /// result and its cursor in one transaction. The event identifies the board,
+    /// page and new revision without carrying Markdown. A failure at any step
+    /// leaves none of those effects committed.
+    async fn update_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: WikiPageId,
+        expected_revision: u64,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>, StoreError> {
+        let _ = (ctx, board, page, expected_revision, markdown, limits);
+        Err(wiki::unavailable())
+    }
+
+    /// Reads current Markdown by exact path in one board vault. Check the
+    /// credential and current board read access in the same snapshot before
+    /// returning the page. Local task reads do not require membership. Check
+    /// expiry against trusted time sampled after acquiring the reader, no
+    /// earlier than the request timestamp `now`.
+    async fn read_wiki_page(
+        &self,
+        actor: &ActorRef,
+        board: BoardId,
+        path: &WikiPath,
+        now: Timestamp,
+    ) -> Result<Snapshot<WikiPage>, StoreError> {
+        let _ = (actor, board, path, now);
+        Err(wiki::unavailable())
+    }
+
+    /// Reads the retained prior revisions, newest first, excluding current text.
+    /// Apply the same read check as [`Store::read_wiki_page`] before returning
+    /// text or counts. The page id must belong to the selected board.
+    async fn list_wiki_revisions(
+        &self,
+        actor: &ActorRef,
+        board: BoardId,
+        page: WikiPageId,
+        now: Timestamp,
+    ) -> Result<Snapshot<Vec<WikiRevision>>, StoreError> {
+        let _ = (actor, board, page, now);
+        Err(wiki::unavailable())
+    }
 
     /// Writes a consistent database snapshot to a path that must not exist,
     /// returning the distinct blobs referenced by that snapshot.

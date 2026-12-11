@@ -1218,7 +1218,7 @@ pub async fn board_move_policy_contract(store: Arc<dyn Store>) -> CaseResult {
                 project: None,
                 message: None,
                 board: board_id,
-                owner: member_id,
+                owner: board_core::ClaimNextOwner::Unowned(member_id),
                 from: Vec::new(),
                 to_status: None,
                 labels: Vec::new(),
@@ -2365,7 +2365,7 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
             &ctx,
             ClaimNext {
                 board: b.board.id,
-                owner: id(&ctx)?,
+                owner: board_core::ClaimNextOwner::Unowned(id(&ctx)?),
                 from: vec![],
                 to_status: None,
                 project: Some(p),

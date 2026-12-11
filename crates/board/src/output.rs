@@ -6,6 +6,8 @@ use std::io::Write as _;
 use board_client::Client;
 use board_core::BoardRef;
 use board_core::Timestamp;
+pub(crate) use board_core::text::escape_terminal_text as safe_text;
+use board_core::text::needs_terminal_escape as needs_escape;
 use board_protocol::EventEnvelope;
 use board_protocol::rpc::{GetBoardMethod, GetBoardParams};
 use serde_json::Value;
@@ -435,6 +437,10 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
         } else {
             println!("  none");
         }
+        return;
+    }
+    if verb == "comment-shown" {
+        render_comment(value);
         return;
     }
     if render_comment_change(value, verb) {
@@ -1663,20 +1669,6 @@ fn reason_suffix(reason: &Value) -> String {
     }
 }
 
-/// Escape every terminal control (including C1 and Unicode direction controls).
-/// Caller-owned layout newlines are emitted separately from untrusted text.
-pub(crate) fn safe_text(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if needs_escape(c) {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
-}
-
 /// One line of JSON text with each character that `safe_text` escapes
 /// written as a JSON `\uXXXX` escape: the same JSON value, and no terminal
 /// control or direction control reaches the terminal. Every such character
@@ -1692,13 +1684,6 @@ pub(crate) fn safe_json(line: &str) -> String {
         }
     }
     escaped
-}
-
-/// Whether `safe_text` escapes `c`: a terminal control (C0, C1) or a Unicode
-/// direction control.
-fn needs_escape(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Render untrusted multi-line text as indented lines. Only `\n` and `\r\n`
