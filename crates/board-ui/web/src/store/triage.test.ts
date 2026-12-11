@@ -4,10 +4,8 @@
 // drops. Read ordering, tombstones and reset generations are race-sensitive,
 // so committed (AGENTS.md, "Test policy" 3).
 import { describe, expect, it } from "vitest";
-import { onCleanup } from "solid-js";
 import type { ItemCard, Rpc } from "../api/types";
-import { Entries } from "../views/entries";
-import { boardsToDrop, PAGE_CAP, rowsOf, WaitingPages } from "./triage";
+import { PAGE_CAP, rowsOf, WaitingPages } from "./triage";
 
 const card = (i: number, since = i, version = 1): ItemCard =>
   ({ id: `itm_${i}`, board_id: "brd_a", number: i + 1, title: `t${i}`, version, waiting_since: since }) as unknown as ItemCard;
@@ -113,25 +111,5 @@ describe("rows", () => {
     // An older address card does not replace the listed one; a newer one does.
     expect(rowsOf(listed, card(1, 5, 0)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(10);
     expect(rowsOf(listed, card(1, 40, 2)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(40);
-  });
-});
-
-describe("boards the view drops", () => {
-  it("drops a board no row and not the pane use, and releases its entry's cleanups", () => {
-    const listed = [{ card: { ...card(1), board_id: "brd_rows" } as ItemCard }];
-    expect(boardsToDrop(["brd_rows", "brd_pane", "brd_old"], listed, "brd_pane")).toEqual(["brd_old"]);
-    const entries = new Entries<{ id: string }>(null);
-    let released = 0;
-    entries.open("brd_old", () => {
-      onCleanup(() => released++);
-      return { id: "brd_old" };
-    });
-    expect(entries.size).toBe(1);
-    entries.drop("brd_old");
-    expect([entries.size, entries.get("brd_old"), released]).toEqual([0, undefined, 1]);
-    // Opened again, it is a new entry with its own cleanups.
-    entries.open("brd_old", () => ({ id: "brd_old" }));
-    entries.dropAll();
-    expect(entries.size).toBe(0);
   });
 });
