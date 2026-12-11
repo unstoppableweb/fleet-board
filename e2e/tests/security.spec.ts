@@ -2073,7 +2073,10 @@ test("the Waiting on you view hides sensitive text in row labels", async ({ page
   await rpc(state, "set_waiting", { item: `${slug}#${created.item.number}`, agent: viewer.agent.name, question: "Done?" }, asker);
   await authorize(page, state, viewer);
   await page.goto(`${state.httpUrl}/#/waiting`);
-  await expect(page.getByTestId("waiting-row")).toHaveCount(1);
+  const rows = page.getByTestId("waiting-row");
+  await expect(rows).toHaveCount(1);
+  const labels = rows.locator(".waiting-row-line").first();
+  expect(await labels.evaluate((el) => (el.textContent ?? "").includes(" · ")), "the split row keeps a visible boundary in its text").toBe(true);
   await expect(page.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]')).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
   expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
   expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);

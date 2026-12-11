@@ -728,8 +728,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                         {/* Line 1: the title takes the width; the board's slug gives way first, "#n" never. */}
                         <span class="waiting-row-line">
                           <span class="waiting-row-title">{redactText(row().card.title)}</span>
-                          {/* Preserve the field boundary in the row's text. */}
-                          {" "}
+                          {/* Keep a visible boundary after normalization. */}
+                          {" · "}
                           <span class="find-ref waiting-row-ref">
                             <span class="waiting-row-slug">{slug()}</span>
                             <span class="waiting-row-number">#{row().card.number}</span>
