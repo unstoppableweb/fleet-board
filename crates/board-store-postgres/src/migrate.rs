@@ -18,8 +18,9 @@ pub const CURRENT_VERSION: i64 = 1;
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
 
-/// Why a migration did not complete. The transaction rolled back, so the
-/// workspace schema did not change.
+/// An error returned by the migrator. Errors before commit leave the schema
+/// unchanged. A commit error has an unknown outcome. Reconnect and retry the
+/// idempotent migration after a commit error.
 ///
 /// It holds only checked data. It keeps no driver error, server message or
 /// connection setting, so `Display`, `Debug` and the error chain cannot
@@ -46,6 +47,11 @@ pub enum MigrateError {
         /// The SQLSTATE, only when the code has the protocol's form.
         sqlstate: Option<String>,
     },
+    /// The client could not confirm that the transaction committed.
+    CommitOutcomeUnknown {
+        /// The SQLSTATE, only when the code has the protocol's form.
+        sqlstate: Option<String>,
+    },
 }
 
 impl fmt::Display for MigrateError {
@@ -66,6 +72,13 @@ impl fmt::Display for MigrateError {
                 sqlstate: Some(code),
             } => write!(f, "database error (SQLSTATE {code})"),
             Self::Database { sqlstate: None } => f.write_str("database error"),
+            Self::CommitOutcomeUnknown { sqlstate } => {
+                f.write_str("migration commit outcome is unknown")?;
+                if let Some(code) = sqlstate {
+                    write!(f, " (SQLSTATE {code})")?;
+                }
+                f.write_str(". Reconnect and retry the migration")
+            }
         }
     }
 }
@@ -78,17 +91,24 @@ impl From<postgres::Error> for MigrateError {
         if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
             return Self::LockTimeout;
         }
-        // The server sends the code, so only the protocol's form is kept.
-        let sqlstate = error.code().map(SqlState::code).filter(|code| {
+        Self::Database {
+            sqlstate: checked_sqlstate(&error),
+        }
+    }
+}
+
+/// The server sends the code. Keep it only if it has the protocol's form.
+fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
+    error
+        .code()
+        .map(SqlState::code)
+        .filter(|code| {
             code.len() == 5
                 && code
                     .bytes()
-                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
-        });
-        Self::Database {
-            sqlstate: sqlstate.map(str::to_owned),
-        }
-    }
+                    .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+        })
+        .map(str::to_owned)
 }
 
 /// Brings the workspace schema `schema` to [`CURRENT_VERSION`] in one
@@ -172,8 +192,11 @@ pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
             &[&StoreId::new().to_string()],
         )?;
     }
-    transaction.commit()?;
-    Ok(())
+    transaction
+        .commit()
+        .map_err(|error| MigrateError::CommitOutcomeUnknown {
+            sqlstate: checked_sqlstate(&error),
+        })
 }
 
 /// A plain lowercase identifier that needs no escape inside double quotes.

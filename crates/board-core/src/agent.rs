@@ -305,14 +305,8 @@ impl AgentPatch {
     }
 }
 
-/// Validates a harness reference: at most `MAX_HARNESS_REF_BYTES` bytes, no NUL bytes.
+/// Validates a harness reference: at most `MAX_HARNESS_REF_BYTES` bytes.
 pub fn validate_harness_ref(harness_ref: Option<&str>) -> Result<(), CoreError> {
-    if harness_ref.is_some_and(|text| text.contains('\0')) {
-        return Err(CoreError::invalid(
-            "harness_ref",
-            "must not contain NUL bytes",
-        ));
-    }
     if harness_ref.is_some_and(|text| text.len() > crate::limits::MAX_HARNESS_REF_BYTES) {
         return Err(CoreError::invalid(
             "harness_ref",
@@ -614,12 +608,6 @@ mod double_option {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn harness_references_reject_nul() {
-        assert!(validate_harness_ref(Some("session\0ref")).is_err());
-        assert!(validate_harness_ref(Some("session-ref")).is_ok());
-    }
 
     #[test]
     fn agent_names_normalize_ascii_and_reject_other_spellings() {

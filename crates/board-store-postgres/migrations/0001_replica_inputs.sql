@@ -33,7 +33,7 @@ CREATE TABLE agents (
     kind text COLLATE "C" NOT NULL,
     display_name text COLLATE "C",
     harness text COLLATE "C",
-    harness_ref text COLLATE "C",
+    harness_ref bytea,
     state text COLLATE "C" NOT NULL,
     created_at bigint NOT NULL,
     last_seen_at bigint,

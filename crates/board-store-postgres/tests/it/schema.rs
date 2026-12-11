@@ -189,6 +189,40 @@ fn a_contended_migration_times_out_and_can_retry() -> TestResult {
 }
 
 #[test]
+fn an_error_at_commit_has_an_unknown_outcome() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "CREATE TABLE {schema}.commit_parent (id integer PRIMARY KEY);
+             CREATE TABLE {schema}.commit_child (
+                 parent_id integer REFERENCES {schema}.commit_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE FUNCTION {schema}.defer_failure() RETURNS boolean LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO {schema}.commit_child VALUES (1);
+                 RETURN true;
+             END;
+             $$;
+             CREATE POLICY defer_failure ON {schema}.meta FOR SELECT
+                 USING ({schema}.defer_failure());
+             ALTER TABLE {schema}.meta ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE {schema}.meta FORCE ROW LEVEL SECURITY;"
+        ))
+        .map_err(safe("set up the deferred commit failure"))?;
+    assert!(
+        migrate(&mut migrator, schema)
+            == Err(MigrateError::CommitOutcomeUnknown {
+                sqlstate: Some("23503".into())
+            }),
+        "a commit failure must report an unknown outcome"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     let workspace = migrated()?;
     let mut migrator = workspace.migrator()?;
@@ -436,11 +470,6 @@ const EQUIVALENT: &[(&str, &str)] = &[
     ),
 ];
 
-/// SQLite `INTEGER PRIMARY KEY AUTOINCREMENT` columns that are PostgreSQL
-/// identity columns. `events.seq` is not one: the writer assigns it, so a
-/// rollback leaves no gap.
-const IDENTITY: &[(&str, &str)] = &[("messages", "seq")];
-
 /// One table as sorted fact lines, by kind (columns keep their order).
 type Facts = BTreeMap<&'static str, Vec<String>>;
 
@@ -522,11 +551,34 @@ fn column_line(
     kind: &str,
     nullness: &str,
     default: &str,
-    identity: bool,
+    identity: &str,
     collation: &str,
 ) -> String {
     let default = as_sqlite(default);
     format!("{name} {kind} {nullness} default={default} identity={identity} collation={collation}")
+}
+
+fn postgres_column(row: &[String]) -> Result<String, &'static str> {
+    let identity = match row[4].as_str() {
+        "" => "none",
+        "a" => "always",
+        "d" => "by default",
+        _ => return Err("unmapped PostgreSQL identity mode"),
+    };
+    Ok(column_line(
+        &row[0], &row[1], &row[2], &row[3], identity, &row[5],
+    ))
+}
+
+fn foreign_key_line(key: &[String], deferrable: bool, deferred: bool) -> String {
+    format!(
+        "{} deferrable={deferrable} initially_deferred={deferred}",
+        key.join(" ")
+    )
+}
+
+fn postgres_foreign_key(row: &[String]) -> String {
+    foreign_key_line(&row[..5], row[5] == "true", row[6] == "true")
 }
 
 /// One index key in a common form: normalized, with ` desc` kept.
@@ -663,45 +715,119 @@ fn sqlite_ddl_tokens(mut sql: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The collation of each SQLite column. Read only top-level clauses and
-/// ignore commas and keywords inside quoted tokens and nested expressions.
-fn sqlite_column_collations(sql: &str) -> Option<BTreeMap<String, String>> {
+/// Split a table declaration at commas outside expressions and quoted tokens.
+fn sqlite_table_clauses(sql: &str) -> Option<Vec<Vec<&str>>> {
     let tokens = sqlite_ddl_tokens(sql)
         .skip_while(|&token| token != "(")
         .skip(1);
-    let mut collations = BTreeMap::new();
+    let mut clauses = Vec::new();
     let mut words = Vec::new();
     let mut depth = 0;
-    let unquote = |word: &str| word.trim_matches(['"', '`', '[', ']', '\'']).to_owned();
     for token in tokens {
         match token {
-            "(" => depth += 1,
-            ")" if depth > 0 => depth -= 1,
             "," | ")" if depth == 0 => {
-                if let Some((name, clauses)) = words.split_first() {
-                    let declared = clauses
-                        .windows(2)
-                        .rev()
-                        .find(|pair: &&[&str]| pair[0].eq_ignore_ascii_case("COLLATE"))
-                        .map_or("BINARY", |pair| pair[1]);
-                    collations.insert(
-                        unquote(name).to_ascii_lowercase(),
-                        unquote(declared).to_ascii_uppercase(),
-                    );
-                }
+                clauses.push(std::mem::take(&mut words));
                 if token == ")" {
-                    return Some(collations);
+                    return Some(clauses);
                 }
-                words.clear();
             }
-            _ if depth == 0 => words.push(token),
-            _ => (),
+            _ => {
+                match token {
+                    "(" => depth += 1,
+                    ")" => depth -= 1,
+                    _ => (),
+                }
+                words.push(token);
+            }
         }
     }
     None
 }
 
+fn sqlite_top_level<'sql>(tokens: &[&'sql str]) -> impl Iterator<Item = &'sql str> {
+    let mut depth = 0;
+    tokens.iter().copied().filter(move |token| match *token {
+        "(" => {
+            depth += 1;
+            false
+        }
+        ")" => {
+            depth -= 1;
+            false
+        }
+        _ => depth == 0,
+    })
+}
+
+fn sqlite_identifier(token: &str) -> &str {
+    token.trim_matches(['"', '`', '[', ']', '\''])
+}
+
+/// SQLite lists FKs in reverse declaration order. Match by source columns
+/// first, and use that order when more than one FK has the same source columns.
+fn sqlite_foreign_keys(
+    clauses: &[Vec<&str>],
+    rows: &[Vec<String>],
+) -> Result<Vec<String>, &'static str> {
+    let mut modes = BTreeMap::<_, Vec<_>>::new();
+    for clause in clauses {
+        let [first, rest @ ..] = clause.as_slice() else {
+            return Err("empty SQLite table clause");
+        };
+        let constraint = if first.eq_ignore_ascii_case("CONSTRAINT") {
+            rest.get(1..).ok_or("invalid SQLite named constraint")?
+        } else {
+            clause
+        };
+        let top: Vec<_> = sqlite_top_level(constraint).collect();
+        for reference in top
+            .split(|token| token.eq_ignore_ascii_case("REFERENCES"))
+            .skip(1)
+        {
+            let columns = if constraint[0].eq_ignore_ascii_case("FOREIGN") {
+                constraint
+                    .get(3..)
+                    .ok_or("invalid SQLite foreign key columns")?
+                    .iter()
+                    .take_while(|&&token| token != ")")
+                    .filter(|&&token| token != ",")
+                    .map(|token| sqlite_identifier(token).to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                sqlite_identifier(first).to_ascii_lowercase()
+            };
+            let deferrable = reference
+                .iter()
+                .position(|token| token.eq_ignore_ascii_case("DEFERRABLE"))
+                .is_some_and(|at| at == 0 || !reference[at - 1].eq_ignore_ascii_case("NOT"));
+            let deferred = deferrable
+                && reference.windows(2).any(|pair| {
+                    pair[0].eq_ignore_ascii_case("INITIALLY")
+                        && pair[1].eq_ignore_ascii_case("DEFERRED")
+                });
+            modes
+                .entry(columns)
+                .or_default()
+                .push((deferrable, deferred));
+        }
+    }
+    let mut keys = Vec::new();
+    for row in rows {
+        let (deferrable, deferred) = modes
+            .get_mut(&row[0].to_ascii_lowercase())
+            .and_then(Vec::pop)
+            .ok_or("missing SQLite foreign key declaration")?;
+        keys.push(foreign_key_line(row, deferrable, deferred));
+    }
+    if modes.values().any(|mode| !mode.is_empty()) {
+        return Err("unmatched SQLite foreign key declaration");
+    }
+    Ok(sorted(keys))
+}
+
 /// The SQLite facts of `table`, and the names of its named indexes.
+/// PostgreSQL assigns `events.seq` in the writer to avoid gaps on rollback.
 fn sqlite_facts(
     db: &rusqlite::Connection,
     table: &str,
@@ -711,7 +837,12 @@ fn sqlite_facts(
         [table],
         |row| row.get(0),
     )?;
-    let collations = sqlite_column_collations(&sql).ok_or("invalid SQLite table declaration")?;
+    let clauses = sqlite_table_clauses(&sql).ok_or("invalid SQLite table declaration")?;
+    let declarations: BTreeMap<_, _> = clauses
+        .iter()
+        .filter_map(|clause| clause.split_first())
+        .map(|(name, tokens)| (sqlite_identifier(name).to_ascii_lowercase(), tokens))
+        .collect();
     let mut facts = Facts::new();
 
     let mut columns = Vec::new();
@@ -723,25 +854,43 @@ fn sqlite_facts(
          FROM pragma_table_xinfo(?1) WHERE hidden = 0 ORDER BY cid",
         table,
     )? {
-        let kind = match row[1].as_str() {
-            "TEXT" => "text",
-            "INTEGER" => "bigint",
-            "BLOB" => "bytea",
+        let kind = match (table, row[0].as_str(), row[1].as_str()) {
+            // Store the UTF-8 bytes because PostgreSQL text cannot hold NUL bytes.
+            ("agents", "harness_ref", "TEXT") => "bytea",
+            ("agents", "harness_ref", _) => return Err("expected SQLite harness_ref TEXT".into()),
+            (_, _, "TEXT") => "text",
+            (_, _, "INTEGER") => "bigint",
+            (_, _, "BLOB") => "bytea",
             _ => return Err("unmapped SQLite column type".into()),
         };
-        let declared = collations
+        let tokens = declarations
             .get(&row[0].to_ascii_lowercase())
             .ok_or("missing SQLite column declaration")?;
-        let collation = match (table, row[0].as_str(), kind, declared.as_str()) {
-            ("agents", "name", "text", "NOCASE") => "C",
-            ("agents", "name", "text", other) => other,
-            (_, _, "text", "BINARY") => "C",
+        let tokens: Vec<_> = sqlite_top_level(tokens).collect();
+        let declared = tokens
+            .windows(2)
+            .rfind(|pair| pair[0].eq_ignore_ascii_case("COLLATE"))
+            .map_or("BINARY", |pair| pair[1]);
+        let declared = sqlite_identifier(declared).to_ascii_uppercase();
+        let collation = match (table, row[0].as_str(), row[1].as_str(), declared.as_str()) {
+            ("agents", "name", "TEXT", "NOCASE") => "C",
+            ("agents", "name", "TEXT", other) => other,
+            ("agents", "harness_ref", "TEXT", "BINARY") => "",
+            (_, _, "TEXT", "BINARY") => "C",
             (_, _, _, "BINARY") => "",
             (_, _, _, other) => other,
         };
         // SQLite lets a non-integer primary key hold NULL. PostgreSQL does
         // not, and the store never writes one.
-        let identity = IDENTITY.iter().any(|&(t, c)| t == table && c == row[0]);
+        let autoincrement = tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("AUTOINCREMENT"));
+        let identity = match (table, row[0].as_str(), autoincrement) {
+            ("events", "seq", true) => "none",
+            ("events", "seq", false) => return Err("SQLite events.seq lacks AUTOINCREMENT".into()),
+            (_, _, true) => "always",
+            (_, _, false) => "none",
+        };
         columns.push(column_line(
             &row[0], kind, &row[2], &row[3], identity, collation,
         ));
@@ -754,23 +903,14 @@ fn sqlite_facts(
         vec![sqlite_rows(db, primary, table)?.concat().join(",")],
     );
 
-    // SQLite reports no deferral per key, so the table text decides it.
-    let deferral = if sql.to_ascii_uppercase().contains("DEFERRABLE") {
-        "deferrable"
-    } else {
-        "immediate"
-    };
     let keys = sqlite_rows(
         db,
-        "SELECT group_concat(\"from\", ','), \"table\", group_concat(\"to\", ','), \
+        "SELECT group_concat(\"from\", ','), \"table\", coalesce(group_concat(\"to\", ','), ''), \
                 on_update, on_delete \
-         FROM (SELECT * FROM pragma_foreign_key_list(?1) ORDER BY id, seq) GROUP BY id",
+         FROM (SELECT * FROM pragma_foreign_key_list(?1) ORDER BY id, seq) GROUP BY id ORDER BY id",
         table,
     )?;
-    let keys = keys
-        .iter()
-        .map(|row| format!("{} {deferral}", row.join(" ")));
-    facts.insert("foreign keys", sorted(keys.collect()));
+    facts.insert("foreign keys", sqlite_foreign_keys(&clauses, &keys)?);
 
     let mut named = BTreeSet::new();
     let mut indexes = Vec::new();
@@ -854,18 +994,18 @@ fn postgres_facts(
         "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), \
                 CASE WHEN a.attnotnull THEN 'not null' ELSE 'null' END, \
                 coalesce(pg_get_expr(d.adbin, d.adrelid), ''), \
-                (a.attidentity <> '')::text, coalesce(co.collname::text, '') \
+                a.attidentity::text, coalesce(co.collname::text, '') \
          FROM pg_attribute a \
          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
          LEFT JOIN pg_collation co ON co.oid = a.attcollation \
          WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
         relation,
     )?;
-    let columns = columns.iter().map(|row| {
-        let identity = row[4] == "true";
-        column_line(&row[0], &row[1], &row[2], &row[3], identity, &row[5])
-    });
-    facts.insert("columns", columns.collect());
+    let columns = columns
+        .iter()
+        .map(|row| postgres_column(row))
+        .collect::<Result<Vec<_>, _>>()?;
+    facts.insert("columns", columns);
 
     let primary = postgres_rows(
         client,
@@ -892,14 +1032,14 @@ fn postgres_facts(
                     ORDER BY k.ord), ','), \
                 coalesce((SELECT name FROM action WHERE code = c.confupdtype), 'unknown'), \
                 coalesce((SELECT name FROM action WHERE code = c.confdeltype), 'unknown'), \
-                CASE WHEN c.condeferrable THEN 'deferrable' ELSE 'immediate' END \
+                c.condeferrable::text, c.condeferred::text \
          FROM pg_constraint c JOIN pg_class t ON t.oid = c.confrelid \
          WHERE c.conrelid = $1 AND c.contype = 'f'",
         relation,
     )?;
     facts.insert(
         "foreign keys",
-        sorted(keys.iter().map(|row| row.join(" ")).collect()),
+        sorted(keys.iter().map(|row| postgres_foreign_key(row)).collect()),
     );
 
     let indexes = postgres_rows(
@@ -975,6 +1115,157 @@ fn parity_reports_an_unexpected_sqlite_column_collation() -> TestResult {
     assert!(
         differing_kinds(&actual, &expected) == "columns",
         "parity missed a collation change"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_identity_modes() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch("CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT)")?;
+    let (expected, _) = sqlite_facts(&sqlite, "messages")?;
+    let mut catalog = ["seq", "bigint", "not null", "", "a", ""].map(str::to_owned);
+    let mut postgres = expected.clone();
+    postgres.insert("columns", vec![postgres_column(&catalog)?]);
+    assert!(postgres == expected, "AUTOINCREMENT must match ALWAYS");
+
+    catalog[4] = "d".into();
+    postgres.insert("columns", vec![postgres_column(&catalog)?]);
+    assert!(
+        differing_kinds(&postgres, &expected) == "columns",
+        "parity missed an identity mode change"
+    );
+
+    sqlite.execute_batch(
+        "DROP TABLE messages; \
+         CREATE TABLE messages (seq INTEGER PRIMARY KEY /* AUTOINCREMENT */)",
+    )?;
+    let (without_autoincrement, _) = sqlite_facts(&sqlite, "messages")?;
+    assert!(
+        differing_kinds(&without_autoincrement, &expected) == "columns",
+        "parity missed the removal of AUTOINCREMENT"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_requires_autoincrement_for_the_writer_assigned_event_sequence() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT)")?;
+    let (expected, _) = sqlite_facts(&sqlite, "events")?;
+    let catalog = ["seq", "bigint", "not null", "", "", ""].map(str::to_owned);
+    let mut postgres = expected.clone();
+    postgres.insert("columns", vec![postgres_column(&catalog)?]);
+    assert!(
+        postgres == expected,
+        "events.seq must not use PostgreSQL identity"
+    );
+
+    sqlite.execute_batch("DROP TABLE events; CREATE TABLE events (seq INTEGER PRIMARY KEY)")?;
+    assert!(
+        sqlite_facts(&sqlite, "events").is_err(),
+        "parity missed the removal of AUTOINCREMENT from events.seq"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_foreign_key_modes_per_constraint() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
+         CREATE TABLE pair (id INTEGER, group_id INTEGER, PRIMARY KEY (id, group_id)); \
+         CREATE TABLE child ( \
+             direct INTEGER REFERENCES parent(id) NOT DEFERRABLE, \
+             early INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY IMMEDIATE, \
+             delayed INTEGER, group_id INTEGER, \
+             CONSTRAINT fk FOREIGN KEY (delayed, group_id) REFERENCES pair(id, group_id) \
+                 ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)",
+    )?;
+    let (expected, _) = sqlite_facts(&sqlite, "child")?;
+    let mut catalog = [
+        [
+            "direct",
+            "parent",
+            "id",
+            "NO ACTION",
+            "NO ACTION",
+            "false",
+            "false",
+        ],
+        [
+            "early",
+            "parent",
+            "id",
+            "NO ACTION",
+            "NO ACTION",
+            "true",
+            "false",
+        ],
+        [
+            "delayed,group_id",
+            "pair",
+            "id,group_id",
+            "NO ACTION",
+            "CASCADE",
+            "true",
+            "true",
+        ],
+    ]
+    .map(|row| row.map(str::to_owned));
+    let mut postgres = expected.clone();
+    let keys =
+        |rows: &[[String; 7]]| sorted(rows.iter().map(|row| postgres_foreign_key(row)).collect());
+    postgres.insert("foreign keys", keys(&catalog));
+    assert!(
+        postgres == expected,
+        "parity did not match mixed foreign key modes"
+    );
+
+    catalog[0][5] = "true".into();
+    postgres.insert("foreign keys", keys(&catalog));
+    assert!(
+        differing_kinds(&postgres, &expected) == "foreign keys",
+        "parity missed a deferrability change on one foreign key"
+    );
+
+    catalog[0][5] = "false".into();
+    catalog[1][6] = "true".into();
+    catalog[2][6] = "false".into();
+    postgres.insert("foreign keys", keys(&catalog));
+    assert!(
+        differing_kinds(&postgres, &expected) == "foreign keys",
+        "parity missed an initial mode swapped between foreign keys"
+    );
+    Ok(())
+}
+
+#[test]
+fn harness_references_preserve_utf8_with_nul() -> TestResult {
+    let workspace = migrated()?;
+    let mut runtime = workspace.runtime()?;
+    let harness_ref = "session\0référence";
+    assert!(
+        board_core::agent::validate_harness_ref(Some(harness_ref)).is_ok(),
+        "the harness reference must remain valid"
+    );
+    runtime
+        .batch_execute(&insert_agent(&workspace.schema, "agent", "agent", 1))
+        .map_err(safe("insert the agent"))?;
+    let stored: Vec<u8> = runtime
+        .query_one(
+            &format!(
+                "UPDATE {}.agents SET harness_ref = $1 WHERE id = 'agent' RETURNING harness_ref",
+                workspace.schema
+            ),
+            &[&harness_ref.as_bytes()],
+        )
+        .map_err(safe("write the harness reference"))?
+        .try_get(0)
+        .map_err(safe("read the harness reference"))?;
+    assert!(
+        stored == harness_ref.as_bytes(),
+        "the harness reference lost bytes"
     );
     Ok(())
 }
