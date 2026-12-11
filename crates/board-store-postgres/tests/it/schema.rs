@@ -1,0 +1,2256 @@
+//! The checks of PostgreSQL migration 0001: a clean install, the refusal of
+//! a newer version, the role isolation of a workspace, and live parity with
+//! the SQLite schema of the same tables.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId};
+use board_store_postgres::{CURRENT_VERSION, MigrateError, migrate};
+use postgres::{Client, Config, NoTls};
+
+use crate::{
+    fixture::{Workspace, sqlstate},
+    harness::{TestResult, connect, safe, server_config},
+};
+
+/// The tables that PostgreSQL migration 0001 ports from SQLite schema 43.
+const PORTED: [&str; 5] = ["agents", "events", "inbox_events", "messages", "meta"];
+
+const INSUFFICIENT_PRIVILEGE: &str = "SQLSTATE 42501";
+const UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
+const UNIQUE_VIOLATION: &str = "SQLSTATE 23505";
+
+struct TemporaryDatabase {
+    admin: Client,
+    name: String,
+}
+
+impl TemporaryDatabase {
+    fn remove(&mut self) -> Result<(), String> {
+        self.admin
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {}", self.name))
+            .map_err(safe("drop the test database"))
+    }
+}
+
+impl Drop for TemporaryDatabase {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+/// A new workspace at the current version.
+fn migrated() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = Workspace::new()?;
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+    workspace.grant_runtime_access()?;
+    Ok(workspace)
+}
+
+/// The `meta` rows of `schema`.
+fn meta(client: &mut Client, schema: &str) -> Result<BTreeMap<String, String>, String> {
+    let rows = client
+        .query(&format!("SELECT key, value FROM {schema}.meta"), &[])
+        .map_err(safe("read meta"))?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+}
+
+/// The table names of `schema`, sorted, excluding the provisioned lock table.
+fn tables(client: &mut Client, schema: &str) -> Result<Vec<String>, String> {
+    let rows = client
+        .query(
+            "SELECT tablename::text FROM pg_tables \
+             WHERE schemaname = $1 AND tablename <> 'migration_lock' ORDER BY 1",
+            &[&schema],
+        )
+        .map_err(safe("list tables"))?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// The statement that adds one agent row with the required columns.
+fn insert_agent(schema: &str, id: &str, name: &str, token: u8) -> String {
+    format!(
+        "INSERT INTO {schema}.agents (id, name, token_sha256, kind, state, created_at, data) \
+         VALUES ('{id}', '{name}', decode(repeat('{token:02x}', 32), 'hex'), 'agent', 'active', 1, '{{}}')"
+    )
+}
+
+#[test]
+fn migration_uses_a_separate_connection_from_the_callers_transaction() -> TestResult {
+    let workspace = Workspace::new()?;
+    let config = workspace.migrator_config();
+    let mut caller = workspace.migrator()?;
+    caller
+        .batch_execute("CREATE TEMP TABLE caller_rows (value integer)")
+        .map_err(safe("create the caller scratch table"))?;
+    caller
+        .batch_execute("BEGIN; INSERT INTO caller_rows VALUES (1)")
+        .map_err(safe("open the caller transaction"))?;
+    migrate(&config, NoTls, &workspace.schema)?;
+    caller
+        .batch_execute("INSERT INTO caller_rows VALUES (2); ROLLBACK")
+        .map_err(safe("use and roll back the caller transaction"))?;
+    let has_rows: bool = caller
+        .query_one("SELECT EXISTS (SELECT 1 FROM caller_rows)", &[])
+        .map_err(safe("check the caller rows"))?
+        .try_get(0)
+        .map_err(safe("read the caller row check"))?;
+    assert!(
+        !has_rows,
+        "migration committed or interrupted the caller transaction"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_invalid_schema_name_is_refused_before_connecting() {
+    assert!(
+        migrate(&Config::new(), NoTls, "invalid.schema") == Err(MigrateError::InvalidSchemaName),
+        "migration did not refuse the schema name before connecting"
+    );
+}
+
+#[test]
+fn a_non_utf8_database_is_refused_before_creating_tables() -> TestResult {
+    let mut config = server_config()?;
+    let mut admin = connect(&config, "connect to create a LATIN1 database")?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let name = format!("fbt_latin1_{}_{nanos}", std::process::id());
+    admin
+        .batch_execute(&format!(
+            "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'LATIN1' \
+             LC_COLLATE 'C' LC_CTYPE 'C' LOCALE_PROVIDER libc"
+        ))
+        .map_err(safe("create a LATIN1 database"))?;
+    config.dbname(&name);
+    let mut database = TemporaryDatabase { admin, name };
+    let mut client = connect(&config, "connect to the LATIN1 database")?;
+    client
+        .batch_execute("CREATE SCHEMA workspace; CREATE TABLE workspace.migration_lock ()")
+        .map_err(safe("provision the workspace"))?;
+    assert!(
+        migrate(&config, NoTls, "workspace") == Err(MigrateError::UnsupportedEncoding),
+        "migration must reject a database without UTF8 encoding"
+    );
+    assert!(
+        tables(&mut client, "workspace")?.is_empty(),
+        "the rejected migration created application tables"
+    );
+    drop(client);
+    database.remove()?;
+    Ok(())
+}
+
+#[test]
+fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
+    let workspace = Workspace::new()?;
+    let mut migrator = workspace.migrator()?;
+    let non_superuser: bool = migrator
+        .query_one(
+            "SELECT NOT rolsuper FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER",
+            &[],
+        )
+        .map_err(safe("check the migrator role"))?
+        .try_get(0)
+        .map_err(safe("read the migrator role check"))?;
+    assert!(non_superuser, "the test migrator must not be a superuser");
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+    let first = meta(&mut migrator, &workspace.schema)?;
+    assert_eq!(CURRENT_VERSION, 1);
+    assert!(
+        first.get("postgres_schema").map(String::as_str) == Some("1"),
+        "meta does not record PostgreSQL schema version 1"
+    );
+    assert!(
+        first.get("sqlite_schema").map(String::as_str) == Some("43"),
+        "meta does not record SQLite schema version 43"
+    );
+    first
+        .get("store_id")
+        .ok_or("no store_id")?
+        .parse::<StoreId>()
+        .map_err(|_| "store_id is not a valid store id")?;
+    assert!(first.len() == 3, "meta does not have exactly three rows");
+    assert!(
+        tables(&mut migrator, &workspace.schema)? == PORTED,
+        "the workspace schema does not hold exactly the ported tables"
+    );
+
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+    assert!(
+        meta(&mut migrator, &workspace.schema)? == first,
+        "a second migration changed meta"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_nonempty_fresh_workspace_is_refused_without_changes() -> TestResult {
+    let workspace = Workspace::new()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!("CREATE TABLE {schema}.unrelated ()"))
+        .map_err(safe("create an unrelated table"))?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaNotEmpty),
+        "migration accepted a nonempty fresh schema"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == ["unrelated"],
+        "migration changed a nonempty fresh schema"
+    );
+    Ok(())
+}
+
+#[test]
+fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
+    for definition in [
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"",
+        "CREATE DOMAIN {schema}.text AS pg_catalog.text",
+        "CREATE FUNCTION {schema}.lower(pg_catalog.text) RETURNS pg_catalog.text \
+            LANGUAGE sql IMMUTABLE AS 'SELECT $1'",
+        "CREATE OPERATOR {schema}.= (FUNCTION = pg_catalog.texteq, \
+            LEFTARG = pg_catalog.text, RIGHTARG = pg_catalog.text)",
+    ] {
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        let mut migrator = workspace.migrator()?;
+        migrator
+            .batch_execute(&definition.replace("{schema}", schema))
+            .map_err(safe("create an unrelated object"))?;
+        assert!(
+            migrate(&workspace.migrator_config(), NoTls, schema)
+                == Err(MigrateError::SchemaNotEmpty),
+            "migration accepted a foreign object in a fresh workspace"
+        );
+        assert!(
+            tables(&mut migrator, schema)?.is_empty(),
+            "migration created application tables in a nonempty schema"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn current_workspaces_refuse_a_dropped_unique_index() -> TestResult {
+    assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")
+}
+
+#[test]
+fn current_workspaces_refuse_a_dropped_constraint() -> TestResult {
+    assert_current_workspace_refuses("ALTER TABLE {schema}.events DROP CONSTRAINT events_via_check")
+}
+
+#[test]
+fn current_workspaces_refuse_a_workspace_collation() -> TestResult {
+    for change in [
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
+            DROP INDEX {schema}.agents_name_nocase; \
+            CREATE UNIQUE INDEX agents_name_nocase ON {schema}.agents \
+                (pg_catalog.lower(name COLLATE pg_catalog.\"C\") COLLATE {schema}.\"C\" NULLS FIRST)",
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
+            ALTER TABLE {schema}.agents ALTER COLUMN display_name \
+                TYPE pg_catalog.text COLLATE {schema}.\"C\"",
+    ] {
+        assert_current_workspace_refuses(change)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn current_workspaces_refuse_row_level_security() -> TestResult {
+    assert_current_workspace_refuses("ALTER TABLE {schema}.messages ENABLE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.messages FORCE ROW LEVEL SECURITY")
+}
+
+#[test]
+fn current_workspaces_refuse_disabled_foreign_key_triggers() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    workspace
+        .admin()?
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.messages DISABLE TRIGGER ALL"
+        ))
+        .map_err(safe("disable foreign key triggers"))?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted disabled foreign key triggers"
+    );
+    Ok(())
+}
+
+fn assert_current_workspace_refuses(change: &str) -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&change.replace("{schema}", schema))
+        .map_err(safe("change the workspace schema"))?;
+    let before = meta(&mut migrator, schema)?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted a changed v1 schema"
+    );
+    assert!(
+        meta(&mut migrator, schema)? == before,
+        "migration changed metadata"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_current_workspace_must_have_all_five_tables() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!("DROP TABLE {schema}.events"))
+        .map_err(safe("remove a required table"))?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted a current workspace with a missing table"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == ["agents", "inbox_events", "messages", "meta"],
+        "migration changed the incomplete schema"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
+    for (change, expected) in [
+        (
+            "DELETE FROM {meta} WHERE key = 'store_id'",
+            MigrateError::SchemaCorrupt,
+        ),
+        (
+            "UPDATE {meta} SET value = 'invalid' WHERE key = 'store_id'",
+            MigrateError::SchemaCorrupt,
+        ),
+        (
+            "UPDATE {meta} SET value = '42' WHERE key = 'sqlite_schema'",
+            MigrateError::SchemaCorrupt,
+        ),
+        (
+            "UPDATE {meta} SET value = '0' WHERE key = 'postgres_schema'",
+            MigrateError::VersionUnreadable,
+        ),
+        (
+            "UPDATE {meta} SET value = '01' WHERE key = 'postgres_schema'",
+            MigrateError::SchemaCorrupt,
+        ),
+    ] {
+        let workspace = migrated()?;
+        let schema = &workspace.schema;
+        let mut migrator = workspace.migrator()?;
+        migrator
+            .batch_execute(&change.replace("{meta}", &format!("{schema}.meta")))
+            .map_err(safe("corrupt the workspace metadata"))?;
+        let before = meta(&mut migrator, schema)?;
+        assert!(
+            migrate(&workspace.migrator_config(), NoTls, schema) == Err(expected),
+            "migration did not reject corrupt metadata"
+        );
+        assert!(
+            meta(&mut migrator, schema)? == before,
+            "a refused migration changed metadata"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_migrators_override_repeatable_read_and_read_only_defaults() -> TestResult {
+    let workspace = Workspace::new()?;
+    let mut config = workspace.migrator_config();
+    config.options(
+        "-c default_transaction_isolation=repeatable\\ read -c default_transaction_read_only=on",
+    );
+    let mut holder = workspace.migrator()?;
+    let mut observer = workspace.admin()?;
+    let schema = workspace.schema.as_str();
+    thread::scope(|scope| -> TestResult {
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the lock holder"))?;
+        guard
+            .batch_execute(&format!(
+                "LOCK TABLE {schema}.migration_lock IN EXCLUSIVE MODE"
+            ))
+            .map_err(safe("hold the migration lock"))?;
+        let workers: Vec<_> = (0..2)
+            .map(|_| scope.spawn(|| migrate(&config, NoTls, schema)))
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let both_waited = loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT pg_catalog.count(*) = 2 FROM pg_catalog.pg_locks \
+                     WHERE relation = $1::pg_catalog.text::pg_catalog.regclass \
+                       AND locktype = 'relation' AND mode = 'ExclusiveLock' AND NOT granted",
+                    &[&format!("{schema}.migration_lock")],
+                )
+                .map_err(safe("check both migrators are waiting"))?
+                .try_get(0)
+                .map_err(safe("read whether both migrators are waiting"))?;
+            if waiting || Instant::now() >= deadline {
+                break waiting;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        guard.commit().map_err(safe("release the migration lock"))?;
+        assert!(both_waited, "both migrators must wait for the lock");
+        for worker in workers {
+            let result = worker.join().map_err(|_| "a migrator thread stopped")?;
+            assert!(result.is_ok(), "a concurrent migration failed");
+        }
+        Ok(())
+    })?;
+    assert!(
+        tables(&mut observer, schema)? == PORTED,
+        "the ported tables are incomplete"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_contended_migration_times_out_and_can_retry() -> TestResult {
+    let workspace = Workspace::new()?;
+    let schema = workspace.schema.as_str();
+    let mut holder = workspace.migrator()?;
+    let mut config = workspace.migrator_config();
+    config.options("-c statement_timeout=10s");
+    holder
+        .batch_execute("CREATE TEMP TABLE caller_rows (value integer)")
+        .map_err(safe("create the lock holder scratch table"))?;
+    let mut guard = holder
+        .transaction()
+        .map_err(safe("start the lock holder"))?;
+    guard
+        .batch_execute(&format!(
+            "INSERT INTO caller_rows VALUES (1); LOCK TABLE {schema}.migration_lock IN EXCLUSIVE MODE"
+        ))
+        .map_err(safe("hold the migration lock"))?;
+    assert!(
+        migrate(&config, NoTls, schema) == Err(MigrateError::LockTimeout),
+        "a contended migration must return a retryable lock error"
+    );
+    guard
+        .batch_execute("INSERT INTO caller_rows VALUES (2)")
+        .map_err(safe("use the caller transaction after a migration timeout"))?;
+    guard.commit().map_err(safe("release the migration lock"))?;
+    let kept_both_rows: bool = holder
+        .query_one("SELECT pg_catalog.count(*) = 2 FROM caller_rows", &[])
+        .map_err(safe("check the caller rows after commit"))?
+        .try_get(0)
+        .map_err(safe("read the caller row check"))?;
+    assert!(
+        kept_both_rows,
+        "the migration timeout changed the caller's work"
+    );
+    assert!(
+        tables(&mut holder, schema)?.is_empty(),
+        "a timed out migration wrote tables"
+    );
+    migrate(&config, NoTls, schema)?;
+    Ok(())
+}
+
+#[test]
+fn an_error_at_commit_has_an_unknown_outcome() -> TestResult {
+    let workspace = Workspace::new()?;
+    let schema = workspace.schema.as_str();
+    let fixture = Workspace::new()?;
+    let fault = fixture.schema.as_str();
+    let mut admin = fixture.admin()?;
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {fault}.commit_parent (id integer PRIMARY KEY);
+             CREATE TABLE {fault}.commit_child (
+                 parent_id integer REFERENCES {fault}.commit_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE FUNCTION {fault}.defer_failure() RETURNS event_trigger
+                 LANGUAGE plpgsql SECURITY DEFINER SET search_path TO pg_catalog AS $$
+             BEGIN
+                 IF EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger_ddl_commands()
+                            WHERE objid = pg_catalog.to_regclass('{schema}.meta')::pg_catalog.oid) THEN
+                     INSERT INTO {fault}.commit_child VALUES (1);
+                 END IF;
+             END;
+             $$;
+             CREATE EVENT TRIGGER {fault} ON ddl_command_end WHEN TAG IN ('CREATE TABLE')
+                 EXECUTE FUNCTION {fault}.defer_failure();"
+        ))
+        .map_err(safe("set up the deferred commit failure"))?;
+    let result = migrate(&workspace.migrator_config(), NoTls, schema);
+    admin
+        .batch_execute(&format!("DROP EVENT TRIGGER IF EXISTS {fault}"))
+        .map_err(safe("drop the commit failure event trigger"))?;
+    assert!(
+        result
+            == Err(MigrateError::CommitOutcomeUnknown {
+                sqlstate: Some("23503".into())
+            }),
+        "a commit failure must report an unknown outcome"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
+    let workspace = migrated()?;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .execute(
+            &format!(
+                "UPDATE {}.meta SET value = '2' WHERE key = 'postgres_schema'",
+                workspace.schema
+            ),
+            &[],
+        )
+        .map_err(safe("set version 2"))?;
+    let before = meta(&mut migrator, &workspace.schema)?;
+    let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
+    assert!(
+        result == Err(MigrateError::Newer { found: 2 }),
+        "migration did not refuse the newer version"
+    );
+    assert!(
+        meta(&mut migrator, &workspace.schema)? == before,
+        "a refused migration changed meta"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_runtime_role_cannot_migrate() -> TestResult {
+    let workspace = Workspace::new()?;
+    let result = migrate(&workspace.runtime_config(), NoTls, &workspace.schema);
+    let denied = MigrateError::Database {
+        sqlstate: Some("42501".to_owned()),
+    };
+    assert!(result == Err(denied), "the runtime role was not refused");
+    assert!(
+        tables(&mut workspace.admin()?, &workspace.schema)?.is_empty(),
+        "the workspace schema must have no tables"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_session_that_cannot_use_the_workspace_schema_is_refused() -> TestResult {
+    let workspace = Workspace::new()?;
+    // The fixture names the runtime role `<schema>_rt`.
+    let revoke = format!("REVOKE USAGE ON SCHEMA {0} FROM {0}_rt", workspace.schema);
+    workspace
+        .admin()?
+        .batch_execute(&revoke)
+        .map_err(safe("revoke usage"))?;
+    let result = migrate(&workspace.runtime_config(), NoTls, &workspace.schema);
+    assert!(
+        result == Err(MigrateError::SchemaNotCurrent),
+        "migration did not refuse an inaccessible schema"
+    );
+    assert!(
+        tables(&mut workspace.admin()?, &workspace.schema)?.is_empty(),
+        "the workspace schema must have no tables"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_runtime_role_cannot_lock_a_workspace_migration_table() -> TestResult {
+    let workspace = Workspace::new()?;
+    let other_workspace = Workspace::new()?;
+    let mut runtime = workspace.runtime()?;
+    for target in [&workspace, &other_workspace] {
+        let schema = &target.schema;
+        let mut transaction = runtime
+            .transaction()
+            .map_err(safe("start a runtime transaction"))?;
+        for mode in ["EXCLUSIVE", "ROW SHARE", "ACCESS SHARE"] {
+            let mut attempt = transaction
+                .transaction()
+                .map_err(safe("start a lock attempt"))?;
+            let result = attempt.batch_execute(&format!(
+                "LOCK TABLE {schema}.migration_lock IN {mode} MODE NOWAIT"
+            ));
+            assert!(
+                sqlstate(result).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+                "runtime has access to the private migration table"
+            );
+            attempt.rollback().map_err(safe("end the lock attempt"))?;
+        }
+        migrate(&target.migrator_config(), NoTls, schema)?;
+        transaction
+            .rollback()
+            .map_err(safe("end the runtime transaction"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_runtime_role_reaches_only_its_own_workspace_and_runs_no_ddl() -> TestResult {
+    let a = migrated()?;
+    let b = migrated()?;
+    let mut runtime = a.runtime()?;
+    let (own, other) = (&a.schema, &b.schema);
+
+    // Its own workspace: read and write data, also through an identity column.
+    runtime
+        .execute(&insert_agent(own, "agent_a", "Alice", 1), &[])
+        .map_err(safe("insert an own agent"))?;
+    runtime
+        .execute(
+            &format!(
+                "INSERT INTO {own}.messages (id, recipient, body, kind, created_at, data) \
+                 VALUES ('m1', 'agent_a', 'b', 'k', 1, '{{}}')"
+            ),
+            &[],
+        )
+        .map_err(safe("insert an own message"))?;
+    runtime
+        .query_one(&format!("SELECT count(*) FROM {own}.meta"), &[])
+        .map_err(safe("read own meta"))?;
+    for write in [
+        format!("INSERT INTO {own}.meta VALUES ('runtime_key', 'value')"),
+        format!("UPDATE {own}.meta SET value = 'value' WHERE key = 'postgres_schema'"),
+        format!("DELETE FROM {own}.meta WHERE key = 'postgres_schema'"),
+    ] {
+        assert!(
+            sqlstate(runtime.batch_execute(&write)).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+            "runtime has write access to meta"
+        );
+    }
+
+    // The other workspace: no read and no write.
+    let read = runtime.query(&format!("SELECT count(*) FROM {other}.meta"), &[]);
+    assert!(
+        sqlstate(read).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+        "runtime read access to another workspace was not refused"
+    );
+    let write = runtime.execute(&insert_agent(other, "agent_x", "Xavier", 2), &[]);
+    assert!(
+        sqlstate(write).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+        "runtime write access to another workspace was not refused"
+    );
+
+    // No DDL, also in its own workspace.
+    for ddl in [
+        format!("CREATE TABLE {own}.extra (id bigint)"),
+        format!("ALTER TABLE {own}.meta ADD COLUMN extra bigint"),
+        format!("DROP TABLE {own}.events"),
+        format!("TRUNCATE {own}.events"),
+    ] {
+        assert!(
+            sqlstate(runtime.batch_execute(&ddl)).as_deref() == Some(INSUFFICIENT_PRIVILEGE),
+            "runtime DDL was not refused"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_connection_without_workspace_context_finds_no_table() -> TestResult {
+    let workspace = migrated()?;
+    let mut runtime = workspace.runtime()?;
+    for table in PORTED {
+        let result = runtime.query(&format!("SELECT 1 FROM {table}"), &[]);
+        assert!(
+            sqlstate(result).as_deref() == Some(UNDEFINED_TABLE),
+            "an unqualified table name resolved without a workspace"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn agent_names_fold_ascii_case_only_on_both_backends() -> TestResult {
+    const NAMES: [(&str, &str, u8); 4] = [
+        ("a1", "Bob", 1),
+        ("a3", "Émile", 3),
+        ("a4", "émile", 4),
+        ("a5", "alice", 5),
+    ];
+    let workspace = migrated()?;
+    let mut runtime = workspace.runtime()?;
+    let schema = &workspace.schema;
+    for (id, name, token) in NAMES {
+        runtime
+            .execute(&insert_agent(schema, id, name, token), &[])
+            .map_err(safe("insert an agent"))?;
+    }
+    let folded = runtime.execute(&insert_agent(schema, "a2", "bob", 2), &[]);
+    assert!(
+        sqlstate(folded).as_deref() == Some(UNIQUE_VIOLATION),
+        "PostgreSQL accepted a name that differs only in ASCII case"
+    );
+    let postgres_order: Vec<String> = runtime
+        .query(
+            &format!("SELECT name FROM {schema}.agents ORDER BY lower(name COLLATE \"C\"), id"),
+            &[],
+        )
+        .map_err(safe("read the name order"))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+
+    let (sqlite, _directory) = live_sqlite()?;
+    let insert = "INSERT INTO agents (id, name, token_sha256, kind, state, created_at, data) \
+                  VALUES (?1, ?2, ?3, 'agent', 'active', 1, '{}')";
+    for (id, name, token) in NAMES {
+        sqlite.execute(insert, rusqlite::params![id, name, vec![token; 32]])?;
+    }
+    let folded = sqlite.execute(insert, rusqlite::params!["a2", "bob", vec![2_u8; 32]]);
+    assert!(
+        matches!(&folded, Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::ConstraintViolation),
+        "SQLite accepted a name that differs only in ASCII case"
+    );
+    let mut statement = sqlite
+        .prepare("SELECT name FROM agents WHERE id IN ('a1','a3','a4','a5') ORDER BY name, id")?;
+    let sqlite_order = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        postgres_order == sqlite_order,
+        "the agent name order differs between the backends"
+    );
+    Ok(())
+}
+
+// Live parity. The SQLite side comes from a store that its own migrations
+// built, so a SQLite change to a ported table fails this test until a
+// PostgreSQL migration follows. Both backends state each table as the same
+// one-line facts: the columns in order (name, type, null rule, default,
+// identity, collation), the primary key, the foreign keys (with actions and
+// deferral), the indexes (name or constraint, uniqueness, key order and collation,
+// predicate), the checks and the trigger count.
+
+/// `(SQLite, PostgreSQL)` text pairs, after [`norm`], that state the same
+/// rule in each dialect. Both sides are read live, so a change on either side
+/// still fails.
+const EQUIVALENT: &[(&str, &str)] = &[
+    ("length(token_sha256)=32", "octet_length(token_sha256)=32"),
+    (
+        "surfaceisnullorsurfacein('cli','web','mcp','hook','api')",
+        "surfaceisnullorsurface=any(array['cli','web','mcp','hook','api'])",
+    ),
+    ("redactedin(0,1)", "redacted=any(array[0,1])"),
+    (
+        "json_extract(data,'$.data.message.ref.item')",
+        "data::jsonb#>>'{data,message,ref,item}'",
+    ),
+];
+
+/// One table as sorted fact lines, by kind (columns keep their order).
+type Facts = BTreeMap<&'static str, Vec<String>>;
+
+/// The fact kinds. A parity failure names only these, never a fact value.
+const FACT_KINDS: [&str; 6] = [
+    "columns",
+    "primary key",
+    "foreign keys",
+    "indexes",
+    "checks",
+    "triggers",
+];
+
+/// The fact kinds that differ, as fixed text.
+fn differing_kinds(actual: &Facts, expected: &Facts) -> String {
+    let mut kinds: Vec<&str> = FACT_KINDS
+        .into_iter()
+        .filter(|kind| actual.get(kind) != expected.get(kind))
+        .collect();
+    if actual
+        .keys()
+        .chain(expected.keys())
+        .any(|kind| !FACT_KINDS.contains(kind))
+    {
+        kinds.push("an unexpected fact kind");
+    }
+    kinds.join(", ")
+}
+
+fn scalar_literal(token: &str) -> bool {
+    token.starts_with('\'') || token.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+fn cast_follows_literal(tokens: &[&str]) -> bool {
+    if let [prefix @ .., "(", value, ")"] = tokens {
+        return scalar_literal(value)
+            && prefix
+                .last()
+                .is_none_or(|&token| matches!(token, "(" | "[" | "," | "=" | "<" | ">"));
+    }
+    let Some((&last, before)) = tokens.split_last() else {
+        return false;
+    };
+    if last != "]" {
+        return scalar_literal(last);
+    }
+    let Some(open) = before.iter().rposition(|&token| token == "[") else {
+        return false;
+    };
+    open > 0
+        && before[open - 1].eq_ignore_ascii_case("ARRAY")
+        && before[open + 1..]
+            .iter()
+            .all(|token| *token == "," || scalar_literal(token))
+}
+
+fn group_end(tokens: &[&str]) -> Option<usize> {
+    if tokens.first() != Some(&"(") {
+        return None;
+    }
+    let mut depth = 0;
+    tokens.iter().position(|token| {
+        match *token {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => (),
+        }
+        depth == 0
+    })
+}
+
+fn atomic_comparison(tokens: &[&str]) -> bool {
+    let atom = |token: &str| {
+        scalar_literal(token)
+            || token.starts_with('"')
+            || token.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    match tokens {
+        [left, "=" | "<" | ">", right] => atom(left) && atom(right),
+        [left, "=", any, "(", array, "[", entries @ .., "]", ")"] => {
+            atom(left)
+                && any.eq_ignore_ascii_case("ANY")
+                && array.eq_ignore_ascii_case("ARRAY")
+                && entries
+                    .iter()
+                    .all(|entry| *entry == "," || scalar_literal(entry))
+        }
+        [left, is, null] | [left, is, _, null]
+            if is.eq_ignore_ascii_case("IS") && null.eq_ignore_ascii_case("NULL") =>
+        {
+            atom(left) && (tokens.len() == 3 || tokens[2].eq_ignore_ascii_case("NOT"))
+        }
+        _ => false,
+    }
+}
+
+/// Lowercase SQL syntax without literal casts, white space or identifier
+/// quotes. Keep grouping that can change the meaning of an expression.
+fn norm(text: &str) -> String {
+    let mut tokens: Vec<_> = ddl_tokens(text, false).map(|(_, token)| token).collect();
+    let mut at = 0;
+    while at < tokens.len() {
+        if let [":", ":", kind, rest @ ..] = &tokens[at..]
+            && kind
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && cast_follows_literal(&tokens[..at])
+        {
+            let length = if rest.starts_with(&["[", "]"]) { 5 } else { 3 };
+            drop(tokens.drain(at..at + length));
+            if let [.., "(", _, ")"] = &tokens[..at] {
+                tokens.remove(at - 1);
+                tokens.remove(at - 3);
+                at -= 2;
+            }
+            continue;
+        }
+        at += 1;
+    }
+    while group_end(&tokens).is_some_and(|close| close + 1 == tokens.len()) {
+        tokens.pop();
+        tokens.remove(0);
+    }
+    let boolean_boundary = |token: &str| {
+        matches!(token, "(" | ")")
+            || token.eq_ignore_ascii_case("AND")
+            || token.eq_ignore_ascii_case("OR")
+    };
+    let mut at = 0;
+    while at < tokens.len() {
+        if let Some(close) = group_end(&tokens[at..]).map(|close| at + close)
+            && (at == 0 || boolean_boundary(tokens[at - 1]))
+        {
+            let body = &tokens[at + 1..close];
+            if group_end(body).is_some_and(|end| end + 1 == body.len()) {
+                tokens.remove(close - 1);
+                tokens.remove(at + 1);
+                continue;
+            }
+            if tokens
+                .get(close + 1)
+                .is_none_or(|&next| boolean_boundary(next))
+                && atomic_comparison(body)
+            {
+                tokens.remove(close);
+                tokens.remove(at);
+                continue;
+            }
+        }
+        at += 1;
+    }
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            _ if token.starts_with('\'') => out.push_str(token),
+            _ => {
+                out.extend(
+                    token
+                        .chars()
+                        .filter(|&character| character != '"')
+                        .flat_map(char::to_lowercase),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// `text` after [`norm`], in its SQLite form when [`EQUIVALENT`] names it.
+fn as_sqlite(text: &str) -> String {
+    let text = norm(text);
+    EQUIVALENT
+        .iter()
+        .find(|(_, postgres)| *postgres == text)
+        .map_or(text, |(sqlite, _)| (*sqlite).to_owned())
+}
+
+fn sorted(mut lines: Vec<String>) -> Vec<String> {
+    lines.sort();
+    lines
+}
+
+const SQLITE_AUTOINCREMENT: &str =
+    " increment=1 min=1 max=9223372036854775807 cycle=false cache=1 start=1";
+
+fn column_line(
+    name: &str,
+    kind: &str,
+    nullness: &str,
+    default: &str,
+    identity: &str,
+    collation: &str,
+    sequence: &str,
+) -> String {
+    let default = as_sqlite(default);
+    format!(
+        "{name} {kind} {nullness} default={default} identity={identity} collation={collation}{sequence}"
+    )
+}
+
+fn postgres_column(row: &[String]) -> Result<String, &'static str> {
+    if !row[7].is_empty() {
+        return Err("unsupported PostgreSQL generated column");
+    }
+    let identity = match row[4].as_str() {
+        "" => "none",
+        "a" => "always",
+        "d" => "by default",
+        _ => return Err("unmapped PostgreSQL identity mode"),
+    };
+    if identity != "none" && row[6].is_empty() {
+        return Err("PostgreSQL identity column has no backing sequence");
+    }
+    Ok(column_line(
+        &row[0], &row[1], &row[2], &row[3], identity, &row[5], &row[6],
+    ))
+}
+
+fn foreign_key_line(key: &[String], deferrable: bool, deferred: bool) -> String {
+    format!(
+        "{} deferrable={deferrable} initially_deferred={deferred}",
+        key.join(" ")
+    )
+}
+
+fn postgres_foreign_key(row: &[String]) -> String {
+    foreign_key_line(&row[..5], row[5] == "true", row[6] == "true")
+}
+
+/// Normalize the expression and keep its order and effective collation.
+fn index_key(text: &str, collation: &str, nulls: &str) -> String {
+    let (base, order) = text
+        .strip_suffix(" desc")
+        .map_or((text, ""), |base| (base, " desc"));
+    format!(
+        "{}{order} collation={collation} nulls={nulls}",
+        as_sqlite(base)
+    )
+}
+
+fn index_line(label: &str, method: &str, unique: bool, keys: &[String], predicate: &str) -> String {
+    let (keys, predicate) = (keys.join(","), as_sqlite(predicate));
+    format!("{label} method={method} unique={unique} keys={keys} where={predicate}")
+}
+
+/// A SQLite store in a temporary folder, built by its own migrations, and a
+/// plain connection to its file. The connection closes before the folder.
+fn live_sqlite() -> Result<(rusqlite::Connection, tempfile::TempDir), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("board.db");
+    drop(board_store_sqlite::SqliteStore::open(&path)?);
+    Ok((rusqlite::Connection::open(&path)?, directory))
+}
+
+/// The rows of a SQLite query with one argument. Every column must be text.
+fn sqlite_rows(
+    db: &rusqlite::Connection,
+    sql: &str,
+    arg: &str,
+) -> rusqlite::Result<Vec<Vec<String>>> {
+    let mut statement = db.prepare(sql)?;
+    let width = statement.column_count();
+    let rows = statement.query_map([arg], |row| {
+        (0..width)
+            .map(|at| row.get::<_, String>(at))
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    rows.collect()
+}
+
+/// The rows of a catalog query on relation `relation`. Every column must be
+/// text.
+fn postgres_rows(
+    client: &mut Client,
+    sql: &str,
+    relation: u32,
+) -> Result<Vec<Vec<String>>, String> {
+    let rows = client
+        .query(sql, &[&relation])
+        .map_err(safe("read the catalog"))?;
+    rows.iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|at| {
+                    row.try_get::<_, String>(at)
+                        .map_err(safe("read a catalog value"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect()
+}
+
+/// The bodies of the `CHECK (...)` clauses of a SQLite table.
+fn sqlite_checks(clauses: &[Vec<&str>]) -> Vec<String> {
+    let mut checks = Vec::new();
+    for clause in clauses {
+        let mut tokens = clause.iter().copied().peekable();
+        let mut depth = 0;
+        while let Some(token) = tokens.next() {
+            match token {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                token if depth == 0 && token.eq_ignore_ascii_case("CHECK") => {
+                    if tokens.next_if_eq(&"(").is_none() {
+                        continue;
+                    }
+                    let mut body = String::new();
+                    depth = 1;
+                    for token in tokens.by_ref() {
+                        match token {
+                            "(" => depth += 1,
+                            ")" => depth -= 1,
+                            _ => (),
+                        }
+                        if depth == 0 {
+                            checks.push(as_sqlite(&body));
+                            break;
+                        }
+                        body.push_str(token);
+                        body.push(' ');
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    sorted(checks)
+}
+
+/// Tokens and byte offsets of SQLite DDL, excluding comments and white space.
+fn sqlite_ddl_tokens(sql: &str) -> impl Iterator<Item = (usize, &str)> {
+    ddl_tokens(sql, true)
+}
+
+fn ddl_tokens(mut sql: &str, bracket_identifiers: bool) -> impl Iterator<Item = (usize, &str)> {
+    let length = sql.len();
+    std::iter::from_fn(move || {
+        loop {
+            sql = sql.trim_start();
+            if let Some(comment) = sql.strip_prefix("--") {
+                sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+                continue;
+            }
+            if let Some(comment) = sql.strip_prefix("/*") {
+                sql = comment.split_once("*/")?.1;
+                continue;
+            }
+            let word =
+                |character: char| character.is_alphanumeric() || matches!(character, '_' | '$');
+            let head = sql.chars().next()?;
+            let end = match head {
+                '\'' | '"' | '`' => {
+                    let mut inside = &sql[1..];
+                    loop {
+                        let (_, rest) = inside.split_once(head)?;
+                        if let Some(escaped) = rest.strip_prefix(head) {
+                            inside = escaped;
+                        } else {
+                            break sql.len() - rest.len();
+                        }
+                    }
+                }
+                '[' if bracket_identifiers => sql.find(']')? + 1,
+                _ if word(head) => sql.find(|character| !word(character)).unwrap_or(sql.len()),
+                _ => head.len_utf8(),
+            };
+            let start = length - sql.len();
+            let (token, rest) = sql.split_at(end);
+            sql = rest;
+            return Some((start, token));
+        }
+    })
+}
+
+fn sqlite_index_parts(sql: &str, partial: bool) -> Result<(&str, String), &'static str> {
+    if sql.is_empty() && !partial {
+        return Ok(("", String::new()));
+    }
+    let mut tokens = sqlite_ddl_tokens(sql).skip_while(|&(_, token)| token != "(");
+    let (open, _) = tokens.next().ok_or("SQLite index has no key list")?;
+    let mut depth = 1;
+    let (close, _) = tokens
+        .by_ref()
+        .find(|&(_, token)| {
+            match token {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => (),
+            }
+            depth == 0
+        })
+        .ok_or("SQLite index has an unclosed key list")?;
+    let predicate: String = if tokens
+        .next()
+        .is_some_and(|(_, token)| token.eq_ignore_ascii_case("WHERE"))
+    {
+        tokens
+            .map(|(_, token)| token)
+            .take_while(|&token| token != ";")
+            .collect()
+    } else {
+        String::new()
+    };
+    if partial && predicate.is_empty() {
+        return Err("SQLite partial index has no predicate");
+    }
+    Ok((&sql[open + 1..close], predicate))
+}
+
+/// Split a table declaration at commas outside expressions and quoted tokens.
+fn sqlite_table_clauses(sql: &str) -> Option<Vec<Vec<&str>>> {
+    let tokens = sqlite_ddl_tokens(sql)
+        .map(|(_, token)| token)
+        .skip_while(|&token| token != "(")
+        .skip(1);
+    let mut clauses = Vec::new();
+    let mut words = Vec::new();
+    let mut depth = 0;
+    for token in tokens {
+        match token {
+            "," | ")" if depth == 0 => {
+                clauses.push(std::mem::take(&mut words));
+                if token == ")" {
+                    return Some(clauses);
+                }
+            }
+            _ => {
+                match token {
+                    "(" => depth += 1,
+                    ")" => depth -= 1,
+                    _ => (),
+                }
+                words.push(token);
+            }
+        }
+    }
+    None
+}
+
+fn sqlite_top_level<'sql>(tokens: &[&'sql str]) -> impl Iterator<Item = &'sql str> {
+    let mut depth = 0;
+    tokens.iter().copied().filter(move |token| match *token {
+        "(" => {
+            depth += 1;
+            false
+        }
+        ")" => {
+            depth -= 1;
+            false
+        }
+        _ => depth == 0,
+    })
+}
+
+fn sqlite_identifier(token: &str) -> &str {
+    token.trim_matches(['"', '`', '[', ']', '\''])
+}
+
+/// SQLite lists FKs in reverse declaration order. Match by source columns
+/// first, and use that order when more than one FK has the same source columns.
+fn sqlite_foreign_keys(
+    clauses: &[Vec<&str>],
+    rows: &[Vec<String>],
+) -> Result<Vec<String>, &'static str> {
+    let mut modes = BTreeMap::<_, Vec<_>>::new();
+    for clause in clauses {
+        let [first, rest @ ..] = clause.as_slice() else {
+            return Err("empty SQLite table clause");
+        };
+        let constraint = if first.eq_ignore_ascii_case("CONSTRAINT") {
+            rest.get(1..).ok_or("invalid SQLite named constraint")?
+        } else {
+            clause
+        };
+        let top: Vec<_> = sqlite_top_level(constraint).collect();
+        for reference in top
+            .split(|token| token.eq_ignore_ascii_case("REFERENCES"))
+            .skip(1)
+        {
+            let columns = if constraint[0].eq_ignore_ascii_case("FOREIGN") {
+                constraint
+                    .get(3..)
+                    .ok_or("invalid SQLite foreign key columns")?
+                    .iter()
+                    .take_while(|&&token| token != ")")
+                    .filter(|&&token| token != ",")
+                    .map(|token| sqlite_identifier(token).to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                sqlite_identifier(first).to_ascii_lowercase()
+            };
+            let deferrable = reference
+                .iter()
+                .position(|token| token.eq_ignore_ascii_case("DEFERRABLE"))
+                .is_some_and(|at| at == 0 || !reference[at - 1].eq_ignore_ascii_case("NOT"));
+            let deferred = deferrable
+                && reference.windows(2).any(|pair| {
+                    pair[0].eq_ignore_ascii_case("INITIALLY")
+                        && pair[1].eq_ignore_ascii_case("DEFERRED")
+                });
+            modes
+                .entry(columns)
+                .or_default()
+                .push((deferrable, deferred));
+        }
+    }
+    let mut keys = Vec::new();
+    for row in rows {
+        let (deferrable, deferred) = modes
+            .get_mut(&row[0].to_ascii_lowercase())
+            .and_then(Vec::pop)
+            .ok_or("missing SQLite foreign key declaration")?;
+        keys.push(foreign_key_line(row, deferrable, deferred));
+    }
+    if modes.values().any(|mode| !mode.is_empty()) {
+        return Err("unmatched SQLite foreign key declaration");
+    }
+    Ok(sorted(keys))
+}
+
+/// The SQLite facts of `table`, and the names of its named indexes.
+/// PostgreSQL assigns `events.seq` in the writer to avoid gaps on rollback.
+fn sqlite_facts(
+    db: &rusqlite::Connection,
+    table: &str,
+) -> Result<(Facts, BTreeSet<String>), Box<dyn Error>> {
+    let sql: String = db.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |row| row.get(0),
+    )?;
+    let clauses = sqlite_table_clauses(&sql).ok_or("invalid SQLite table declaration")?;
+    let declarations: BTreeMap<_, _> = clauses
+        .iter()
+        .filter_map(|clause| clause.split_first())
+        .map(|(name, tokens)| (sqlite_identifier(name).to_ascii_lowercase(), tokens))
+        .collect();
+    let mut facts = Facts::new();
+
+    let column_rows = sqlite_rows(
+        db,
+        "SELECT name, upper(type), \
+                CASE WHEN \"notnull\" OR pk > 0 THEN 'not null' ELSE 'null' END, \
+                coalesce(dflt_value, ''), CAST(hidden AS TEXT) \
+         FROM pragma_table_xinfo(?1) ORDER BY cid",
+        table,
+    )?;
+    if column_rows
+        .iter()
+        .any(|row| matches!(row[4].as_str(), "2" | "3"))
+    {
+        return Err("unsupported SQLite generated column".into());
+    }
+    if column_rows.iter().any(|row| row[4] != "0") {
+        return Err("unsupported SQLite hidden column".into());
+    }
+    let mut columns = Vec::new();
+    let mut text_columns = BTreeSet::new();
+    let mut nullable_columns = BTreeSet::new();
+    for row in &column_rows {
+        if row[2] == "null" {
+            nullable_columns.insert(row[0].as_str());
+        }
+        let kind = match (table, row[0].as_str(), row[1].as_str()) {
+            // Store the UTF-8 bytes because PostgreSQL text cannot hold NUL bytes.
+            ("agents", "harness_ref", "TEXT") => "bytea",
+            ("agents", "harness_ref", _) => return Err("expected SQLite harness_ref TEXT".into()),
+            (_, _, "TEXT") => "text",
+            (_, _, "INTEGER") => "bigint",
+            (_, _, "BLOB") => "bytea",
+            _ => return Err("unmapped SQLite column type".into()),
+        };
+        if kind == "text" {
+            text_columns.insert(row[0].as_str());
+        }
+        let tokens = declarations
+            .get(&row[0].to_ascii_lowercase())
+            .ok_or("missing SQLite column declaration")?;
+        let tokens: Vec<_> = sqlite_top_level(tokens).collect();
+        let declared = tokens
+            .windows(2)
+            .rfind(|pair| pair[0].eq_ignore_ascii_case("COLLATE"))
+            .map_or("BINARY", |pair| pair[1]);
+        let declared = sqlite_identifier(declared).to_ascii_uppercase();
+        let collation = match (table, row[0].as_str(), row[1].as_str(), declared.as_str()) {
+            ("agents", "name", "TEXT", "NOCASE") => "C",
+            ("agents", "name", "TEXT", other) => other,
+            ("agents", "harness_ref", "TEXT", "BINARY") => "",
+            (_, _, "TEXT", "BINARY") => "C",
+            (_, _, _, "BINARY") => "",
+            (_, _, _, other) => other,
+        };
+        // SQLite lets a non-integer primary key hold NULL. PostgreSQL does
+        // not, and the store never writes one.
+        let autoincrement = tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("AUTOINCREMENT"));
+        let identity = match (table, row[0].as_str(), autoincrement) {
+            ("events", "seq", true) => "none",
+            ("events", "seq", false) => return Err("SQLite events.seq lacks AUTOINCREMENT".into()),
+            (_, _, true) => "always",
+            (_, _, false) => "none",
+        };
+        let sequence = if identity == "always" {
+            SQLITE_AUTOINCREMENT
+        } else {
+            ""
+        };
+        columns.push(column_line(
+            &row[0], kind, &row[2], &row[3], identity, collation, sequence,
+        ));
+    }
+    facts.insert("columns", columns);
+
+    let primary = "SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk";
+    facts.insert(
+        "primary key",
+        vec![sqlite_rows(db, primary, table)?.concat().join(",")],
+    );
+
+    let keys = sqlite_rows(
+        db,
+        "SELECT group_concat(\"from\", ','), \"table\", coalesce(group_concat(\"to\", ','), ''), \
+                on_update, on_delete \
+         FROM (SELECT * FROM pragma_foreign_key_list(?1) ORDER BY id, seq) GROUP BY id ORDER BY id",
+        table,
+    )?;
+    facts.insert("foreign keys", sqlite_foreign_keys(&clauses, &keys)?);
+
+    let mut named = BTreeSet::new();
+    let mut indexes = Vec::new();
+    for row in sqlite_rows(
+        db,
+        "SELECT il.name, CAST(il.\"unique\" AS TEXT), il.origin, coalesce(m.sql, ''), \
+                CAST(il.partial AS TEXT) \
+         FROM pragma_index_list(?1) AS il \
+         LEFT JOIN sqlite_master AS m ON m.type = 'index' AND m.name = il.name \
+         WHERE il.origin <> 'pk'",
+        table,
+    )? {
+        let (name, index_sql) = (&row[0], &row[3]);
+        let (written, predicate) = sqlite_index_parts(index_sql, row[4] == "1")?;
+        let rows = sqlite_rows(
+            db,
+            "SELECT CAST(cid AS TEXT), coalesce(name, ''), CAST(\"desc\" AS TEXT), \
+                    coalesce(coll, '') \
+             FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno",
+            name,
+        )?;
+        let mut keys = Vec::new();
+        for key in &rows {
+            let expression = key[0] == "-2";
+            let (base, collation) = match (key[0].as_str(), key[1].as_str(), key[3].as_str()) {
+                // shortcut: an expression key is read from the written list,
+                // so only a one-key expression index is supported. Another
+                // shape fails this test; split the list when one appears.
+                ("-2", _, "BINARY") if rows.len() == 1 => (written, "C"),
+                ("-2", _, collation) if rows.len() == 1 => (written, collation),
+                ("-2", _, _) => return Err("unsupported SQLite expression index".into()),
+                (_, "name", "NOCASE") if table == "agents" => ("lower(name COLLATE \"C\")", "C"),
+                (_, name, "BINARY") if text_columns.contains(name) => (name, "C"),
+                (_, name, "BINARY") => (name, ""),
+                (_, name, collation) => (name, collation),
+            };
+            let descending = key[2] == "1";
+            let order = if descending { " desc" } else { "" };
+            let nulls = if expression
+                || nullable_columns.contains(key[1].as_str())
+                || (table == "agents" && key[1] == "name" && key[3] == "NOCASE")
+            {
+                if descending { "last" } else { "first" }
+            } else {
+                ""
+            };
+            keys.push(index_key(&format!("{base}{order}"), collation, nulls));
+        }
+        let label = if row[2] == "c" {
+            named.insert(name.clone());
+            name.as_str()
+        } else {
+            "(constraint)"
+        };
+        indexes.push(index_line(label, "btree", row[1] == "1", &keys, &predicate));
+    }
+    facts.insert("indexes", sorted(indexes));
+
+    facts.insert("checks", sqlite_checks(&clauses));
+    let triggers = "SELECT CAST(count(*) AS TEXT) FROM sqlite_master \
+                    WHERE type = 'trigger' AND tbl_name = ?1";
+    facts.insert("triggers", sqlite_rows(db, triggers, table)?.concat());
+    Ok((facts, named))
+}
+
+/// The PostgreSQL facts of `table` in `schema`. An index whose name is not
+/// in `named` stands for an unnamed SQLite constraint index.
+fn postgres_facts(
+    client: &mut Client,
+    schema: &str,
+    table: &str,
+    named: &BTreeSet<String>,
+) -> Result<Facts, Box<dyn Error>> {
+    let relation: u32 = client
+        .query_one(
+            "SELECT c.oid FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &table],
+        )
+        .map_err(safe("find the table"))?
+        .try_get(0)
+        .map_err(safe("read the table id"))?;
+    let mut facts = Facts::new();
+
+    let columns = postgres_rows(
+        client,
+        "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), \
+                CASE WHEN a.attnotnull THEN 'not null' ELSE 'null' END, \
+                coalesce(pg_catalog.pg_get_expr(d.adbin, d.adrelid, true), ''), \
+                a.attidentity::text, \
+                coalesce(CASE WHEN cn.nspname = 'pg_catalog' THEN co.collname::text \
+                         ELSE cn.nspname::text || '.' || co.collname::text END, ''), \
+                coalesce(' increment=' || s.seqincrement || ' min=' || s.seqmin || \
+                         ' max=' || s.seqmax || ' cycle=' || s.seqcycle::text || \
+                         ' cache=' || s.seqcache || ' start=' || s.seqstart, ''), a.attgenerated::text \
+         FROM pg_catalog.pg_attribute a \
+         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation \
+         LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace \
+         LEFT JOIN (pg_catalog.pg_depend dep \
+                    JOIN pg_catalog.pg_sequence s ON s.seqrelid = dep.objid) \
+           ON a.attidentity <> '' AND dep.deptype = 'i' \
+          AND dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND dep.objsubid = 0 \
+          AND dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass \
+          AND dep.refobjid = a.attrelid AND dep.refobjsubid = a.attnum \
+         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+        relation,
+    )?;
+    let columns = columns
+        .iter()
+        .map(|row| postgres_column(row))
+        .collect::<Result<Vec<_>, _>>()?;
+    facts.insert("columns", columns);
+
+    let primary = postgres_rows(
+        client,
+        "SELECT a.attname::text FROM pg_catalog.pg_index i \
+         CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
+         JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+         WHERE i.indrelid = $1 AND i.indisprimary ORDER BY k.ord",
+        relation,
+    )?;
+    facts.insert("primary key", vec![primary.concat().join(",")]);
+    let unique_constraints = postgres_rows(
+        client,
+        "SELECT condeferrable::text, condeferred::text FROM pg_catalog.pg_constraint \
+         WHERE conrelid = $1 AND contype IN ('u', 'p')",
+        relation,
+    )?;
+    if unique_constraints
+        .iter()
+        .any(|row| row[0] != "false" || row[1] != "false")
+    {
+        return Err("unsupported PostgreSQL deferrable unique or primary key constraint".into());
+    }
+
+    let keys = postgres_rows(
+        client,
+        "WITH action(code, name) AS (VALUES ('a'::\"char\", 'NO ACTION'), ('r', 'RESTRICT'), \
+                 ('c', 'CASCADE'), ('n', 'SET NULL'), ('d', 'SET DEFAULT')) \
+         SELECT pg_catalog.array_to_string(ARRAY(SELECT a.attname::text \
+                    FROM pg_catalog.unnest(c.conkey) WITH ORDINALITY AS k(n, ord) \
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n \
+                    ORDER BY k.ord), ','), \
+                t.relname::text, \
+                pg_catalog.array_to_string(ARRAY(SELECT a.attname::text \
+                    FROM pg_catalog.unnest(c.confkey) WITH ORDINALITY AS k(n, ord) \
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n \
+                    ORDER BY k.ord), ','), \
+                coalesce((SELECT name FROM action WHERE code = c.confupdtype), 'unknown'), \
+                coalesce((SELECT name FROM action WHERE code = c.confdeltype), 'unknown'), \
+                c.condeferrable::text, c.condeferred::text, tn.nspname::text, c.convalidated::text \
+         FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid = c.confrelid \
+         JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace \
+         WHERE c.conrelid = $1 AND c.contype = 'f'",
+        relation,
+    )?;
+    if keys.iter().any(|row| row[7] != schema) {
+        return Err("PostgreSQL foreign key references another schema".into());
+    }
+    if keys.iter().any(|row| row[8] != "true") {
+        return Err("unsupported PostgreSQL unvalidated foreign key".into());
+    }
+    facts.insert(
+        "foreign keys",
+        sorted(keys.iter().map(|row| postgres_foreign_key(row)).collect()),
+    );
+
+    let indexes = postgres_rows(
+        client,
+        "SELECT c.relname::text, i.indisunique::text, \
+                coalesce(pg_catalog.pg_get_expr(i.indpred, i.indrelid, true), ''), \
+                pg_catalog.array_to_string(ARRAY( \
+                    SELECT coalesce(a.attname::text, pg_catalog.pg_get_indexdef(i.indexrelid, k, true)) \
+                           || CASE WHEN (i.indoption[k - 1] & 1) = 1 THEN ' desc' ELSE '' END \
+                           || pg_catalog.chr(9) \
+                           || coalesce(CASE WHEN cn.nspname = 'pg_catalog' THEN co.collname::text \
+                                       ELSE cn.nspname::text || '.' || co.collname::text END, '') \
+                           || pg_catalog.chr(9) \
+                           || CASE WHEN a.attnotnull THEN '' \
+                                   WHEN (i.indoption[k - 1] & 2) = 2 THEN 'first' ELSE 'last' END \
+                    FROM pg_catalog.generate_series(1, i.indnkeyatts) AS k \
+                    LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid \
+                         AND a.attnum = i.indkey[k - 1] AND a.attnum <> 0 \
+                    LEFT JOIN pg_catalog.unnest(i.indcollation::oid[]) WITH ORDINALITY AS ic(oid, ord) \
+                         ON ic.ord = k \
+                    LEFT JOIN pg_catalog.pg_collation co ON co.oid = ic.oid \
+                    LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace \
+                    ORDER BY k), '|'), am.amname::text \
+         FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
+         JOIN pg_catalog.pg_am am ON am.oid = c.relam \
+         WHERE i.indrelid = $1 AND NOT i.indisprimary",
+        relation,
+    )?;
+    let indexes = indexes.iter().map(|row| {
+        let label = if named.contains(&row[0]) {
+            row[0].as_str()
+        } else {
+            "(constraint)"
+        };
+        let keys = row[3]
+            .split('|')
+            .map(|key| {
+                let (key, nulls) = key
+                    .rsplit_once('\t')
+                    .ok_or("missing index NULL placement")?;
+                let (text, collation) = key.rsplit_once('\t').ok_or("missing index collation")?;
+                Ok::<_, &'static str>(index_key(text, collation, nulls))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, &'static str>(index_line(label, &row[4], row[1] == "true", &keys, &row[2]))
+    });
+    facts.insert("indexes", sorted(indexes.collect::<Result<Vec<_>, _>>()?));
+
+    let checks = postgres_rows(
+        client,
+        "SELECT pg_catalog.pg_get_constraintdef(oid, true) FROM pg_catalog.pg_constraint \
+         WHERE conrelid = $1 AND contype = 'c'",
+        relation,
+    )?;
+    let checks = checks
+        .concat()
+        .into_iter()
+        .map(|text| as_sqlite(text.strip_prefix("CHECK").unwrap_or(&text)));
+    facts.insert("checks", sorted(checks.collect()));
+
+    let triggers = postgres_rows(
+        client,
+        "SELECT pg_catalog.count(*)::text FROM pg_catalog.pg_trigger \
+         WHERE tgrelid = $1 AND NOT tgisinternal",
+        relation,
+    )?;
+    facts.insert("triggers", triggers.concat());
+    Ok(facts)
+}
+
+#[test]
+fn parity_preserves_case_and_escapes_in_sql_literals() {
+    assert!(
+        as_sqlite("topic = 'overflow'") != as_sqlite("TOPIC = 'OVERFLOW'"),
+        "parity folded the case of a predicate literal"
+    );
+    assert!(
+        norm("TOPIC = 'A ''B'' (::text)'") == "topic='A ''B'' (::text)'",
+        "parity changed the contents of a quoted literal"
+    );
+}
+
+#[test]
+fn parity_preserves_boolean_precedence() {
+    assert!(
+        norm("(a OR b) AND c") != norm("a OR (b AND c)"),
+        "parity dropped grouping that changes boolean precedence"
+    );
+    assert!(
+        norm("(((a OR b)) AND c)") == norm("(a OR b) AND c"),
+        "parity kept duplicate grouping"
+    );
+    assert!(
+        norm("((a = 1) AND (b IS NOT NULL))") == norm("a = 1 AND b IS NOT NULL"),
+        "parity kept redundant comparison grouping"
+    );
+}
+
+#[test]
+fn parity_ignores_sqlite_checks_in_comments_and_literals() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch(
+        "CREATE TABLE sample (\"CHECK(value)\" TEXT DEFAULT 'CHECK (0)', \
+         value INTEGER /* CHECK (0) */ CHECK /* layout */ ((value + 1) > 0) \
+         -- CHECK (0)\n);",
+    )?;
+    let (facts, _) = sqlite_facts(&sqlite, "sample")?;
+    assert!(
+        facts["checks"] == ["(value+1)>0"],
+        "parity did not isolate the declared SQLite check"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_refuses_sqlite_generated_columns() -> TestResult {
+    for storage in ["VIRTUAL", "STORED"] {
+        let sqlite = rusqlite::Connection::open_in_memory()?;
+        sqlite.execute_batch(&format!(
+            "CREATE TABLE sample (value INTEGER, computed INTEGER AS (value + 1) {storage})"
+        ))?;
+        assert!(
+            sqlite_facts(&sqlite, "sample")
+                .is_err_and(|error| error.to_string() == "unsupported SQLite generated column"),
+            "parity accepted a generated SQLite column"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_refuses_sqlite_hidden_columns() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch("CREATE VIRTUAL TABLE sample USING fts5(value)")?;
+    assert!(
+        sqlite_facts(&sqlite, "sample")
+            .is_err_and(|error| error.to_string() == "unsupported SQLite hidden column"),
+        "parity accepted a hidden SQLite column"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_refuses_unsupported_postgres_columns_and_constraints() -> TestResult {
+    for (change, failure) in [
+        (
+            "ADD COLUMN computed bigint GENERATED ALWAYS AS (created_at + 1) STORED",
+            "unsupported PostgreSQL generated column",
+        ),
+        (
+            "DROP CONSTRAINT messages_recipient_fkey, \
+             ADD FOREIGN KEY (recipient) REFERENCES {schema}.agents (id) NOT VALID",
+            "unsupported PostgreSQL unvalidated foreign key",
+        ),
+        (
+            "DROP CONSTRAINT messages_id_key, ADD UNIQUE (id) DEFERRABLE INITIALLY DEFERRED",
+            "unsupported PostgreSQL deferrable unique or primary key constraint",
+        ),
+    ] {
+        let workspace = migrated()?;
+        let schema = &workspace.schema;
+        let mut migrator = workspace.migrator()?;
+        let change = change.replace("{schema}", schema);
+        migrator
+            .batch_execute(&format!("ALTER TABLE {schema}.messages {change}"))
+            .map_err(safe("change the message table"))?;
+        assert!(
+            postgres_facts(&mut migrator, schema, "messages", &BTreeSet::new())
+                .is_err_and(|error| error.to_string() == failure),
+            "parity accepted an unsupported PostgreSQL column or constraint"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_removes_only_literal_casts() {
+    for (cast, plain) in [
+        ("expires_at::integer IS NOT NULL", "expires_at IS NOT NULL"),
+        ("(expires_at + 1)::integer", "expires_at + 1"),
+        ("length('active')::integer", "length('active')"),
+        ("values_at[1]::integer", "values_at[1]"),
+        ("ARRAY[expires_at]::integer[]", "ARRAY[expires_at]"),
+    ] {
+        assert!(norm(cast) != norm(plain), "parity hid an expression cast");
+    }
+    for (cast, plain) in [
+        ("state = 'active'::text", "state = 'active'"),
+        (
+            "ARRAY['cli'::text, 'web'::text]::text[]",
+            "ARRAY['cli', 'web']",
+        ),
+        ("ARRAY[(0)::bigint, (1)::bigint]", "ARRAY[0, 1]"),
+        ("0::bigint", "0"),
+    ] {
+        assert!(norm(cast) == norm(plain), "parity kept a literal cast");
+    }
+}
+
+#[test]
+fn parity_reports_an_unexpected_sqlite_column_collation() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+    let (expected, _) = sqlite_facts(&sqlite, "meta")?;
+    sqlite.execute_batch(
+        "DROP TABLE meta; \
+         CREATE TABLE meta (key TEXT PRIMARY KEY, \
+         value TEXT COLLATE /* use ASCII folding */ \"NOCASE\" NOT NULL -- COLLATE BINARY\n)",
+    )?;
+    let (actual, _) = sqlite_facts(&sqlite, "meta")?;
+    assert!(
+        differing_kinds(&actual, &expected) == "columns",
+        "parity missed a collation change"
+    );
+    Ok(())
+}
+
+#[test]
+fn sqlite_partial_index_predicates_ignore_layout_and_comments() -> TestResult {
+    let (keys, predicate) = sqlite_index_parts(
+        "CREATE INDEX \"ix(WHERE)\" ON probe (lower(\"value)\")) /* ) WHERE fake */\n\
+         -- WHERE fake\n\t wHeRe\t/* ignore */ \"value)\" = 'keep WHERE text' -- ignore\n;",
+        true,
+    )?;
+    assert!(
+        keys == "lower(\"value)\")",
+        "the index key list was read incorrectly"
+    );
+    assert!(
+        predicate == "\"value)\"='keep WHERE text'",
+        "the partial index predicate was read incorrectly"
+    );
+    for sql in [
+        "CREATE INDEX probe_index ON probe (value) /* WHERE fake */",
+        "CREATE INDEX probe_index ON probe (value) 'WHERE'",
+        "CREATE INDEX probe_index ON probe (value) WHERE /* no expression */;",
+    ] {
+        assert!(
+            sqlite_index_parts(sql, true).is_err(),
+            "a partial index without a predicate was accepted"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_identity_modes() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch("CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT)")?;
+    let (expected, _) = sqlite_facts(&sqlite, "messages")?;
+    let mut catalog = [
+        "seq",
+        "bigint",
+        "not null",
+        "",
+        "a",
+        "",
+        SQLITE_AUTOINCREMENT,
+        "",
+    ]
+    .map(str::to_owned);
+    let mut postgres = expected.clone();
+    postgres.insert("columns", vec![postgres_column(&catalog)?]);
+    assert!(postgres == expected, "AUTOINCREMENT must match ALWAYS");
+
+    catalog[4] = "d".into();
+    postgres.insert("columns", vec![postgres_column(&catalog)?]);
+    assert!(
+        differing_kinds(&postgres, &expected) == "columns",
+        "parity missed an identity mode change"
+    );
+    catalog[6].clear();
+    assert!(
+        postgres_column(&catalog).is_err(),
+        "an identity column without a backing sequence was accepted"
+    );
+
+    sqlite.execute_batch(
+        "DROP TABLE messages; \
+         CREATE TABLE messages (seq INTEGER PRIMARY KEY /* AUTOINCREMENT */)",
+    )?;
+    let (without_autoincrement, _) = sqlite_facts(&sqlite, "messages")?;
+    assert!(
+        differing_kinds(&without_autoincrement, &expected) == "columns",
+        "parity missed the removal of AUTOINCREMENT"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_postgres_identity_sequence_options() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "messages")?;
+    assert!(
+        postgres_facts(&mut migrator, schema, "messages", &named)? == expected,
+        "the default identity sequence does not match SQLite AUTOINCREMENT"
+    );
+    for (change, restore) in [
+        ("INCREMENT BY 2", "INCREMENT BY 1"),
+        ("MINVALUE 0", "MINVALUE 1"),
+        ("MAXVALUE 100", "MAXVALUE 9223372036854775807"),
+        ("CYCLE", "NO CYCLE"),
+        ("CACHE 10", "CACHE 1"),
+        ("START WITH 10", "START WITH 1"),
+    ] {
+        let alter = format!("ALTER TABLE {schema}.messages ALTER COLUMN seq SET");
+        migrator
+            .batch_execute(&format!("{alter} {change}"))
+            .map_err(safe("alter an identity sequence option"))?;
+        let actual = postgres_facts(&mut migrator, schema, "messages", &named)?;
+        assert!(
+            differing_kinds(&actual, &expected) == "columns",
+            "parity missed an identity sequence option change"
+        );
+        migrator
+            .batch_execute(&format!("{alter} {restore}"))
+            .map_err(safe("restore an identity sequence option"))?;
+        assert!(
+            postgres_facts(&mut migrator, schema, "messages", &named)? == expected,
+            "the restored identity sequence does not match SQLite AUTOINCREMENT"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_index_key_collation_and_predicate_casts() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "agents")?;
+    assert!(
+        postgres_facts(&mut migrator, schema, "agents", &named)? == expected,
+        "agent facts do not match before the index changes"
+    );
+    for (keys, expiry, failure) in [
+        (
+            "expires_at NULLS FIRST, id COLLATE \"default\"",
+            "expires_at",
+            "parity missed a change to the index key collation",
+        ),
+        (
+            "expires_at NULLS FIRST, id",
+            "expires_at::integer",
+            "parity missed a narrowing cast in the index predicate",
+        ),
+    ] {
+        migrator
+            .batch_execute(&format!(
+                "DROP INDEX {schema}.agents_expiry_due; \
+                 CREATE INDEX agents_expiry_due ON {schema}.agents ({keys}) \
+                 WHERE state = 'active' AND {expiry} IS NOT NULL"
+            ))
+            .map_err(safe("replace the agent expiry index"))?;
+        let actual = postgres_facts(&mut migrator, schema, "agents", &named)?;
+        assert!(
+            differing_kinds(&actual, &expected) == "indexes",
+            "{failure}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_postgres_expression_index_collation() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "inbox_events")?;
+    assert!(
+        postgres_facts(&mut migrator, schema, "inbox_events", &named)? == expected,
+        "inbox facts do not match before the collation change"
+    );
+    migrator
+        .batch_execute(&format!(
+            "DROP INDEX {schema}.inbox_events_message_item; \
+             CREATE INDEX inbox_events_message_item ON {schema}.inbox_events \
+                 ((data::jsonb #>> '{{data,message,ref,item}}') COLLATE \"default\" NULLS FIRST) \
+                 WHERE kind = 'message_received'"
+        ))
+        .map_err(safe("change the inbox item index collation"))?;
+    let actual = postgres_facts(&mut migrator, schema, "inbox_events", &named)?;
+    assert!(
+        differing_kinds(&actual, &expected) == "indexes",
+        "parity missed a change to the expression index key collation"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_postgres_index_access_methods() -> TestResult {
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "inbox_events")?;
+    assert!(
+        postgres_facts(&mut migrator, schema, "inbox_events", &named)? == expected,
+        "inbox facts do not match before the access method change"
+    );
+    migrator
+        .batch_execute(&format!(
+            "DROP INDEX {schema}.inbox_events_retention; \
+             CREATE INDEX inbox_events_retention ON {schema}.inbox_events USING hash (at)"
+        ))
+        .map_err(safe("change the inbox index access method"))?;
+    let actual = postgres_facts(&mut migrator, schema, "inbox_events", &named)?;
+    assert!(
+        differing_kinds(&actual, &expected) == "indexes",
+        "parity missed a change to the index access method"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_postgres_index_null_placement() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "agents")?;
+    assert!(
+        postgres_facts(&mut migrator, schema, "agents", &named)? == expected,
+        "agent facts do not match before the NULL placement change"
+    );
+    migrator
+        .batch_execute(&format!(
+            "DROP INDEX {schema}.agents_last_seen; \
+             CREATE INDEX agents_last_seen ON {schema}.agents (last_seen_at)"
+        ))
+        .map_err(safe("change the agent index NULL placement"))?;
+    let actual = postgres_facts(&mut migrator, schema, "agents", &named)?;
+    assert!(
+        differing_kinds(&actual, &expected) == "indexes",
+        "parity missed a change to index NULL placement"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_workspace_collations_from_catalog_collations() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    migrator
+        .batch_execute(&format!(
+            "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
+             ALTER TABLE {schema}.meta ALTER COLUMN value TYPE text COLLATE {schema}.\"C\"; \
+             DROP INDEX {schema}.agents_expiry_due; \
+             CREATE INDEX agents_expiry_due ON {schema}.agents \
+                 (expires_at NULLS FIRST, id COLLATE {schema}.\"C\") \
+                 WHERE state = 'active' AND expires_at IS NOT NULL"
+        ))
+        .map_err(safe("use a workspace collation in a column and an index"))?;
+    for (table, kind) in [("meta", "columns"), ("agents", "indexes")] {
+        let (expected, named) = sqlite_facts(&sqlite, table)?;
+        let actual = postgres_facts(&mut migrator, schema, table, &named)?;
+        assert!(
+            differing_kinds(&actual, &expected) == kind,
+            "parity accepted a workspace collation with a catalog collation name"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_refuses_postgres_foreign_keys_to_another_workspace() -> TestResult {
+    let other = migrated()?;
+    let workspace = migrated()?;
+    let schema = workspace.schema.as_str();
+    let mut admin = workspace.admin()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    let (expected, named) = sqlite_facts(&sqlite, "messages")?;
+    assert!(
+        postgres_facts(&mut admin, schema, "messages", &named)? == expected,
+        "message facts do not match before the foreign key change"
+    );
+    admin
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.messages DROP CONSTRAINT messages_recipient_fkey, \
+             ADD FOREIGN KEY (recipient) REFERENCES {}.agents (id)",
+            other.schema
+        ))
+        .map_err(safe("redirect the message foreign key"))?;
+    assert!(
+        postgres_facts(&mut admin, schema, "messages", &named).is_err_and(|error| error
+            .to_string()
+            == "PostgreSQL foreign key references another schema"),
+        "parity accepted a foreign key to another workspace"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_requires_autoincrement_for_the_writer_assigned_event_sequence() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT)")?;
+    let (expected, _) = sqlite_facts(&sqlite, "events")?;
+    let catalog = ["seq", "bigint", "not null", "", "", "", "", ""].map(str::to_owned);
+    let mut postgres = expected.clone();
+    postgres.insert("columns", vec![postgres_column(&catalog)?]);
+    assert!(
+        postgres == expected,
+        "events.seq must not use PostgreSQL identity"
+    );
+
+    sqlite.execute_batch("DROP TABLE events; CREATE TABLE events (seq INTEGER PRIMARY KEY)")?;
+    assert!(
+        sqlite_facts(&sqlite, "events").is_err(),
+        "parity missed the removal of AUTOINCREMENT from events.seq"
+    );
+    Ok(())
+}
+
+#[test]
+fn parity_distinguishes_foreign_key_modes_per_constraint() -> TestResult {
+    let sqlite = rusqlite::Connection::open_in_memory()?;
+    sqlite.execute_batch(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY); \
+         CREATE TABLE pair (id INTEGER, group_id INTEGER, PRIMARY KEY (id, group_id)); \
+         CREATE TABLE child ( \
+             direct INTEGER REFERENCES parent(id) NOT DEFERRABLE, \
+             early INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY IMMEDIATE, \
+             delayed INTEGER, group_id INTEGER, \
+             CONSTRAINT fk FOREIGN KEY (delayed, group_id) REFERENCES pair(id, group_id) \
+                 ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)",
+    )?;
+    let (expected, _) = sqlite_facts(&sqlite, "child")?;
+    let mut catalog = [
+        [
+            "direct",
+            "parent",
+            "id",
+            "NO ACTION",
+            "NO ACTION",
+            "false",
+            "false",
+        ],
+        [
+            "early",
+            "parent",
+            "id",
+            "NO ACTION",
+            "NO ACTION",
+            "true",
+            "false",
+        ],
+        [
+            "delayed,group_id",
+            "pair",
+            "id,group_id",
+            "NO ACTION",
+            "CASCADE",
+            "true",
+            "true",
+        ],
+    ]
+    .map(|row| row.map(str::to_owned));
+    let mut postgres = expected.clone();
+    let keys =
+        |rows: &[[String; 7]]| sorted(rows.iter().map(|row| postgres_foreign_key(row)).collect());
+    postgres.insert("foreign keys", keys(&catalog));
+    assert!(
+        postgres == expected,
+        "parity did not match mixed foreign key modes"
+    );
+
+    catalog[0][5] = "true".into();
+    postgres.insert("foreign keys", keys(&catalog));
+    assert!(
+        differing_kinds(&postgres, &expected) == "foreign keys",
+        "parity missed a deferrability change on one foreign key"
+    );
+
+    catalog[0][5] = "false".into();
+    catalog[1][6] = "true".into();
+    catalog[2][6] = "false".into();
+    postgres.insert("foreign keys", keys(&catalog));
+    assert!(
+        differing_kinds(&postgres, &expected) == "foreign keys",
+        "parity missed an initial mode swapped between foreign keys"
+    );
+    Ok(())
+}
+
+#[test]
+fn harness_references_preserve_utf8_with_nul() -> TestResult {
+    let workspace = migrated()?;
+    let mut runtime = workspace.runtime()?;
+    let harness_ref = "session\0référence";
+    assert!(
+        board_core::agent::validate_harness_ref(Some(harness_ref)).is_ok(),
+        "the harness reference must remain valid"
+    );
+    runtime
+        .batch_execute(&insert_agent(&workspace.schema, "agent", "agent", 1))
+        .map_err(safe("insert the agent"))?;
+    let stored: Vec<u8> = runtime
+        .query_one(
+            &format!(
+                "UPDATE {}.agents SET harness_ref = $1 WHERE id = 'agent' RETURNING harness_ref",
+                workspace.schema
+            ),
+            &[&harness_ref.as_bytes()],
+        )
+        .map_err(safe("write the harness reference"))?
+        .try_get(0)
+        .map_err(safe("read the harness reference"))?;
+    assert!(
+        stored == harness_ref.as_bytes(),
+        "the harness reference lost bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn message_received_index_rejects_raw_nul_channels() -> TestResult {
+    let workspace = migrated()?;
+    let mut runtime = workspace.runtime()?;
+    let schema = &workspace.schema;
+    let recipient = AgentId::new().to_string();
+    let message = MessageId::new();
+    let item = ItemId::Task(board_core::TaskId::new()).to_string();
+    runtime
+        .batch_execute(&insert_agent(schema, &recipient, "agent", 1))
+        .map_err(safe("insert the recipient"))?;
+    let data = format!(
+        r#"{{"message":{{"id":"{message}","recipient":"{recipient}","kind":"direct",
+            "created_at":1,"ref":{{"item":"{item}","channel":"chn_123"}}}}}}"#
+    );
+    let projection = InboxEventBody::decode(
+        "message_received",
+        data.parse().map_err(|_| "invalid test JSON")?,
+    )
+    .map_err(|_| "invalid test message summary")?;
+    assert!(
+        matches!(projection, Some(InboxEventBody::MessageReceived { message })
+            if message.reference.as_ref().is_some_and(|reference|
+                reference.channel.as_deref() == Some("chn_123") && reference.validate().is_ok())),
+        "the test message must have a valid channel"
+    );
+    let insert = format!(
+        "INSERT INTO {schema}.inbox_events (recipient, seq, tag, at, kind, data) \
+         VALUES ($1, 1, 1, 1, 'message_received', $2)"
+    );
+    let bad_channel = data.replace("chn_123", r"chn_\u0000bad");
+    let projection = InboxEventBody::decode(
+        "message_received",
+        bad_channel.parse().map_err(|_| "invalid test JSON")?,
+    )
+    .map_err(|_| "could not decode a legacy message summary")?;
+    assert!(
+        matches!(projection, Some(InboxEventBody::MessageReceived { message })
+            if message.reference.as_ref().is_some_and(|reference| reference.validate().is_err())),
+        "write validation accepted a NUL channel"
+    );
+    let payload = |data: &str| format!(r#"{{"kind":"message_received","data":{data}}}"#);
+    let result = runtime.execute(&insert, &[&recipient, &payload(&bad_channel)]);
+    assert!(
+        sqlstate(result).as_deref() == Some("SQLSTATE 22P05"),
+        "PostgreSQL accepted a raw NUL channel"
+    );
+    runtime
+        .execute(&insert, &[&recipient, &payload(&data)])
+        .map_err(safe("insert a validated message summary"))?;
+    let stored: String = runtime
+        .query_one(
+            &format!(
+                "SELECT data::pg_catalog.jsonb OPERATOR(pg_catalog.#>>) '{{data,message,ref,item}}' \
+                 FROM {schema}.inbox_events WHERE kind = 'message_received'"
+            ),
+            &[],
+        )
+        .map_err(safe("extract the indexed item"))?
+        .try_get(0)
+        .map_err(safe("read the indexed item"))?;
+    assert!(
+        stored == item,
+        "the indexed item differs from the message reference"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_ported_tables_match_the_live_sqlite_schema() -> TestResult {
+    let workspace = migrated()?;
+    let mut admin = workspace.admin()?;
+    let (sqlite, _directory) = live_sqlite()?;
+    for table in PORTED {
+        let (expected, named) = sqlite_facts(&sqlite, table)?;
+        let actual = postgres_facts(&mut admin, &workspace.schema, table, &named)?;
+        // Full equality. The message names only constants and local data.
+        assert!(
+            actual == expected,
+            "PostgreSQL table {table} differs from SQLite in: {}",
+            differing_kinds(&actual, &expected)
+        );
+    }
+    Ok(())
+}
