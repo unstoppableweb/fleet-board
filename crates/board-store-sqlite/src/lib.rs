@@ -16,6 +16,7 @@ mod queries;
 mod query;
 mod stats;
 pub mod token_pass;
+mod wiki;
 
 use board_core::{Cursor, Event, StoreId, Timestamp};
 use board_store::{StoreError, WriteCtx, Written};
@@ -515,7 +516,7 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx, false, f).await
+        self.write_job(ctx, false, |_, _| Ok(()), f).await
     }
 
     /// A write that commits in a writer batch of its own (see [`Job::alone`]).
@@ -527,13 +528,14 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx, true, f).await
+        self.write_job(ctx, true, |_, _| Ok(()), f).await
     }
 
     async fn write_job<T>(
         &self,
         ctx: &WriteCtx,
         alone: bool,
+        before_replay: impl FnOnce(&Connection, &WriteCtx) -> Result<()> + Send + 'static,
         f: impl FnOnce(&mut db::Mutation<'_>) -> Result<T> + Send + 'static,
     ) -> Result<Written<T>>
     where
@@ -546,6 +548,7 @@ impl SqliteStore {
         let (reply, receive) = oneshot::channel();
         let work = Box::new(move |conn: &Connection| {
             db::authorize_write(conn, &ctx)?;
+            before_replay(conn, &ctx)?;
             if let Some(outcome) = db::replay(conn, &ctx)? {
                 return Ok(outcome);
             }

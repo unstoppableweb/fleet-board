@@ -6,6 +6,17 @@
 //! On a loaded machine, those writes can use more than the production
 //! budget (500 ms). The budget tests in `backend.rs` set their own budgets.
 
+use std::{error::Error, path::Path, sync::Arc};
+
+use board_store::{
+    StoreError,
+    conformance::{
+        wiki_board_delete_contract, wiki_revision_keyed_replay_contract,
+        wiki_revision_rollback_contract,
+    },
+};
+use board_store_sqlite::SqliteStore;
+
 board_store::conformance_tests!(
     || async {
         tokio::task::spawn_blocking(|| {
@@ -24,3 +35,47 @@ board_store::conformance_tests!(
     },
     with_guard
 );
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_revision_keyed_replay() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    wiki_revision_keyed_replay_contract(store).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_revision_board_delete_guard() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    wiki_board_delete_contract(store).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_revision_rollback() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("board.db");
+    let store = Arc::new(SqliteStore::open(&database)?);
+    wiki_revision_rollback_contract(
+        store,
+        |armed| set_wiki_event_fault(&database, armed),
+        |error| matches!(error, StoreError::Internal(reason) if reason.contains("injected wiki event append failure")),
+    )
+    .await?;
+    Ok(())
+}
+
+fn set_wiki_event_fault(path: &Path, armed: bool) -> Result<(), StoreError> {
+    let connection = rusqlite::Connection::open(path)
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    let statement = if armed {
+        "CREATE TRIGGER wiki_event_fault BEFORE INSERT ON events
+         BEGIN SELECT RAISE(ABORT, 'injected wiki event append failure'); END;"
+    } else {
+        "DROP TRIGGER wiki_event_fault;"
+    };
+    connection
+        .execute_batch(statement)
+        .map_err(|error| StoreError::Internal(error.to_string()))
+}

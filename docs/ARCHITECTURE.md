@@ -2624,6 +2624,11 @@ The measured cost is in §6 "SQLite backend" ("Compaction after deletes").
 
 ### What an item or board delete clears
 
+For the local wiki, `delete_board` first refuses a nonempty paired vault in
+the same write transaction, after authorizing the caller. The conflict names
+the board identifying the vault and its page count. Board deletion never
+purges wiki pages or their revisions; it can proceed once the vault is empty.
+
 An item delete (`delete_item`, with the post-order delete of its
 descendants, `--cascade`) and a board delete (`delete_board`) remove the
 text of every deleted item **with the comment-delete rules above**
@@ -6137,6 +6142,9 @@ default is a later step.
       agent reference (an object with an agent id and its name): a copy of
       the agent name, counted in place 18 as `items.created_by_name` and
       `comments.author_name`.
+      The count includes wiki paths and current and retained Markdown
+      (place 27). It does not require wiki tables in copies from before
+      schema 44.
     - *What is counted.* For each place: the rows read, the rows that hold
       a token and their bytes. JSON is parsed, and each string value and
       object key is read on its own. Then a scan of the bytes of the
@@ -6155,7 +6163,8 @@ default is a later step.
       opened descriptor before any byte is read, and the byte scan reads
       through that descriptor); and a file that is not a board database
       of a schema version that it knows (no `store_id` in `meta`, an
-      unknown `user_version`, or a table that `COLUMNS` names is missing).
+      unknown `user_version`, or a table that `COLUMNS` requires for
+      that version is missing).
       A usage error prints a fixed usage text that holds no argument.
     - *How the copy is opened.* After the refusals, read-only and immutable
       (`immutable=1`: no lock, and no `-wal` or `-shm` file is made, also

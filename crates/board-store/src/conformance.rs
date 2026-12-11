@@ -187,6 +187,11 @@ pub use relations::{
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
 };
+mod wiki;
+pub use wiki::{
+    wiki_board_delete_contract, wiki_revision_keyed_replay_contract,
+    wiki_revision_rollback_contract,
+};
 
 type CaseResult<T = ()> = Result<T, StoreError>;
 
