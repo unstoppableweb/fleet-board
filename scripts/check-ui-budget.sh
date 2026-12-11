@@ -23,14 +23,14 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 300,903 B, about 293.9 KB). This is only a growth alarm: it counts code no user loads at once,
+#   unset: 302,258 B, about 295.2 KB). This is only a growth alarm: it counts code no user loads at once,
 #   and the overhead of splitting (each chunk compresses alone and carries
 #   import glue: the same code as one bundle measured 205,674 B against
 #   230,954 B split, on 2026-11-15). It does not measure what a user loads.
 #
-# The total cap: 300,903 B from 2026-12-08, for the "Waiting on you" view:
-# the measured main total (292,406 B) plus this change's measured increase
-# (8,397 B) and 100 B of room. Before it (the UI
+# The total cap for the "Waiting on you" view uses the 2026-12-11 main
+# measurement (293,761 B), the original measured increase (8,397 B), and
+# 100 B of room. Before it (the UI
 # budget plan, agreed by the
 # orchestrator 2026-11-15): 288 KB (294,912 B) from 2026-11-15, raised once
 # for Linear Visual Parity's phases 2 and 3 (about 40 KB), with main at
@@ -136,8 +136,8 @@ else
 fi
 
 limit=$((budget_kb * 1024))
-# The total's default is in bytes (half a kilobyte); UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 300903))
+# The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 302258))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"
