@@ -96,6 +96,28 @@ fn version_one_workspace() -> Result<Workspace, Box<dyn Error>> {
     Ok(workspace)
 }
 
+fn version_two_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = version_one_workspace()?;
+    let mut migrator = workspace.migrator()?;
+    let mut setup = migrator
+        .transaction()
+        .map_err(safe("start version 2 setup"))?;
+    setup
+        .batch_execute(&format!(
+            "SET LOCAL search_path TO {}, pg_catalog, pg_temp",
+            workspace.schema
+        ))
+        .map_err(safe("set the version 2 search path"))?;
+    setup
+        .batch_execute(include_str!("../../migrations/0002_operational_tables.sql"))
+        .map_err(safe("apply migration 0002"))?;
+    setup
+        .batch_execute("UPDATE meta SET value = '2' WHERE key = 'postgres_schema'")
+        .map_err(safe("write version 2 metadata"))?;
+    setup.commit().map_err(safe("commit version 2 setup"))?;
+    Ok(workspace)
+}
+
 /// The `meta` rows of `schema`.
 fn meta(client: &mut Client, schema: &str) -> Result<BTreeMap<String, String>, String> {
     let rows = client
@@ -333,6 +355,80 @@ fn a_corrupt_version_one_workspace_is_not_upgraded() -> TestResult {
 }
 
 #[test]
+fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = version_two_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&insert_agent(schema, "agent_a", "Alice", 1))
+        .map_err(safe("insert a version 2 agent"))?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.hook_cursors (agent, session, seq) VALUES ('agent_a', 's1', 7)"
+        ))
+        .map_err(safe("insert a version 2 hook cursor"))?;
+
+    let existing_rows = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(agent)::text FROM {schema}.agents agent), \
+                                  (SELECT to_jsonb(hook)::text FROM {schema}.hook_cursors hook)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the version 2 rows"))?
+            .try_get(0)
+            .map_err(safe("read the version 2 rows"))
+    };
+    let before = existing_rows(&mut migrator)?;
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), "3".into());
+
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert!(
+            meta(&mut migrator, schema)? == expected_meta,
+            "the version 2 migration did not update only the PostgreSQL version to 3"
+        );
+        assert!(
+            existing_rows(&mut migrator)? == before,
+            "the version 2 migration changed existing rows"
+        );
+        assert!(
+            tables(&mut migrator, schema)? == PORTED,
+            "the version 2 migration did not leave exactly the ported tables"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_corrupt_version_two_workspace_is_not_upgraded() -> TestResult {
+    let workspace = version_two_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!("DROP INDEX {schema}.deliveries_live_head_lane"))
+        .map_err(safe("drop a version 2 index"))?;
+    let before_meta = meta(&mut migrator, schema)?;
+    let before_tables = tables(&mut migrator, schema)?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "migration accepted a corrupt version 2 workspace"
+    );
+    assert!(
+        meta(&mut migrator, schema)? == before_meta,
+        "the refused version 2 upgrade changed metadata"
+    );
+    assert!(
+        tables(&mut migrator, schema)? == before_tables,
+        "the refused version 2 upgrade changed the tables"
+    );
+    Ok(())
+}
+
+#[test]
 fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
     for definition in [
         "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"",
@@ -364,12 +460,18 @@ fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
 #[test]
 fn current_workspaces_refuse_a_dropped_index() -> TestResult {
     assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")?;
-    assert_current_workspace_refuses("DROP INDEX {schema}.deliveries_live_head_lane")
+    assert_current_workspace_refuses("DROP INDEX {schema}.deliveries_live_head_lane")?;
+    assert_current_workspace_refuses("DROP INDEX {schema}.statuses_duplicate_role")
 }
 
 #[test]
 fn current_workspaces_refuse_a_dropped_constraint() -> TestResult {
-    assert_current_workspace_refuses("ALTER TABLE {schema}.events DROP CONSTRAINT events_via_check")
+    assert_current_workspace_refuses(
+        "ALTER TABLE {schema}.events DROP CONSTRAINT events_via_check",
+    )?;
+    assert_current_workspace_refuses(
+        "ALTER TABLE {schema}.board_watches DROP CONSTRAINT board_watches_level_check",
+    )
 }
 
 #[test]
@@ -382,6 +484,8 @@ fn current_workspaces_refuse_a_workspace_collation() -> TestResult {
         "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
             ALTER TABLE {schema}.agents ALTER COLUMN display_name \
                 TYPE pg_catalog.text COLLATE {schema}.\"C\"",
+        "CREATE COLLATION {schema}.\"C\" FROM pg_catalog.\"C\"; \
+            ALTER TABLE {schema}.boards ALTER COLUMN slug TYPE pg_catalog.text COLLATE {schema}.\"C\"",
     ] {
         assert_current_workspace_refuses(change)?;
     }
@@ -393,12 +497,13 @@ fn current_workspaces_refuse_row_level_security() -> TestResult {
     assert_current_workspace_refuses("ALTER TABLE {schema}.messages ENABLE ROW LEVEL SECURITY")?;
     assert_current_workspace_refuses("ALTER TABLE {schema}.messages FORCE ROW LEVEL SECURITY")?;
     assert_current_workspace_refuses("ALTER TABLE {schema}.deliveries ENABLE ROW LEVEL SECURITY")?;
-    assert_current_workspace_refuses("ALTER TABLE {schema}.deliveries FORCE ROW LEVEL SECURITY")
+    assert_current_workspace_refuses("ALTER TABLE {schema}.deliveries FORCE ROW LEVEL SECURITY")?;
+    assert_current_workspace_refuses("ALTER TABLE {schema}.boards ENABLE ROW LEVEL SECURITY")
 }
 
 #[test]
 fn current_workspaces_refuse_disabled_foreign_key_triggers() -> TestResult {
-    for table in ["messages", "deliveries"] {
+    for table in ["messages", "deliveries", "board_watches"] {
         let workspace = migrated()?;
         let schema = &workspace.schema;
         workspace
@@ -475,7 +580,7 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             MigrateError::VersionUnreadable,
         ),
         (
-            "UPDATE {meta} SET value = '02' WHERE key = 'postgres_schema'",
+            "UPDATE {meta} SET value = '03' WHERE key = 'postgres_schema'",
             MigrateError::SchemaCorrupt,
         ),
     ] {
@@ -870,7 +975,7 @@ fn board_catalog_names_fold_ascii_case_only_on_both_backends() -> TestResult {
         VALUES ('catalog_agent', 'Catalog Agent', $1, 'agent', 'active', 1, '{}')";
     let workspace = Workspace::new()?;
     let mut postgres = workspace.migrator()?;
-    migrate(&mut postgres, &workspace.schema)?;
+    migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     postgres
         .batch_execute(&format!(
             "SET search_path TO {}, pg_catalog",
@@ -961,12 +1066,18 @@ const EQUIVALENT: &[(&str, &str)] = &[
         "json_extract(data,'$.data.message.ref.item')",
         "data::jsonb#>>'{data,message,ref,item}'",
     ),
-    ("rolein'admin','member'", "role=anyarray['admin','member']"),
     (
-        "levelin'new','all','none'",
-        "level=anyarray['new','all','none']",
+        "rolein('admin','member')",
+        "role=any(array['admin','member'])",
     ),
-    ("kindin'task','project'", "kind=anyarray['task','project']"),
+    (
+        "levelin('new','all','none')",
+        "level=any(array['new','all','none'])",
+    ),
+    (
+        "kindin('task','project')",
+        "kind=any(array['task','project'])",
+    ),
 ];
 
 /// One table as sorted fact lines, by kind (columns keep their order).
@@ -1492,6 +1603,13 @@ fn sqlite_foreign_keys(
 
 /// The SQLite facts of `table`, and the names of its named indexes.
 /// PostgreSQL assigns `events.seq` in the writer to avoid gaps on rollback.
+fn ported_nocase(table: &str, column: &str) -> bool {
+    matches!(
+        (table, column),
+        ("agents" | "statuses", "name") | ("boards" | "board_aliases", "slug")
+    )
+}
+
 fn sqlite_facts(
     db: &rusqlite::Connection,
     table: &str,
@@ -1555,8 +1673,9 @@ fn sqlite_facts(
             .map_or("BINARY", |pair| pair[1]);
         let declared = sqlite_identifier(declared).to_ascii_uppercase();
         let collation = match (table, row[0].as_str(), row[1].as_str(), declared.as_str()) {
-            ("agents", "name", "TEXT", "NOCASE") => "C",
-            ("agents", "name", "TEXT", other) => other,
+            (table, column, "TEXT", declared) if ported_nocase(table, column) => {
+                if declared == "NOCASE" { "C" } else { declared }
+            }
             ("agents", "harness_ref", "TEXT", "BINARY") => "",
             (_, _, "TEXT", "BINARY") => "C",
             (_, _, _, "BINARY") => "",
@@ -1625,6 +1744,7 @@ fn sqlite_facts(
         let mut keys = Vec::new();
         for key in &rows {
             let expression = key[0] == "-2";
+            let folded = key[3] == "NOCASE" && ported_nocase(table, &key[1]);
             let (base, collation) = match (key[0].as_str(), key[1].as_str(), key[3].as_str()) {
                 // shortcut: an expression key is read from the written list,
                 // so only a one-key expression index is supported. Another
@@ -1632,17 +1752,15 @@ fn sqlite_facts(
                 ("-2", _, "BINARY") if rows.len() == 1 => (written, "C"),
                 ("-2", _, collation) if rows.len() == 1 => (written, collation),
                 ("-2", _, _) => return Err("unsupported SQLite expression index".into()),
-                (_, "name", "NOCASE") if table == "agents" => ("lower(name COLLATE \"C\")", "C"),
+                (_, "name", _) if folded => ("lower(name COLLATE \"C\")", "C"),
+                (_, "slug", _) if folded => ("lower(slug COLLATE \"C\")", "C"),
                 (_, name, "BINARY") if text_columns.contains(name) => (name, "C"),
                 (_, name, "BINARY") => (name, ""),
                 (_, name, collation) => (name, collation),
             };
             let descending = key[2] == "1";
             let order = if descending { " desc" } else { "" };
-            let nulls = if expression
-                || nullable_columns.contains(key[1].as_str())
-                || (table == "agents" && key[1] == "name" && key[3] == "NOCASE")
-            {
+            let nulls = if expression || folded || nullable_columns.contains(key[1].as_str()) {
                 if descending { "last" } else { "first" }
             } else {
                 ""
@@ -1660,6 +1778,7 @@ fn sqlite_facts(
     facts.insert("indexes", sorted(indexes));
 
     facts.insert("checks", sqlite_checks(&clauses));
+    // Group C adds only these four deferred SQLite board slug triggers.
     let triggers = "SELECT CAST(count(*) AS TEXT) FROM sqlite_master \
                     WHERE type = 'trigger' AND tbl_name = ?1 \
                     AND NOT ((tbl_name = 'boards' AND name IN ( \
