@@ -1,6 +1,5 @@
-//! The checks of PostgreSQL migration 0001: a clean install, the refusal of
-//! a newer version, the role isolation of a workspace, and live parity with
-//! the SQLite schema of the same tables.
+//! Checks for PostgreSQL migrations: clean install, upgrade, refusal of a
+//! newer version, workspace isolation, and live parity with SQLite.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,8 +17,21 @@ use crate::{
     harness::{TestResult, safe},
 };
 
-/// The tables that PostgreSQL migration 0001 ports from SQLite schema 43.
-const PORTED: [&str; 5] = ["agents", "events", "inbox_events", "messages", "meta"];
+/// The tables that PostgreSQL migrations port from SQLite schema 43.
+const PORTED: [&str; 12] = [
+    "agents",
+    "deliveries",
+    "delivery_channels",
+    "events",
+    "hook_cursors",
+    "idempotency",
+    "inbox_events",
+    "inbox_overflow_items",
+    "inbox_overflow_topics",
+    "messages",
+    "meta",
+    "settings",
+];
 
 const INSUFFICIENT_PRIVILEGE: &str = "SQLSTATE 42501";
 const UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
@@ -67,10 +79,10 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     let mut migrator = workspace.migrator()?;
     migrate(&mut migrator, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 1);
+    assert_eq!(CURRENT_VERSION, 2);
     assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("1"),
-        "meta does not record PostgreSQL schema version 1"
+        first.get("postgres_schema").map(String::as_str) == Some("2"),
+        "meta does not record PostgreSQL schema version 2"
     );
     assert!(
         first.get("sqlite_schema").map(String::as_str) == Some("43"),
@@ -92,6 +104,81 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
         meta(&mut migrator, &workspace.schema)? == first,
         "a second migration changed meta"
     );
+    Ok(())
+}
+
+#[test]
+fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = Workspace::new()?;
+    let mut migrator = workspace.migrator()?;
+    let schema = &workspace.schema;
+    let store_id = StoreId::new().to_string();
+    let mut setup = migrator
+        .transaction()
+        .map_err(safe("start version 1 setup"))?;
+    setup
+        .batch_execute(&format!(
+            "SET LOCAL search_path TO {schema}, pg_catalog, pg_temp"
+        ))
+        .map_err(safe("set the version 1 search path"))?;
+    setup
+        .batch_execute(include_str!("../../migrations/0001_replica_inputs.sql"))
+        .map_err(safe("apply migration 0001"))?;
+    setup
+        .execute(
+            "INSERT INTO meta (key, value) VALUES ('postgres_schema', '1'), ('store_id', $1)",
+            &[&store_id],
+        )
+        .map_err(safe("write version 1 metadata"))?;
+    setup
+        .batch_execute(&insert_agent(schema, "agent_a", "Alice", 1))
+        .map_err(safe("insert a version 1 agent"))?;
+    setup
+        .batch_execute(
+            "INSERT INTO events (seq, tag, at, actor, actor_name, kind, data) \
+                VALUES (1, 1, 1, 'agent_a', 'Alice', 'agent_registered', '{}'); \
+             INSERT INTO messages (id, recipient, body, kind, created_at, data) \
+                VALUES ('message_a', 'agent_a', 'fixture message', 'message', 1, '{}'); \
+             INSERT INTO inbox_events (recipient, seq, tag, at, kind, data) \
+                VALUES ('agent_a', 1, 1, 1, 'message_received', '{}');",
+        )
+        .map_err(safe("insert version 1 replica rows"))?;
+    setup.commit().map_err(safe("commit version 1 setup"))?;
+
+    let replica_rows = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(agent)::text FROM {schema}.agents agent), \
+                                  (SELECT to_jsonb(event)::text FROM {schema}.events event), \
+                                  (SELECT to_jsonb(message)::text FROM {schema}.messages message), \
+                                  (SELECT to_jsonb(inbox)::text FROM {schema}.inbox_events inbox)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the replica rows"))?
+            .try_get(0)
+            .map_err(safe("read the replica rows"))
+    };
+    let before = replica_rows(&mut migrator)?;
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), "2".into());
+
+    for _ in 0..2 {
+        migrate(&mut migrator, schema)?;
+        assert!(
+            meta(&mut migrator, schema)? == expected_meta,
+            "migration did not update only the PostgreSQL schema version to 2"
+        );
+        assert!(
+            replica_rows(&mut migrator)? == before,
+            "migration changed existing replica rows"
+        );
+        assert!(
+            tables(&mut migrator, schema)? == PORTED,
+            "the upgraded workspace does not hold exactly the ported tables"
+        );
+    }
     Ok(())
 }
 
@@ -195,16 +282,16 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '2' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '3' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 2"))?;
+        .map_err(safe("set version 3"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&mut migrator, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 2 }),
+        result == Err(MigrateError::Newer { found: 3 }),
         "migration did not refuse the newer version"
     );
     assert!(
@@ -431,6 +518,14 @@ const EQUIVALENT: &[(&str, &str)] = &[
     ),
     ("redactedin0,1", "redacted=anyarray[0,1]"),
     (
+        "lanein'immediate','digest'",
+        "lane=anyarray['immediate','digest']",
+    ),
+    (
+        "statein'pending','retrying','in_flight'",
+        "state=anyarray['pending','retrying','in_flight']",
+    ),
+    (
         "json_extractdata,'$.data.message.ref.item'",
         "data#>>'{data,message,ref,item}'",
     ),
@@ -439,7 +534,7 @@ const EQUIVALENT: &[(&str, &str)] = &[
 /// SQLite `INTEGER PRIMARY KEY AUTOINCREMENT` columns that are PostgreSQL
 /// identity columns. `events.seq` is not one: the writer assigns it, so a
 /// rollback leaves no gap.
-const IDENTITY: &[(&str, &str)] = &[("messages", "seq")];
+const IDENTITY: &[(&str, &str)] = &[("messages", "seq"), ("deliveries", "seq")];
 
 /// One table as sorted fact lines, by kind (columns keep their order).
 type Facts = BTreeMap<&'static str, Vec<String>>;

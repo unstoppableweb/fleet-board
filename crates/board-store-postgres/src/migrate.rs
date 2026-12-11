@@ -10,10 +10,13 @@ use board_core::StoreId;
 use postgres::{Client, IsolationLevel, error::SqlState};
 
 /// The migrations, in order. The number is the schema version after it.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_replica_inputs.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_replica_inputs.sql")),
+    (2, include_str!("../migrations/0002_operational_tables.sql")),
+];
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = 1;
+pub const CURRENT_VERSION: i64 = 2;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
