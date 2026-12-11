@@ -348,7 +348,7 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
             Some((_, false)) => {}
         }
     }
-    db::member(mutation.conn, mutation.ctx, item.card.board_id)?;
+    crate::operations::item_member(mutation, item.card.board_id)?;
     crate::operations::precondition(
         &item.card,
         Precondition {

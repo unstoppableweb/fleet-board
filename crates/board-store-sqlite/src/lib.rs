@@ -553,10 +553,38 @@ impl SqliteStore {
         let ctx = ctx.clone();
         let store_id = self.store_id;
         let writer_clock = self.writer_clock.clone();
+        let target = board_store::write_scope::target();
+        let references = board_store::write_scope::references();
         let (reply, receive) = oneshot::channel();
         let work = Box::new(move |conn: &Connection, admin_grants_only| {
             db::authorize_write(conn, &ctx)?;
+            let member = match &ctx.actor {
+                board_core::ActorRef::Agent { agent, .. } if admin_grants_only => Some(agent.id),
+                _ => None,
+            };
+            if let Some(member) = member {
+                db::authorize_hosted_target(conn, member, target.as_ref())?;
+                for (reference, board) in &references.boards {
+                    if queries::hosted_board(conn, reference, member)? != *board {
+                        return Err(StoreError::NotFound { what: "board" });
+                    }
+                }
+                for (reference, item) in &references.items {
+                    if queries::hosted_item(conn, reference, member)? != *item {
+                        return Err(StoreError::NotFound { what: "item" });
+                    }
+                }
+            }
             if let Some(outcome) = db::replay(conn, &ctx)? {
+                if let (Some(member), Some(identity)) = (member, &ctx.idempotency) {
+                    db::authorize_hosted_replay(
+                        conn,
+                        member,
+                        &identity.method,
+                        &outcome.value,
+                        target.as_ref(),
+                    )?;
+                }
                 return Ok(outcome);
             }
             let now_at_write = ctx.now.max(writer_clock.now());
@@ -1354,6 +1382,18 @@ pub mod test_support {
     use std::sync::Arc;
 
     pub use crate::CommitProbe;
+
+    tokio::task_local! {
+        pub(crate) static MEMBER_READ_PROBE: Arc<dyn Fn() + Send + Sync>;
+    }
+
+    /// Installs a per-call hook between named-board resolution and scoped projection.
+    pub async fn interleave_member_read<F: std::future::Future>(
+        probe: Arc<dyn Fn() + Send + Sync>,
+        read: F,
+    ) -> F::Output {
+        MEMBER_READ_PROBE.scope(probe, read).await
+    }
 
     /// Sets (or clears) a callback that the writer thread calls after each
     /// committed batch, before it publishes the batch's events and returns

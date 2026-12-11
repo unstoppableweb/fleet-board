@@ -2650,6 +2650,183 @@ pub(crate) fn board_input(slug: &str) -> Result<NewBoard, Box<dyn std::error::Er
     })
 }
 
+#[tokio::test]
+async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("activation.db");
+    let store = SqliteStore::open(&path)?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(&admin, board_input("audited")?)
+        .await?
+        .value
+        .board
+        .id;
+    let retained = fixture_actor(&store, "retained", 12, 10).await?;
+    let removed = fixture_actor(&store, "removed", 13, 10).await?;
+    for actor in [&retained, &removed] {
+        store
+            .join_board(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    ..admin.clone()
+                },
+                board,
+            )
+            .await?;
+    }
+    let retained = retained.id().ok_or("missing retained agent")?;
+    let removed = removed.id().ok_or("missing removed agent")?;
+    store
+        .remove_member(&admin, board, board_core::AgentLookup::Id(removed), false)
+        .await?;
+    let cursor = store.head().await?;
+    store.close().await?;
+
+    let store = SqliteStore::open(&path)?;
+    store.set_admin_grants_only(true);
+    assert_eq!(store.head().await?, cursor);
+    assert_eq!(
+        store
+            .get_board_for_member(board, retained)
+            .await?
+            .value
+            .board
+            .id,
+        board
+    );
+    assert!(matches!(
+        store.get_board_for_member(board, removed).await,
+        Err(StoreError::Conflict(
+            board_core::ConflictReason::NotAMember { .. }
+        ))
+    ));
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let store = SqliteStore::open(&temp.path().join("snapshot.db"))?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(&admin, board_input("before-move")?)
+        .await?
+        .value
+        .board
+        .id;
+    let destination = store
+        .create_board(&admin, board_input("after-move")?)
+        .await?
+        .value
+        .board
+        .id;
+    let reader = fixture_actor(&store, "snapshot-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Before move")?, None)
+        .await?
+        .value
+        .item;
+    let alias = format!("before-move#{}", item.number).parse()?;
+    for body in ["First", "Second"] {
+        store
+            .add_comment(
+                &admin,
+                item.id,
+                CommentBody::parse(body)?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let first = store
+        .list_comments_for_member(&alias, PageRequest::new(Some(1), None)?, false, reader)
+        .await?;
+    let page = PageRequest::new(Some(1), first.next)?;
+    let (item_ready, recv_item) = tokio::sync::oneshot::channel();
+    let (comments_ready, recv_comments) = tokio::sync::oneshot::channel();
+    let (release_item, wait_item) = std::sync::mpsc::channel();
+    let (release_comments, wait_comments) = std::sync::mpsc::channel();
+    let probe = |ready: tokio::sync::oneshot::Sender<()>,
+                 wait: std::sync::mpsc::Receiver<()>|
+     -> Arc<dyn Fn() + Send + Sync> {
+        let gate = std::sync::Mutex::new(Some((ready, wait)));
+        Arc::new(move || {
+            let Ok(mut gate) = gate.lock() else {
+                return;
+            };
+            if let Some((ready, wait)) = gate.take() {
+                let _ = ready.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        })
+    };
+    let project_detail = test_support::interleave_member_read(
+        probe(item_ready, wait_item),
+        store.get_item_for_member(&alias, reader),
+    );
+    let project_page = test_support::interleave_member_read(
+        probe(comments_ready, wait_comments),
+        store.list_comments_for_member(&alias, page.clone(), false, reader),
+    );
+    let revoke_and_move = async {
+        recv_item.await?;
+        recv_comments.await?;
+        store
+            .remove_member(&admin, board, board_core::AgentLookup::Id(reader), false)
+            .await?;
+        store
+            .move_item_board(
+                &admin,
+                item.id,
+                destination,
+                None,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )
+            .await?;
+        release_item.send(())?;
+        release_comments.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (detail, comments, changed) = tokio::join!(project_detail, project_page, revoke_and_move);
+    changed?;
+    assert_eq!(detail?.value.card.board_id, board);
+    assert_eq!(comments?.items.len(), 1);
+    assert!(matches!(
+        store.get_item_for_member(&alias, reader).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        store
+            .list_comments_for_member(&alias, page, false, reader)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    store.close().await?;
+    Ok(())
+}
+
 /// SQL itself keeps a board's current slug from being another board's alias:
 /// writes that bypass `save_board` are refused, and a
 /// clash on the alias primary key maps to `slug_reserved`, never `internal`.

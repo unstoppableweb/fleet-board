@@ -2124,85 +2124,59 @@ async fn member_scoped_queries(
     use board_core::filter::Grouping;
 
     let reader = context_as(store, "query-scope-reader", 3).await?;
-    let hidden = store
-        .create_item(
-            admin,
-            item_input(
-                hidden_board,
-                None,
-                "Hidden task",
-                Position::Bottom,
-                None,
-                None,
-            )?,
-            None,
-        )
-        .await?
-        .value
-        .item;
-    let mut input = item_input(
-        visible_board,
-        None,
-        "Visible task",
-        Position::Bottom,
-        None,
-        None,
-    )?;
-    input.dependencies.push(task_id(hidden.id)?);
-    let visible = store.create_item(admin, input, None).await?.value.item;
+    let member = reader
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing member"))?;
+    let input = |board, title| item_input(board, None, title, Position::Bottom, None, None);
+    let hidden = input(hidden_board, "Hidden task")?;
+    let hidden = store.create_item(admin, hidden, None).await?.value.item;
+    let mut visible = input(visible_board, "Visible task")?;
+    visible.dependencies.push(task_id(hidden.id)?);
+    let visible = store.create_item(admin, visible, None).await?.value.item;
+    let duplicate = board_core::input::MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: Precondition::default(),
+    };
     store
-        .mark_duplicate(
-            admin,
-            visible.id,
-            hidden.id,
-            board_core::input::MarkDuplicate {
-                repoint_deps: false,
-                message: None,
-                precondition: Precondition::default(),
-            },
-        )
+        .mark_duplicate(admin, visible.id, hidden.id, duplicate)
         .await?;
     let full = store.get_item(visible.id).await?.value.card;
     assert!(full.duplicate_of.is_some());
     assert_eq!(full.dep_count, Some(1));
     assert_eq!(full.open_deps, Some(1));
 
+    let names = [
+        visible.id.to_string(),
+        hidden.id.to_string(),
+        "cat-mike#1".into(),
+    ];
     let scope = CatalogQuery {
         boards: None,
-        member: reader.actor.id(),
+        member: Some(member),
         statuses: false,
         labels: false,
-        item_names: [
-            visible.id.to_string(),
-            hidden.id.to_string(),
-            "cat-mike#1".into(),
-        ]
-        .into_iter()
-        .collect(),
+        item_names: names.into_iter().collect(),
+    };
+    let first = PageRequest::first;
+    let assert_card = |card: &ItemCard| {
+        let links = (card.duplicate_of, card.dep_count, card.open_deps);
+        assert_eq!(card.id, visible.id);
+        assert_eq!(links, (None, None, None));
+    };
+    let search = ItemSearch {
+        title: Some(board_core::TitleQuery::parse("task")?),
+        ..ItemSearch::default()
     };
     for granted in [false, true] {
         if granted {
             store.join_board(&reader, visible_board).await?;
         }
-        let member = reader
-            .actor
-            .id()
-            .ok_or_else(|| internal("missing member"))?;
-        let search = FindItemsQuery::from_search(ItemSearch {
-            title: Some(board_core::TitleQuery::parse("task")?),
-            ..ItemSearch::default()
-        });
-        let found = store
-            .find_items_for_member(search, PageRequest::first(), member)
-            .await?;
+        let find = FindItemsQuery::from_search(search.clone());
+        let found = store.find_items_for_member(find, first(), member).await?;
         assert_eq!(found.items.len(), usize::from(granted));
-        if let Some(card) = found.items.first() {
-            assert_eq!(card.id, visible.id);
-            assert_eq!(
-                (card.duplicate_of, card.dep_count, card.open_deps),
-                (None, None, None)
-            );
-        }
+        found.items.iter().for_each(assert_card);
         let visible_id = visible.id;
         let resolve_scope = move |catalog: ScopeCatalog, filter| {
             assert_eq!(catalog.boards.len(), usize::from(granted));
@@ -2224,78 +2198,59 @@ async fn member_scoped_queries(
             ("is:blocked", false),
             ("-is:blocked", granted),
         ] {
-            let resolved = resolve(&Catalog::new(None, Timestamp(0)), text)?;
-            let flat_filter = resolved.clone();
+            let filter = resolve(&Catalog::new(None, Timestamp(0)), text)?;
+            let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
+            let query = resolver(filter.clone());
+            let group_query = resolver(filter.clone());
+            let facet_query = resolver(filter);
+            let flat = move |catalog| Ok(query(catalog));
             let flat = store
-                .query_items_in_scope(
-                    scope.clone(),
-                    Box::new(move |catalog| Ok(resolve_scope(catalog, flat_filter))),
-                    PageRequest::first(),
-                )
+                .query_items_in_scope(scope.clone(), Box::new(flat), first())
                 .await
                 .map_err(internal)?;
-            let group_filter = resolved.clone();
+            let group = move |catalog| {
+                Ok(GroupQuery {
+                    query: group_query(catalog),
+                    group_by: Grouping::Board,
+                    sub_group_by: None,
+                })
+            };
             let grouped = store
-                .query_groups_in_scope(
-                    scope.clone(),
-                    Box::new(move |catalog| {
-                        Ok(GroupQuery {
-                            query: resolve_scope(catalog, group_filter),
-                            group_by: Grouping::Board,
-                            sub_group_by: None,
-                        })
-                    }),
-                    PageRequest::first(),
-                )
+                .query_groups_in_scope(scope.clone(), Box::new(group), first())
                 .await
                 .map_err(internal)?;
+            let facet = move |catalog| {
+                Ok(FacetQuery {
+                    query: facet_query(catalog),
+                    property: Grouping::Board,
+                })
+            };
             let facets = store
-                .facet_counts_in_scope(
-                    scope.clone(),
-                    Box::new(move |catalog| {
-                        Ok(FacetQuery {
-                            query: resolve_scope(catalog, resolved),
-                            property: Grouping::Board,
-                        })
-                    }),
-                )
+                .facet_counts_in_scope(scope.clone(), Box::new(facet))
                 .await
                 .map_err(internal)?;
             assert_eq!(flat.items.len(), usize::from(matches), "{text}");
             assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
             assert_eq!(facets.values.len(), usize::from(granted), "{text}");
             assert_eq!(facets.total, u64::from(matches), "{text}");
-            assert_eq!(
-                facets.hidden_by_filters,
-                u64::from(granted && !matches),
-                "{text}"
-            );
+            let hidden = u64::from(granted && !matches);
+            assert_eq!(facets.hidden_by_filters, hidden, "{text}");
             if granted {
                 assert_eq!(grouped.groups[0].total, u64::from(matches));
                 assert_eq!(grouped.groups[0].items, flat.items);
                 assert_eq!(facets.values[0].key, visible_board.to_string());
                 assert_eq!(facets.values[0].count, u64::from(matches));
             }
-            if matches {
-                let card = &flat.items[0];
-                assert_eq!(card.id, visible.id);
-                assert!(card.duplicate_of.is_none());
-                assert!(card.dep_count.is_none());
-                assert!(card.open_deps.is_none());
-            }
+            flat.items.iter().for_each(assert_card);
         }
         if granted {
             let mut list = super::boards_items::scoped_item_list(visible_board);
             for blocked in [true, false] {
                 list.blocked = Some(blocked);
-                let local = store.list_items(list.clone(), PageRequest::first()).await?;
+                let local = store.list_items(list.clone(), first()).await?;
+                let refs = crate::ItemListRefs::default();
                 let scoped = store
-                    .list_items_for_member(
-                        list.clone(),
-                        crate::ItemListRefs::default(),
-                        PageRequest::first(),
-                        member,
-                    )
+                    .list_items_for_member(list.clone(), refs, first(), member)
                     .await?;
                 assert_eq!(local.items.len(), usize::from(blocked));
                 assert_eq!(scoped.items.len(), usize::from(!blocked));

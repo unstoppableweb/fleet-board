@@ -38,6 +38,7 @@ pub use inbox::*;
 pub mod commit_note;
 #[cfg(feature = "conformance")]
 pub mod conformance;
+pub mod write_scope;
 
 /// Capacity of the bounded store event feed.
 pub const EVENT_FEED_CAPACITY: usize = 4_096;
@@ -927,6 +928,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         now: Timestamp,
     ) -> Result<Option<StoredResult>, StoreError>;
 
+    /// Looks up a replay under the hosted write scope, including credential and target checks.
+    async fn lookup_scoped_idempotency(
+        &self,
+        ctx: &WriteCtx,
+    ) -> Result<Option<StoredResult>, StoreError> {
+        let _ = ctx;
+        Err(StoreError::Unavailable(
+            "hosted replays are not supported by this store".into(),
+        ))
+    }
+
     /// Returns the method of a live idempotency row without decoding its result.
     async fn idempotency_method(
         &self,
@@ -1070,14 +1082,6 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         agent: AgentId,
         page: PageRequest,
     ) -> Result<Page<board_core::BoardWatch>, StoreError>;
-    /// Looks up one board membership by key, without listing members.
-    /// Returns false if there is no membership row for the board and agent.
-    async fn is_board_member(&self, board: BoardId, agent: AgentId) -> Result<bool, StoreError> {
-        let _ = (board, agent);
-        Err(StoreError::Unavailable(
-            "board membership lookup is not supported by this store".into(),
-        ))
-    }
     /// Lists board members by agent id. It has no reader, so no member
     /// carries a `delivery` summary.
     async fn list_members(
@@ -2598,6 +2602,9 @@ impl ItemSearch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ForbiddenReason {
+    /// An administrator must make hosted membership changes.
+    #[error("an administrator must change board membership")]
+    MembershipGrantRequired,
     /// The caller is a board member but lacks administrator privileges.
     #[error("board {board} requires an admin")]
     AdminRequired {

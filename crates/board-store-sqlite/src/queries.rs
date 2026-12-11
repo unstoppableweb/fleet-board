@@ -15,7 +15,6 @@ use board_store::{
 };
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) fn resolve_board(conn: &Connection, reference: &BoardRef) -> Result<BoardId> {
@@ -63,10 +62,47 @@ pub(crate) fn status(
         .ok_or(StoreError::NotFound { what: "status" })
 }
 pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
-    resolve_item(conn, reference, None)
+    item_lookup(conn, reference, None)
 }
 
-fn resolve_item(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
+pub(crate) use item_for_member as hosted_item;
+
+pub(crate) fn hosted_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: AgentId,
+) -> Result<BoardId> {
+    resolve_board(conn, reference)
+        .and_then(|board| {
+            db::require_board_member(conn, board, member)?;
+            Ok(board)
+        })
+        .map_err(|error| hosted_target_error(error, "board"))
+}
+
+pub(crate) fn hosted_target_error(error: StoreError, what: &'static str) -> StoreError {
+    match error {
+        StoreError::NotFound { .. }
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what }
+        }
+        error => error,
+    }
+}
+
+fn item_reference_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: Option<AgentId>,
+) -> Result<BoardId> {
+    let board = resolve_board(conn, reference)?;
+    if let Some(member) = member {
+        db::require_board_member(conn, board, member)?;
+    }
+    Ok(board)
+}
+
+fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
     if let ItemRef::Id(id) = reference {
         if member.is_none() {
             let _: ItemDetail = db::one(conn, "items", id, "item")?;
@@ -77,10 +113,7 @@ fn resolve_item(conn: &Connection, reference: &ItemRef, member: Option<AgentId>)
         // The board resolves as every ref's does (`resolve_board`); the
         // number then falls back to a moved task's alias in one statement,
         // so a concurrent move can't fall between the two lookups.
-        let board = resolve_board(conn, board)?;
-        if let Some(member) = member {
-            db::require_board_member(conn, board, member)?;
-        }
+        let board = item_reference_board(conn, board, member)?;
         let number = i64::try_from(*number).map_err(db::invalid)?;
         let id: Option<String> = conn
             .query_row(
@@ -97,10 +130,7 @@ fn resolve_item(conn: &Connection, reference: &ItemRef, member: Option<AgentId>)
             .map_err(db::invalid);
     }
     if let ItemRef::Key(board, key) = reference {
-        let board = resolve_board(conn, board)?;
-        if let Some(member) = member {
-            db::require_board_member(conn, board, member)?;
-        }
+        let board = item_reference_board(conn, board, member)?;
         let id: Option<String> = conn
             .query_row(
                 "SELECT COALESCE(\
@@ -124,13 +154,9 @@ pub(crate) fn item_for_member(
     reference: &ItemRef,
     member: AgentId,
 ) -> Result<ItemId> {
-    let id = resolve_item(conn, reference, Some(member)).map_err(|error| match error {
-        StoreError::NotFound { .. }
-        | StoreError::Invalid(_)
-        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
-            StoreError::NotFound { what: "item" }
-        }
-        error => error,
+    let id = item_lookup(conn, reference, Some(member)).map_err(|error| match error {
+        StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
+        error => hosted_target_error(error, "item"),
     })?;
     if conn
         .prepare_cached(
@@ -649,18 +675,41 @@ pub(crate) fn item_detail(
     detail.mentions = db::item_mentions(conn, id)?;
     detail.subscribers = db::item_subscribers(conn, id)?;
     detail.relations = item_relations(conn, id)?;
+    if let Some(member) = member {
+        let visible = |item: &RelatedItem| db::is_board_member(conn, item.board_id, member);
+        detail.relations.related = visible_relations(detail.relations.related, visible)?;
+        detail.relations.duplicates = visible_relations(detail.relations.duplicates, visible)?;
+        if let Some(canonical) = &detail.relations.duplicate_of
+            && !visible(canonical)?
+        {
+            detail.relations.duplicate_of = None;
+        }
+        detail.card.duplicate_of =
+            detail
+                .relations
+                .duplicate_of
+                .as_ref()
+                .map(|item| board_core::DuplicateOf {
+                    id: item.id,
+                    board_id: item.board_id,
+                    number: item.number,
+                });
+    }
     if let ItemId::Task(task) = id {
+        let member_id = member.map(|agent| agent.to_string());
         let mut statement = conn
             .prepare(
                 "SELECT i.data,s.category,b.id,b.slug FROM task_deps d
                  JOIN items i ON i.id=d.depends_on
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.task=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.task=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -706,11 +755,13 @@ pub(crate) fn item_detail(
                  JOIN items i ON i.id=d.task
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.depends_on=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.depends_on=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -750,68 +801,10 @@ pub(crate) fn item_detail(
             });
         }
     }
-    if let Some(member) = member {
-        redact_item_links(conn, &mut detail, member)?;
-    }
-    Ok(detail)
-}
-
-fn redact_item_links(conn: &Connection, detail: &mut ItemDetail, member: AgentId) -> Result<()> {
-    let home = detail.card.board_id;
-    let foreign: BTreeSet<_> = detail
-        .relations
-        .duplicate_of
-        .iter()
-        .chain(&detail.relations.duplicates)
-        .chain(&detail.relations.related)
-        .map(|item| item.board_id)
-        .chain(detail.card.duplicate_of.iter().map(|item| item.board_id))
-        .chain(
-            detail
-                .dependencies
-                .iter()
-                .chain(&detail.dependents)
-                .filter_map(|dependency| dependency.board.as_ref().map(|board| board.id)),
-        )
-        .filter(|board| *board != home)
-        .collect();
-    let mut hidden = BTreeSet::new();
-    for board in foreign {
-        if !db::is_board_member(conn, board, member)? {
-            hidden.insert(board);
-        }
-    }
-    let visible = |board| !hidden.contains(&board);
-    detail.card.duplicate_of = detail
-        .card
-        .duplicate_of
-        .filter(|item| visible(item.board_id));
-    detail.relations.duplicate_of = detail
-        .relations
-        .duplicate_of
-        .take()
-        .filter(|item| visible(item.board_id));
-    detail
-        .relations
-        .duplicates
-        .retain(|item| visible(item.board_id));
-    detail
-        .relations
-        .related
-        .retain(|item| visible(item.board_id));
-    let dependency_visible = |dependency: &board_core::DependencyRef| {
-        dependency
-            .board
-            .as_ref()
-            .is_none_or(|board| visible(board.id))
-    };
-    let count = detail.dependencies.len();
-    detail.dependencies.retain(dependency_visible);
-    detail.dependents.retain(dependency_visible);
-    if detail.dependencies.len() != count {
-        let has_dependencies = !detail.dependencies.is_empty();
-        detail.card.dep_count = has_dependencies.then_some(detail.dependencies.len() as u64);
-        detail.card.open_deps = has_dependencies.then(|| {
+    if member.is_some() {
+        detail.card.dep_count =
+            (!detail.dependencies.is_empty()).then_some(detail.dependencies.len() as u64);
+        detail.card.open_deps = detail.card.dep_count.map(|_| {
             detail
                 .dependencies
                 .iter()
@@ -819,7 +812,7 @@ fn redact_item_links(conn: &Connection, detail: &mut ItemDetail, member: AgentId
                 .count() as u64
         });
     }
-    Ok(())
+    Ok(detail)
 }
 
 pub(crate) fn redact_card_links(
@@ -855,6 +848,20 @@ pub(crate) fn redact_card_links(
         card.open_deps = (count != 0).then_some(open);
     }
     Ok(())
+}
+
+fn visible_relations(
+    items: impl IntoIterator<Item = RelatedItem>,
+    visible: impl Fn(&RelatedItem) -> Result<bool>,
+) -> Result<Vec<RelatedItem>> {
+    items
+        .into_iter()
+        .filter_map(|item| match visible(&item) {
+            Ok(true) => Some(Ok(item)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
 }
 
 pub(crate) fn related_item(conn: &Connection, id: ItemId) -> Result<RelatedItem> {
