@@ -103,6 +103,8 @@ before.
   item there once nothing is unsaved; a restored store remounts it.
 - **The item's properties** fold under its title when the pane is 900 px
   wide or less, as the task page does on a window of that width.
+- **Project tabs** change the content of the pane. The waiting address,
+  selected row and list scroll stay in place.
 - **Below 768 px** there is one column: the list, or the selected item.
   Back or Esc returns to the list, also while the address shows an item the
   pane cannot open (loading, failed, or not waiting on the viewer).
