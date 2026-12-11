@@ -43,4 +43,7 @@ names its tables with the workspace schema. Besides read access, the store
 needs `INSERT`, `UPDATE` and `DELETE` on `agents`, `events`, `idempotency`,
 `boards`, `board_aliases`, `board_members`, `statuses` and
 `instruction_revisions`. Grant them by name. Run `open` off Tokio worker
-threads. Store errors hold the SQLSTATE only, never server text.
+threads. Store errors hold the SQLSTATE only, never server text. The store
+drops server notices, and the driver's debug log shows each bind value as
+`<hidden>`. Every connection, also one that opens again after a loss, must
+show the same `store_id`.

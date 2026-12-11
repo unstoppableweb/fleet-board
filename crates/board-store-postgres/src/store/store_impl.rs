@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -71,15 +72,19 @@ impl Store for PgStore {
         })
         .await
     }
-    // shortcut: no time budget or query permit yet; add them with the
-    // `query_items` reads.
     async fn events_after_budgeted(
         &self,
         cursor: &Cursor,
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>, StoreError> {
-        self.events_after(cursor, filter, limit).await
+        let (cursor, filter) = (*cursor, filter.clone());
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |c, store| {
+            db::check_cursor(c, store, &cursor)?;
+            db::events(c, cursor.seq.0, &filter, limit)
+        })
+        .await
     }
     async fn lookup_idempotency(
         &self,

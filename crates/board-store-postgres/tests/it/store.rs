@@ -1,13 +1,23 @@
 //! `PgStore` on a disposable workspace: the backend-neutral conformance
 //! cases that this backend implements so far, slug conflicts from the slug
-//! guard, idempotent replay, workspace isolation and the event order of two
-//! handles that write at the same time.
+//! guard, idempotent replay, workspace isolation, the event order of two
+//! handles that write at the same time, session recovery, read budgets and
+//! driver logs.
 
-use std::{error::Error, future::Future, sync::Arc};
+use std::{
+    collections::HashSet,
+    error::Error,
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender},
+    },
+    thread,
+};
 
 use board_core::{
-    ActorRef, AgentKind, AgentName, BoardRef, BoardSlug, ConflictReason, Fingerprint,
-    IdempotencyKey, NewAgent, PageRequest, Seq, Timestamp, TokenDigest,
+    ActorRef, AgentKind, AgentName, BoardRef, BoardSlug, ConflictReason, EventBody, Fingerprint,
+    IdempotencyKey, NewAgent, PageRequest, Seq, StoreId, Timestamp, TokenDigest,
     input::{BoardPatch, NewBoard},
 };
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
@@ -27,7 +37,7 @@ fn workspace() -> Result<(Workspace, PgStore), Box<dyn Error>> {
 
 /// Runs `case` on a Tokio runtime. The sync clients connect and close on
 /// this thread, outside the runtime.
-fn run<F: Future<Output = TestResult>>(case: F) -> TestResult {
+fn run<T, F: Future<Output = Result<T, Box<dyn Error>>>>(case: F) -> Result<T, Box<dyn Error>> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -207,40 +217,257 @@ async fn store_board(
     Ok(store.create_board(ctx, board(slug)?).await?.value.board.id)
 }
 
-/// Two handles on one workspace stand for two processes. Their writes
-/// interleave, and the log still has one event per number, in commit order.
+type Ready = Sender<Result<(), Option<String>>>;
+
+/// Holds a lock on the workspace's `events` in another session as the
+/// runtime role, until the returned sender sends or drops.
+fn hold_events_lock(
+    workspace: &Workspace,
+    mode: &'static str,
+) -> Result<Sender<()>, Box<dyn Error>> {
+    let (config, schema) = (workspace.runtime_config(), workspace.schema.clone());
+    let (ready, locked) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        if let Err(error) = lock_events(&config, &schema, mode, &ready, &released) {
+            let _ = ready.send(Err(error.code().map(|code| code.code().to_owned())));
+        }
+    });
+    locked
+        .recv()?
+        .map_err(|code| format!("lock refused ({code:?})"))?;
+    Ok(release)
+}
+
+fn lock_events(
+    config: &postgres::Config,
+    schema: &str,
+    mode: &str,
+    ready: &Ready,
+    released: &mpsc::Receiver<()>,
+) -> Result<(), postgres::Error> {
+    let mut client = config.connect(NoTls)?;
+    let mut tx = client.transaction()?;
+    tx.batch_execute(&format!("LOCK TABLE ONLY {schema}.events IN {mode} MODE"))?;
+    let _ = ready.send(Ok(()));
+    let _ = released.recv();
+    tx.rollback()
+}
+
+#[test]
+fn concurrent_event_order_contract() -> TestResult {
+    conformance_case(conformance::concurrent_event_order_contract)
+}
+
+/// Two handles on one workspace stand for two processes. While another
+/// session holds the write lock, no write commits and no event shows; then
+/// every board commits, with one event per number in commit order.
 #[test]
 fn two_writers_keep_one_event_order() -> TestResult {
     let (workspace, first) = workspace()?;
     let second = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+    // Borrowed: the fixture connects when it drops, so it drops outside the runtime.
+    let workspace = &workspace;
     run(async move {
         let first: Arc<dyn Store> = Arc::new(first);
         let second: Arc<dyn Store> = Arc::new(second);
         let ctx = agent(first.as_ref(), "writer").await?;
-        let mut tasks = Vec::new();
+        let start = first.head().await?;
+        let release = hold_events_lock(workspace, "SHARE ROW EXCLUSIVE")?;
+        let mut writes = tokio::task::JoinSet::new();
         for n in 0..16 {
             let store = Arc::clone(if n % 2 == 0 { &first } else { &second });
             let ctx = ctx.clone();
-            tasks.push(tokio::spawn(async move {
-                store
-                    .create_board(&ctx, board(&format!("race-{n}"))?)
-                    .await?;
-                Ok::<_, Box<dyn Error + Send + Sync>>(())
-            }));
+            writes
+                .spawn(async move { store.create_board(&ctx, board(&format!("race-{n}"))?).await });
         }
-        for task in tasks {
-            task.await?.map_err(|e| e.to_string())?;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            second.head().await?,
+            start,
+            "a write committed under the lock"
+        );
+        drop(release);
+        let mut created = HashSet::new();
+        while let Some(write) = writes.join_next().await {
+            created.insert(write??.value.board.id);
         }
-        let start = board_core::Cursor::start(first.store_id());
+        assert_eq!(created.len(), 16);
         let events = first
             .events_after(&start, &EventFilter::default(), 500)
             .await?;
         let seqs: Vec<u64> = events.iter().map(|event| event.seq.0).collect();
-        assert_eq!(seqs, (1..=u64::try_from(seqs.len())?).collect::<Vec<_>>());
+        let from = start.seq.0 + 1;
+        assert_eq!(
+            seqs,
+            (from..from + u64::try_from(seqs.len())?).collect::<Vec<_>>()
+        );
+        let logged: HashSet<_> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::BoardCreated { board, .. } => Some(board.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(logged, created);
         assert_eq!(
             Some(second.head().await?.seq),
             events.last().map(|event| event.seq)
         );
         Ok(())
     })
+}
+
+/// Ends every session of the runtime role, as a server restart would.
+async fn end_sessions(admin: &Arc<Mutex<postgres::Client>>, role: String) -> TestResult {
+    let admin = Arc::clone(admin);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut admin = admin.lock().map_err(|e| e.to_string())?;
+        admin
+            .execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+                &[&role],
+            )
+            .map_err(|e| format!("terminate ({:?})", e.code()))?;
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// Calls `op` until it succeeds, at most `tries` times. Every failure must
+/// be `Unavailable`; the last one is returned when none succeeds.
+async fn until_ok<T, F: Future<Output = Result<T, StoreError>>>(
+    tries: usize,
+    mut op: impl FnMut() -> F,
+) -> Result<T, StoreError> {
+    let mut last = None;
+    for _ in 0..tries {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(StoreError::Unavailable(text)) => last = Some(StoreError::Unavailable(text)),
+            Err(other) => return Err(other),
+        }
+    }
+    Err(last.unwrap_or(StoreError::Internal("no try".into())))
+}
+
+/// A lost writer or reader session opens again and is validated again
+/// before its next use, and a workspace whose `store_id` changed is never
+/// served.
+#[test]
+fn lost_sessions_reconnect_and_revalidate() -> TestResult {
+    let (workspace, store) = workspace()?;
+    let admin = Arc::new(Mutex::new(workspace.admin()?));
+    let mut migrator = workspace.migrator()?;
+    let role = format!("{}_rt", workspace.schema);
+    let ctx = run(async {
+        let ctx = agent(&store, "recover").await?;
+        store_board(&store, &ctx, "before").await?;
+        end_sessions(&admin, role.clone()).await?;
+        // The first write after the loss can fail (its outcome is unknown);
+        // the next one reconnects.
+        until_ok(2, || async {
+            store.create_board(&ctx, board("after")?).await
+        })
+        .await?;
+        until_ok(2, || store.head()).await?;
+        Ok::<_, Box<dyn Error>>(ctx)
+    })?;
+    migrator.execute(
+        &format!(
+            "UPDATE {}.meta SET value = $1 WHERE key = 'store_id'",
+            workspace.schema
+        ),
+        &[&StoreId::new().to_string()],
+    )?;
+    run(async {
+        end_sessions(&admin, role.clone()).await?;
+        let write = until_ok(2, || async {
+            store.create_board(&ctx, board("refused")?).await
+        })
+        .await;
+        assert!(
+            matches!(&write, Err(StoreError::Unavailable(text)) if text.contains("store_id")),
+            "{write:?}"
+        );
+        let read = until_ok(3, || store.head()).await;
+        assert!(
+            matches!(&read, Err(StoreError::Unavailable(text)) if text.contains("store_id")),
+            "{read:?}"
+        );
+        Ok(())
+    })
+}
+
+/// A budgeted event read waits for a read share and runs only within its
+/// budget: `QueryBusy` before it starts, `QueryBudget` after.
+#[test]
+fn budgeted_event_reads_stop_at_the_budget() -> TestResult {
+    let (workspace, store) = workspace()?;
+    let start = board_core::Cursor::start(store.store_id());
+    let filter = EventFilter::default();
+    run(async {
+        let held = store.hold_query_permits().await?;
+        let busy = store.events_after_budgeted(&start, &filter, 10).await;
+        assert!(matches!(busy, Err(StoreError::QueryBusy(_))), "{busy:?}");
+        drop(held);
+        assert_eq!(
+            store.events_after_budgeted(&start, &filter, 10).await?,
+            Vec::new()
+        );
+        Ok(())
+    })?;
+    let release = hold_events_lock(&workspace, "ACCESS EXCLUSIVE")?;
+    let spent = run(async {
+        let spent = store.events_after_budgeted(&start, &filter, 10).await;
+        assert!(
+            matches!(spent, Err(StoreError::QueryBudget(_))),
+            "{spent:?}"
+        );
+        Ok(())
+    });
+    drop(release);
+    spent
+}
+
+/// The driver logs statements and bind values at debug level. The bind
+/// values show as hidden, so no name, digest or text reaches the log.
+#[test]
+fn driver_debug_logs_hold_no_bind_values() -> TestResult {
+    use std::fmt::Write as _;
+    struct Capture(Mutex<String>);
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if let Ok(mut text) = self.0.lock() {
+                let _ = writeln!(text, "{}", record.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    static CAPTURE: Capture = Capture(Mutex::new(String::new()));
+    log::set_logger(&CAPTURE).map_err(|e| e.to_string())?;
+    log::set_max_level(log::LevelFilter::Debug);
+    let (_workspace, store) = workspace()?;
+    run(async {
+        let ctx = agent(&store, "logged-agent-5c1e").await?;
+        let mut new = board("logged-board-5c1e")?;
+        new.name = "logged-name-5c1e".into();
+        store.create_board(&ctx, new).await?;
+        Ok(())
+    })?;
+    let text = CAPTURE.0.lock().map_err(|e| e.to_string())?.clone();
+    assert!(
+        text.contains("executing statement"),
+        "the driver logged no statement"
+    );
+    assert!(
+        text.contains("<hidden>"),
+        "the driver logged no bind values"
+    );
+    assert!(!text.contains("5c1e"), "a bind value reached the log");
+    Ok(())
 }

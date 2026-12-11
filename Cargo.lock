@@ -401,6 +401,8 @@ dependencies = [
  "board-core",
  "board-store",
  "board-store-sqlite",
+ "bytes",
+ "log",
  "postgres",
  "rand",
  "rusqlite",

@@ -4416,10 +4416,14 @@ the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
 `PgStore` has the first part of the trait so far: agent registration, lookup,
 listing and token rotation, settings reads, boards with renames and aliases,
-statuses, joining and leaving a board, the event log and idempotent replay. Each write takes a transaction-scoped advisory lock for its workspace
+statuses, joining and leaving a board, the event log and idempotent replay. Each write locks its workspace's `events` table in `SHARE ROW
+EXCLUSIVE` mode (only a role that can write that table can take the lock)
 before it reads the next `seq`, and runs again (at most five times) after a
 serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
-transaction. The feed carries only the events of the same handle until
+transaction; budgeted event reads use two of the five readers and a
+`statement_timeout`. A lost session opens again, and must show the same
+`store_id`, before its next use; a write whose session was lost is not run
+again. The feed carries only the events of the same handle until
 `LISTEN/NOTIFY` is added. The other methods return `internal` ("not yet
 implemented"), and so does a write that would send an inbox notice (an
 instructions change on a board with another active member).

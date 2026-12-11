@@ -10,6 +10,7 @@ mod store_impl;
 use std::{
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 use board_core::{Cursor, Event, StoreId};
@@ -19,7 +20,7 @@ use postgres::{
     tls::{MakeTlsConnect, TlsConnect},
 };
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use crate::open::{RuntimeOpenError, open_runtime};
 pub(crate) use db::{Conn, Mutation};
@@ -28,6 +29,9 @@ pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 
 /// The read connections of the pool.
 const READERS: usize = 5;
+/// The read connections that budgeted reads can hold at one time, so
+/// polling never takes every reader (as in the SQLite store).
+const QUERY_READERS: usize = 2;
 /// The tries of one write when PostgreSQL reports a serialization failure
 /// or a deadlock (SQLSTATE 40001 or 40P01).
 const WRITE_ATTEMPTS: u32 = 5;
@@ -50,6 +54,11 @@ struct Job {
     reply: oneshot::Sender<Result<Outcome>>,
 }
 
+/// Opens one session and validates its workspace. With `Some(id)`, a
+/// workspace with another `store_id` is refused.
+type Connector = Arc<dyn Fn(Option<StoreId>) -> Session + Send + Sync>;
+type Session = std::result::Result<(Client, StoreId), RuntimeOpenError>;
+
 /// The PostgreSQL implementation of the backend-neutral store contract,
 /// bound to one workspace schema and its `store_id`.
 pub struct PgStore {
@@ -59,8 +68,11 @@ pub struct PgStore {
     writer: Option<thread::JoinHandle<()>>,
     feed: broadcast::Sender<Arc<Event>>,
     inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
-    readers: Arc<Mutex<Vec<Client>>>,
+    connect: Connector,
+    /// One slot per reader; `None` is a session to open again.
+    readers: Arc<Pool>,
     permits: Arc<Semaphore>,
+    query_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -71,31 +83,27 @@ impl std::fmt::Debug for PgStore {
     }
 }
 
-/// Connects and sets the fixed search path. The error holds no server text.
-fn connect<T>(config: &Config, tls: T) -> std::result::Result<Client, RuntimeOpenError>
-where
-    T: MakeTlsConnect<Socket> + 'static + Send,
-    T::TlsConnect: Send,
-    T::Stream: Send,
-    <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
-{
-    let mut client = config
-        .connect(tls)
-        .map_err(|_| RuntimeOpenError::Database)?;
-    client
-        .batch_execute(SEARCH_PATH)
-        .map_err(|_| RuntimeOpenError::Database)?;
-    Ok(client)
+/// Whether a session can serve the next statement, checked after a
+/// failure: a terminated session can look open until it is used.
+fn alive(client: &mut Client) -> bool {
+    !client.is_closed() && client.is_valid(Duration::from_secs(2)).is_ok()
+}
+
+/// A session that was lost and could not be opened and validated again.
+fn lost(error: RuntimeOpenError) -> StoreError {
+    StoreError::Unavailable(format!("PostgreSQL session not restored: {error}"))
 }
 
 impl PgStore {
     /// Validates the workspace `schema` with [`open_runtime`], then opens the
-    /// writer and reader connections as the runtime role.
+    /// writer and reader connections as the runtime role. Each connection
+    /// is validated, and must have the same `store_id`. A lost connection
+    /// is opened and validated again before its next use.
     ///
     /// This call blocks: run it off Tokio worker threads. The runtime role
     /// needs read access to the workspace tables, and write access to the
     /// tables the store changes. With `expected`, a workspace with another
-    /// `store_id` is refused.
+    /// `store_id` is refused. Server notices are dropped, never logged.
     ///
     /// # Errors
     ///
@@ -108,27 +116,52 @@ impl PgStore {
         expected: Option<StoreId>,
     ) -> std::result::Result<Self, RuntimeOpenError>
     where
-        T: MakeTlsConnect<Socket> + Clone + 'static + Send,
+        T: MakeTlsConnect<Socket> + Clone + 'static + Send + Sync,
         T::TlsConnect: Send,
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let mut writer = connect(config, tls.clone())?;
-        let store_id = open_runtime(&mut writer, schema, expected)?;
-        let mut readers = Vec::with_capacity(READERS);
-        for _ in 1..READERS {
-            readers.push(connect(config, tls.clone())?);
-        }
-        readers.push(connect(config, tls)?);
+        let mut config = config.clone();
+        // The default callback logs the server's text.
+        config.notice_callback(|_| {});
+        let workspace = schema.to_owned();
+        let connect: Connector = Arc::new(move |expected: Option<StoreId>| -> Session {
+            let mut client = config
+                .connect(tls.clone())
+                .map_err(|_| RuntimeOpenError::Database)?;
+            client
+                .batch_execute(SEARCH_PATH)
+                .map_err(|_| RuntimeOpenError::Database)?;
+            let store_id = open_runtime(&mut client, &workspace, expected)?;
+            Ok((client, store_id))
+        });
+        let (mut writer, store_id) = connect.as_ref()(expected)?;
+        let readers = (0..READERS)
+            .map(|_| connect.as_ref()(Some(store_id)).map(|(client, _)| Some(client)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (sender, mut receiver) = mpsc::channel::<Job>(1024);
         let publisher = feed.clone();
+        let reconnect = Arc::clone(&connect);
         let writer = thread::Builder::new()
             .name("board-postgres-writer".into())
             .spawn(move || {
+                let mut stale = false;
                 while let Some(job) = receiver.blocking_recv() {
+                    // A write that lost its session is never run again here:
+                    // its commit outcome is unknown. The next job reconnects.
+                    if stale || writer.is_closed() {
+                        match reconnect.as_ref()(Some(store_id)) {
+                            Ok((client, _)) => writer = client,
+                            Err(error) => {
+                                let _ = job.reply.send(Err(lost(error)));
+                                continue;
+                            }
+                        }
+                    }
                     let result = (job.work)(&mut writer);
+                    stale = result.is_err() && !alive(&mut writer);
                     if let Ok(outcome) = &result {
                         for event in &outcome.events {
                             let _ = publisher.send(Arc::clone(event));
@@ -145,8 +178,10 @@ impl PgStore {
             writer: Some(writer),
             feed,
             inbox_feed,
+            connect,
             readers: Arc::new(Mutex::new(readers)),
             permits: Arc::new(Semaphore::new(READERS)),
+            query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
         })
     }
 
@@ -156,33 +191,69 @@ impl PgStore {
         &self,
         f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        let readers = Arc::clone(&self.readers);
+        self.lease(None, f).await
+    }
+
+    /// [`Self::read`] with a time budget, on a [`QUERY_READERS`] share. The
+    /// budget covers the permit waits (`QueryBusy`) and the statements
+    /// (`statement_timeout`, then `QueryBudget`).
+    async fn lease<T: Send + 'static>(
+        &self,
+        budget: Option<Duration>,
+        f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let deadline = budget.map(|budget| (budget, Instant::now() + budget));
+        let query_permit = match deadline {
+            Some(deadline) => Some(acquire(&self.query_permits, Some(deadline)).await?),
+            None => None,
+        };
+        let permit = acquire(&self.permits, deadline).await?;
+        let timeout_ms = deadline.map(|(_, at)| {
+            u64::try_from(at.saturating_duration_since(Instant::now()).as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
+        let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.connect));
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mut client = readers
-                .lock()
-                .map_err(|e| StoreError::Internal(e.to_string()))?
+        let result = tokio::task::spawn_blocking(move || {
+            let _permits = (permit, query_permit);
+            let slot = pool(&readers)?
                 .pop()
                 .ok_or_else(|| StoreError::Internal("read pool exhausted despite permit".into()))?;
-            let result = read_once(&mut client, &schema, store_id, f);
-            // A broken connection leaves the pool; the permit still limits
-            // the reads. shortcut: no reconnect, add one before boardd uses it.
-            if !client.is_closed() {
-                readers
-                    .lock()
-                    .map_err(|e| StoreError::Internal(e.to_string()))?
-                    .push(client);
-            }
+            let mut client = match slot.filter(|client| !client.is_closed()) {
+                Some(client) => client,
+                None => match connect.as_ref()(Some(store_id)) {
+                    Ok((client, _)) => client,
+                    Err(error) => {
+                        pool(&readers)?.push(None);
+                        return Err(lost(error));
+                    }
+                },
+            };
+            let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
+            let keep = if result.is_ok() {
+                !client.is_closed()
+            } else {
+                alive(&mut client)
+            };
+            pool(&readers)?.push(keep.then_some(client));
             result
         })
         .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        match (result, budget) {
+            (Err(StoreError::QueryBudget(_)), Some(budget)) => {
+                Err(StoreError::QueryBudget(format!(
+                    "the query used all of its time budget ({} ms); narrow the filter or the scope before you send it again",
+                    budget.as_millis()
+                )))
+            }
+            (Err(StoreError::QueryBudget(_)), None) => Err(StoreError::Unavailable(
+                "PostgreSQL statement canceled".into(),
+            )),
+            (result, _) => result,
+        }
     }
 
     /// Runs one write transaction on the writer thread: credential check,
@@ -235,10 +306,37 @@ impl PgStore {
     }
 }
 
+type Pool = Mutex<Vec<Option<Client>>>;
+
+fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, Vec<Option<Client>>>> {
+    readers
+        .lock()
+        .map_err(|e| StoreError::Internal(e.to_string()))
+}
+
+/// Waits for a permit, until the deadline when there is one.
+async fn acquire(
+    permits: &Arc<Semaphore>,
+    deadline: Option<(Duration, Instant)>,
+) -> Result<OwnedSemaphorePermit> {
+    let wait = Arc::clone(permits).acquire_owned();
+    let permit = match deadline {
+        Some((budget, at)) => tokio::time::timeout_at(at.into(), wait).await.map_err(|_| {
+            StoreError::QueryBusy(format!(
+                "the query waited {} ms for a free read connection and did not start; send the same request again after a short wait",
+                budget.as_millis()
+            ))
+        })?,
+        None => wait.await,
+    };
+    permit.map_err(|e| StoreError::Unavailable(e.to_string()))
+}
+
 fn read_once<T>(
     client: &mut Client,
     schema: &str,
     store_id: StoreId,
+    timeout_ms: Option<u64>,
     f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T>,
 ) -> Result<T> {
     let mut tx = client
@@ -247,9 +345,26 @@ fn read_once<T>(
         .read_only(true)
         .start()
         .map_err(db::error)?;
+    if let Some(ms) = timeout_ms {
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+            .map_err(db::error)?;
+    }
     let value = f(&mut Conn::new(&mut tx, schema), store_id)?;
     tx.commit().map_err(db::error)?;
     Ok(value)
+}
+
+#[cfg(feature = "pg-tests")]
+impl PgStore {
+    /// Holds every budgeted-read permit until the guard drops (tests only).
+    #[doc(hidden)]
+    pub async fn hold_query_permits(&self) -> Result<OwnedSemaphorePermit> {
+        let all = u32::try_from(QUERY_READERS).map_err(db::invalid)?;
+        Arc::clone(&self.query_permits)
+            .acquire_many_owned(all)
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))
+    }
 }
 
 impl Drop for PgStore {

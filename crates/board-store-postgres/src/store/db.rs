@@ -8,10 +8,11 @@ use board_core::{
     StoreId, Timestamp,
 };
 use board_store::{StoreError, WriteCtx};
+use bytes::BytesMut;
 use postgres::{
     Client, IsolationLevel, Row, Transaction,
     error::SqlState,
-    types::{FromSql, ToSql},
+    types::{Format, FromSql, IsNull, ToSql, Type},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -27,7 +28,9 @@ pub(crate) type Params<'p> = &'p [&'p (dyn ToSql + Sync)];
 )]
 pub(crate) fn error(error: postgres::Error) -> StoreError {
     let Some(code) = error.code().map(SqlState::code) else {
-        return if error.is_closed() {
+        let io = std::error::Error::source(&error)
+            .is_some_and(<dyn std::error::Error>::is::<std::io::Error>);
+        return if error.is_closed() || io {
             StoreError::Unavailable("PostgreSQL connection closed".into())
         } else {
             StoreError::Internal("PostgreSQL client error".into())
@@ -40,6 +43,8 @@ pub(crate) fn error(error: postgres::Error) -> StoreError {
     };
     match code {
         "40001" | "40P01" => StoreError::Unavailable(RETRY.into()),
+        // Only a budgeted read sets `statement_timeout` (`PgStore::lease`).
+        "57014" => StoreError::QueryBudget("PostgreSQL statement timeout".into()),
         "55P03" | "53300" => StoreError::Unavailable(format!("PostgreSQL busy (SQLSTATE {code})")),
         _ if code.starts_with("08") || code.starts_with("57") => {
             StoreError::Unavailable(format!("PostgreSQL unavailable (SQLSTATE {code})"))
@@ -109,6 +114,32 @@ fn parsed<T: std::str::FromStr<Err: std::fmt::Display>>(
         .transpose()
 }
 
+/// A bind value whose `Debug` shows no value.
+struct Hidden<'p>(&'p (dyn ToSql + Sync));
+
+impl std::fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<hidden>")
+    }
+}
+
+impl ToSql for Hidden<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
+        self.0.to_sql_checked(ty, out)
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+    fn to_sql_checked(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
+        self.0.to_sql_checked(ty, out)
+    }
+    fn encode_format(&self, ty: &Type) -> Format {
+        self.0.encode_format(ty)
+    }
+}
+
+type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>>;
+
 /// A transaction bound to one workspace schema. Statements write each table
 /// as `@.name`, which becomes `"schema".name`.
 pub(crate) struct Conn<'a, 'c> {
@@ -124,21 +155,38 @@ impl<'a, 'c> Conn<'a, 'c> {
         // The schema name is a checked plain identifier (`open_runtime`).
         sql.replace("@.", &format!("\"{}\".", self.schema))
     }
-    pub(crate) fn rows(&mut self, sql: &str, params: Params<'_>) -> Result<Vec<Row>> {
+    /// Runs one driver call. The driver logs bind values at debug level, so
+    /// each one goes in behind [`Hidden`].
+    fn call<R>(
+        &mut self,
+        sql: &str,
+        params: Params<'_>,
+        run: impl FnOnce(
+            &mut Transaction<'c>,
+            &str,
+            Params<'_>,
+        ) -> std::result::Result<R, postgres::Error>,
+    ) -> std::result::Result<R, postgres::Error> {
         let sql = self.sql(sql);
-        self.tx.query(&sql, params).map_err(error)
+        let hidden: Vec<Hidden<'_>> = params.iter().map(|param| Hidden(*param)).collect();
+        let params: Vec<&(dyn ToSql + Sync)> = hidden.iter().map(|param| param as _).collect();
+        run(&mut *self.tx, &sql, &params)
+    }
+    pub(crate) fn rows(&mut self, sql: &str, params: Params<'_>) -> Result<Vec<Row>> {
+        self.call(sql, params, |tx, sql, p| tx.query(sql, p))
+            .map_err(error)
     }
     pub(crate) fn opt(&mut self, sql: &str, params: Params<'_>) -> Result<Option<Row>> {
-        let sql = self.sql(sql);
-        self.tx.query_opt(&sql, params).map_err(error)
+        self.call(sql, params, |tx, sql, p| tx.query_opt(sql, p))
+            .map_err(error)
     }
     pub(crate) fn row(&mut self, sql: &str, params: Params<'_>) -> Result<Row> {
-        let sql = self.sql(sql);
-        self.tx.query_one(&sql, params).map_err(error)
+        self.call(sql, params, |tx, sql, p| tx.query_one(sql, p))
+            .map_err(error)
     }
     pub(crate) fn exec(&mut self, sql: &str, params: Params<'_>) -> Result<u64> {
-        let sql = self.sql(sql);
-        self.tx.execute(&sql, params).map_err(error)
+        self.call(sql, params, |tx, sql, p| tx.execute(sql, p))
+            .map_err(error)
     }
     /// One statement in a savepoint: a refused statement leaves the
     /// transaction usable, so the caller can read why it was refused.
@@ -147,9 +195,10 @@ impl<'a, 'c> Conn<'a, 'c> {
         sql: &str,
         params: Params<'_>,
     ) -> Result<std::result::Result<u64, postgres::Error>> {
-        let sql = self.sql(sql);
         let mut savepoint = self.tx.savepoint("guarded").map_err(error)?;
-        match savepoint.execute(&sql, params) {
+        let result = Conn::new(&mut savepoint, self.schema)
+            .call(sql, params, |tx, sql, p| tx.execute(sql, p));
+        match result {
             Ok(count) => savepoint.commit().map(|()| Ok(count)).map_err(error),
             Err(refused) => savepoint.rollback().map(|()| Err(refused)).map_err(error),
         }
@@ -234,11 +283,11 @@ pub(super) fn write_once<T: Serialize>(
     c.tx.batch_execute("SET LOCAL lock_timeout = '5s'")
         .map_err(error)?;
     // One writer per workspace at a time, across processes: `events.seq` is
-    // the next number, so the log order is the commit order.
-    c.exec(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&format!("board-store-postgres:{schema}")],
-    )?;
+    // the next number, so the log order is the commit order. The lock mode
+    // conflicts with itself and with inserts, not with reads, and needs
+    // write access to this workspace's `events`.
+    let lock = c.sql("LOCK TABLE ONLY @.events IN SHARE ROW EXCLUSIVE MODE");
+    c.tx.batch_execute(&lock).map_err(error)?;
     authorize_write(&mut c, ctx)?;
     // Retention uses the caller's time and runs before the replay lookup,
     // so an expired key can be used again.
@@ -506,4 +555,13 @@ pub(crate) fn events(
             }))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hidden_bind_values_show_no_value() {
+        let shown = format!("{:?}", super::Hidden(&"token-digest-or-text"));
+        assert_eq!(shown, "<hidden>");
+    }
 }
