@@ -1,0 +1,464 @@
+//! A hosted object-storage backend for the Google Cloud Storage JSON API.
+//!
+//! Each handle binds to one bucket and one workspace. Object names are
+//! `<workspace>/sha256/<hex>`; both parts are validated types, so a name
+//! cannot leave its workspace prefix. Create-only publish sends
+//! `ifGenerationMatch=0`, and fenced delete sends the expected generation, so
+//! the service applies both checks atomically. The backend logs nothing and
+//! never puts the bearer token, a URL or a response body in an error.
+
+use std::{fmt, io, net::IpAddr, time::Duration};
+
+use async_trait::async_trait;
+use futures::stream;
+use reqwest::{Client, RequestBuilder, Response, StatusCode, header::CONTENT_TYPE};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio_util::io::StreamReader;
+use url::{Host, Url};
+
+use crate::{
+    BlobError, BlobKey, BlobObject, BlobRef, BlobStat, BlobStore, DeleteOutcome, Generation,
+    PublishOutcome, Staged, WorkspaceId, model::lower_hex,
+};
+
+/// A [`BlobStore`] for one workspace in a Google Cloud Storage bucket.
+pub struct GcsBlobStore {
+    client: Client,
+    endpoint: Url,
+    bucket: String,
+    workspace: WorkspaceId,
+    token: Option<String>,
+}
+
+// shortcut: staged bytes stay in memory, so the file cap bounds memory per
+// upload; stage to a temporary file before hosted caps go above the default.
+struct GcsStaged {
+    workspace: WorkspaceId,
+    bytes: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct ObjectMeta {
+    generation: String,
+    size: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListPage {
+    #[serde(default)]
+    items: Vec<ListItem>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ListItem {
+    name: String,
+}
+
+impl GcsBlobStore {
+    /// Opens a handle for `workspace` in `bucket`.
+    ///
+    /// `endpoint` is the service root, for example
+    /// `https://storage.googleapis.com/`. It must use HTTPS, except a loopback
+    /// host may use HTTP. `token` is sent as a bearer token and is never
+    /// logged or shown by `Debug`.
+    pub async fn open(
+        endpoint: Url,
+        bucket: &str,
+        workspace: WorkspaceId,
+        token: Option<String>,
+    ) -> Result<Self, BlobError> {
+        let loopback = match endpoint.host() {
+            Some(Host::Domain(host)) => host == "localhost",
+            Some(Host::Ipv4(address)) => IpAddr::V4(address).is_loopback(),
+            Some(Host::Ipv6(address)) => IpAddr::V6(address).is_loopback(),
+            None => false,
+        };
+        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+            || endpoint.cannot_be_a_base()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+        {
+            return Err(BlobError::Internal(
+                "blob storage endpoint must be an HTTPS service root".to_owned(),
+            ));
+        }
+        if !(3..=63).contains(&bucket.len())
+            || !bucket.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
+            })
+        {
+            return Err(BlobError::Internal(
+                "invalid blob storage bucket name".to_owned(),
+            ));
+        }
+        // TLS trust initialization can perform blocking OS I/O.
+        let client = tokio::task::spawn_blocking(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(60))
+                .build()
+        })
+        .await
+        .map_err(|error| BlobError::Internal(error.to_string()))?
+        .map_err(transport)?;
+        Ok(Self {
+            client,
+            endpoint,
+            bucket: bucket.to_owned(),
+            workspace,
+            token,
+        })
+    }
+
+    fn object_name(&self, key: &BlobKey) -> String {
+        format!("{}/{key}", self.workspace)
+    }
+
+    fn url(&self, segments: &[&str]) -> Url {
+        let mut url = self.endpoint.clone();
+        // `open` refuses an endpoint that cannot be a base. Each segment is
+        // percent-encoded, `/` included.
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.pop_if_empty().extend(segments);
+        }
+        url
+    }
+
+    fn object_url(&self, key: &BlobKey) -> Url {
+        let name = self.object_name(key);
+        self.url(&["storage", "v1", "b", &self.bucket, "o", &name])
+    }
+
+    fn media_url(&self, key: &BlobKey) -> Url {
+        let mut url = self.object_url(key);
+        url.query_pairs_mut().append_pair("alt", "media");
+        url
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, BlobError> {
+        let request = match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        };
+        request.send().await.map_err(transport)
+    }
+
+    /// Reads the object at `blob.key` and returns its generation if its bytes
+    /// match `blob`. Never changes the object.
+    async fn verify_existing(&self, blob: &BlobRef) -> Result<Generation, BlobError> {
+        let mut response = self
+            .send(self.client.get(self.media_url(&blob.key)))
+            .await?;
+        match response.status() {
+            status if status.is_success() => {}
+            StatusCode::NOT_FOUND => {
+                return Err(BlobError::Unavailable(
+                    "the existing blob was removed during publish".to_owned(),
+                ));
+            }
+            status => return Err(status_error(status)),
+        }
+        let generation = header_generation(&response)?;
+        let mut hasher = Sha256::new();
+        let mut size = 0_u64;
+        while let Some(chunk) = response.chunk().await.map_err(transport)? {
+            size = size.saturating_add(chunk.len() as u64);
+            if size > blob.size {
+                break;
+            }
+            hasher.update(&chunk);
+        }
+        if size != blob.size || lower_hex(&hasher.finalize()) != blob.sha256 {
+            return Err(BlobError::Corrupt(
+                "an existing blob does not match its content key".to_owned(),
+            ));
+        }
+        Ok(generation)
+    }
+}
+
+impl fmt::Debug for GcsBlobStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GcsBlobStore")
+            .field("bucket", &self.bucket)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl BlobStore for GcsBlobStore {
+    async fn stage(
+        &self,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+        max_bytes: u64,
+    ) -> Result<Staged, BlobError> {
+        let mut bytes = Vec::new();
+        body.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        let size = bytes.len() as u64;
+        if size > max_bytes {
+            return Err(BlobError::TooLarge { limit: max_bytes });
+        }
+        let sha256 = lower_hex(&Sha256::digest(&bytes));
+        let head = bytes[..bytes.len().min(512)].to_vec();
+        let workspace = self.workspace.clone();
+        Ok(Staged::new(
+            size,
+            sha256,
+            head,
+            GcsStaged { workspace, bytes },
+        ))
+    }
+
+    async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
+        match self.publish_new(staged).await? {
+            PublishOutcome::Created { blob, .. } | PublishOutcome::Existed { blob, .. } => Ok(blob),
+        }
+    }
+
+    async fn publish_new(&self, staged: Staged) -> Result<PublishOutcome, BlobError> {
+        let (size, sha256, staged) = staged.into_backend::<GcsStaged>()?;
+        let GcsStaged { workspace, bytes } = *staged;
+        if workspace != self.workspace
+            || size != bytes.len() as u64
+            || sha256 != lower_hex(&Sha256::digest(&bytes))
+        {
+            return Err(BlobError::Corrupt("invalid staged blob".to_owned()));
+        }
+        let blob = BlobRef {
+            key: BlobKey::from_sha256_hex(&sha256)?,
+            size,
+            sha256,
+        };
+        let mut url = self.url(&["upload", "storage", "v1", "b", &self.bucket, "o"]);
+        url.query_pairs_mut()
+            .append_pair("uploadType", "media")
+            .append_pair("name", &self.object_name(&blob.key))
+            .append_pair("ifGenerationMatch", "0");
+        let request = self
+            .client
+            .post(url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(bytes);
+        let response = self.send(request).await?;
+        match response.status() {
+            status if status.is_success() => {
+                let meta: ObjectMeta = response.json().await.map_err(transport)?;
+                let generation = parse_generation(&meta.generation)?;
+                Ok(PublishOutcome::Created { blob, generation })
+            }
+            // The object exists: reuse it only if its bytes match.
+            StatusCode::PRECONDITION_FAILED => {
+                let generation = self.verify_existing(&blob).await?;
+                Ok(PublishOutcome::Existed { blob, generation })
+            }
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn discard(&self, staged: Staged) {
+        drop(staged);
+    }
+
+    async fn get(&self, key: &BlobKey) -> Result<BlobObject, BlobError> {
+        let response = self.send(self.client.get(self.media_url(key))).await?;
+        match response.status() {
+            status if status.is_success() => {}
+            StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
+            status => return Err(status_error(status)),
+        }
+        let size = response.content_length().ok_or_else(|| {
+            BlobError::Corrupt("blob storage did not report the object size".to_owned())
+        })?;
+        let chunks = stream::unfold(Some(response), |response| async move {
+            let mut response = response?;
+            match response.chunk().await {
+                Ok(Some(chunk)) => Some((Ok(chunk), Some(response))),
+                Ok(None) => None,
+                Err(error) => Some((Err(io::Error::other(error.without_url())), None)),
+            }
+        });
+        Ok(BlobObject {
+            size,
+            reader: Box::pin(StreamReader::new(chunks)),
+        })
+    }
+
+    async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
+        self.stat_generation(key).await.map(|(stat, _)| stat)
+    }
+
+    async fn stat_generation(&self, key: &BlobKey) -> Result<(BlobStat, Generation), BlobError> {
+        let response = self.send(self.client.get(self.object_url(key))).await?;
+        match response.status() {
+            status if status.is_success() => {}
+            StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
+            status => return Err(status_error(status)),
+        }
+        let meta: ObjectMeta = response.json().await.map_err(transport)?;
+        let size = meta
+            .size
+            .parse()
+            .map_err(|_| BlobError::Corrupt("invalid object size".to_owned()))?;
+        // shortcut: no modification time, so the collector's age check never
+        // passes; parse `updated` when the hosted collector is wired.
+        let stat = BlobStat {
+            size,
+            modified: None,
+        };
+        Ok((stat, parse_generation(&meta.generation)?))
+    }
+
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        let response = self.send(self.client.delete(self.object_url(key))).await?;
+        match response.status() {
+            status if status.is_success() || status == StatusCode::NOT_FOUND => Ok(()),
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn delete_if_generation(
+        &self,
+        key: &BlobKey,
+        generation: Generation,
+    ) -> Result<DeleteOutcome, BlobError> {
+        let mut url = self.object_url(key);
+        url.query_pairs_mut()
+            .append_pair("ifGenerationMatch", &generation.to_string());
+        let response = self.send(self.client.delete(url)).await?;
+        match response.status() {
+            status if status.is_success() => Ok(DeleteOutcome::Deleted),
+            StatusCode::NOT_FOUND => Ok(DeleteOutcome::Gone),
+            StatusCode::PRECONDITION_FAILED => Ok(DeleteOutcome::GenerationChanged),
+            status => Err(status_error(status)),
+        }
+    }
+
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
+        let workspace_prefix = format!("{}/", self.workspace);
+        let prefix = format!("{workspace_prefix}sha256/");
+        let start = after.map(|key| self.object_name(key));
+        let mut keys: Vec<BlobKey> = Vec::new();
+        let mut page_token: Option<String> = None;
+        // The service may return a short page before the end; follow its token.
+        while keys.len() < limit as usize {
+            let mut url = self.url(&["storage", "v1", "b", &self.bucket, "o"]);
+            {
+                let mut query = url.query_pairs_mut();
+                query
+                    .append_pair("prefix", &prefix)
+                    .append_pair("maxResults", &limit.saturating_add(1).to_string());
+                if let Some(start) = &start {
+                    query.append_pair("startOffset", start);
+                }
+                if let Some(token) = &page_token {
+                    query.append_pair("pageToken", token);
+                }
+            }
+            let response = self.send(self.client.get(url)).await?;
+            if !response.status().is_success() {
+                return Err(status_error(response.status()));
+            }
+            let page: ListPage = response.json().await.map_err(transport)?;
+            // `startOffset` is inclusive; unexpected names are skipped.
+            keys.extend(
+                page.items
+                    .iter()
+                    .filter_map(|item| {
+                        item.name
+                            .strip_prefix(&workspace_prefix)?
+                            .parse::<BlobKey>()
+                            .ok()
+                    })
+                    .filter(|key| after.is_none_or(|after| key > after)),
+            );
+            match page.next_page_token {
+                Some(token) => page_token = Some(token),
+                None => break,
+            }
+        }
+        keys.truncate(limit as usize);
+        Ok(keys)
+    }
+
+    async fn presign_get(&self, _key: &BlobKey, _ttl: Duration) -> Result<Option<Url>, BlobError> {
+        Ok(None)
+    }
+}
+
+fn header_generation(response: &Response) -> Result<Generation, BlobError> {
+    response
+        .headers()
+        .get("x-goog-generation")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| BlobError::Corrupt("blob storage did not report a generation".to_owned()))
+        .and_then(parse_generation)
+}
+
+fn parse_generation(value: &str) -> Result<Generation, BlobError> {
+    value
+        .parse()
+        .map(Generation::new)
+        .map_err(|_| BlobError::Corrupt("invalid object generation".to_owned()))
+}
+
+/// Maps a status that the caller did not expect. Never includes a body.
+fn status_error(status: StatusCode) -> BlobError {
+    let message = format!("blob storage returned HTTP {}", status.as_u16());
+    if status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+    {
+        BlobError::Unavailable(message)
+    } else {
+        BlobError::Internal(message)
+    }
+}
+
+fn transport(error: reqwest::Error) -> BlobError {
+    // The URL can carry query values; it never goes into an error.
+    BlobError::Unavailable(error.without_url().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GcsBlobStore;
+
+    #[tokio::test]
+    async fn open_refuses_unsafe_endpoints_and_buckets() {
+        let workspace = || -> crate::WorkspaceId { "first".parse().expect("valid workspace") };
+        for endpoint in [
+            "http://storage.example.test/",
+            "https://user:secret@storage.example.test/",
+            "https://storage.example.test/?x=1",
+            "data:text/plain,x",
+        ] {
+            let endpoint = endpoint.parse().expect("valid URL");
+            let opened = GcsBlobStore::open(endpoint, "bucket", workspace(), None).await;
+            assert!(opened.is_err(), "accepted an unsafe endpoint");
+        }
+        for bucket in ["ab", "Bucket", "a/b", "a%2Fb", "a b", &"b".repeat(64)] {
+            let endpoint = "https://storage.example.test/".parse().expect("valid URL");
+            let opened = GcsBlobStore::open(endpoint, bucket, workspace(), None).await;
+            assert!(opened.is_err(), "accepted bucket {bucket:?}");
+        }
+        let endpoint = "http://127.0.0.1:9/".parse().expect("valid URL");
+        assert!(
+            GcsBlobStore::open(endpoint, "bucket", workspace(), None)
+                .await
+                .is_ok()
+        );
+    }
+}

@@ -76,7 +76,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd` does not open it yet. `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -1668,6 +1668,49 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   manifest's optional `limits` object carries `attachment_max_bytes`,
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
+- **Hosted object storage** (`GcsBlobStore` in `board-blob`). This backend
+  uses the Google Cloud Storage JSON API over HTTPS. It accepts plain HTTP
+  only for a loopback host, for tests. Its calls are blob I/O under the
+  exception above: they go only to the endpoint and bucket that the operator
+  configures, and only through the `BlobStore` calls of the attachment
+  routes, the collector and `backup`. `boardd` does not open it yet.
+  - **Workspace keys.** One handle serves one workspace in one bucket. The
+    object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
+    ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
+    lowercase hex digits. So a name cannot hold `.`, a control character or
+    a path into another workspace. Each path segment is percent-encoded.
+    Listing reads only the workspace prefix and skips names that are not in
+    the key form. Deduplication stays inside one workspace.
+  - **Create-only publish.** `publish_new` checks the staged size and digest,
+    then uploads with `ifGenerationMatch=0`. The service creates the object
+    with a new generation, or refuses with 412 when an object exists. On 412
+    the backend reads the existing object and compares its size and SHA-256
+    with the staged bytes: a match is `Existed` with that object's
+    generation, a mismatch is `Corrupt`. It never overwrites existing bytes.
+    A timeout or a 5xx is `Unavailable`, and the write may have occurred. The
+    caller then stages the same bytes again and retries, and gets `Existed`
+    with the same generation.
+  - **Fenced delete.** `delete_if_generation` sends
+    `ifGenerationMatch=<generation>` with the delete, so the service compares
+    and deletes in one step. 404 is `Gone`. 412 is `GenerationChanged`, and
+    the replacement object stays.
+  - **Secrets.** The backend logs nothing. The bearer token goes only in the
+    `Authorization` header, and `Debug` does not show it. An error carries the
+    HTTP status, or the transport error without its URL. It never carries a
+    response body, a token or a signed URL. Redirects and proxies are off.
+  - **Current limits.** Staged bytes stay in memory, so the file cap bounds
+    each upload. `stat` returns no modification time, so the collector's age
+    check never passes. `presign_get` returns no URL, the store identity calls
+    keep their defaults, and the token is static. The store-side reuse and
+    erasure guards of the
+    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure)
+    are not wired yet.
+  - **Restore prerequisites (staging).** Restore the database and the bucket
+    objects of each workspace from one recovery point, and verify them
+    together: each referenced key exists with its recorded size and digest.
+    Keep admission and authenticated access closed until reconciliation is
+    complete ([decision 0004](decisions/0004-hosted-federation.md#deployment-and-recovery)).
+    Run the conformance suite on disposable storage, never on a live bucket.
 
 ### Pagination and filtering
 

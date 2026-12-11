@@ -85,7 +85,9 @@ that says why, with no `Co-Authored-By` or other attribution lines.
   (a maintainer decision in phase 11) is a token repointing the session of its own
   `fleet` channel with `repoint_fleet_channel`, which the delivery worker
   accepts only within the same fleet worktree and project; every other
-  channel change still needs the local administrator.
+  channel change still needs the local administrator. Blob I/O through the
+  `BlobStore` trait is the other documented exception (ARCHITECTURE §4),
+  including the hosted backend's calls to the operator's object storage.
 - **CI runs on GitHub-hosted Linux runners only.** Never add a self-hosted
   runner: this is a public repository, and pull requests from forks run in
   CI.
