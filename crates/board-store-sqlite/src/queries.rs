@@ -62,7 +62,7 @@ pub(crate) fn status(
         .ok_or(StoreError::NotFound { what: "status" })
 }
 pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
-    item_with_board(conn, reference).map(|(id, _)| id)
+    item_lookup(conn, reference, None)
 }
 
 pub(crate) fn item_for_member(
@@ -70,29 +70,36 @@ pub(crate) fn item_for_member(
     reference: &ItemRef,
     member: AgentId,
 ) -> Result<ItemId> {
-    if let ItemRef::Id(id) = reference {
-        return Ok(*id);
-    }
-    let (id, board) = item_with_board(conn, reference).map_err(|error| match error {
+    item_lookup(conn, reference, Some(member)).map_err(|error| match error {
         StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
         error => error,
-    })?;
-    if let Some(board) = board {
-        db::require_board_member(conn, board, member)?;
-    }
-    Ok(id)
+    })
 }
 
-fn item_with_board(conn: &Connection, reference: &ItemRef) -> Result<(ItemId, Option<BoardId>)> {
+fn item_reference_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: Option<AgentId>,
+) -> Result<BoardId> {
+    let board = resolve_board(conn, reference)?;
+    if let Some(member) = member {
+        db::require_board_member(conn, board, member)?;
+    }
+    Ok(board)
+}
+
+fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
     if let ItemRef::Id(id) = reference {
-        let _: ItemDetail = db::one(conn, "items", id, "item")?;
-        return Ok((*id, None));
+        if member.is_none() {
+            let _: ItemDetail = db::one(conn, "items", id, "item")?;
+        }
+        return Ok(*id);
     }
     if let ItemRef::Number(board, number) = reference {
         // The board resolves as every ref's does (`resolve_board`); the
         // number then falls back to a moved task's alias in one statement,
         // so a concurrent move can't fall between the two lookups.
-        let board = resolve_board(conn, board)?;
+        let board = item_reference_board(conn, board, member)?;
         let number = i64::try_from(*number).map_err(db::invalid)?;
         let id: Option<String> = conn
             .query_row(
@@ -106,11 +113,10 @@ fn item_with_board(conn: &Connection, reference: &ItemRef) -> Result<(ItemId, Op
         return id
             .ok_or(StoreError::NotFound { what: "item" })?
             .parse()
-            .map(|id| (id, Some(board)))
             .map_err(db::invalid);
     }
     if let ItemRef::Key(board, key) = reference {
-        let board = resolve_board(conn, board)?;
+        let board = item_reference_board(conn, board, member)?;
         let id: Option<String> = conn
             .query_row(
                 "SELECT COALESCE(\
@@ -123,7 +129,6 @@ fn item_with_board(conn: &Connection, reference: &ItemRef) -> Result<(ItemId, Op
         return id
             .ok_or(StoreError::NotFound { what: "item" })?
             .parse()
-            .map(|id| (id, Some(board)))
             .map_err(db::invalid);
     }
     Err(StoreError::Internal(

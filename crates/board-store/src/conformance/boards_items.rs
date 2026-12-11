@@ -321,6 +321,10 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     reader.admin_grants_only = true;
     let member = id(&reader)?;
     assert_scoped_reads_denied(store.as_ref(), source, &item_ref, member).await;
+    for reference in ["scoped-source#999", "scoped-source/missing"] {
+        let missing = reference.parse()?;
+        assert_scoped_reads_denied(store.as_ref(), source, &missing, member).await;
+    }
     store
         .add_member(&admin, source, AgentLookup::Id(member), None)
         .await?;
