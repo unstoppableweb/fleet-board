@@ -13,10 +13,11 @@ use postgres::{Client, IsolationLevel, error::SqlState};
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_replica_inputs.sql")),
     (2, include_str!("../migrations/0002_operational_tables.sql")),
+    (3, include_str!("../migrations/0003_boards_and_catalog.sql")),
 ];
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = 2;
+pub const CURRENT_VERSION: i64 = 3;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
