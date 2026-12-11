@@ -18,6 +18,10 @@ pub const CURRENT_VERSION: i64 = 1;
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
 
+const VIRTUAL_TRANSACTION: &str = "SELECT virtualtransaction FROM pg_catalog.pg_locks \
+    WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'virtualxid' \
+    AND mode = 'ExclusiveLock' AND granted";
+
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
 /// idempotent migration after a commit error.
@@ -35,6 +39,10 @@ pub enum MigrateError {
     UnsupportedEncoding,
     /// The workspace schema does not exist.
     SchemaMissing,
+    /// A fresh workspace schema contains relations other than its lock table.
+    SchemaNotEmpty,
+    /// The workspace is missing a required table or valid metadata.
+    SchemaCorrupt,
     /// The session cannot use the workspace schema as its current schema.
     SchemaNotCurrent,
     /// A lock wait timed out. The caller can retry the migration.
@@ -67,6 +75,8 @@ impl fmt::Display for MigrateError {
             }
             Self::UnsupportedEncoding => f.write_str("the database encoding must be UTF8"),
             Self::SchemaMissing => f.write_str("the workspace schema does not exist"),
+            Self::SchemaNotEmpty => f.write_str("the workspace schema is not empty"),
+            Self::SchemaCorrupt => f.write_str("the workspace schema is incomplete or corrupt"),
             Self::SchemaNotCurrent => {
                 f.write_str("the session cannot use the workspace schema as its current schema")
             }
@@ -126,21 +136,23 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 /// The client must not have an open transaction. The database must use UTF8
 /// encoding. Provision the schema with an empty `migration_lock` table owned
 /// by the migrator. Do not grant any privileges on that table to runtime roles
-/// or `PUBLIC`. A lock wait can return [`MigrateError::LockTimeout`].
+/// or `PUBLIC`. The 5 s lock timeout bounds each lock wait, not total lock
+/// hold time. A lock wait can return [`MigrateError::LockTimeout`].
 pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
     if !valid_schema_name(schema) {
         return Err(MigrateError::InvalidSchemaName);
     }
-    match client.batch_execute("SAVEPOINT _fb_migrate_tx_check") {
-        Ok(()) => {
-            client.batch_execute("RELEASE SAVEPOINT _fb_migrate_tx_check")?;
-            return Err(MigrateError::TransactionActive);
+    let own_transaction = |client: &mut Client| -> Result<String, MigrateError> {
+        match client.query_one(VIRTUAL_TRANSACTION, &[]) {
+            Ok(row) => Ok(row.try_get(0)?),
+            Err(error) if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
+                Err(MigrateError::TransactionActive)
+            }
+            Err(error) => Err(error.into()),
         }
-        Err(error) if error.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) => (),
-        Err(error) if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
-            return Err(MigrateError::TransactionActive);
-        }
-        Err(error) => return Err(error.into()),
+    };
+    if own_transaction(client)? == own_transaction(client)? {
+        return Err(MigrateError::TransactionActive);
     }
     let mut transaction = client
         .build_transaction()
@@ -198,8 +210,20 @@ pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
         )?;
         row.and_then(|row| row.try_get::<_, String>(0).ok())
             .and_then(|value| value.parse::<i64>().ok())
+            .filter(|&version| version >= 1)
             .ok_or(MigrateError::VersionUnreadable)?
     } else {
+        let has_other_relations: bool = transaction
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND NOT (c.relname = 'migration_lock' AND c.relkind = 'r'))",
+                &[&schema],
+            )?
+            .try_get(0)?;
+        if has_other_relations {
+            return Err(MigrateError::SchemaNotEmpty);
+        }
         0
     };
     if version > CURRENT_VERSION {
@@ -220,6 +244,33 @@ pub fn migrate(client: &mut Client, schema: &str) -> Result<(), MigrateError> {
             &format!("INSERT INTO {meta} (key, value) VALUES ('store_id', $1)"),
             &[&StoreId::new().to_string()],
         )?;
+    }
+    let complete: bool = transaction
+        .query_one(
+            "SELECT pg_catalog.count(*) = 5 FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relkind = 'r' \
+             AND c.relname IN ('meta', 'agents', 'events', 'messages', 'inbox_events')",
+            &[&schema],
+        )?
+        .try_get(0)?;
+    if !complete {
+        return Err(MigrateError::SchemaCorrupt);
+    }
+    let rows = transaction.query(
+        &format!("SELECT key, value FROM {meta} WHERE key IN ('store_id', 'sqlite_schema')"),
+        &[],
+    )?;
+    let (mut store_id_valid, mut sqlite_schema_valid) = (false, false);
+    for row in &rows {
+        match (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) {
+            (Ok("store_id"), Ok(value)) => store_id_valid = value.parse::<StoreId>().is_ok(),
+            (Ok("sqlite_schema"), Ok("43")) => sqlite_schema_valid = true,
+            _ => (),
+        }
+    }
+    if rows.len() != 2 || !store_id_valid || !sqlite_schema_valid {
+        return Err(MigrateError::SchemaCorrupt);
     }
     transaction
         .commit()

@@ -48,11 +48,11 @@ CREATE TABLE agents (
 -- SQLite's `name` has the NOCASE collation, so its index order and its
 -- name lookups fold ASCII case. These two indexes keep that behavior.
 -- Queries compare and sort by lower(name COLLATE "C").
-CREATE UNIQUE INDEX agents_name_nocase ON agents (lower(name COLLATE "C"));
-CREATE INDEX agents_parent_name ON agents (parent, lower(name COLLATE "C"), id);
-CREATE INDEX agents_expiry_due ON agents (expires_at, id)
+CREATE UNIQUE INDEX agents_name_nocase ON agents (lower(name COLLATE "C") NULLS FIRST);
+CREATE INDEX agents_parent_name ON agents (parent NULLS FIRST, lower(name COLLATE "C") NULLS FIRST, id);
+CREATE INDEX agents_expiry_due ON agents (expires_at NULLS FIRST, id)
     WHERE state = 'active' AND expires_at IS NOT NULL;
-CREATE INDEX agents_last_seen ON agents (last_seen_at);
+CREATE INDEX agents_last_seen ON agents (last_seen_at NULLS FIRST);
 
 CREATE TABLE events (
     seq bigint PRIMARY KEY,
@@ -72,10 +72,10 @@ CREATE TABLE events (
         CHECK (surface IS NULL OR surface IN ('cli', 'web', 'mcp', 'hook', 'api')),
     redacted bigint NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1))
 );
-CREATE INDEX events_item ON events (item_id, seq);
-CREATE INDEX events_board ON events (board_id, seq);
-CREATE INDEX events_project ON events (project_id, seq);
-CREATE INDEX events_from_project ON events (from_project_id, seq);
+CREATE INDEX events_item ON events (item_id NULLS FIRST, seq);
+CREATE INDEX events_board ON events (board_id NULLS FIRST, seq);
+CREATE INDEX events_project ON events (project_id NULLS FIRST, seq);
+CREATE INDEX events_from_project ON events (from_project_id NULLS FIRST, seq);
 
 CREATE TABLE messages (
     seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -100,16 +100,16 @@ CREATE TABLE messages (
 CREATE INDEX messages_recipient_time ON messages (recipient, created_at DESC, id DESC);
 CREATE INDEX messages_unread ON messages (recipient, created_at DESC, id DESC)
     WHERE read_at IS NULL;
-CREATE INDEX messages_read_retention ON messages (read_at) WHERE read_at IS NOT NULL;
-CREATE INDEX messages_topic ON messages (recipient, topic, created_at DESC, id DESC);
-CREATE INDEX messages_board ON messages (recipient, board, created_at DESC, id DESC);
-CREATE INDEX messages_revision ON messages (board, instruction_version)
+CREATE INDEX messages_read_retention ON messages (read_at NULLS FIRST) WHERE read_at IS NOT NULL;
+CREATE INDEX messages_topic ON messages (recipient, topic NULLS FIRST, created_at DESC, id DESC);
+CREATE INDEX messages_board ON messages (recipient, board NULLS FIRST, created_at DESC, id DESC);
+CREATE INDEX messages_revision ON messages (board NULLS FIRST, instruction_version NULLS FIRST)
     WHERE instruction_version IS NOT NULL;
-CREATE INDEX messages_sender ON messages (recipient, sender, created_at DESC, id DESC);
+CREATE INDEX messages_sender ON messages (recipient, sender NULLS FIRST, created_at DESC, id DESC);
 CREATE UNIQUE INDEX messages_digest ON messages (recipient)
     WHERE topic = 'overflow' AND read_at IS NULL;
 CREATE INDEX messages_hook ON messages (recipient, inbox_seq) WHERE read_at IS NULL;
-CREATE INDEX messages_comment ON messages (comment) WHERE comment IS NOT NULL;
+CREATE INDEX messages_comment ON messages (comment NULLS FIRST) WHERE comment IS NOT NULL;
 
 CREATE TABLE inbox_events (
     recipient text COLLATE "C" NOT NULL REFERENCES agents (id),
@@ -123,8 +123,11 @@ CREATE TABLE inbox_events (
 CREATE INDEX inbox_events_retention ON inbox_events (at);
 -- `data` stays text (jsonb would change the stored bytes). Only the index
 -- expression reads it as JSON.
+-- Stored MessageSummary values exclude NUL: text passes single_line or
+-- multi_line validation, channel IDs are generated as chn_<MessageId>, and
+-- the remaining strings are typed IDs or enums.
 CREATE INDEX inbox_events_message_item
-    ON inbox_events ((data::jsonb #>> '{data,message,ref,item}') COLLATE "C")
+    ON inbox_events ((data::jsonb #>> '{data,message,ref,item}') COLLATE "C" NULLS FIRST)
     WHERE kind = 'message_received';
 
 INSERT INTO meta (key, value) VALUES ('sqlite_schema', '43');
