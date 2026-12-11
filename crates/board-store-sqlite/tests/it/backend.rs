@@ -10396,6 +10396,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
 
     // Back to version 38: the documented 40 → 39 and 39 → 38 downgrades,
     // read from ARCHITECTURE (no `due` column or indexes).
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
@@ -12899,6 +12900,7 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
     };
     // Back to version 39: the documented 40 → 39 downgrade, read from
     // ARCHITECTURE.
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
@@ -13068,6 +13070,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     // The documented 41 → 40 downgrade, read from ARCHITECTURE. The step
     // refuses unless the store is at exactly 41: a store above 41 must run
@@ -13244,6 +13247,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     }
     store.close().await?;
     // One row waits in the digest lane.
+    fixture_at_v43(&path)?;
     Connection::open(&path)?.execute(
         "UPDATE deliveries SET lane='digest',next_at=9000000 WHERE message_id=?",
         [sent[1].to_string()],
@@ -13337,6 +13341,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         .ok_or("no immediate batch to freeze")?;
     assert_eq!(batch.payload.message_ids, [sent[0]]);
     frozen.close().await?;
+    fixture_at_v43(&notices)?;
     let row = |path: &std::path::Path| -> Result<(String, String, String), rusqlite::Error> {
         Connection::open(path)?.query_row(
             "SELECT state,lane,batch_data FROM deliveries WHERE message_id=?",
@@ -13388,6 +13393,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         .await?;
     assert!(marked.value == [sent[0]], "notice_marked_read=false");
     recipient_store.close().await?;
+    fixture_at_v43(&notices)?;
     run_in_sqlite3_shell(&notices, &runbook_43_to_42()?)?;
     assert_eq!(version(&notices)?, 42);
     assert!(!has_lane(&notices)?);
@@ -13420,6 +13426,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 .update_agent(&ctx, agent, prefs(digest_topics))
                 .await?;
             store.close().await?;
+            fixture_at_v43(&path)?;
             Ok::<_, Box<dyn std::error::Error>>(())
         }
     };
@@ -13473,6 +13480,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             .await?;
         store.close().await?;
     }
+    fixture_at_v43(&behind)?;
     let queue =
         |path: &std::path::Path| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
             Connection::open(path)?
@@ -13506,6 +13514,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         let store = SqliteStore::open(&path)?;
         let head = store.head().await?;
         store.close().await?;
+        fixture_at_v43(&path)?;
         head
     };
 
@@ -13808,6 +13817,195 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn fixture_at_v43(path: &std::path::Path) -> TestResult {
+    let connection = Connection::open(path)?;
+    for table in ["wiki_revisions", "wiki_pages", "wiki_vault_usage"] {
+        let count: i64 =
+            connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(count, 0, "historical fixture contains {table} data");
+    }
+    connection.execute_batch(
+        "BEGIN; DROP TABLE wiki_revisions; DROP TABLE wiki_pages;
+         DROP TABLE wiki_vault_usage; PRAGMA user_version=43; COMMIT;",
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-upgrade")?,
+                name: "Wiki upgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let head = store.head().await?;
+    store.close().await?;
+    let downgrade = runbook_44_to_43()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 44", 43)?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, 43);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    assert_eq!(upgraded.get_board(board.id).await?.value.board, board);
+    let created = upgraded
+        .create_wiki_page(
+            &ctx,
+            board.id,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            board_core::WikiLimits::default(),
+        )
+        .await?;
+    assert_eq!(created.value.revision, 1);
+    upgraded.close().await?;
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        44
+    );
+    assert!(
+        directory
+            .path()
+            .join("wiki-upgrade.db.pre-44.bak")
+            .is_file()
+    );
+    Ok(())
+}
+
+fn runbook_44_to_43() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 44 → 43: remove the empty wiki tables.")
+}
+
+fn refused_44_to_43(
+    path: &std::path::Path,
+    step: &str,
+    constraint: &str,
+    version: i64,
+) -> TestResult {
+    for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
+        let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
+            .err()
+            .ok_or_else(|| format!("constraint={constraint}: refused=false"))?;
+        assert!(
+            error.to_string().contains(constraint),
+            "expected {constraint}: {error}"
+        );
+        let connection = Connection::open(path)?;
+        assert_eq!(
+            connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            version
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-downgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let mut ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-downgrade")?,
+                name: "Wiki downgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board
+        .id;
+    let limits = board_core::WikiLimits::default();
+    let page = store
+        .create_wiki_page(
+            &ctx,
+            board,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            limits,
+        )
+        .await?
+        .value;
+    ctx.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("wiki-downgrade-edit")?,
+        method: "wiki.update".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([23; 32]),
+    });
+    store
+        .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
+        .await?;
+    store.close().await?;
+
+    let step = runbook_44_to_43()?;
+    let connection = Connection::open(&path)?;
+    let counts = || {
+        connection.query_row(
+            "SELECT (SELECT count(*) FROM wiki_pages),
+                (SELECT count(*) FROM wiki_revisions),
+                (SELECT count(*) FROM wiki_vault_usage),
+                (SELECT count(*) FROM events WHERE kind GLOB 'wiki_*'),
+                (SELECT count(*) FROM idempotency WHERE method GLOB 'wiki.*')",
+            [],
+            |row| {
+                Ok([
+                    row.get::<_, i64>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+    };
+    refused_44_to_43(&path, &step, "wiki data must be absent", 44)?;
+    assert_eq!(counts()?, [1, 1, 1, 2, 1]);
+    connection.execute_batch(
+        "DELETE FROM wiki_revisions; DELETE FROM wiki_pages; DELETE FROM wiki_vault_usage;",
+    )?;
+    refused_44_to_43(&path, &step, "wiki events must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 2, 1]);
+    connection.execute("DELETE FROM events WHERE kind GLOB 'wiki_*'", [])?;
+    refused_44_to_43(&path, &step, "wiki retry results must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 0, 1]);
+    Ok(())
+}
+
 /// The 43 → 42 step (delivery lanes), which runs before 42 → 41.
 fn runbook_43_to_42() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 43 → 42: release digest rows and remove the delivery lane.")
@@ -13968,6 +14166,7 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     let kept = store.inbox_after(agent, &start, 10).await?;
     assert_eq!(kept.len(), 1);
     store.close().await?;
+    fixture_at_v43(&path)?;
     let connection = Connection::open(&path)?;
     let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
         Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -14192,6 +14391,7 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         store.close().await?;
         // The runbook steps down newest first: 43 → 42, 42 → 41, 41 → 40,
         // 40 → 39, then 39 → 38 (due dates), before 38 → 37.
+        fixture_at_v43(&path)?;
         run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
         Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
         Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;

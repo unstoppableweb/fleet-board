@@ -4312,7 +4312,7 @@ impl Store for SqliteStore {
         let ctx = ctx.clone();
         let scope = board_store::write_scope::capture().ok_or(StoreError::Unauthorized)?;
         self.read(move |conn, _| {
-            db::authorize_write(conn, &ctx)?;
+            db::authorize_write(conn, &ctx, ctx.now)?;
             let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             crate::hosted::HostedGate::new(conn, member).replay(&ctx, &scope)
         })
@@ -4647,9 +4647,10 @@ impl Store for SqliteStore {
     async fn delete_board(&self, ctx: &WriteCtx, id: BoardId) -> Result<Written<u64>> {
         // A delete removes text: it runs alone in its
         // writer batch, as a comment delete does.
-        self.write_alone(ctx, move |m| {
+        self.write_job(ctx.clone(), true, db::authorize_write, move |m| {
             let _: Board = db::one(m.conn, "boards", id, "board")?;
             db::require_admin(m.conn, m.ctx, id)?;
+            crate::wiki::require_empty(m.conn, id)?;
             let start = crate::item_redaction::Start::read(m.conn)?;
             let count = m
                 .conn
@@ -6825,6 +6826,17 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn get_comment(&self, id: CommentId) -> Result<Comment> {
+        self.read(move |conn, _| {
+            let mut comment = db::one(conn, "comments", id, "comment")?;
+            let comments = std::slice::from_mut(&mut comment);
+            attachments::hydrate_comments(conn, comments)?;
+            crate::comment_edits::hydrate_reactions(conn, comments)?;
+            Ok(comment)
+        })
+        .await
+    }
+
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
         self.read(move |c, b| queries::comments(c, b, id, &page, None))
             .await
@@ -7244,6 +7256,87 @@ impl Store for SqliteStore {
     async fn attachment_bytes_total(&self) -> Result<u64> {
         self.read(|connection, _| attachments::total_bytes(connection))
             .await
+    }
+    async fn create_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        path: board_core::WikiPath,
+        markdown: String,
+        limits: board_core::WikiLimits,
+    ) -> Result<Written<board_store::WikiPageHead>> {
+        let ctx = crate::wiki::bind_key(
+            ctx,
+            board,
+            crate::wiki::ReplayTarget::Create(&path),
+            &markdown,
+        );
+        self.write_job(
+            ctx,
+            false,
+            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.create", now),
+            move |m| crate::wiki::create(m, board, path, &markdown, limits),
+        )
+        .await
+    }
+    async fn update_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        expected_revision: u64,
+        markdown: String,
+        limits: board_core::WikiLimits,
+    ) -> Result<Written<board_store::WikiPageHead>> {
+        let ctx = crate::wiki::bind_key(
+            ctx,
+            board,
+            crate::wiki::ReplayTarget::Update(page, expected_revision),
+            &markdown,
+        );
+        self.write_job(
+            ctx,
+            false,
+            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.update", now),
+            move |m| crate::wiki::update(m, board, page, expected_revision, &markdown, limits),
+        )
+        .await
+    }
+    async fn read_wiki_page(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        path: &board_core::WikiPath,
+        now: Timestamp,
+    ) -> Result<Snapshot<board_store::WikiPage>> {
+        let (actor, path) = (actor.clone(), path.clone());
+        let clock = self.writer_clock.clone();
+        self.read(move |conn, store| {
+            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
+            Ok(Snapshot {
+                value: crate::wiki::read(conn, board, path)?,
+                cursor: db::head(conn, store)?,
+            })
+        })
+        .await
+    }
+    async fn list_wiki_revisions(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        now: Timestamp,
+    ) -> Result<Snapshot<Vec<board_store::WikiRevision>>> {
+        let actor = actor.clone();
+        let clock = self.writer_clock.clone();
+        self.read(move |conn, store| {
+            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
+            Ok(Snapshot {
+                value: crate::wiki::history(conn, board, page)?,
+                cursor: db::head(conn, store)?,
+            })
+        })
+        .await
     }
     async fn backup(&self, dest: &std::path::Path) -> Result<Vec<board_core::BlobDigest>> {
         let path = self.path.clone();

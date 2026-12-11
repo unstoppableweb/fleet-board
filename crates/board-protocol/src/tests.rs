@@ -1258,6 +1258,9 @@ fn requests() -> Vec<Request> {
             after: Some(PageToken("comments-next".to_owned())),
             newest_first: true,
         })),
+        request(RequestBody::GetComment(GetCommentParams {
+            comment: comment_id(),
+        })),
         request(RequestBody::ListThread(ListThreadParams {
             root: comment_id(),
             limit: Some(20),
@@ -1883,6 +1886,14 @@ fn event_envelopes() -> Vec<EventEnvelope> {
             comment_id: None,
             name: board_core::ReactionName::Eyes,
             agent: agent_ref(),
+        },
+        EventBody::WikiPageCreated {
+            page_id: "wpg_00000000000000000000000000".parse().unwrap(),
+            revision: 1,
+        },
+        EventBody::WikiPageUpdated {
+            page_id: "wpg_00000000000000000000000000".parse().unwrap(),
+            revision: 2,
         },
     ];
     bodies
@@ -2870,6 +2881,7 @@ fn results() -> Vec<(String, Value)> {
             })
             .unwrap(),
         ),
+        ("get_comment", serde_json::to_value(&comment).unwrap()),
         (
             "list_thread",
             serde_json::to_value(Page {
@@ -3241,6 +3253,19 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
             "revision_mismatch",
             ConflictReason::RevisionMismatch {
                 current_revision: 3,
+            },
+        ),
+        (
+            "wiki_revision_mismatch",
+            ConflictReason::WikiRevisionMismatch {
+                current_revision: 3,
+            },
+        ),
+        (
+            "wiki_vault_not_empty",
+            ConflictReason::WikiVaultNotEmpty {
+                board: board_id(),
+                pages: 2,
             },
         ),
         (

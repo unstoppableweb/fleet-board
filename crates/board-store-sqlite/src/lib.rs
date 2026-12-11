@@ -17,6 +17,7 @@ mod queries;
 mod query;
 mod stats;
 pub mod token_pass;
+mod wiki;
 
 use board_core::{Cursor, Event, StoreId, Timestamp};
 use board_store::{StoreError, WriteCtx, Written};
@@ -119,7 +120,7 @@ impl CommitProbeSlot {
     }
 }
 
-/// Clock read on the writer thread when a write job starts (`Timestamp::now`
+/// Clock read inside a Store transaction (`Timestamp::now`
 /// by default; tests can override it with `test_support::set_writer_clock`).
 #[cfg(feature = "test-support")]
 #[derive(Clone)]
@@ -156,7 +157,7 @@ impl std::fmt::Debug for WriterClockSlot {
     }
 }
 
-/// Without `test-support` the writer reads the real clock directly.
+/// Without `test-support` the Store reads the real clock directly.
 #[cfg(not(feature = "test-support"))]
 #[derive(Debug, Clone)]
 struct WriterClockSlot;
@@ -521,7 +522,13 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx, false, f).await
+        self.write_job(
+            ctx.clone(),
+            false,
+            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
+            f,
+        )
+        .await
     }
 
     /// A write that commits in a writer batch of its own (see [`Job::alone`]).
@@ -533,26 +540,33 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx, true, f).await
+        self.write_job(
+            ctx.clone(),
+            true,
+            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
+            f,
+        )
+        .await
     }
 
     async fn write_job<T>(
         &self,
-        ctx: &WriteCtx,
+        ctx: WriteCtx,
         alone: bool,
+        authorize: impl FnOnce(&Connection, &WriteCtx, Timestamp) -> Result<()> + Send + 'static,
         f: impl FnOnce(&mut db::Mutation<'_>) -> Result<T> + Send + 'static,
     ) -> Result<Written<T>>
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
         let now = ctx.now.0;
-        let ctx = ctx.clone();
         let store_id = self.store_id;
         let writer_clock = self.writer_clock.clone();
         let scope = board_store::write_scope::capture();
         let (reply, receive) = oneshot::channel();
         let work = Box::new(move |conn: &Connection, admin_grants_only| {
-            db::authorize_write(conn, &ctx)?;
+            let now_at_write = ctx.now.max(writer_clock.now());
+            authorize(conn, &ctx, now_at_write)?;
             let hosted = match (&ctx.actor, &scope) {
                 (board_core::ActorRef::Agent { agent, .. }, Some(scope)) if admin_grants_only => {
                     Some((hosted::HostedGate::new(conn, agent.id), scope))
@@ -579,7 +593,6 @@ impl SqliteStore {
                 }
                 None
             };
-            let now_at_write = ctx.now.max(writer_clock.now());
             let mut mutation = db::Mutation {
                 conn,
                 ctx: &ctx,
@@ -1622,7 +1635,7 @@ pub mod test_support {
         crate::delivery::hides_item_title(conn, topic, seq)
     }
 
-    /// Sets the clock that write jobs read on the writer thread when they start.
+    /// Sets the transaction clock for writes and wiki reads.
     pub fn set_writer_clock(
         store: &crate::SqliteStore,
         clock: Arc<dyn Fn() -> board_core::Timestamp + Send + Sync>,

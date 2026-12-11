@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use board_core::{
     BoardId, DELETED_COMMENT_TEXT, DeliverySummary, EventBody, InboxEvent, ItemId, Message,
+    inbox::{DELETED_BOARD_TEXT, DELETED_ITEM_TEXT},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
@@ -38,12 +39,6 @@ use crate::{
 pub(crate) const DELETED_ITEM_TITLE: &str = "(deleted item)";
 /// The name that a deleted board's stored copies show.
 pub(crate) const DELETED_BOARD_NAME: &str = "(deleted board)";
-/// The text that replaces a wait question, a move message, and the subject
-/// and body of a notice about a deleted item.
-pub(crate) const DELETED_ITEM_TEXT: &str = "(deleted item)";
-/// The subject and body of a notice about a deleted board.
-pub(crate) const DELETED_BOARD_TEXT: &str = "(deleted board)";
-
 /// Fields next to a deleted item or comment that come from its text: the
 /// mention outcome of a keyed add or edit result.
 const TEXT_SIBLINGS: &[&str] = &[

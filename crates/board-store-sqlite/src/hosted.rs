@@ -454,7 +454,9 @@ impl<'a> HostedGate<'a> {
         }
         let board = match &error {
             StoreError::Conflict(
-                ConflictReason::LastAdmin { board } | ConflictReason::NotAMember { board },
+                ConflictReason::LastAdmin { board }
+                | ConflictReason::NotAMember { board }
+                | ConflictReason::WikiVaultNotEmpty { board, .. },
             )
             | StoreError::Forbidden(
                 board_store::ForbiddenReason::AdminRequired { board }

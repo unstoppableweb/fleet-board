@@ -1313,6 +1313,7 @@ impl Board {
                     | "query_items"
                     | "get_board_view"
                     | "list_comments"
+                    | "get_comment"
                     | "list_thread"
                     | "list_inbox"
                     | "read_messages"
@@ -4002,6 +4003,13 @@ impl Board {
                 };
                 value(&comments)
             }
+            RequestBody::GetComment(params) => value(
+                &self
+                    .store
+                    .get_comment(params.comment)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
             RequestBody::ListThread(params) => {
                 let page = page_request(params.limit, params.after)?;
                 value(
@@ -5287,6 +5295,7 @@ fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
         | RequestBody::GetBoard(_)
         | RequestBody::GetItem(_)
         | RequestBody::ListComments(_)
+        | RequestBody::GetComment(_)
         | RequestBody::ListBoardWatches(_)
         | RequestBody::ListMembers(_)
         | RequestBody::ListStatuses(_)

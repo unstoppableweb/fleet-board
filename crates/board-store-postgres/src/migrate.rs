@@ -16,9 +16,10 @@ use postgres::{
 const V1_SQL: &str = include_str!("../migrations/0001_replica_inputs.sql");
 const V2_SQL: &str = include_str!("../migrations/0002_operational_tables.sql");
 const V3_SQL: &str = include_str!("../migrations/0003_boards_and_catalog.sql");
+const V4_SQL: &str = include_str!("../migrations/0004_board_slug_triggers.sql");
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = 3;
+pub const CURRENT_VERSION: i64 = 4;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -134,6 +135,16 @@ CROSS JOIN LATERAL pg_catalog.unnest(i.indclass::pg_catalog.oid[]) WITH ORDINALI
 JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) k.oid
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) op.opcnamespace
 LEFT JOIN collations co ON co.oid OPERATOR(pg_catalog.=) i.indcollation[k.pos OPERATOR(pg_catalog.-) 1]
+UNION ALL
+SELECT ARRAY['trigger', p.name, t.tgname::pg_catalog.text, t.tgtype::pg_catalog.text,
+             t.tgattr::pg_catalog.text, t.tgenabled::pg_catalog.text, f.proname::pg_catalog.text,
+             (f.pronamespace OPERATOR(pg_catalog.=) p.relnamespace)::pg_catalog.text,
+             (t.tgnargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2
+              AND t.tgconstraint OPERATOR(pg_catalog.=) 0::pg_catalog.oid
+              AND t.tgqual IS NULL AND t.tgoldtable IS NULL AND t.tgnewtable IS NULL)::pg_catalog.text]
+FROM ported p JOIN pg_catalog.pg_trigger t ON t.tgrelid OPERATOR(pg_catalog.=) p.oid
+JOIN pg_catalog.pg_proc f ON f.oid OPERATOR(pg_catalog.=) t.tgfoid
+WHERE NOT t.tgisinternal
 "#
         )
     };
@@ -150,6 +161,62 @@ const V3_CATALOG_FACTS: &str = catalog_facts!(
      'hook_cursors', 'inbox_overflow_topics', 'inbox_overflow_items', 'delivery_channels', 'deliveries', \
      'boards', 'board_members', 'board_aliases', 'statuses', 'board_watches', 'labels', 'instruction_revisions'"
 );
+const V4_CATALOG_FACTS: &str = catalog_facts!(
+    "'meta', 'agents', 'events', 'messages', 'inbox_events', 'settings', 'idempotency', \
+     'hook_cursors', 'inbox_overflow_topics', 'inbox_overflow_items', 'delivery_channels', 'deliveries', \
+     'boards', 'board_members', 'board_aliases', 'statuses', 'board_watches', 'labels', 'instruction_revisions', \
+     'board_slug_locks'"
+);
+
+const V4_GUARD_FACTS: &str = r#"
+SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text,
+             (p.prorettype OPERATOR(pg_catalog.=) 'pg_catalog.trigger'::pg_catalog.regtype
+              AND p.pronargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND NOT p.proretset
+              AND NOT p.proisstrict AND NOT p.proleakproof AND p.prosecdef
+              AND p.prokind OPERATOR(pg_catalog.=) 'f'::pg_catalog."char"
+              AND p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog."char"
+              AND p.proparallel OPERATOR(pg_catalog.=) 'u'::pg_catalog."char"
+              AND p.proowner OPERATOR(pg_catalog.=) n.nspowner
+              AND p.proowner OPERATOR(pg_catalog.=) locks.relowner
+              AND pg_catalog.has_table_privilege(p.proowner, locks.oid, 'SELECT')
+              AND pg_catalog.has_table_privilege(p.proowner, locks.oid, 'INSERT')
+              AND pg_catalog.has_table_privilege(p.proowner, locks.oid, 'UPDATE')
+              AND pg_catalog.has_table_privilege(p.proowner, boards.oid, 'SELECT')
+              AND pg_catalog.has_table_privilege(p.proowner, aliases.oid, 'SELECT')
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.aclexplode(coalesce(
+                      p.proacl, pg_catalog.acldefault('f'::pg_catalog."char", p.proowner)
+                  )) AS acl WHERE acl.grantee OPERATOR(pg_catalog.<>) p.proowner
+              )
+              AND p.prosrc COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) $2::pg_catalog.text
+              AND coalesce(p.proconfig OPERATOR(pg_catalog.=)
+                           ARRAY['search_path=""']::pg_catalog.text[], false))::pg_catalog.text]
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace
+JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang
+JOIN pg_catalog.pg_class locks ON locks.relnamespace OPERATOR(pg_catalog.=) n.oid
+  AND locks.relname OPERATOR(pg_catalog.=) 'board_slug_locks'::pg_catalog.name
+JOIN pg_catalog.pg_class boards ON boards.relnamespace OPERATOR(pg_catalog.=) n.oid
+  AND boards.relname OPERATOR(pg_catalog.=) 'boards'::pg_catalog.name
+JOIN pg_catalog.pg_class aliases ON aliases.relnamespace OPERATOR(pg_catalog.=) n.oid
+  AND aliases.relname OPERATOR(pg_catalog.=) 'board_aliases'::pg_catalog.name
+WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
+  AND p.proname OPERATOR(pg_catalog.=) 'guard_board_slug'::pg_catalog.name
+UNION ALL
+SELECT ARRAY['acl', 'board_slug_locks', (NOT EXISTS (
+    SELECT 1 FROM pg_catalog.aclexplode(c.relacl) AS acl
+    WHERE acl.grantee OPERATOR(pg_catalog.<>) c.relowner
+    UNION ALL
+    SELECT 1 FROM pg_catalog.pg_attribute AS a
+    CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) AS acl
+    WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
+      AND acl.grantee OPERATOR(pg_catalog.<>) c.relowner
+))::pg_catalog.text]
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
+  AND c.relname OPERATOR(pg_catalog.=) 'board_slug_locks'::pg_catalog.name
+"#;
 
 /// The expected catalog rows for migration 0001.
 const V1_FACTS: &str = r#"
@@ -606,6 +673,23 @@ table|labels|r|p|false|false
 table|statuses|r|p|false|false
 "#;
 
+/// The additional catalog rows for migration 0004.
+const V4_FACTS: &str = "
+acl|board_slug_locks|true
+column|board_slug_locks|1|slug|text|true||||pg_catalog.C
+constraint|board_slug_locks|board_slug_locks_pkey|p|{1}|true|false|false|||||||
+function|guard_board_slug|plpgsql|true
+index|board_slug_locks|board_slug_locks_pkey|btree|true|true|true|1|0||
+index key|board_slug_locks|board_slug_locks_pkey|1|pg_catalog.C|pg_catalog|text_ops
+table|board_slug_locks|r|p|false|false
+trigger|board_aliases|board_aliases_not_current_slug_insert|7||O|guard_board_slug|true|true
+trigger|board_aliases|board_aliases_not_current_slug_update|19|1 2|O|guard_board_slug|true|true
+trigger|boards|boards_slug_not_alias_insert|7||O|guard_board_slug|true|true
+trigger|boards|boards_slug_not_alias_update|19|2|O|guard_board_slug|true|true
+";
+
+const SCHEMA_FACTS: [&str; 4] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS];
+
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
 /// idempotent migration after a commit error.
@@ -741,19 +825,7 @@ where
         .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(false)
         .start()?;
-    let settings = transaction.query_one(
-        "SELECT pg_catalog.current_setting('server_version_num'), \
-                pg_catalog.current_setting('server_encoding') \
-                OPERATOR(pg_catalog.=) 'UTF8'::pg_catalog.text",
-        &[],
-    )?;
-    if !supported_server_version(settings.try_get(0)?) {
-        return Err(MigrateError::UnsupportedServerVersion);
-    }
-    let utf8: bool = settings.try_get(1)?;
-    if !utf8 {
-        return Err(MigrateError::UnsupportedEncoding);
-    }
+    check_server_settings(&mut transaction)?;
     transaction.batch_execute("SET LOCAL lock_timeout = '5s'")?;
     let exists: bool = transaction
         .query_one(
@@ -780,9 +852,7 @@ where
     transaction.batch_execute(&format!(
         "LOCK TABLE ONLY \"{schema}\".migration_lock IN EXCLUSIVE MODE"
     ))?;
-    transaction.batch_execute(
-        "SET LOCAL search_path TO pg_catalog, pg_temp; SET LOCAL quote_all_identifiers TO off",
-    )?;
+    set_verifier_settings(&mut transaction)?;
 
     // Every catalog read and `meta` write names the workspace schema.
     let meta = format!("\"{schema}\".meta");
@@ -844,7 +914,10 @@ where
         if version < 2 {
             transaction.batch_execute(V2_SQL)?;
         }
-        transaction.batch_execute(V3_SQL)?;
+        if version < 3 {
+            transaction.batch_execute(V3_SQL)?;
+        }
+        transaction.batch_execute(&v4_workspace_sql(V4_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version == 0 {
             transaction.execute(
@@ -875,28 +948,79 @@ fn supported_server_version(version: &str) -> bool {
         .is_ok_and(|number| (170_000..180_000).contains(&number))
 }
 
-fn verify_schema(
+fn v4_workspace_sql(sql: &str, schema: &str) -> String {
+    sql.replace("\"__workspace__\"", &format!("\"{schema}\""))
+}
+
+pub(crate) fn check_server_settings(transaction: &mut Transaction<'_>) -> Result<(), MigrateError> {
+    let settings = transaction.query_one(
+        "SELECT pg_catalog.current_setting('server_version_num'), \
+                pg_catalog.current_setting('server_encoding') \
+                OPERATOR(pg_catalog.=) 'UTF8'::pg_catalog.text",
+        &[],
+    )?;
+    if !supported_server_version(settings.try_get(0)?) {
+        return Err(MigrateError::UnsupportedServerVersion);
+    }
+    let utf8: bool = settings.try_get(1)?;
+    if !utf8 {
+        return Err(MigrateError::UnsupportedEncoding);
+    }
+    Ok(())
+}
+
+pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result<(), MigrateError> {
+    transaction.batch_execute(
+        "SET LOCAL search_path TO pg_catalog, pg_temp; SET LOCAL quote_all_identifiers TO off",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn lock_runtime_tables(
+    transaction: &mut Transaction<'_>,
+    schema: &str,
+) -> Result<(), MigrateError> {
+    let tables = SCHEMA_FACTS
+        .iter()
+        .flat_map(|facts| facts.lines())
+        .filter_map(|fact| fact.strip_prefix("table|")?.split_once('|'))
+        .filter(|&(table, _)| table != "board_slug_locks")
+        .map(|(table, _)| format!("ONLY \"{schema}\".\"{table}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    transaction.batch_execute(&format!("LOCK TABLE {tables} IN ACCESS SHARE MODE"))?;
+    Ok(())
+}
+
+pub(crate) fn verify_schema(
     transaction: &mut Transaction<'_>,
     schema: &str,
     meta: &str,
     version: &str,
-) -> Result<(), MigrateError> {
-    let (query, version_two, version_three) = match version {
-        "1" => (V1_CATALOG_FACTS, "", ""),
-        "2" => (V2_CATALOG_FACTS, V2_FACTS, ""),
-        "3" => (V3_CATALOG_FACTS, V2_FACTS, V3_FACTS),
+) -> Result<StoreId, MigrateError> {
+    let (query, facts) = match version {
+        "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
+        "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
+        "3" => (V3_CATALOG_FACTS, &SCHEMA_FACTS[..3]),
+        "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
-    let rows = transaction.query(query, &[&schema])?;
+    let mut rows = transaction.query(query, &[&schema])?;
+    if version == "4" {
+        let body = V4_SQL
+            .split("$guard$")
+            .nth(1)
+            .ok_or(MigrateError::SchemaCorrupt)?;
+        let body = v4_workspace_sql(body, schema);
+        rows.extend(transaction.query(V4_GUARD_FACTS, &[&schema, &body])?);
+    }
     let mut actual = rows
         .iter()
         .map(|row| row.try_get::<_, Vec<String>>(0))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut expected: Vec<Vec<&str>> = V1_FACTS
-        .trim()
-        .lines()
-        .chain(version_two.trim().lines())
-        .chain(version_three.trim().lines())
+    let mut expected: Vec<Vec<&str>> = facts
+        .iter()
+        .flat_map(|facts| facts.trim().lines())
         .map(|line| line.split('|').collect())
         .collect();
     actual.sort_unstable();
@@ -910,28 +1034,29 @@ fn verify_schema(
         return Err(MigrateError::SchemaCorrupt);
     }
     let rows = transaction.query(
-        &format!("SELECT key, value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
-            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', 'postgres_schema']::pg_catalog.text[])"),
-        &[],
+        &format!(
+            "SELECT key, value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
+            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', $1::pg_catalog.text])"
+        ),
+        &[&VERSION_KEY],
     )?;
-    let (mut store_id_valid, mut sqlite_schema_valid, mut postgres_schema_valid) =
-        (false, false, false);
+    let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {
         match (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) {
-            (Ok("store_id"), Ok(value)) => store_id_valid = value.parse::<StoreId>().is_ok(),
+            (Ok("store_id"), Ok(value)) => store_id = value.parse::<StoreId>().ok(),
             (Ok("sqlite_schema"), Ok("43")) => sqlite_schema_valid = true,
-            (Ok("postgres_schema"), Ok(value)) => postgres_schema_valid = value == version,
+            (Ok(VERSION_KEY), Ok(value)) => postgres_schema_valid = value == version,
             _ => (),
         }
     }
-    if rows.len() != 3 || !store_id_valid || !sqlite_schema_valid || !postgres_schema_valid {
+    if rows.len() != 3 || !sqlite_schema_valid || !postgres_schema_valid {
         return Err(MigrateError::SchemaCorrupt);
     }
-    Ok(())
+    store_id.ok_or(MigrateError::SchemaCorrupt)
 }
 
 /// A plain lowercase identifier that needs no escape inside double quotes.
-fn valid_schema_name(schema: &str) -> bool {
+pub(crate) fn valid_schema_name(schema: &str) -> bool {
     let mut chars = schema.chars();
     chars.next().is_some_and(|first| first.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')

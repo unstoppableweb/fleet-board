@@ -53,6 +53,8 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "wait_cleared",
     "comment_deleted",
     "revision_mismatch",
+    "wiki_revision_mismatch",
+    "wiki_vault_not_empty",
 ];
 
 /// Board notification topics understood by this protocol version.

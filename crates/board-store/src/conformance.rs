@@ -187,6 +187,12 @@ pub use relations::{
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
 };
+mod wiki;
+pub use wiki::{
+    wiki_board_delete_contract, wiki_board_delete_expiry_contract,
+    wiki_revision_byte_limits_contract, wiki_revision_expiry_contract,
+    wiki_revision_keyed_replay_contract, wiki_revision_rollback_contract,
+};
 
 type CaseResult<T = ()> = Result<T, StoreError>;
 
@@ -2632,6 +2638,9 @@ where
     Box::pin(item_key_precondition_contract(factory().await)).await?;
     idempotency_contract(factory().await).await?;
     idempotency_lookup_contract(factory().await).await?;
+    wiki_board_delete_contract(factory().await).await?;
+    wiki_revision_byte_limits_contract(factory().await).await?;
+    Box::pin(wiki_revision_keyed_replay_contract(factory().await)).await?;
     Ok(())
 }
 
@@ -3929,6 +3938,27 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_member_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_board_delete_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_board_delete_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_byte_limits_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_revision_byte_limits_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_keyed_replay_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::wiki_revision_keyed_replay_contract($store)).await
             }
         }
     };
