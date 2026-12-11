@@ -15,6 +15,7 @@ use board_store::{
 };
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) fn resolve_board(conn: &Connection, reference: &BoardRef) -> Result<BoardId> {
@@ -106,19 +107,51 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
         "item reference resolution was skipped".into(),
     ))
 }
+pub(crate) fn item_for_member(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    let id = match reference {
+        ItemRef::Id(id) => *id,
+        reference => item(conn, reference).map_err(|error| match error {
+            StoreError::NotFound { .. } => StoreError::NotFound { what: "item" },
+            error => error,
+        })?,
+    };
+    if conn
+        .prepare_cached(
+            "SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id
+             WHERE i.id=?1 AND m.agent_id=?2",
+        )
+        .map_err(db::error)?
+        .exists([id.to_string(), member.to_string()])
+        .map_err(db::error)?
+    {
+        Ok(id)
+    } else {
+        Err(StoreError::NotFound { what: "item" })
+    }
+}
+
 pub(crate) fn board_snapshot(
     conn: &Connection,
-    board: StoreId,
+    store: StoreId,
     id: BoardId,
+    member: Option<AgentId>,
 ) -> Result<Snapshot<BoardWithStatuses>> {
+    let board = db::one(conn, "boards", id, "board")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, id, member)?;
+    }
     Ok(Snapshot {
         value: BoardWithStatuses {
-            board: db::one(conn, "boards", id, "board")?,
+            board,
             task_statuses: db::statuses(conn, id, ItemKind::Task)?,
             project_statuses: db::statuses(conn, id, ItemKind::Project)?,
             aliases: db::board_aliases(conn, id)?,
         },
-        cursor: db::head(conn, board)?,
+        cursor: db::head(conn, store)?,
     })
 }
 pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>> {
@@ -562,8 +595,27 @@ fn stale_rank_items(
     )
 }
 
-pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
+pub(crate) fn item_snapshot(
+    conn: &Connection,
+    store: StoreId,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<Snapshot<ItemDetail>> {
+    Ok(Snapshot {
+        value: item_detail(conn, id, member)?,
+        cursor: db::head(conn, store)?,
+    })
+}
+
+pub(crate) fn item_detail(
+    conn: &Connection,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<ItemDetail> {
     let mut detail: ItemDetail = db::one(conn, "items", id, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, detail.card.board_id, member)?;
+    }
     db::project_item_detail(conn, &mut detail)?;
     detail.mentions = db::item_mentions(conn, id)?;
     detail.subscribers = db::item_subscribers(conn, id)?;
@@ -669,7 +721,111 @@ pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
             });
         }
     }
+    if let Some(member) = member {
+        redact_item_links(conn, &mut detail, member)?;
+    }
     Ok(detail)
+}
+
+fn redact_item_links(conn: &Connection, detail: &mut ItemDetail, member: AgentId) -> Result<()> {
+    let home = detail.card.board_id;
+    let foreign: BTreeSet<_> = detail
+        .relations
+        .duplicate_of
+        .iter()
+        .chain(&detail.relations.duplicates)
+        .chain(&detail.relations.related)
+        .map(|item| item.board_id)
+        .chain(detail.card.duplicate_of.iter().map(|item| item.board_id))
+        .chain(
+            detail
+                .dependencies
+                .iter()
+                .chain(&detail.dependents)
+                .filter_map(|dependency| dependency.board.as_ref().map(|board| board.id)),
+        )
+        .filter(|board| *board != home)
+        .collect();
+    let mut hidden = BTreeSet::new();
+    for board in foreign {
+        if !db::is_board_member(conn, board, member)? {
+            hidden.insert(board);
+        }
+    }
+    let visible = |board| !hidden.contains(&board);
+    detail.card.duplicate_of = detail
+        .card
+        .duplicate_of
+        .filter(|item| visible(item.board_id));
+    detail.relations.duplicate_of = detail
+        .relations
+        .duplicate_of
+        .take()
+        .filter(|item| visible(item.board_id));
+    detail
+        .relations
+        .duplicates
+        .retain(|item| visible(item.board_id));
+    detail
+        .relations
+        .related
+        .retain(|item| visible(item.board_id));
+    let dependency_visible = |dependency: &board_core::DependencyRef| {
+        dependency
+            .board
+            .as_ref()
+            .is_none_or(|board| visible(board.id))
+    };
+    let count = detail.dependencies.len();
+    detail.dependencies.retain(dependency_visible);
+    detail.dependents.retain(dependency_visible);
+    if detail.dependencies.len() != count {
+        let has_dependencies = !detail.dependencies.is_empty();
+        detail.card.dep_count = has_dependencies.then_some(detail.dependencies.len() as u64);
+        detail.card.open_deps = has_dependencies.then(|| {
+            detail
+                .dependencies
+                .iter()
+                .filter(|dependency| !dependency.done)
+                .count() as u64
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn redact_card_links(
+    conn: &Connection,
+    cards: &mut [ItemCard],
+    member: AgentId,
+) -> Result<()> {
+    for card in cards {
+        if let Some(duplicate) = card.duplicate_of
+            && duplicate.board_id != card.board_id
+            && !db::is_board_member(conn, duplicate.board_id, member)?
+        {
+            card.duplicate_of = None;
+        }
+        if card.dep_count.is_none() {
+            continue;
+        }
+        let (count, open) = conn
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(s.category != 'done'),0)
+                 FROM task_deps d
+                 JOIN items i ON i.id=d.depends_on
+                 JOIN statuses s ON s.id=i.status_id
+                 JOIN board_members m ON m.board_id=i.board_id AND m.agent_id=?2
+                 WHERE d.task=?1",
+            )
+            .map_err(db::error)?
+            .query_row([card.id.to_string(), member.to_string()], |row| {
+                Ok((db::unsigned(row, 0)?, db::unsigned(row, 1)?))
+            })
+            .map_err(db::error)?;
+        card.dep_count = (count != 0).then_some(count);
+        card.open_deps = (count != 0).then_some(open);
+    }
+    Ok(())
 }
 
 pub(crate) fn related_item(conn: &Connection, id: ItemId) -> Result<RelatedItem> {

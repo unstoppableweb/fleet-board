@@ -2022,6 +2022,7 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
                 member: None,
                 statuses: true,
                 labels: false,
+                item_names: std::collections::BTreeSet::new(),
             },
             changing_resolver(change, None),
             page.clone(),
@@ -2048,6 +2049,11 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
     );
 
     // One board: a rename of the status and removal of the reader.
+    let named = all
+        .items
+        .first()
+        .ok_or_else(|| StoreError::Internal("missing named task".into()))?;
+    let (name, named) = (format!("#{}", named.number), named.id);
     let reader = super::context_as(store.as_ref(), "snap-reader", 190).await?;
     store.join_board(&reader, first.board.id).await?;
     let member = reader.actor.id();
@@ -2069,6 +2075,7 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         Ok(())
     };
     let head = store.head().await?;
+    let resolve = changing_resolver(change, Some(vec![first.board.id]));
     let one = store
         .query_items_in_scope(
             CatalogQuery {
@@ -2076,8 +2083,12 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
                 member,
                 statuses: true,
                 labels: false,
+                item_names: [name.clone()].into_iter().collect(),
             },
-            changing_resolver(change, Some(vec![first.board.id])),
+            Box::new(move |catalog| {
+                assert_eq!(catalog.items.get(&name), Some(&named));
+                resolve(catalog)
+            }),
             page,
         )
         .await
@@ -2101,6 +2112,7 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
             member,
             statuses: false,
             labels: false,
+            item_names: std::collections::BTreeSet::new(),
         })
         .await;
     assert!(
