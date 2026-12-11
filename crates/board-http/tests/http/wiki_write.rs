@@ -1,8 +1,10 @@
 use std::convert::Infallible;
 
+use axum::body::Body;
 use board_core::{EventBody, WikiLimits, WikiPath, limits::MAX_WIKI_PAGE_BYTES};
 use futures::StreamExt;
 use http::request::Builder;
+use tower::ServiceExt;
 
 use super::*;
 
@@ -187,6 +189,121 @@ async fn oversized_content_length_is_refused_before_reading_body() -> TestResult
 #[tokio::test]
 async fn oversized_chunked_body_is_refused_before_end_of_stream() -> TestResult {
     refuse_unfinished_upload(true).await
+}
+
+async fn stalled_wiki_body(shutdown: bool) -> TestResult {
+    let harness = Harness::start().await?;
+    let board = create_board(&harness, "wiki-stalled").await?;
+    let head = harness.board.store().head().await?;
+    let (started, reading) = tokio::sync::oneshot::channel();
+    let mut started = Some(started);
+    let body = Body::from_stream(stream::poll_fn(move |_| {
+        if let Some(started) = started.take() {
+            let _ = started.send(());
+        }
+        std::task::Poll::<Option<Result<Bytes, Infallible>>>::Pending
+    }));
+    let request = create(&board, "stalled.md")
+        .header("Authorization", &harness.bearer)
+        .body(body)?;
+    let router = board_http::router(Arc::clone(&harness.board), board_http::Transport::Unix);
+    let trigger = async {
+        tokio::time::timeout(Duration::from_secs(5), reading).await??;
+        if shutdown {
+            harness.board.request_shutdown();
+        }
+        TestResult::Ok(())
+    };
+    let started_at = std::time::Instant::now();
+    let deadline = Duration::from_secs(if shutdown { 5 } else { 15 });
+    let (received, triggered) = tokio::join!(
+        tokio::time::timeout(deadline, router.oneshot(request)),
+        trigger
+    );
+    triggered?;
+    let response = received.map_err(|_| "the stalled wiki upload did not end")??;
+    let (status, code) = if shutdown {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    } else {
+        assert!(started_at.elapsed() >= Duration::from_secs(10));
+        (StatusCode::REQUEST_TIMEOUT, "timeout")
+    };
+    assert_eq!(response.status(), status);
+    let error: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"]["code"], code);
+    assert_eq!(harness.board.store().head().await?, head);
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn shutdown_cancels_stalled_wiki_body() -> TestResult {
+    stalled_wiki_body(true).await
+}
+
+#[tokio::test]
+async fn wiki_body_read_has_a_deadline() -> TestResult {
+    stalled_wiki_body(false).await
+}
+
+async fn metadata_reply_survives_unrelated_delete(replay: bool) -> TestResult {
+    let (harness, gate) = start_reply_gated(1024).await?;
+    let item = create_item(&harness, "wiki-unrelated-delete").await?;
+    let comment = add_comment(&harness, &item, "unrelated text").await?;
+    let board = create_board(&harness, "wiki-metadata-reply").await?;
+    let retry = || create(&board, "safe.md").header(KEY, "wiki-response");
+    let store = harness.board.store();
+    let before_create = store.head().await?;
+    if replay {
+        send_write(&harness, retry(), b"wiki text").await?;
+    }
+    let before_request = store.head().await?;
+    let (held, release) = gate.hold_next_guard();
+    let delete = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let events = store
+            .events_after(&before_create, &EventFilter::default(), 10)
+            .await?;
+        let [event] = events.as_slice() else {
+            return Err("expected one wiki creation event".into());
+        };
+        let EventBody::WikiPageCreated { page_id, revision } = event.body else {
+            return Err("expected a wiki creation event".into());
+        };
+        assert_eq!(revision, 1);
+        let wiki_head = store.head().await?;
+        if replay {
+            assert_eq!(wiki_head, before_request, "a replay added an event");
+        }
+        assert_eq!((wiki_head.seq, wiki_head.tag), (event.seq, event.tag));
+        let (status, _) = harness
+            .rpc(json!({"method":"delete_comment","params":{"comment":comment}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let after_delete = store.head().await?;
+        assert_ne!(after_delete, wiki_head);
+        release
+            .send(())
+            .map_err(|()| "the response stopped waiting")?;
+        TestResult::Ok((
+            json!({"id":page_id,"revision":revision,"cursor":wiki_head,"replayed":replay}),
+            after_delete,
+        ))
+    };
+    let (written, deleted) = tokio::join!(send_write(&harness, retry(), b"wiki text"), delete);
+    let (metadata, after_delete) = deleted?;
+    assert_eq!(written?["result"], metadata);
+    assert_eq!(store.head().await?, after_delete);
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn wiki_commit_reply_survives_unrelated_delete() -> TestResult {
+    metadata_reply_survives_unrelated_delete(false).await
+}
+
+#[tokio::test]
+async fn wiki_replay_reply_survives_unrelated_delete() -> TestResult {
+    metadata_reply_survives_unrelated_delete(true).await
 }
 
 #[tokio::test]
