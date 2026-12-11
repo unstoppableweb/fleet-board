@@ -61,7 +61,7 @@ const waitingItemHash = (board: string, item: number): string => `#/waiting/b/${
  */
 const rowAddress = (card: ItemCard): { key: string; hash: string } => ({ key: `${card.board_id}#${card.number}`, hash: waitingItemHash(card.board_id, card.number) });
 const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
-type WaitChange = { field?: string; from?: { wait_id?: string }; to?: { wait_id?: string }; comment?: string };
+type WaitChange = { field?: string; from?: { wait_id?: string; agent?: { id: string } }; to?: { wait_id?: string }; comment?: string };
 /** An event's `waiting_on` changes (a wait set, replaced or ended). */
 const waitChanges = (data: unknown): WaitChange[] => {
   const changes = (data as { changes?: unknown } | null)?.changes;
@@ -286,7 +286,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
    * exact wait it acted on, the pane binding it belongs to, `proof` once the item's history shows that this
    * write ended that wait, and `after`, the list reads started when its whole submission settled.
    */
-  type Own = { id: string; wait: string; key: string; proof: boolean; after: number | null };
+  type Own = { id: string; wait?: string; legacy?: { version: number; since?: number }; key: string; proof: boolean; after: number | null };
   let own: Own | null = null;
   const [ownTick, setOwnTick] = createSignal(0, { equals: false });
   const setOwn = (next: Own | null): void => {
@@ -420,7 +420,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const mine = own;
     if (mine === null) return;
     // Another binding, or a new wait on the item (a list read shows it): this write can no longer move the pane.
-    if (paneKey() !== mine.key || pages.items?.some((card) => card.id === mine.id && card.wait_id !== mine.wait)) return setOwn(null);
+    if (paneKey() !== mine.key || pages.items?.some((card) => card.id === mine.id && (card.wait_id !== mine.wait || (mine.legacy !== undefined && card.waiting_since !== mine.legacy.since)))) return setOwn(null);
     if (paneBusy()) return;
     // The write's own control can go with its form: the focus goes to the pane, never the page body.
     if (document.activeElement === document.body) document.getElementById("item-panel")?.focus({ preventScroll: true });
@@ -627,9 +627,15 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     void props.client.rpc("item_history", { item: mine.id, limit: 20, newest_first: true }).then(
       (page) => {
         if (own !== mine) return;
-        const ended = page.items.some(
-          (e) => e.actor === props.client.agent?.id && waitChanges(e.data).some((c) => c.from?.wait_id === mine.wait && c.to?.wait_id !== mine.wait && (e.cursor === written.cursor || (c.comment !== undefined && c.comment === written.comment?.id))),
-        );
+        const ended = page.items.some((e) => e.actor === props.client.agent?.id && waitChanges(e.data).some((c) => {
+          if (mine.legacy !== undefined) {
+            // A plain legacy wait has no id. Its clearing event advances its card by one version.
+            const version = (e.data as { item?: { version?: number } })?.item?.version;
+            return c.from?.agent?.id === e.actor && c.from?.wait_id === undefined && c.to == null &&
+              c.comment !== undefined && c.comment === written.comment?.id && version === mine.legacy.version + 1;
+          }
+          return c.from?.wait_id === mine.wait && c.to?.wait_id !== mine.wait && (e.cursor === written.cursor || (c.comment !== undefined && c.comment === written.comment?.id));
+        }));
         if (!ended) return setOwn(null);
         mine.proof = true;
         setOwnTick(0);
@@ -644,9 +650,16 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const p = untrack(pane);
     const key = untrack(paneKey);
     // The exact wait it acts on: its own `wait`, else the item's live card on its board, else its row.
-    const wait = p === null ? undefined : ((params as { wait?: string }).wait ?? entries.get(p.boardId)?.controller.store.card(p.id)?.wait_id ?? untrack(rowById).get(p.id)?.card.wait_id);
-    if (ends && p !== null && key !== null && wait !== undefined && untrack(rowIds).includes(p.id)) {
-      const mine: Own = { id: p.id, wait, key, proof: false, after: null };
+    const target = params as { wait?: string; if_version?: number };
+    const row = p === null ? undefined : untrack(rowById).get(p.id)?.card;
+    const current = p === null ? undefined : entries.get(p.boardId)?.controller.store.card(p.id);
+    const wait = target.wait ?? current?.wait_id ?? row?.wait_id;
+    const card = current ?? row;
+    const legacy = wait === undefined && method === "add_comment" && card?.waiting_on?.id === feed.self
+      ? { version: target.if_version ?? card.version, since: card.waiting_since }
+      : undefined;
+    if (ends && p !== null && key !== null && (wait !== undefined || legacy !== undefined) && untrack(rowIds).includes(p.id)) {
+      const mine: Own = { id: p.id, wait, legacy, key, proof: false, after: null };
       setOwn(mine);
       void result.then(
         (written) => prove(mine, written as { cursor: string; comment?: { id: string } }),
