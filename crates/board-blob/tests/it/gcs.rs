@@ -1,7 +1,8 @@
 //! The hosted backend against a disposable local server. The server follows
 //! the Google Cloud Storage JSON API rules that the backend uses: bucket
 //! erasure settings, media upload, metadata and media reads (also chunked),
-//! `ifGenerationMatch` on upload and delete, and paged listing by prefix. It makes no outside call and holds no secret.
+//! `ifGenerationMatch` on upload and delete, paged listing by prefix, and the
+//! `versions` and `softDeleted` listings of kept generations. It makes no outside call and holds no secret.
 #![expect(
     clippy::expect_used,
     reason = "the fixture server must fail the test on a broken request"
@@ -20,7 +21,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use board_blob::{BlobError, BlobKey, BlobStore, GcsBlobStore, Generation, conformance};
+use board_blob::{
+    BlobError, BlobKey, BlobStore, DeleteOutcome, GcsBlobStore, Generation, PublishOutcome,
+    conformance,
+};
 use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::oneshot, task::JoinHandle};
 
@@ -42,6 +46,30 @@ struct Bucket {
     policy: Option<Value>,
     /// Serves media reads with chunked encoding and no `Content-Length`.
     chunked: Option<Chunked>,
+    /// Requests that reached the server.
+    requests: u64,
+    /// Generations kept by versioning or by soft delete after a delete.
+    noncurrent: Vec<(String, u64)>,
+    soft_deleted: Vec<(String, u64)>,
+    /// After a delete, stores the same bytes again as a new generation.
+    republish_on_delete: bool,
+}
+
+impl Bucket {
+    fn next_generation(&mut self) -> u64 {
+        self.uploads += 1;
+        1_700_000_000_000_000 + self.uploads
+    }
+
+    fn setting_on(&self, pointer: &str) -> bool {
+        let value = self
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.pointer(pointer));
+        value.is_some_and(|value| {
+            value.as_bool() == Some(true) || value.as_str().is_some_and(|text| text != "0")
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,7 +140,8 @@ impl Server {
     }
 }
 
-fn refused(bucket: &str, headers: &HeaderMap) -> Option<StatusCode> {
+fn refused(state: &Shared, bucket: &str, headers: &HeaderMap) -> Option<StatusCode> {
+    state.lock().expect("bucket lock").requests += 1;
     let expected = format!("Bearer {TOKEN}");
     if headers
         .get(header::AUTHORIZATION)
@@ -139,7 +168,7 @@ async fn bucket_policy(
     Path(bucket): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(status) = refused(&bucket, &headers) {
+    if let Some(status) = refused(&state, &bucket, &headers) {
         return status.into_response();
     }
     let policy = state.lock().expect("bucket lock").policy.clone();
@@ -154,7 +183,7 @@ async fn upload(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(status) = refused(&bucket, &headers) {
+    if let Some(status) = refused(&state, &bucket, &headers) {
         return status.into_response();
     }
     assert_eq!(query.get("uploadType").map(String::as_str), Some("media"));
@@ -167,8 +196,7 @@ async fn upload(
     if precondition(&query).is_some_and(|expected| expected != current) {
         return StatusCode::PRECONDITION_FAILED.into_response();
     }
-    bucket.uploads += 1;
-    let generation = 1_700_000_000_000_000 + bucket.uploads;
+    let generation = bucket.next_generation();
     let fault = bucket.fault.take();
     let bytes = if let Some(Fault::CorruptThenTimeout(corrupt)) = fault {
         corrupt.to_vec()
@@ -189,7 +217,7 @@ async fn read(
     Query(query): Params,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(status) = refused(&bucket, &headers) {
+    if let Some(status) = refused(&state, &bucket, &headers) {
         return status.into_response();
     }
     let bucket = state.lock().expect("bucket lock");
@@ -223,7 +251,7 @@ async fn remove(
     Query(query): Params,
     headers: HeaderMap,
 ) -> StatusCode {
-    if let Some(status) = refused(&bucket, &headers) {
+    if let Some(status) = refused(&state, &bucket, &headers) {
         return status;
     }
     let pause = state.lock().expect("bucket lock").delete_pause.take();
@@ -232,13 +260,23 @@ async fn remove(
         resume.await.expect("resume the paused delete");
     }
     let mut bucket = state.lock().expect("bucket lock");
-    let Some((_, current)) = bucket.objects.get(&object) else {
+    let Some(&(_, current)) = bucket.objects.get(&object) else {
         return StatusCode::NOT_FOUND;
     };
-    if precondition(&query).is_some_and(|expected| expected != *current) {
+    if precondition(&query).is_some_and(|expected| expected != current) {
         return StatusCode::PRECONDITION_FAILED;
     }
-    bucket.objects.remove(&object);
+    let (bytes, _) = bucket.objects.remove(&object).expect("checked object");
+    if bucket.setting_on("/softDeletePolicy/retentionDurationSeconds") {
+        bucket.soft_deleted.push((object.clone(), current));
+    }
+    if bucket.setting_on("/versioning/enabled") {
+        bucket.noncurrent.push((object.clone(), current));
+    }
+    if bucket.republish_on_delete {
+        let generation = bucket.next_generation();
+        bucket.objects.insert(object, (bytes, generation));
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -248,7 +286,7 @@ async fn list(
     Query(query): Params,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(status) = refused(&bucket, &headers) {
+    if let Some(status) = refused(&state, &bucket, &headers) {
         return status.into_response();
     }
     let text = |name: &str| query.get(name).cloned().unwrap_or_default();
@@ -257,6 +295,33 @@ async fn list(
         .get("maxResults")
         .map_or(1000, |value| value.parse().expect("numeric page size"));
     let bucket = state.lock().expect("bucket lock");
+    let listed = |name: &str| query.get(name).is_some_and(|value| value == "true");
+    if listed("versions") || listed("softDeleted") {
+        // No paging here: these listings are short in the tests.
+        let live = bucket
+            .objects
+            .iter()
+            .map(|(name, (_, generation))| (name, *generation));
+        let noncurrent = bucket
+            .noncurrent
+            .iter()
+            .map(|(name, generation)| (name, *generation));
+        let soft = bucket
+            .soft_deleted
+            .iter()
+            .map(|(name, generation)| (name, *generation));
+        let entries: Vec<(&String, u64)> = if listed("softDeleted") {
+            soft.collect()
+        } else {
+            live.chain(noncurrent).collect()
+        };
+        let items: Vec<_> = entries
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(&prefix))
+            .map(|(name, generation)| json!({ "name": name, "generation": generation.to_string() }))
+            .collect();
+        return Json(json!({ "items": items })).into_response();
+    }
     let names: Vec<&String> = bucket
         .objects
         .keys()
@@ -392,11 +457,122 @@ async fn chunked_media_uses_the_metadata_size() -> Result<(), BlobError> {
 
     for chunked in [Chunked::Short, Chunked::Long] {
         server.bucket().chunked = Some(chunked);
+        let object = store.get(&blob.key).await?;
+        let (size, mut reader) = (object.size, object.reader);
+        let mut read = Vec::new();
+        let error = reader
+            .read_to_end(&mut read)
+            .await
+            .expect_err("a body of the wrong size fails the read");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(read.len() as u64 <= size);
         let directory = tempfile::tempdir().expect("copy directory");
         assert!(matches!(
             store.copy_to_dir(&blob.key, directory.path()).await,
             Err(BlobError::Corrupt(_))
         ));
     }
+    Ok(())
+}
+
+async fn open_at(endpoint: url::Url, bucket: &str) -> Result<GcsBlobStore, BlobError> {
+    let workspace: board_blob::WorkspaceId = "first".parse().expect("workspace");
+    GcsBlobStore::open(endpoint, bucket, workspace, Some(TOKEN.to_owned())).await
+}
+
+async fn created(store: &GcsBlobStore, bytes: &[u8]) -> Result<(BlobKey, Generation), BlobError> {
+    let mut body = bytes;
+    match store.publish_new(store.stage(&mut body, 64).await?).await? {
+        PublishOutcome::Created { blob, generation } => Ok((blob.key, generation)),
+        outcome @ PublishOutcome::Existed { .. } => {
+            panic!("expected a new object, got {outcome:?}")
+        }
+    }
+}
+
+fn keeping_policies() -> [Value; 2] {
+    [
+        json!({ "softDeletePolicy": { "retentionDurationSeconds": "604800" } }),
+        json!({ "versioning": { "enabled": true } }),
+    ]
+}
+
+#[tokio::test]
+async fn open_refuses_invalid_input_without_a_request() {
+    let server = Server::start().await;
+    let mut with_query = server.base.clone();
+    with_query.set_query(Some("x=1"));
+    let mut with_user = server.base.clone();
+    with_user.set_username("user").expect("username");
+    for endpoint in [with_query, with_user] {
+        let opened = open_at(endpoint, BUCKET).await;
+        assert!(matches!(opened, Err(BlobError::Internal(_))));
+    }
+    for bucket in ["Fixture-Bucket", "a..b", "fixture-bucket-", &"b".repeat(64)] {
+        let opened = open_at(server.base.clone(), bucket).await;
+        assert!(
+            matches!(opened, Err(BlobError::Internal(_))),
+            "opened {bucket:?}"
+        );
+    }
+    assert_eq!(server.bucket().requests, 0);
+    assert!(open_at(server.base.clone(), BUCKET).await.is_ok());
+    assert!(server.bucket().requests > 0);
+}
+
+#[tokio::test]
+async fn fenced_delete_fails_closed_after_a_policy_change() -> Result<(), BlobError> {
+    for policy in keeping_policies() {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, generation) = created(&store, b"erase after a policy change").await?;
+        server.bucket().policy = Some(policy.clone());
+        let deleted = store.delete_if_generation(&key, generation).await;
+        assert!(
+            matches!(deleted, Err(BlobError::Unavailable(_))),
+            "{policy}: {deleted:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_delete_fails_closed_on_a_kept_copy() -> Result<(), BlobError> {
+    for policy in keeping_policies() {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, generation) = created(&store, b"erase a kept copy").await?;
+        // The bucket keeps a copy of this generation; then the setting goes off.
+        server.bucket().policy = Some(policy.clone());
+        store.delete(&key).await?;
+        server.bucket().policy = None;
+        let deleted = store.delete_if_generation(&key, generation).await;
+        assert!(
+            matches!(deleted, Err(BlobError::Unavailable(_))),
+            "{policy}: {deleted:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_delete_ignores_other_generations() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, generation) = created(&store, b"erase one generation").await?;
+    {
+        let mut bucket = server.bucket();
+        let name = format!("first/{key}");
+        let older = generation.get() - 1;
+        bucket.noncurrent.push((name.clone(), older));
+        bucket.soft_deleted.push((name, older));
+        // Another writer publishes a newer generation right after the delete.
+        bucket.republish_on_delete = true;
+    }
+    assert_eq!(
+        store.delete_if_generation(&key, generation).await?,
+        DeleteOutcome::Deleted
+    );
+    assert_ne!(store.stat_generation(&key).await?.1, generation);
     Ok(())
 }

@@ -58,6 +58,7 @@ struct ListPage {
 #[derive(Deserialize)]
 struct ListItem {
     name: String,
+    generation: Option<String>,
 }
 
 impl GcsBlobStore {
@@ -73,28 +74,9 @@ impl GcsBlobStore {
         workspace: WorkspaceId,
         token: Option<String>,
     ) -> Result<Self, BlobError> {
-        let loopback = match endpoint.host() {
-            Some(Host::Domain(host)) => host == "localhost",
-            Some(Host::Ipv4(address)) => IpAddr::V4(address).is_loopback(),
-            Some(Host::Ipv6(address)) => IpAddr::V6(address).is_loopback(),
-            None => false,
-        };
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
-            || endpoint.cannot_be_a_base()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-        {
-            return Err(BlobError::Internal(
-                "blob storage endpoint must be an HTTPS service root".to_owned(),
-            ));
-        }
-        if !valid_bucket(bucket) {
-            return Err(BlobError::Internal(
-                "invalid blob storage bucket name".to_owned(),
-            ));
-        }
+        // Both checks come before any client or request.
+        validate_endpoint(&endpoint)?;
+        validate_bucket(bucket)?;
         // TLS trust initialization can perform blocking OS I/O.
         let client = tokio::task::spawn_blocking(|| {
             Client::builder()
@@ -180,6 +162,61 @@ impl GcsBlobStore {
             None => request,
         };
         request.send().await.map_err(transport)
+    }
+
+    /// Reads one page of the bucket's object listing.
+    async fn list_page(
+        &self,
+        query: &[(&str, &str)],
+        page_token: Option<&str>,
+    ) -> Result<ListPage, BlobError> {
+        let mut url = self.url(&["storage", "v1", "b", &self.bucket, "o"]);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.extend_pairs(query);
+            if let Some(token) = page_token {
+                pairs.append_pair("pageToken", token);
+            }
+        }
+        let response = self.send(self.client.get(url)).await?;
+        if !response.status().is_success() {
+            return Err(status_error(response.status()));
+        }
+        response.json().await.map_err(transport)
+    }
+
+    /// After a delete, confirms that the bucket keeps no copy of `generation`:
+    /// the erasure settings are still off, and neither the noncurrent versions
+    /// nor the soft-deleted objects hold it. A failure is `Unavailable`, so the
+    /// caller keeps its erasure record and tries again.
+    async fn check_erased(&self, key: &BlobKey, generation: Generation) -> Result<(), BlobError> {
+        self.check_permanent_erasure()
+            .await
+            .map_err(|error| match error {
+                BlobError::Internal(message) => BlobError::Unavailable(message),
+                error => error,
+            })?;
+        let name = self.object_name(key);
+        let expected = generation.to_string();
+        for listing in ["versions", "softDeleted"] {
+            let mut page_token: Option<String> = None;
+            loop {
+                let query = [("prefix", name.as_str()), (listing, "true")];
+                let page = self.list_page(&query, page_token.as_deref()).await?;
+                if page.items.iter().any(|item| {
+                    item.name == name && item.generation.as_deref() == Some(expected.as_str())
+                }) {
+                    return Err(BlobError::Unavailable(
+                        "the bucket still keeps the deleted blob generation".to_owned(),
+                    ));
+                }
+                match page.next_page_token {
+                    Some(token) => page_token = Some(token),
+                    None => break,
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reads the object at `blob.key` and returns its generation if its bytes
@@ -395,12 +432,18 @@ impl BlobStore for GcsBlobStore {
         url.query_pairs_mut()
             .append_pair("ifGenerationMatch", &generation.to_string());
         let response = self.send(self.client.delete(url)).await?;
-        match response.status() {
-            status if status.is_success() => Ok(DeleteOutcome::Deleted),
-            StatusCode::NOT_FOUND => Ok(DeleteOutcome::Gone),
-            StatusCode::PRECONDITION_FAILED => Ok(DeleteOutcome::GenerationChanged),
-            status => Err(status_error(status)),
-        }
+        let deleted = match response.status() {
+            status if status.is_success() => true,
+            StatusCode::NOT_FOUND => false,
+            StatusCode::PRECONDITION_FAILED => return Ok(DeleteOutcome::GenerationChanged),
+            status => return Err(status_error(status)),
+        };
+        self.check_erased(key, generation).await?;
+        Ok(if deleted {
+            DeleteOutcome::Deleted
+        } else {
+            DeleteOutcome::Gone
+        })
     }
 
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
@@ -409,26 +452,17 @@ impl BlobStore for GcsBlobStore {
         let start = after.map(|key| self.object_name(key));
         let mut keys: Vec<BlobKey> = Vec::new();
         let mut page_token: Option<String> = None;
+        let max_results = limit.saturating_add(1).to_string();
+        let mut query = vec![
+            ("prefix", prefix.as_str()),
+            ("maxResults", max_results.as_str()),
+        ];
+        if let Some(start) = &start {
+            query.push(("startOffset", start.as_str()));
+        }
         // The service may return a short page before the end; follow its token.
         while keys.len() < limit as usize {
-            let mut url = self.url(&["storage", "v1", "b", &self.bucket, "o"]);
-            {
-                let mut query = url.query_pairs_mut();
-                query
-                    .append_pair("prefix", &prefix)
-                    .append_pair("maxResults", &limit.saturating_add(1).to_string());
-                if let Some(start) = &start {
-                    query.append_pair("startOffset", start);
-                }
-                if let Some(token) = &page_token {
-                    query.append_pair("pageToken", token);
-                }
-            }
-            let response = self.send(self.client.get(url)).await?;
-            if !response.status().is_success() {
-                return Err(status_error(response.status()));
-            }
-            let page: ListPage = response.json().await.map_err(transport)?;
+            let page = self.list_page(&query, page_token.as_deref()).await?;
             // `startOffset` is inclusive; unexpected names are skipped.
             keys.extend(
                 page.items
@@ -457,15 +491,45 @@ impl BlobStore for GcsBlobStore {
 
 /// Checks the Cloud Storage bucket name rules: 3 to 63 characters, or up to
 /// 222 with dots and at most 63 between dots; a letter or digit at each end.
-fn valid_bucket(name: &str) -> bool {
+fn validate_bucket(name: &str) -> Result<(), BlobError> {
     let max = if name.contains('.') { 222 } else { 63 };
-    (3..=max).contains(&name.len())
+    let valid = (3..=max).contains(&name.len())
         && name.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
         })
         && name.split('.').all(|part| (1..=63).contains(&part.len()))
         && name.starts_with(|first: char| first.is_ascii_alphanumeric())
-        && name.ends_with(|last: char| last.is_ascii_alphanumeric())
+        && name.ends_with(|last: char| last.is_ascii_alphanumeric());
+    if valid {
+        Ok(())
+    } else {
+        Err(BlobError::Internal(
+            "invalid blob storage bucket name".to_owned(),
+        ))
+    }
+}
+
+/// Accepts an HTTPS service root, or HTTP to a loopback host for tests, with
+/// no credentials, query or fragment.
+fn validate_endpoint(endpoint: &Url) -> Result<(), BlobError> {
+    let loopback = match endpoint.host() {
+        Some(Host::Domain(host)) => host == "localhost",
+        Some(Host::Ipv4(address)) => IpAddr::V4(address).is_loopback(),
+        Some(Host::Ipv6(address)) => IpAddr::V6(address).is_loopback(),
+        None => false,
+    };
+    if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+        || endpoint.cannot_be_a_base()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+    {
+        return Err(BlobError::Internal(
+            "blob storage endpoint must be an HTTPS service root".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn header_generation(response: &Response) -> Result<Generation, BlobError> {
@@ -511,25 +575,30 @@ fn transport(error: reqwest::Error) -> BlobError {
 
 #[cfg(test)]
 mod tests {
-    use super::{GcsBlobStore, valid_bucket};
+    use super::{validate_bucket, validate_endpoint};
 
-    #[tokio::test]
-    async fn open_refuses_unsafe_endpoints_and_buckets() {
-        let workspace = || -> crate::WorkspaceId { "first".parse().expect("valid workspace") };
+    #[test]
+    fn endpoints_must_be_https_service_roots() {
+        for endpoint in [
+            "https://storage.googleapis.com/",
+            "https://storage.example.test/prefix/",
+            "http://127.0.0.1:9/",
+            "http://localhost:9/",
+            "http://[::1]:9/",
+        ] {
+            let url = endpoint.parse().expect("valid URL");
+            assert!(validate_endpoint(&url).is_ok(), "refused {endpoint}");
+        }
         for endpoint in [
             "http://storage.example.test/",
+            "http://10.0.0.1/",
             "https://user:secret@storage.example.test/",
             "https://storage.example.test/?x=1",
+            "https://storage.example.test/#x",
             "data:text/plain,x",
         ] {
-            let endpoint = endpoint.parse().expect("valid URL");
-            let opened = GcsBlobStore::open(endpoint, "bucket", workspace(), None).await;
-            assert!(opened.is_err(), "accepted an unsafe endpoint");
-        }
-        for bucket in ["ab", "Bucket", "a/b", "a%2Fb", "a b", &"b".repeat(64)] {
-            let endpoint = "https://storage.example.test/".parse().expect("valid URL");
-            let opened = GcsBlobStore::open(endpoint, bucket, workspace(), None).await;
-            assert!(opened.is_err(), "accepted bucket {bucket:?}");
+            let url = endpoint.parse().expect("valid URL");
+            assert!(validate_endpoint(&url).is_err(), "accepted {endpoint}");
         }
     }
 
@@ -544,9 +613,14 @@ mod tests {
             dotted(&[63, 63]).join("."),
             dotted(&[63, 63, 63, 30]).join("."),
         ] {
-            assert!(valid_bucket(&name), "refused {name:?}");
+            assert!(validate_bucket(&name).is_ok(), "refused {name:?}");
         }
         for name in [
+            "ab".to_owned(),
+            "Bucket".to_owned(),
+            "a/b".to_owned(),
+            "a%2Fb".to_owned(),
+            "a b".to_owned(),
             part(64),
             dotted(&[63, 63, 63, 31]).join("."),
             dotted(&[64, 3]).join("."),
@@ -556,7 +630,7 @@ mod tests {
             "-abc".to_owned(),
             "abc_".to_owned(),
         ] {
-            assert!(!valid_bucket(&name), "accepted {name:?}");
+            assert!(validate_bucket(&name).is_err(), "accepted {name:?}");
         }
     }
 }
