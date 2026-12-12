@@ -184,16 +184,11 @@ pub fn slug_guard_conflicts_and_idempotent_replay(new: NewFixture<'_>) -> TestRe
 
         let backlog = &first.task_statuses[0];
         let name = StatusName::parse(&backlog.name.as_str().to_uppercase())?;
+        let (by_name, by_id) = (StatusRef::Name(name), StatusRef::Id(backlog.id));
         let resolve = |kind, status| store.resolve_status(first.board.id, kind, status);
-        assert_eq!(
-            resolve(ItemKind::Task, &StatusRef::Name(name)).await?,
-            backlog.id
-        );
-        assert_eq!(
-            resolve(ItemKind::Task, &StatusRef::Id(backlog.id)).await?,
-            backlog.id
-        );
-        let other_kind = resolve(ItemKind::Project, &StatusRef::Id(backlog.id)).await;
+        assert_eq!(resolve(ItemKind::Task, &by_name).await?, backlog.id);
+        assert_eq!(resolve(ItemKind::Task, &by_id).await?, backlog.id);
+        let other_kind = resolve(ItemKind::Project, &by_id).await;
         expect!(other_kind, Err(StoreError::NotFound { .. }));
         let missing = store.delete_board(&ctx, first.board.id).await;
         expect!(missing, Err(StoreError::Internal(text)) if text.contains("not yet implemented"));
