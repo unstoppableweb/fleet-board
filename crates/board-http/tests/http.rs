@@ -1965,10 +1965,7 @@ async fn event_test_boards(h: &Harness, slugs: &[&str]) -> TestResult<String> {
         .as_str()
         .ok_or("missing token")?;
     for &slug in slugs {
-        let (status, _) = h
-            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
-            .await?;
-        assert_eq!(status, StatusCode::OK);
+        h.create_fixture_board(slug).await?;
         if slug != "hidden" {
             let (status, _) = h
                 .rpc_as(
