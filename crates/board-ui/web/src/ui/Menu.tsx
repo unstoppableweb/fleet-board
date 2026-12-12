@@ -46,6 +46,8 @@ export interface MenuItem {
   destructive?: boolean;
   /** Rows of one group are kept together; a new group starts after a divider. */
   group?: string;
+  /** Optional heading shown above the first row of this group. */
+  groupLabel?: string;
   /** A leading glyph: a StatusGlyph, a PriorityIcon, a presence dot, an avatar. */
   icon?: () => JSX.Element;
   /** A trailing count (`Backlog · 49`). */
@@ -588,15 +590,21 @@ export function MenuList(props: MenuListProps): JSX.Element {
       if (at < label.length) parts.push({ text: label.slice(at), match: false });
       return parts;
     };
-    const groupStart = (): boolean => {
+    const firstInGroup = (): boolean => {
       const prev = rows()[p.index() - 1];
-      return prev !== undefined && (prev.group ?? "") !== (item().group ?? "");
+      return prev === undefined || (prev.group ?? "") !== (item().group ?? "");
     };
+    const groupStart = (): boolean => p.index() > 0 && firstInGroup();
     return (
       <>
         <Show when={groupStart()}>
           {/* A listbox owns only options: there the divider is drawing, not a separator. */}
           <div class="ui-menu-divider" role={mode() === "listbox" ? undefined : "separator"} aria-hidden={mode() === "listbox" ? true : undefined} />
+        </Show>
+        <Show when={firstInGroup() && item().groupLabel !== undefined}>
+          <div class="ui-menu-group-label" role={mode() === "listbox" ? undefined : "presentation"} aria-hidden={mode() === "listbox" ? true : undefined} data-testid="menu-group-label">
+            {item().groupLabel}
+          </div>
         </Show>
         <div
           ref={(el) => {

@@ -15,11 +15,12 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc">): Promise<BoardSummary[]> {
+export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardSummary[]> {
   const boards: BoardSummary[] = [];
   let after: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
-    const result = await client.rpc("list_boards", { limit: 500, after });
+    signal?.throwIfAborted();
+    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
     boards.push(...result.items);
     if (!result.next) break;
     after = result.next;

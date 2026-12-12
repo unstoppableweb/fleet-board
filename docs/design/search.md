@@ -66,7 +66,9 @@ Linear opens things by keyboard: a command menu and a search. **Quick
 open** (`⌘K` / `Ctrl+K`) is the palette shell: a
 `Combobox` in a modal dialog ([overlays](overlays.md#command-palette)) that
 asks a list of providers and shows their results in groups, each best
-first, with the matched letters highlighted. Today it finds items: the
+first, with the matched letters highlighted. Today it finds boards (boards
+returned by the board list, matched by name and slug, plus the Unified view)
+and items: the
 view's loaded cards (fuzzy), then the daemon's title search for items not
 loaded yet (`find_items { title }`, a substring, following `next` for a
 few pages until the group is full). Enter opens the item: in the unified

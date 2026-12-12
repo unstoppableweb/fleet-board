@@ -14,7 +14,7 @@ import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
 import { SearchIcon } from "../ui/icons";
 import { prepare } from "./fuzzy";
-import { loadedCards, titleSearch, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
+import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
 import { redactText } from "../safeLinks";
 import "../ui/field.css";
 import "../ui/dialog.css";
@@ -49,7 +49,13 @@ export function Palette(props: PaletteProps): JSX.Element {
   /** Providers still answering the current query (the daemon's title search). */
   const [pending, setPending] = createSignal(0);
   const [api, setApi] = createSignal<MenuListApi | undefined>(undefined);
-  const providers = props.providers({ loadedCards, titleSearch });
+  const life = new AbortController();
+  onCleanup(() => life.abort());
+  const providers = props.providers({
+    loadedCards,
+    titleSearch,
+    boards: (providerId, client, signal) => boards(providerId, client, signal ?? life.signal),
+  });
   /**
    * What each row runs, by id. Kept across queries (an id is one item, whichever
    * answer named it), so a late answer for an older query can't strand a row.
@@ -66,73 +72,100 @@ export function Palette(props: PaletteProps): JSX.Element {
   document.addEventListener("focusin", onFocusIn);
   onCleanup(() => document.removeEventListener("focusin", onFocusIn));
 
+  let navigated = false;
+  let pendingEnter = false;
+  let firstId: string | undefined;
   const publish = (groups: ReadonlyArray<readonly PaletteResult[]>): void => {
     const next: MenuItem[] = [];
     arrange(groups).forEach((group, index) => {
+      const groupLabel = providers[index]?.label;
       for (const result of group) {
         results.set(result.id, result);
         // Titles are agent-written: shown with no sign-in token. The matched
         // spans index the title as written, so a redacted one shows none.
         const label = redactText(result.label);
-        next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group: String(index), title: label, testid: "palette-result" });
+        next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group: String(index), groupLabel, title: label, testid: "palette-result" });
       }
     });
+    const nextFirst = next[0]?.id;
+    const headChanged = nextFirst !== firstId;
+    firstId = nextFirst;
     setRows(next);
+    if (!navigated && headChanged && nextFirst !== undefined) api()?.first();
   };
-  // Each query: the synchronous providers (the loaded cards) answer at once; a
-  // provider with a pause (the daemon) is asked after it, and its group joins
-  // the list when it answers, if the query is still the current one. A
-  // failing provider leaves the others' rows.
+  // Each query: synchronous providers answer at once; non-debounced async
+  // providers (the board list on first open) settle immediately; debounced
+  // providers (the daemon title search) wait for the pause. A failing provider
+  // leaves the others' rows.
   let generation = 0;
+  onCleanup(() => {
+    generation += 1;
+    pendingEnter = false;
+  });
   createEffect(
     on(query, (q) => {
       generation += 1;
       const mine = generation;
+      navigated = false;
+      pendingEnter = false;
+      firstId = undefined;
       if (prepare(q) === null) {
         setPending(0);
         setRows([]);
         return;
       }
+      // A newer query (or closing) aborts this one's requests.
+      const abort = new AbortController();
+      onCleanup(() => abort.abort());
       const groups: PaletteResult[][] = providers.map(() => []);
-      const later: Array<{ index: number; provider: PaletteProvider }> = [];
+      const immediate: Array<{ index: number; answer: Promise<readonly PaletteResult[]> }> = [];
+      const debounced: Array<{ index: number; provider: PaletteProvider }> = [];
       providers.forEach((provider, index) => {
         if ((provider.debounceMs ?? 0) > 0) {
-          later.push({ index, provider });
+          debounced.push({ index, provider });
           return;
         }
         try {
-          const answer = provider.search(q);
-          if (answer instanceof Promise) {
-            later.push({ index, provider: { id: provider.id, search: () => answer } });
-          } else groups[index] = [...answer];
+          const answer = provider.search(q, abort.signal);
+          if (answer instanceof Promise) immediate.push({ index, answer });
+          else groups[index] = [...answer];
         } catch {
           groups[index] = [];
         }
       });
       publish(groups);
-      setPending(later.length);
-      if (later.length === 0) return;
-      // A newer query (or closing) aborts this one's requests.
-      const abort = new AbortController();
-      onCleanup(() => abort.abort());
-      const timer = setTimeout(() => {
-        for (const { index, provider } of later) {
-          Promise.resolve()
-            .then(() => provider.search(q, abort.signal))
-            .then(
-              (answer) => {
-                if (mine !== generation) return;
-                groups[index] = [...answer];
-                publish(groups);
-              },
-              () => undefined,
-            )
-            .finally(() => {
-              if (mine === generation) setPending((n) => Math.max(0, n - 1));
-            });
-        }
-      }, Math.max(0, ...later.map(({ provider }) => provider.debounceMs ?? 0)));
-      onCleanup(() => clearTimeout(timer));
+      setPending(immediate.length + debounced.length);
+      if (immediate.length === 0 && debounced.length === 0) return;
+      const settle = (index: number, promise: Promise<readonly PaletteResult[]>): void => {
+        promise
+          .then(
+            (answer) => {
+              if (mine !== generation) return;
+              groups[index] = [...answer];
+              publish(groups);
+              if (pendingEnter && api()?.pick() === true) pendingEnter = false;
+            },
+            () => undefined,
+          )
+          .finally(() => {
+            if (mine !== generation) return;
+            const left = Math.max(0, pending() - 1);
+            setPending(left);
+            if (left === 0) pendingEnter = false;
+          });
+      };
+      for (const { index, answer } of immediate) settle(index, answer);
+      if (debounced.length > 0) {
+        const timer = setTimeout(() => {
+          for (const { index, provider } of debounced) {
+            settle(
+              index,
+              Promise.resolve().then(() => provider.search(q, abort.signal)),
+            );
+          }
+        }, Math.max(0, ...debounced.map(({ provider }) => provider.debounceMs ?? 0)));
+        onCleanup(() => clearTimeout(timer));
+      }
     }),
   );
   const run = (item: MenuItem): void => {
@@ -145,16 +178,23 @@ export function Palette(props: PaletteProps): JSX.Element {
     switch (e.key) {
       case "ArrowDown":
       case "ArrowUp":
+        navigated = true;
+        pendingEnter = false;
         api()?.move(e.key === "ArrowDown" ? 1 : -1);
         break;
       case "Home":
+        navigated = true;
+        pendingEnter = false;
         api()?.first();
         break;
       case "End":
+        navigated = true;
+        pendingEnter = false;
         api()?.last();
         break;
       case "Enter":
-        api()?.pick();
+        // Enter picks the highlighted row now; with no row it waits for the providers once.
+        if (api()?.pick() !== true && pending() > 0) pendingEnter = true;
         break;
       case "Escape":
         props.onClose();
@@ -168,7 +208,7 @@ export function Palette(props: PaletteProps): JSX.Element {
     e.preventDefault();
     e.stopPropagation();
   };
-  const emptyText = (): string => (query().trim() === "" ? "Type a title, a number (#12) or a label" : pending() > 0 ? "Searching…" : "No matches");
+  const emptyText = (): string => (query().trim() === "" ? "Type a task, board, number (#12) or label" : pending() > 0 ? "Searching…" : "No matches");
   return (
     <Portal>
       <div class="ui-scrim palette-scrim" onPointerDown={(e) => {
@@ -205,13 +245,21 @@ export function Palette(props: PaletteProps): JSX.Element {
             onKeyDown={onKeyDown}
           />
         </div>
-        <div class="palette-list">
+        <div
+          class="palette-list"
+          onMouseMove={(e) => {
+            if (e.target instanceof Element && e.target.closest(".ui-menu-row") !== null) {
+              navigated = true;
+              pendingEnter = false;
+            }
+          }}
+        >
           {/* The palette's own rows: already matched and ranked, so the list does no filtering. */}
           <MenuList
             items={rows()}
             label="Results"
             mode="listbox"
-            maxItems={60}
+            maxItems={providers.length * PROVIDER_LIMIT}
             emptyText={emptyText()}
             footer={pending() > 0 && rows().length > 0 ? () => <span data-testid="palette-searching">Searching other tasks…</span> : undefined}
             api={(next) => setApi(() => next)}
