@@ -36,7 +36,7 @@ workspace with another `store_id` is refused. Each refusal has its own
 `PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
 does not run migrations or require access to either private lock table.
 
-`PgStore` (feature `unstable-store`, not yet public API) validates one
+`PgStore` (crate private; it builds only with `pg-tests`) validates one
 workspace with `open_runtime` and opens one writer and five readers as the
 runtime role. Every session must reach the read-write primary and show the
 same `store_id`, also after it opens again. Each connection uses the search
@@ -45,4 +45,7 @@ path `pg_catalog, pg_temp`. Besides read access, the store needs `INSERT`,
 `boards`, `board_aliases`, `board_members`, `statuses` and
 `instruction_revisions`; grant them by name. Store errors hold the SQLSTATE
 only. Server notices are dropped, and the driver's debug log shows each bind
-value as `<hidden>`.
+value as `<hidden>`. The server must not log bind values: set
+`log_parameter_max_length = 0` for the database or the runtime role (a
+superuser setting). Each session sets `log_parameter_max_length_on_error = 0`
+and refuses to open unless both are 0.

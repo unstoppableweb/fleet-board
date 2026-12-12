@@ -44,6 +44,10 @@ pub enum RuntimeOpenError {
     SchemaCorrupt,
     /// The workspace has a different `store_id` than the caller expected.
     StoreIdMismatch,
+    /// The server can log bind values: `log_parameter_max_length` (a
+    /// superuser or database setting) and `log_parameter_max_length_on_error`
+    /// must both be 0. Only the store's sessions check it.
+    ParameterLogging,
     /// Another database error.
     Database,
 }
@@ -72,6 +76,9 @@ impl fmt::Display for RuntimeOpenError {
             Self::SchemaCorrupt => f.write_str("the workspace schema is incomplete or corrupt"),
             Self::StoreIdMismatch => {
                 f.write_str("the workspace store_id is not the expected store_id")
+            }
+            Self::ParameterLogging => {
+                f.write_str("the server can log bind values; set log_parameter_max_length = 0")
             }
             Self::Database => f.write_str("database error"),
         }

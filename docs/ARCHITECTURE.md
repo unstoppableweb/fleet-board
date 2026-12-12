@@ -4475,19 +4475,14 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
-`PgStore` (staged behind the crate's `unstable-store` feature) has the first
-part of the trait: agent registration, lookup, listing and token rotation,
-settings reads, boards with renames and aliases, statuses, joining and leaving
-a board, the event log and idempotent replay. Each write takes a row lock on
-the workspace's `settings` row `postgres_write_lock` before it reads the next
-`seq` (no table lock, so `VACUUM` and `ANALYZE` never wait), and runs again (at
-most five times) after a serialization failure or deadlock. Each read is a
-read-only `REPEATABLE READ` transaction; budgeted event reads use two of the
-five readers and one deadline. Every session targets a read-write primary and
-must show the same `store_id`, also after it opens again. The feed carries
-only the events of the same handle until `LISTEN/NOTIFY` is added. The other
-methods return `internal` ("not yet implemented"), as does an instructions
-change that would send an inbox notice to another active member.
+`PgStore` (crate private, built only with `pg-tests`) has the first part of
+the trait (`store/store_impl.rs` lists it); the crate README lists the server
+settings it needs. Each write takes a row lock on the workspace's `settings`
+row `postgres_write_lock` before it reads the next `seq` (no table lock, so
+`VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after
+a serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
+transaction. The feed carries only the events of the same handle until
+`LISTEN/NOTIFY` is added.
 
 #### PostgreSQL migrations
 

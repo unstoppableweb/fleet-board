@@ -6,6 +6,8 @@
 mod db;
 mod ops;
 mod store_impl;
+#[doc(hidden)]
+pub mod testing;
 
 use std::{
     collections::VecDeque,
@@ -64,7 +66,7 @@ type Session = std::result::Result<(Client, StoreId), RuntimeOpenError>;
 
 /// The PostgreSQL implementation of the backend-neutral store contract,
 /// bound to one workspace schema and its `store_id`.
-pub struct PgStore {
+pub(crate) struct PgStore {
     store_id: StoreId,
     schema: Arc<str>,
     sender: Option<mpsc::Sender<Job>>,
@@ -97,21 +99,11 @@ fn lost(error: RuntimeOpenError) -> StoreError {
 }
 
 impl PgStore {
-    /// Validates the workspace `schema` with [`open_runtime`], then opens the
-    /// writer and reader connections as the runtime role. Each connection
-    /// is validated, and must have the same `store_id`. A lost connection
-    /// is opened and validated again before its next use.
-    ///
-    /// This call blocks: run it off Tokio worker threads. The runtime role
-    /// needs read access to the workspace tables, and write access to the
-    /// tables the store changes. With `expected`, a workspace with another
-    /// `store_id` is refused. Server notices are dropped, never logged.
-    ///
-    /// # Errors
-    ///
-    /// Returns the redacted [`RuntimeOpenError`] of the validation, or
-    /// [`RuntimeOpenError::Database`] when a connection fails.
-    pub fn open<T>(
+    /// Opens the writer and the readers as the runtime role; each session
+    /// passes [`open_runtime`] with the same `store_id` (with `expected`, that
+    /// one), also when it opens again after a loss. Blocks: call it off Tokio
+    /// worker threads. Server notices are dropped, never logged.
+    pub(crate) fn open<T>(
         config: &Config,
         tls: T,
         schema: &str,
@@ -133,9 +125,23 @@ impl PgStore {
             let mut client = config
                 .connect(tls.clone())
                 .map_err(|_| RuntimeOpenError::Database)?;
+            // The server must never log bind values (token digests, text).
             client
-                .batch_execute(SEARCH_PATH)
+                .batch_execute(&format!(
+                    "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0"
+                ))
                 .map_err(|_| RuntimeOpenError::Database)?;
+            let quiet: bool = client
+                .query_one(
+                    "SELECT current_setting('log_parameter_max_length') = '0' \
+                     AND current_setting('log_parameter_max_length_on_error') = '0'",
+                    &[],
+                )
+                .and_then(|row| row.try_get(0))
+                .map_err(|_| RuntimeOpenError::Database)?;
+            if !quiet {
+                return Err(RuntimeOpenError::ParameterLogging);
+            }
             let store_id = open_runtime(&mut client, &workspace, expected)?;
             Ok((client, store_id))
         });
@@ -276,10 +282,8 @@ impl PgStore {
         }
     }
 
-    /// Runs one write transaction on the writer thread: credential check,
-    /// idempotent replay, the mutation, its events and the stored result,
-    /// then commit. A serialization failure or deadlock runs the write again,
-    /// at most [`WRITE_ATTEMPTS`] times, with a fresh copy of `input`.
+    /// Runs one write transaction on the writer thread (see `db::write_once`),
+    /// again with a fresh `input` after a serialization failure or deadlock.
     async fn write<I, T>(
         &self,
         ctx: &WriteCtx,
@@ -379,11 +383,9 @@ fn read_once<T>(
     Ok(value)
 }
 
-#[cfg(feature = "pg-tests")]
 impl PgStore {
     /// Holds every budgeted-read permit until the guard drops (tests only).
-    #[doc(hidden)]
-    pub async fn hold_query_permits(&self) -> Result<OwnedSemaphorePermit> {
+    pub(crate) async fn hold_query_permits(&self) -> Result<OwnedSemaphorePermit> {
         let all = u32::try_from(QUERY_READERS).map_err(db::invalid)?;
         Arc::clone(&self.query_permits)
             .acquire_many_owned(all)
