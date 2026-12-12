@@ -2499,6 +2499,19 @@ fn test_event(seq: u64) -> Event {
     }
 }
 
+/// Checks board notification admission with the store's default policy.
+pub async fn inbox_board_access_local_contract(store: Arc<dyn Store>) -> CaseResult {
+    let admin = context(store.as_ref(), 1).await?;
+    let board = store
+        .create_board(&admin, board_input("inbox-access", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    let recipient = owner(store.as_ref(), "inbox-recipient").await?;
+    inbox_board_access_contract(store.as_ref(), &admin, board, recipient).await
+}
+
 /// Runs the cases sequentially, creating a fresh store for each case.
 pub async fn run_all<F, Fut>(factory: F) -> CaseResult
 where
@@ -2575,6 +2588,7 @@ where
     write_surface_contract(factory().await).await?;
     delivery_repoint_contract(factory().await).await?;
     owner_activity_queries_contract(factory().await).await?;
+    inbox_board_access_local_contract(factory().await).await?;
     waiting_on_contract(factory().await).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
@@ -3123,6 +3137,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::inbox_notifications_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_board_access_local_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_board_access_local_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
