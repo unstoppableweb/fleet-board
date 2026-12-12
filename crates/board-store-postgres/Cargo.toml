@@ -16,7 +16,9 @@ doctest = false
 # PostgreSQL server. Only the `postgres` CI job enables it, so
 # `cargo test --workspace` needs no server.
 [features]
-pg-tests = []
+# `PgStore` implements part of the `Store` so far: staged, not public API.
+unstable-store = []
+pg-tests = ["unstable-store"]
 
 [dependencies]
 async-trait.workspace = true

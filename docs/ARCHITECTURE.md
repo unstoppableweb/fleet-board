@@ -4475,19 +4475,19 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
-`PgStore` has the first part of the trait so far: agent registration, lookup,
-listing and token rotation, settings reads, boards with renames and aliases,
-statuses, joining and leaving a board, the event log and idempotent replay. Each write locks its workspace's `events` table in `SHARE ROW
-EXCLUSIVE` mode (only a role that can write that table can take the lock)
-before it reads the next `seq`, and runs again (at most five times) after a
-serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
-transaction; budgeted event reads use two of the five readers and a
-`statement_timeout`. A lost session opens again, and must show the same
-`store_id`, before its next use; a write whose session was lost is not run
-again. The feed carries only the events of the same handle until
-`LISTEN/NOTIFY` is added. The other methods return `internal` ("not yet
-implemented"), and so does a write that would send an inbox notice (an
-instructions change on a board with another active member).
+`PgStore` (staged behind the crate's `unstable-store` feature) has the first
+part of the trait: agent registration, lookup, listing and token rotation,
+settings reads, boards with renames and aliases, statuses, joining and leaving
+a board, the event log and idempotent replay. Each write takes a row lock on
+the workspace's `settings` row `postgres_write_lock` before it reads the next
+`seq` (no table lock, so `VACUUM` and `ANALYZE` never wait), and runs again (at
+most five times) after a serialization failure or deadlock. Each read is a
+read-only `REPEATABLE READ` transaction; budgeted event reads use two of the
+five readers and one deadline. Every session targets a read-write primary and
+must show the same `store_id`, also after it opens again. The feed carries
+only the events of the same handle until `LISTEN/NOTIFY` is added. The other
+methods return `internal` ("not yet implemented"), as does an instructions
+change that would send an inbox notice to another active member.
 
 #### PostgreSQL migrations
 

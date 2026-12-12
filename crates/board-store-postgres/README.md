@@ -1,8 +1,8 @@
 # PostgreSQL workspace schema
 
 This crate migrates and validates the PostgreSQL workspace schema for the
-store, and has the first part of the PostgreSQL `Store` (`PgStore`). It does
-not connect the PostgreSQL backend to `boardd`. It requires
+store, and stages the first part of the PostgreSQL `Store`. It does not
+connect the PostgreSQL backend to `boardd`. It requires
 PostgreSQL 17 and a UTF8 database. Version 4 has 19 tables and four board slug
 triggers that match SQLite schema 43. An upgrade from version 1, 2, or 3 checks
 the existing schema and preserves its store ID and rows. An upgrade refuses a
@@ -36,14 +36,13 @@ workspace with another `store_id` is refused. Each refusal has its own
 `PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
 does not run migrations or require access to either private lock table.
 
-`PgStore::open` validates one workspace with `open_runtime`, then opens one
-writer connection and five read connections as the runtime role. Each
-connection uses the search path `pg_catalog, pg_temp`, and each statement
-names its tables with the workspace schema. Besides read access, the store
-needs `INSERT`, `UPDATE` and `DELETE` on `agents`, `events`, `idempotency`,
+`PgStore` (feature `unstable-store`, not yet public API) validates one
+workspace with `open_runtime` and opens one writer and five readers as the
+runtime role. Every session must reach the read-write primary and show the
+same `store_id`, also after it opens again. Each connection uses the search
+path `pg_catalog, pg_temp`. Besides read access, the store needs `INSERT`,
+`UPDATE` and `DELETE` on `agents`, `events`, `settings`, `idempotency`,
 `boards`, `board_aliases`, `board_members`, `statuses` and
-`instruction_revisions`. Grant them by name. Run `open` off Tokio worker
-threads. Store errors hold the SQLSTATE only, never server text. The store
-drops server notices, and the driver's debug log shows each bind value as
-`<hidden>`. Every connection, also one that opens again after a loss, must
-show the same `store_id`.
+`instruction_revisions`; grant them by name. Store errors hold the SQLSTATE
+only. Server notices are dropped, and the driver's debug log shows each bind
+value as `<hidden>`.

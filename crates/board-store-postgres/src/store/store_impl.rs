@@ -183,6 +183,16 @@ impl Store for PgStore {
         let board = board.clone();
         self.read(move |c, _| ops::resolve_board(c, &board)).await
     }
+    async fn resolve_status(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        status: &StatusRef,
+    ) -> Result<StatusId, StoreError> {
+        let status = status.clone();
+        self.read(move |c, _| ops::resolve_status(c, board, kind, &status))
+            .await
+    }
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
         self.read(move |c, store| {
             Ok(Snapshot {
@@ -282,206 +292,104 @@ impl Store for PgStore {
         self.write(ctx, (status, move_to), ops::delete_status).await
     }
 
-    // --- Not yet implemented in this backend: one line per method, so
-    // rustfmt keeps each on its line. -------------------------------------
-    #[rustfmt::skip]
-    async fn resolve_status(&self, _board: BoardId, _kind: ItemKind, _status: &StatusRef) -> Result<StatusId, StoreError> { Err(deferred("resolve_status")) }
-    #[rustfmt::skip]
-    async fn list_members(&self, _board: BoardId, _page: PageRequest) -> Result<Page<board_core::BoardMember>, StoreError> { Err(deferred("list_members")) }
-    #[rustfmt::skip]
-    async fn next_agent_expiry(&self) -> Result<Option<Timestamp>, StoreError> { Err(deferred("next_agent_expiry")) }
-    #[rustfmt::skip]
-    async fn touch_agent(&self, _agent: AgentId, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("touch_agent")) }
-    #[rustfmt::skip]
-    async fn update_agent(&self, _ctx: &WriteCtx, _agent: AgentId, _patch: AgentPatch) -> Result<Written<Agent>, StoreError> { Err(deferred("update_agent")) }
-    #[rustfmt::skip]
-    async fn release_board_alias(&self, _ctx: &WriteCtx, _board: BoardId, _alias: BoardSlug) -> Result<Written<BoardWithStatuses>, StoreError> { Err(deferred("release_board_alias")) }
-    #[rustfmt::skip]
-    async fn set_settings(&self, _ctx: &WriteCtx, _patch: board_core::SettingsPatch) -> Result<Written<board_core::Settings>, StoreError> { Err(deferred("set_settings")) }
-    #[rustfmt::skip]
-    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>, StoreError> { Err(deferred("claim_delivery")) }
-    #[rustfmt::skip]
-    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("finish_delivery_with_failure")) }
-    #[rustfmt::skip]
-    async fn delivery_is_current(&self, _batch: &DeliveryBatch) -> Result<bool, StoreError> { Err(deferred("delivery_is_current")) }
-    #[rustfmt::skip]
-    async fn renew_delivery(&self, _batch: &DeliveryBatch, _now: Timestamp) -> Result<bool, StoreError> { Err(deferred("renew_delivery")) }
-    #[rustfmt::skip]
-    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>, StoreError> { Err(deferred("delivery_counts")) }
-    #[rustfmt::skip]
-    async fn next_delivery_due(&self, _excluded: &ChannelExclusion) -> Result<Option<Timestamp>, StoreError> { Err(deferred("next_delivery_due")) }
-    #[rustfmt::skip]
-    async fn maintain_deliveries(&self, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("maintain_deliveries")) }
-    #[rustfmt::skip]
-    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>, StoreError> { Err(deferred("claim_channel_probes")) }
-    #[rustfmt::skip]
-    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("test_delivery_succeeded")) }
-    #[rustfmt::skip]
-    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("delivery_probe_failed")) }
-    #[rustfmt::skip]
-    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages, StoreError> { Err(deferred("inbox_hook")) }
-    #[rustfmt::skip]
-    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>, StoreError> { Err(deferred("ack_inbox_hook")) }
-    #[rustfmt::skip]
-    async fn inbox_head(&self, _agent: AgentId) -> Result<Cursor, StoreError> { Err(deferred("inbox_head")) }
-    #[rustfmt::skip]
-    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>, StoreError> { Err(deferred("send_message")) }
-    #[rustfmt::skip]
-    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage, StoreError> { Err(deferred("list_inbox")) }
-    #[rustfmt::skip]
-    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>, StoreError> { Err(deferred("read_messages")) }
-    #[rustfmt::skip]
-    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>, StoreError> { Err(deferred("mark_read")) }
-    #[rustfmt::skip]
-    async fn unread_count(&self, _agent: AgentId) -> Result<u64, StoreError> { Err(deferred("unread_count")) }
-    #[rustfmt::skip]
-    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts, StoreError> { Err(deferred("inbox_counts")) }
-    #[rustfmt::skip]
-    async fn inbox_after(&self, _agent: AgentId, _cursor: &Cursor, _limit: u32) -> Result<Vec<Arc<board_core::InboxEvent>>, StoreError> { Err(deferred("inbox_after")) }
-    #[rustfmt::skip]
-    async fn disable_agent(&self, _ctx: &WriteCtx, _agent: AgentId) -> Result<Written<Agent>, StoreError> { Err(deferred("disable_agent")) }
-    #[rustfmt::skip]
-    async fn expire_agents(&self, _ctx: &WriteCtx, _limit: u32) -> Result<Written<Vec<AgentId>>, StoreError> { Err(deferred("expire_agents")) }
-    #[rustfmt::skip]
-    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>, StoreError> { Err(deferred("repoint_fleet_channel")) }
-    #[rustfmt::skip]
-    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool, StoreError> { Err(deferred("accept_fleet_repoint")) }
-    #[rustfmt::skip]
-    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool, StoreError> { Err(deferred("refuse_fleet_repoint")) }
-    #[rustfmt::skip]
-    async fn resolve_item(&self, _item: &ItemRef) -> Result<ItemId, StoreError> { Err(deferred("resolve_item")) }
-    #[rustfmt::skip]
-    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>, StoreError> { Err(deferred("delete_board")) }
-    #[rustfmt::skip]
-    async fn add_member(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _role: Option<board_core::BoardRole>) -> Result<Written<board_core::BoardMember>, StoreError> { Err(deferred("add_member")) }
-    #[rustfmt::skip]
-    async fn remove_member(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _release: bool) -> Result<Written<()>, StoreError> { Err(deferred("remove_member")) }
-    #[rustfmt::skip]
-    async fn watch_board(&self, _ctx: &WriteCtx, _board: BoardId, _level: board_core::BoardWatchLevel) -> Result<Written<board_core::BoardWatch>, StoreError> { Err(deferred("watch_board")) }
-    #[rustfmt::skip]
-    async fn unwatch_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<()>, StoreError> { Err(deferred("unwatch_board")) }
-    #[rustfmt::skip]
-    async fn list_board_watches(&self, _agent: AgentId, _page: PageRequest) -> Result<Page<board_core::BoardWatch>, StoreError> { Err(deferred("list_board_watches")) }
-    #[rustfmt::skip]
-    async fn agents_sharing_a_board(&self, _caller: AgentId, _targets: &[AgentId]) -> Result<HashSet<AgentId>, StoreError> { Err(deferred("agents_sharing_a_board")) }
-    #[rustfmt::skip]
-    async fn list_members_with_presence(&self, _query: MemberListQuery) -> Result<Page<board_core::BoardMember>, StoreError> { Err(deferred("list_members_with_presence")) }
-    #[rustfmt::skip]
-    async fn set_member_role(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _role: board_core::BoardRole) -> Result<Written<board_core::BoardMember>, StoreError> { Err(deferred("set_member_role")) }
-    #[rustfmt::skip]
-    async fn resolve_label(&self, _board: BoardId, _label: &LabelRef) -> Result<LabelId, StoreError> { Err(deferred("resolve_label")) }
-    #[rustfmt::skip]
-    async fn create_label(&self, _ctx: &WriteCtx, _board: BoardId, _label: NewLabel) -> Result<Written<Label>, StoreError> { Err(deferred("create_label")) }
-    #[rustfmt::skip]
-    async fn list_labels(&self, _board: BoardId, _page: PageRequest) -> Result<Page<Label>, StoreError> { Err(deferred("list_labels")) }
-    #[rustfmt::skip]
-    async fn update_label(&self, _ctx: &WriteCtx, _label: LabelId, _patch: LabelPatch) -> Result<Written<Label>, StoreError> { Err(deferred("update_label")) }
-    #[rustfmt::skip]
-    async fn delete_label(&self, _ctx: &WriteCtx, _label: LabelId) -> Result<Written<()>, StoreError> { Err(deferred("delete_label")) }
-    #[rustfmt::skip]
-    async fn set_owner(&self, _ctx: &WriteCtx, _item: ItemId, _set: SetOwner, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("set_owner")) }
-    #[rustfmt::skip]
-    async fn add_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _level: Option<board_core::SubscriptionLevel>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("add_subscribers")) }
-    #[rustfmt::skip]
-    async fn set_subscription_level(&self, _ctx: &WriteCtx, _item: ItemId, _agent: AgentId, _level: board_core::SubscriptionLevel, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("set_subscription_level")) }
-    #[rustfmt::skip]
-    async fn set_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _waiting: board_core::SetWaiting, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("set_waiting")) }
-    #[rustfmt::skip]
-    async fn clear_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("clear_waiting")) }
-    #[rustfmt::skip]
-    async fn reactivate_wait(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("reactivate_wait")) }
-    #[rustfmt::skip]
-    async fn get_wait(&self, _item: ItemId) -> Result<board_core::WaitRead, StoreError> { Err(deferred("get_wait")) }
-    #[rustfmt::skip]
-    async fn answer_wait(&self, _ctx: &WriteCtx, _item: ItemId, _answer: AnswerWait, _pre: Precondition) -> Result<Written<WaitAnswered>, StoreError> { Err(deferred("answer_wait")) }
-    #[rustfmt::skip]
-    async fn remove_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("remove_subscribers")) }
-    #[rustfmt::skip]
-    async fn mark_duplicate(&self, _ctx: &WriteCtx, _item: ItemId, _of: ItemId, _options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>, StoreError> { Err(deferred("mark_duplicate")) }
-    #[rustfmt::skip]
-    async fn relate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<RelationRecord>, StoreError> { Err(deferred("relate_items")) }
-    #[rustfmt::skip]
-    async fn unrelate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<Option<RelationRecord>>, StoreError> { Err(deferred("unrelate_items")) }
-    #[rustfmt::skip]
-    async fn get_item(&self, _item: ItemId) -> Result<Snapshot<ItemDetail>, StoreError> { Err(deferred("get_item")) }
-    #[rustfmt::skip]
-    async fn find_items(&self, _query: FindItemsQuery, _page: PageRequest) -> Result<Page<ItemCard>, StoreError> { Err(deferred("find_items")) }
-    #[rustfmt::skip]
-    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>, StoreError> { Err(deferred("query_items")) }
-    #[rustfmt::skip]
-    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage, StoreError> { Err(deferred("query_groups")) }
-    #[rustfmt::skip]
-    async fn facet_counts(&self, _query: FilterQuery, _property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts, StoreError> { Err(deferred("facet_counts")) }
-    #[rustfmt::skip]
-    async fn stats(&self, _query: StatsQuery) -> Result<board_core::Stats, StoreError> { Err(deferred("stats")) }
-    #[rustfmt::skip]
-    async fn query_items_in_scope(&self, _scope: CatalogQuery, _resolve: ScopeResolver, _page: PageRequest) -> Result<Page<ItemCard>, ScopedQueryError> { Err(deferred("query_items_in_scope").into()) }
-    #[rustfmt::skip]
-    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("query_groups_in_scope").into()) }
-    #[rustfmt::skip]
-    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("facet_counts_in_scope").into()) }
-    #[rustfmt::skip]
-    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog, StoreError> { Err(deferred("filter_catalog")) }
-    #[rustfmt::skip]
-    async fn mentions_of(&self, _agent: AgentId, _page: PageRequest) -> Result<Page<MentionListItem>, StoreError> { Err(deferred("mentions_of")) }
-    #[rustfmt::skip]
-    async fn list_items(&self, _query: ItemQuery, _page: PageRequest) -> Result<Page<ItemCard>, StoreError> { Err(deferred("list_items")) }
-    #[rustfmt::skip]
-    async fn get_board_view(&self, _board: BoardId, _kind: ItemKind, _per_status: u32) -> Result<BoardView, StoreError> { Err(deferred("get_board_view")) }
-    #[rustfmt::skip]
-    async fn create_item(&self, _ctx: &WriteCtx, _item: NewItem, _key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>, StoreError> { Err(deferred("create_item")) }
-    #[rustfmt::skip]
-    async fn replay_item_key(&self, _ctx: &WriteCtx, _board: BoardId, _key: board_core::ItemKey, _fingerprint: Fingerprint) -> Result<Written<ItemCreated>, StoreError> { Err(deferred("replay_item_key")) }
-    #[rustfmt::skip]
-    async fn update_item(&self, _ctx: &WriteCtx, _item: ItemId, _patch: ItemPatch, _precondition: Precondition) -> Result<Written<ItemUpdated>, StoreError> { Err(deferred("update_item")) }
-    #[rustfmt::skip]
-    async fn move_item(&self, _ctx: &WriteCtx, _item: ItemId, _to: MoveTo, _message: Option<StatusMessage>, _precondition: Precondition) -> Result<Written<ItemTransition>, StoreError> { Err(deferred("move_item")) }
-    #[rustfmt::skip]
-    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>, StoreError> { Err(deferred("move_item_board")) }
-    #[rustfmt::skip]
-    async fn claim_item(&self, _ctx: &WriteCtx, _item: ItemId, _claim: ClaimItem, _precondition: Precondition) -> Result<Written<ItemTransition>, StoreError> { Err(deferred("claim_item")) }
-    #[rustfmt::skip]
-    async fn claim_next_task(&self, _ctx: &WriteCtx, _claim: ClaimNext) -> Result<Written<Option<ItemTransition>>, StoreError> { Err(deferred("claim_next_task")) }
-    #[rustfmt::skip]
-    async fn release_item(&self, _ctx: &WriteCtx, _item: ItemId, _release: ReleaseItem, _precondition: Precondition) -> Result<Written<ItemTransition>, StoreError> { Err(deferred("release_item")) }
-    #[rustfmt::skip]
-    async fn heartbeat_item(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<ItemCard>, StoreError> { Err(deferred("heartbeat_item")) }
-    #[rustfmt::skip]
-    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>, StoreError> { Err(deferred("delete_item")) }
-    #[rustfmt::skip]
-    async fn item_history(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("item_history")) }
-    #[rustfmt::skip]
-    async fn item_history_since(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("item_history_since")) }
-    #[rustfmt::skip]
-    async fn item_history_newest_first(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("item_history_newest_first")) }
-    #[rustfmt::skip]
-    async fn activity(&self, _query: ActivityQuery, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("activity")) }
-    #[rustfmt::skip]
-    async fn get_description_revision(&self, _item: ItemId, _revision: u64) -> Result<Snapshot<DescriptionRevision>, StoreError> { Err(deferred("get_description_revision")) }
-    #[rustfmt::skip]
-    async fn purge_description_revisions(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<()>, StoreError> { Err(deferred("purge_description_revisions")) }
-    #[rustfmt::skip]
-    async fn add_comment(&self, _ctx: &WriteCtx, _item: ItemId, _body: CommentBody, _kind: CommentKind, _reply_to: Option<CommentId>, _pre: Precondition) -> Result<Written<CommentAdded>, StoreError> { Err(deferred("add_comment")) }
-    #[rustfmt::skip]
-    async fn list_comments(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>, StoreError> { Err(deferred("list_comments")) }
-    #[rustfmt::skip]
-    async fn list_comments_newest_first(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>, StoreError> { Err(deferred("list_comments_newest_first")) }
-    #[rustfmt::skip]
-    async fn add_attachment(&self, _ctx: &WriteCtx, _new: NewAttachment) -> Result<Written<Attachment>, StoreError> { Err(deferred("add_attachment")) }
-    #[rustfmt::skip]
-    async fn delete_attachment(&self, _ctx: &WriteCtx, _attachment: AttachmentId, _if_owner: Option<Option<AgentId>>) -> Result<Written<Attachment>, StoreError> { Err(deferred("delete_attachment")) }
-    #[rustfmt::skip]
-    async fn list_attachments(&self, _item: ItemId, _comment: Option<CommentId>, _page: PageRequest) -> Result<Page<Attachment>, StoreError> { Err(deferred("list_attachments")) }
-    #[rustfmt::skip]
-    async fn get_attachment(&self, _attachment: AttachmentId) -> Result<Snapshot<Attachment>, StoreError> { Err(deferred("get_attachment")) }
-    #[rustfmt::skip]
-    async fn attachment_blob(&self, _attachment: AttachmentId) -> Result<Snapshot<(Attachment, String)>, StoreError> { Err(deferred("attachment_blob")) }
-    #[rustfmt::skip]
-    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>, StoreError> { Err(deferred("attachment_keys_referenced")) }
-    #[rustfmt::skip]
-    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission, StoreError> { Err(deferred("attachment_admission")) }
-    #[rustfmt::skip]
-    async fn attachment_bytes_total(&self) -> Result<u64, StoreError> { Err(deferred("attachment_bytes_total")) }
-    #[rustfmt::skip]
-    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>, StoreError> { Err(deferred("backup")) }
+    // --- Not yet implemented in this backend: one line per method. ------
+    #[rustfmt::skip]    async fn list_members(&self, _board: BoardId, _page: PageRequest) -> Result<Page<board_core::BoardMember>, StoreError> { Err(deferred("list_members")) }
+    #[rustfmt::skip]    async fn next_agent_expiry(&self) -> Result<Option<Timestamp>, StoreError> { Err(deferred("next_agent_expiry")) }
+    #[rustfmt::skip]    async fn touch_agent(&self, _agent: AgentId, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("touch_agent")) }
+    #[rustfmt::skip]    async fn update_agent(&self, _ctx: &WriteCtx, _agent: AgentId, _patch: AgentPatch) -> Result<Written<Agent>, StoreError> { Err(deferred("update_agent")) }
+    #[rustfmt::skip]    async fn release_board_alias(&self, _ctx: &WriteCtx, _board: BoardId, _alias: BoardSlug) -> Result<Written<BoardWithStatuses>, StoreError> { Err(deferred("release_board_alias")) }
+    #[rustfmt::skip]    async fn set_settings(&self, _ctx: &WriteCtx, _patch: board_core::SettingsPatch) -> Result<Written<board_core::Settings>, StoreError> { Err(deferred("set_settings")) }
+    #[rustfmt::skip]    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>, StoreError> { Err(deferred("claim_delivery")) }
+    #[rustfmt::skip]    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("finish_delivery_with_failure")) }
+    #[rustfmt::skip]    async fn delivery_is_current(&self, _batch: &DeliveryBatch) -> Result<bool, StoreError> { Err(deferred("delivery_is_current")) }
+    #[rustfmt::skip]    async fn renew_delivery(&self, _batch: &DeliveryBatch, _now: Timestamp) -> Result<bool, StoreError> { Err(deferred("renew_delivery")) }
+    #[rustfmt::skip]    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>, StoreError> { Err(deferred("delivery_counts")) }
+    #[rustfmt::skip]    async fn next_delivery_due(&self, _excluded: &ChannelExclusion) -> Result<Option<Timestamp>, StoreError> { Err(deferred("next_delivery_due")) }
+    #[rustfmt::skip]    async fn maintain_deliveries(&self, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("maintain_deliveries")) }
+    #[rustfmt::skip]    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>, StoreError> { Err(deferred("claim_channel_probes")) }
+    #[rustfmt::skip]    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("test_delivery_succeeded")) }
+    #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<(), StoreError> { Err(deferred("delivery_probe_failed")) }
+    #[rustfmt::skip]    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages, StoreError> { Err(deferred("inbox_hook")) }
+    #[rustfmt::skip]    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>, StoreError> { Err(deferred("ack_inbox_hook")) }
+    #[rustfmt::skip]    async fn inbox_head(&self, _agent: AgentId) -> Result<Cursor, StoreError> { Err(deferred("inbox_head")) }
+    #[rustfmt::skip]    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>, StoreError> { Err(deferred("send_message")) }
+    #[rustfmt::skip]    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage, StoreError> { Err(deferred("list_inbox")) }
+    #[rustfmt::skip]    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>, StoreError> { Err(deferred("read_messages")) }
+    #[rustfmt::skip]    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>, StoreError> { Err(deferred("mark_read")) }
+    #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64, StoreError> { Err(deferred("unread_count")) }
+    #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts, StoreError> { Err(deferred("inbox_counts")) }
+    #[rustfmt::skip]    async fn inbox_after(&self, _agent: AgentId, _cursor: &Cursor, _limit: u32) -> Result<Vec<Arc<board_core::InboxEvent>>, StoreError> { Err(deferred("inbox_after")) }
+    #[rustfmt::skip]    async fn disable_agent(&self, _ctx: &WriteCtx, _agent: AgentId) -> Result<Written<Agent>, StoreError> { Err(deferred("disable_agent")) }
+    #[rustfmt::skip]    async fn expire_agents(&self, _ctx: &WriteCtx, _limit: u32) -> Result<Written<Vec<AgentId>>, StoreError> { Err(deferred("expire_agents")) }
+    #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>, StoreError> { Err(deferred("repoint_fleet_channel")) }
+    #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool, StoreError> { Err(deferred("accept_fleet_repoint")) }
+    #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool, StoreError> { Err(deferred("refuse_fleet_repoint")) }
+    #[rustfmt::skip]    async fn resolve_item(&self, _item: &ItemRef) -> Result<ItemId, StoreError> { Err(deferred("resolve_item")) }
+    #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>, StoreError> { Err(deferred("delete_board")) }
+    #[rustfmt::skip]    async fn add_member(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _role: Option<board_core::BoardRole>) -> Result<Written<board_core::BoardMember>, StoreError> { Err(deferred("add_member")) }
+    #[rustfmt::skip]    async fn remove_member(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _release: bool) -> Result<Written<()>, StoreError> { Err(deferred("remove_member")) }
+    #[rustfmt::skip]    async fn watch_board(&self, _ctx: &WriteCtx, _board: BoardId, _level: board_core::BoardWatchLevel) -> Result<Written<board_core::BoardWatch>, StoreError> { Err(deferred("watch_board")) }
+    #[rustfmt::skip]    async fn unwatch_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<()>, StoreError> { Err(deferred("unwatch_board")) }
+    #[rustfmt::skip]    async fn list_board_watches(&self, _agent: AgentId, _page: PageRequest) -> Result<Page<board_core::BoardWatch>, StoreError> { Err(deferred("list_board_watches")) }
+    #[rustfmt::skip]    async fn agents_sharing_a_board(&self, _caller: AgentId, _targets: &[AgentId]) -> Result<HashSet<AgentId>, StoreError> { Err(deferred("agents_sharing_a_board")) }
+    #[rustfmt::skip]    async fn list_members_with_presence(&self, _query: MemberListQuery) -> Result<Page<board_core::BoardMember>, StoreError> { Err(deferred("list_members_with_presence")) }
+    #[rustfmt::skip]    async fn set_member_role(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _role: board_core::BoardRole) -> Result<Written<board_core::BoardMember>, StoreError> { Err(deferred("set_member_role")) }
+    #[rustfmt::skip]    async fn resolve_label(&self, _board: BoardId, _label: &LabelRef) -> Result<LabelId, StoreError> { Err(deferred("resolve_label")) }
+    #[rustfmt::skip]    async fn create_label(&self, _ctx: &WriteCtx, _board: BoardId, _label: NewLabel) -> Result<Written<Label>, StoreError> { Err(deferred("create_label")) }
+    #[rustfmt::skip]    async fn list_labels(&self, _board: BoardId, _page: PageRequest) -> Result<Page<Label>, StoreError> { Err(deferred("list_labels")) }
+    #[rustfmt::skip]    async fn update_label(&self, _ctx: &WriteCtx, _label: LabelId, _patch: LabelPatch) -> Result<Written<Label>, StoreError> { Err(deferred("update_label")) }
+    #[rustfmt::skip]    async fn delete_label(&self, _ctx: &WriteCtx, _label: LabelId) -> Result<Written<()>, StoreError> { Err(deferred("delete_label")) }
+    #[rustfmt::skip]    async fn set_owner(&self, _ctx: &WriteCtx, _item: ItemId, _set: SetOwner, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("set_owner")) }
+    #[rustfmt::skip]    async fn add_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _level: Option<board_core::SubscriptionLevel>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("add_subscribers")) }
+    #[rustfmt::skip]    async fn set_subscription_level(&self, _ctx: &WriteCtx, _item: ItemId, _agent: AgentId, _level: board_core::SubscriptionLevel, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("set_subscription_level")) }
+    #[rustfmt::skip]    async fn set_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _waiting: board_core::SetWaiting, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("set_waiting")) }
+    #[rustfmt::skip]    async fn clear_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("clear_waiting")) }
+    #[rustfmt::skip]    async fn reactivate_wait(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("reactivate_wait")) }
+    #[rustfmt::skip]    async fn get_wait(&self, _item: ItemId) -> Result<board_core::WaitRead, StoreError> { Err(deferred("get_wait")) }
+    #[rustfmt::skip]    async fn answer_wait(&self, _ctx: &WriteCtx, _item: ItemId, _answer: AnswerWait, _pre: Precondition) -> Result<Written<WaitAnswered>, StoreError> { Err(deferred("answer_wait")) }
+    #[rustfmt::skip]    async fn remove_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _pre: Precondition) -> Result<Written<ItemCard>, StoreError> { Err(deferred("remove_subscribers")) }
+    #[rustfmt::skip]    async fn mark_duplicate(&self, _ctx: &WriteCtx, _item: ItemId, _of: ItemId, _options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>, StoreError> { Err(deferred("mark_duplicate")) }
+    #[rustfmt::skip]    async fn relate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<RelationRecord>, StoreError> { Err(deferred("relate_items")) }
+    #[rustfmt::skip]    async fn unrelate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<Option<RelationRecord>>, StoreError> { Err(deferred("unrelate_items")) }
+    #[rustfmt::skip]    async fn get_item(&self, _item: ItemId) -> Result<Snapshot<ItemDetail>, StoreError> { Err(deferred("get_item")) }
+    #[rustfmt::skip]    async fn find_items(&self, _query: FindItemsQuery, _page: PageRequest) -> Result<Page<ItemCard>, StoreError> { Err(deferred("find_items")) }
+    #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>, StoreError> { Err(deferred("query_items")) }
+    #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage, StoreError> { Err(deferred("query_groups")) }
+    #[rustfmt::skip]    async fn facet_counts(&self, _query: FilterQuery, _property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts, StoreError> { Err(deferred("facet_counts")) }
+    #[rustfmt::skip]    async fn stats(&self, _query: StatsQuery) -> Result<board_core::Stats, StoreError> { Err(deferred("stats")) }
+    #[rustfmt::skip]    async fn query_items_in_scope(&self, _scope: CatalogQuery, _resolve: ScopeResolver, _page: PageRequest) -> Result<Page<ItemCard>, ScopedQueryError> { Err(deferred("query_items_in_scope").into()) }
+    #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("query_groups_in_scope").into()) }
+    #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("facet_counts_in_scope").into()) }
+    #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog, StoreError> { Err(deferred("filter_catalog")) }
+    #[rustfmt::skip]    async fn mentions_of(&self, _agent: AgentId, _page: PageRequest) -> Result<Page<MentionListItem>, StoreError> { Err(deferred("mentions_of")) }
+    #[rustfmt::skip]    async fn list_items(&self, _query: ItemQuery, _page: PageRequest) -> Result<Page<ItemCard>, StoreError> { Err(deferred("list_items")) }
+    #[rustfmt::skip]    async fn get_board_view(&self, _board: BoardId, _kind: ItemKind, _per_status: u32) -> Result<BoardView, StoreError> { Err(deferred("get_board_view")) }
+    #[rustfmt::skip]    async fn create_item(&self, _ctx: &WriteCtx, _item: NewItem, _key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>, StoreError> { Err(deferred("create_item")) }
+    #[rustfmt::skip]    async fn replay_item_key(&self, _ctx: &WriteCtx, _board: BoardId, _key: board_core::ItemKey, _fingerprint: Fingerprint) -> Result<Written<ItemCreated>, StoreError> { Err(deferred("replay_item_key")) }
+    #[rustfmt::skip]    async fn update_item(&self, _ctx: &WriteCtx, _item: ItemId, _patch: ItemPatch, _precondition: Precondition) -> Result<Written<ItemUpdated>, StoreError> { Err(deferred("update_item")) }
+    #[rustfmt::skip]    async fn move_item(&self, _ctx: &WriteCtx, _item: ItemId, _to: MoveTo, _message: Option<StatusMessage>, _precondition: Precondition) -> Result<Written<ItemTransition>, StoreError> { Err(deferred("move_item")) }
+    #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>, StoreError> { Err(deferred("move_item_board")) }
+    #[rustfmt::skip]    async fn claim_item(&self, _ctx: &WriteCtx, _item: ItemId, _claim: ClaimItem, _precondition: Precondition) -> Result<Written<ItemTransition>, StoreError> { Err(deferred("claim_item")) }
+    #[rustfmt::skip]    async fn claim_next_task(&self, _ctx: &WriteCtx, _claim: ClaimNext) -> Result<Written<Option<ItemTransition>>, StoreError> { Err(deferred("claim_next_task")) }
+    #[rustfmt::skip]    async fn release_item(&self, _ctx: &WriteCtx, _item: ItemId, _release: ReleaseItem, _precondition: Precondition) -> Result<Written<ItemTransition>, StoreError> { Err(deferred("release_item")) }
+    #[rustfmt::skip]    async fn heartbeat_item(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<ItemCard>, StoreError> { Err(deferred("heartbeat_item")) }
+    #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>, StoreError> { Err(deferred("delete_item")) }
+    #[rustfmt::skip]    async fn item_history(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("item_history")) }
+    #[rustfmt::skip]    async fn item_history_since(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("item_history_since")) }
+    #[rustfmt::skip]    async fn item_history_newest_first(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("item_history_newest_first")) }
+    #[rustfmt::skip]    async fn activity(&self, _query: ActivityQuery, _page: PageRequest) -> Result<Page<Event>, StoreError> { Err(deferred("activity")) }
+    #[rustfmt::skip]    async fn get_description_revision(&self, _item: ItemId, _revision: u64) -> Result<Snapshot<DescriptionRevision>, StoreError> { Err(deferred("get_description_revision")) }
+    #[rustfmt::skip]    async fn purge_description_revisions(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<()>, StoreError> { Err(deferred("purge_description_revisions")) }
+    #[rustfmt::skip]    async fn add_comment(&self, _ctx: &WriteCtx, _item: ItemId, _body: CommentBody, _kind: CommentKind, _reply_to: Option<CommentId>, _pre: Precondition) -> Result<Written<CommentAdded>, StoreError> { Err(deferred("add_comment")) }
+    #[rustfmt::skip]    async fn list_comments(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>, StoreError> { Err(deferred("list_comments")) }
+    #[rustfmt::skip]    async fn list_comments_newest_first(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>, StoreError> { Err(deferred("list_comments_newest_first")) }
+    #[rustfmt::skip]    async fn add_attachment(&self, _ctx: &WriteCtx, _new: NewAttachment) -> Result<Written<Attachment>, StoreError> { Err(deferred("add_attachment")) }
+    #[rustfmt::skip]    async fn delete_attachment(&self, _ctx: &WriteCtx, _attachment: AttachmentId, _if_owner: Option<Option<AgentId>>) -> Result<Written<Attachment>, StoreError> { Err(deferred("delete_attachment")) }
+    #[rustfmt::skip]    async fn list_attachments(&self, _item: ItemId, _comment: Option<CommentId>, _page: PageRequest) -> Result<Page<Attachment>, StoreError> { Err(deferred("list_attachments")) }
+    #[rustfmt::skip]    async fn get_attachment(&self, _attachment: AttachmentId) -> Result<Snapshot<Attachment>, StoreError> { Err(deferred("get_attachment")) }
+    #[rustfmt::skip]    async fn attachment_blob(&self, _attachment: AttachmentId) -> Result<Snapshot<(Attachment, String)>, StoreError> { Err(deferred("attachment_blob")) }
+    #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>, StoreError> { Err(deferred("attachment_keys_referenced")) }
+    #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission, StoreError> { Err(deferred("attachment_admission")) }
+    #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64, StoreError> { Err(deferred("attachment_bytes_total")) }
+    #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>, StoreError> { Err(deferred("backup")) }
 }

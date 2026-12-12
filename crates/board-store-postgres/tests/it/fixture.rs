@@ -128,7 +128,7 @@ impl Workspace {
         self.grant_runtime_access()?;
         self.migrator()?
             .batch_execute(&format!(
-                "GRANT INSERT, UPDATE, DELETE ON {schema}.idempotency, \
+                "GRANT INSERT, UPDATE, DELETE ON {schema}.settings, {schema}.idempotency, \
                      {schema}.board_members, {schema}.statuses, {schema}.instruction_revisions \
                      TO {runtime};",
                 schema = self.schema,

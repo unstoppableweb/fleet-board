@@ -8,6 +8,7 @@ mod ops;
 mod store_impl;
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -38,6 +39,8 @@ const WRITE_ATTEMPTS: u32 = 5;
 const SEARCH_PATH: &str = "SET search_path TO pg_catalog, pg_temp";
 /// The `Unavailable` text of a write that can run again.
 const RETRY: &str = "PostgreSQL transaction conflict; retry the request";
+/// The `Unavailable` text of a canceled statement (SQLSTATE 57014).
+const CANCELED: &str = "PostgreSQL statement canceled";
 
 /// A committed write: its value as JSON and its events.
 struct Outcome {
@@ -69,7 +72,6 @@ pub struct PgStore {
     feed: broadcast::Sender<Arc<Event>>,
     inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
     connect: Connector,
-    /// One slot per reader; `None` is a session to open again.
     readers: Arc<Pool>,
     permits: Arc<Semaphore>,
     query_permits: Arc<Semaphore>,
@@ -124,6 +126,8 @@ impl PgStore {
         let mut config = config.clone();
         // The default callback logs the server's text.
         config.notice_callback(|_| {});
+        // Writes and snapshots need the primary, never a standby.
+        config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
         let connect: Connector = Arc::new(move |expected: Option<StoreId>| -> Session {
             let mut client = config
@@ -138,7 +142,7 @@ impl PgStore {
         let (mut writer, store_id) = connect.as_ref()(expected)?;
         let readers = (0..READERS)
             .map(|_| connect.as_ref()(Some(store_id)).map(|(client, _)| Some(client)))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<std::result::Result<VecDeque<_>, _>>()?;
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (sender, mut receiver) = mpsc::channel::<Job>(1024);
@@ -208,28 +212,41 @@ impl PgStore {
             None => None,
         };
         let permit = acquire(&self.permits, deadline).await?;
-        let timeout_ms = deadline.map(|(_, at)| {
-            u64::try_from(at.saturating_duration_since(Instant::now()).as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1)
-        });
         let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.connect));
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
+        // The worker owns the permits until it returns its connection, also
+        // when the caller stops waiting.
         let result = tokio::task::spawn_blocking(move || {
             let _permits = (permit, query_permit);
-            let slot = pool(&readers)?
-                .pop()
-                .ok_or_else(|| StoreError::Internal("read pool exhausted despite permit".into()))?;
+            // A live idle reader first; an empty slot only when none is left.
+            let slot = {
+                let mut pool = pool(&readers)?;
+                let live = pool.iter().position(Option::is_some).unwrap_or(0);
+                pool.remove(live).ok_or_else(|| {
+                    StoreError::Internal("read pool exhausted despite permit".into())
+                })?
+            };
             let mut client = match slot.filter(|client| !client.is_closed()) {
                 Some(client) => client,
                 None => match connect.as_ref()(Some(store_id)) {
                     Ok((client, _)) => client,
                     Err(error) => {
-                        pool(&readers)?.push(None);
+                        pool(&readers)?.push_back(None);
                         return Err(lost(error));
                     }
                 },
+            };
+            // One absolute deadline: a read that cannot start in time is busy.
+            let timeout_ms = match deadline {
+                Some((budget, at)) => match at.checked_duration_since(Instant::now()) {
+                    Some(left) => Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)),
+                    None => {
+                        pool(&readers)?.push_back(Some(client));
+                        return Err(busy(budget));
+                    }
+                },
+                None => None,
             };
             let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
             let keep = if result.is_ok() {
@@ -237,22 +254,25 @@ impl PgStore {
             } else {
                 alive(&mut client)
             };
-            pool(&readers)?.push(keep.then_some(client));
+            pool(&readers)?.push_back(keep.then_some(client));
             result
         })
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-        match (result, budget) {
-            (Err(StoreError::QueryBudget(_)), Some(budget)) => {
-                Err(StoreError::QueryBudget(format!(
-                    "the query used all of its time budget ({} ms); narrow the filter or the scope before you send it again",
-                    budget.as_millis()
-                )))
-            }
-            (Err(StoreError::QueryBudget(_)), None) => Err(StoreError::Unavailable(
-                "PostgreSQL statement canceled".into(),
-            )),
-            (result, _) => result,
+        let Some((budget, at)) = deadline else {
+            return result;
+        };
+        let spent = || {
+            StoreError::QueryBudget(format!(
+                "the query used all of its time budget ({} ms); narrow the filter or the scope before you send it again",
+                budget.as_millis()
+            ))
+        };
+        match result {
+            Err(StoreError::Unavailable(text)) if text == CANCELED => Err(spent()),
+            // A result that arrives after the deadline is not delivered.
+            Ok(_) if Instant::now() > at => Err(spent()),
+            result => result,
         }
     }
 
@@ -306,12 +326,20 @@ impl PgStore {
     }
 }
 
-type Pool = Mutex<Vec<Option<Client>>>;
+/// A FIFO queue of reader slots; `None` is a session to open again.
+type Pool = Mutex<VecDeque<Option<Client>>>;
 
-fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, Vec<Option<Client>>>> {
+fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, VecDeque<Option<Client>>>> {
     readers
         .lock()
         .map_err(|e| StoreError::Internal(e.to_string()))
+}
+
+fn busy(budget: Duration) -> StoreError {
+    StoreError::QueryBusy(format!(
+        "the query waited {} ms for a free read connection and did not start; send the same request again after a short wait",
+        budget.as_millis()
+    ))
 }
 
 /// Waits for a permit, until the deadline when there is one.
@@ -321,12 +349,9 @@ async fn acquire(
 ) -> Result<OwnedSemaphorePermit> {
     let wait = Arc::clone(permits).acquire_owned();
     let permit = match deadline {
-        Some((budget, at)) => tokio::time::timeout_at(at.into(), wait).await.map_err(|_| {
-            StoreError::QueryBusy(format!(
-                "the query waited {} ms for a free read connection and did not start; send the same request again after a short wait",
-                budget.as_millis()
-            ))
-        })?,
+        Some((budget, at)) => tokio::time::timeout_at(at.into(), wait)
+            .await
+            .map_err(|_| busy(budget))?,
         None => wait.await,
     };
     permit.map_err(|e| StoreError::Unavailable(e.to_string()))

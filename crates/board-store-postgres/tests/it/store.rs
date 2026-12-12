@@ -162,6 +162,45 @@ fn slug_guard_conflicts_and_idempotent_replay() -> TestResult {
             ),
             "{reused:?}"
         );
+        // A taken token digest (same name length, same test digest) is
+        // refused before any insert, so no refused row reaches the server log.
+        let taken = agent(&store, "same-len-x").await.err();
+        let taken = taken.as_ref().and_then(|e| e.downcast_ref::<StoreError>());
+        assert!(
+            matches!(taken, Some(StoreError::Conflict(ConflictReason::NameTaken))),
+            "{taken:?}"
+        );
+        let other = agent(&store, "rotator").await?.actor.id().ok_or("no id")?;
+        let rotated = store
+            .rotate_agent_token(&admin(3), other, TokenDigest::new([10; 32]))
+            .await;
+        assert!(
+            matches!(&rotated, Err(StoreError::Internal(text)) if text.contains("digest already")),
+            "{rotated:?}"
+        );
+
+        let backlog = &first.task_statuses[0];
+        let name = StatusName::parse(&backlog.name.as_str().to_uppercase())?;
+        let (task, project) = (ItemKind::Task, ItemKind::Project);
+        assert_eq!(
+            store
+                .resolve_status(first.board.id, task, &StatusRef::Name(name))
+                .await?,
+            backlog.id
+        );
+        assert_eq!(
+            store
+                .resolve_status(first.board.id, task, &StatusRef::Id(backlog.id))
+                .await?,
+            backlog.id
+        );
+        let other_kind = store
+            .resolve_status(first.board.id, project, &StatusRef::Id(backlog.id))
+            .await;
+        assert!(
+            matches!(other_kind, Err(StoreError::NotFound { .. })),
+            "{other_kind:?}"
+        );
         let missing = store.delete_board(&ctx, first.board.id).await;
         assert!(
             matches!(&missing, Err(StoreError::Internal(text)) if text.contains("not yet implemented")),
@@ -217,41 +256,30 @@ async fn store_board(
     Ok(store.create_board(ctx, board(slug)?).await?.value.board.id)
 }
 
-type Ready = Sender<Result<(), Option<String>>>;
-
-/// Holds a lock on the workspace's `events` in another session as the
-/// runtime role, until the returned sender sends or drops.
-fn hold_events_lock(
-    workspace: &Workspace,
-    mode: &'static str,
-) -> Result<Sender<()>, Box<dyn Error>> {
-    let (config, schema) = (workspace.runtime_config(), workspace.schema.clone());
-    let (ready, locked) = mpsc::channel();
+/// Runs `sql` (`{s}` is the schema) in a transaction of another session as
+/// the runtime role, and holds it open until the returned sender drops.
+fn hold(workspace: &Workspace, sql: &str) -> Result<Sender<()>, Box<dyn Error>> {
+    let (config, sql) = (
+        workspace.runtime_config(),
+        sql.replace("{s}", &workspace.schema),
+    );
+    let (ready, held) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
     thread::spawn(move || {
-        if let Err(error) = lock_events(&config, &schema, mode, &ready, &released) {
+        let result = config.connect(NoTls).and_then(|mut client| {
+            let mut tx = client.transaction()?;
+            tx.batch_execute(&sql)?;
+            let _ = ready.send(Ok(()));
+            let _ = released.recv();
+            tx.rollback()
+        });
+        if let Err(error) = result {
             let _ = ready.send(Err(error.code().map(|code| code.code().to_owned())));
         }
     });
-    locked
-        .recv()?
-        .map_err(|code| format!("lock refused ({code:?})"))?;
+    held.recv()?
+        .map_err(|code| format!("hold refused ({code:?})"))?;
     Ok(release)
-}
-
-fn lock_events(
-    config: &postgres::Config,
-    schema: &str,
-    mode: &str,
-    ready: &Ready,
-    released: &mpsc::Receiver<()>,
-) -> Result<(), postgres::Error> {
-    let mut client = config.connect(NoTls)?;
-    let mut tx = client.transaction()?;
-    tx.batch_execute(&format!("LOCK TABLE ONLY {schema}.events IN {mode} MODE"))?;
-    let _ = ready.send(Ok(()));
-    let _ = released.recv();
-    tx.rollback()
 }
 
 #[test]
@@ -259,9 +287,11 @@ fn concurrent_event_order_contract() -> TestResult {
     conformance_case(conformance::concurrent_event_order_contract)
 }
 
-/// Two handles on one workspace stand for two processes. While another
-/// session holds the write lock, no write commits and no event shows; then
-/// every board commits, with one event per number in commit order.
+/// Two handles on one workspace stand for two processes. Another session
+/// takes the write lock and adds an event that it never commits, while 16
+/// writes from both handles wait. A reader sees no event and no gap during
+/// the overlap. After the rollback every board commits, with one event per
+/// number from the head before, so the rolled-back number left no gap.
 #[test]
 fn two_writers_keep_one_event_order() -> TestResult {
     let (workspace, first) = workspace()?;
@@ -273,7 +303,12 @@ fn two_writers_keep_one_event_order() -> TestResult {
         let second: Arc<dyn Store> = Arc::new(second);
         let ctx = agent(first.as_ref(), "writer").await?;
         let start = first.head().await?;
-        let release = hold_events_lock(workspace, "SHARE ROW EXCLUSIVE")?;
+        let release = hold(
+            workspace,
+            "SELECT 1 FROM {s}.settings WHERE key = 'postgres_write_lock' FOR UPDATE; \
+             INSERT INTO {s}.events (seq, tag, at, actor_name, kind, data) \
+             SELECT max(seq) + 1, 0, 0, 'other', 'board_created', '{}' FROM {s}.events",
+        )?;
         let mut writes = tokio::task::JoinSet::new();
         for n in 0..16 {
             let store = Arc::clone(if n % 2 == 0 { &first } else { &second });
@@ -285,17 +320,17 @@ fn two_writers_keep_one_event_order() -> TestResult {
         assert_eq!(
             second.head().await?,
             start,
-            "a write committed under the lock"
+            "an event showed under the lock"
         );
+        let filter = EventFilter::default();
+        assert_eq!(first.events_after(&start, &filter, 500).await?, Vec::new());
         drop(release);
         let mut created = HashSet::new();
         while let Some(write) = writes.join_next().await {
             created.insert(write??.value.board.id);
         }
         assert_eq!(created.len(), 16);
-        let events = first
-            .events_after(&start, &EventFilter::default(), 500)
-            .await?;
+        let events = first.events_after(&start, &filter, 500).await?;
         let seqs: Vec<u64> = events.iter().map(|event| event.seq.0).collect();
         let from = start.seq.0 + 1;
         assert_eq!(
@@ -310,26 +345,18 @@ fn two_writers_keep_one_event_order() -> TestResult {
             })
             .collect();
         assert_eq!(logged, created);
-        assert_eq!(
-            Some(second.head().await?.seq),
-            events.last().map(|event| event.seq)
-        );
         Ok(())
     })
 }
 
-/// Ends every session of the runtime role, as a server restart would.
-async fn end_sessions(admin: &Arc<Mutex<postgres::Client>>, role: String) -> TestResult {
+/// Runs `sql` as the server administrator, off the runtime threads.
+async fn as_admin(admin: &Arc<Mutex<postgres::Client>>, sql: String) -> TestResult {
     let admin = Arc::clone(admin);
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut admin = admin.lock().map_err(|e| e.to_string())?;
         admin
-            .execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
-                &[&role],
-            )
-            .map_err(|e| format!("terminate ({:?})", e.code()))?;
-        Ok(())
+            .batch_execute(&sql)
+            .map_err(|e| format!("admin statement ({:?})", e.code()))
     })
     .await??;
     Ok(())
@@ -353,7 +380,8 @@ async fn until_ok<T, F: Future<Output = Result<T, StoreError>>>(
 }
 
 /// A lost writer or reader session opens again and is validated again
-/// before its next use, and a workspace whose `store_id` changed is never
+/// before its next use, a reader slot that cannot open again never holds
+/// up the live readers, and a workspace whose `store_id` changed is never
 /// served.
 #[test]
 fn lost_sessions_reconnect_and_revalidate() -> TestResult {
@@ -361,10 +389,35 @@ fn lost_sessions_reconnect_and_revalidate() -> TestResult {
     let admin = Arc::new(Mutex::new(workspace.admin()?));
     let mut migrator = workspace.migrator()?;
     let role = format!("{}_rt", workspace.schema);
+    let end = |filter: &str| {
+        format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}' {filter}"
+        )
+    };
     let ctx = run(async {
         let ctx = agent(&store, "recover").await?;
         store_board(&store, &ctx, "before").await?;
-        end_sessions(&admin, role.clone()).await?;
+        // The newest session is a reader (the writer opens first), and no
+        // session can open again: one read can fail, the next ones use the
+        // live readers.
+        as_admin(
+            &admin,
+            format!(
+                "ALTER ROLE {role} NOLOGIN; {}",
+                end("ORDER BY backend_start DESC LIMIT 1")
+            ),
+        )
+        .await?;
+        let mut failed = 0;
+        for _ in 0..10 {
+            match store.head().await {
+                Ok(_) => {}
+                Err(StoreError::Unavailable(_)) => failed += 1,
+                Err(other) => return Err(other.into()),
+            }
+        }
+        assert!(failed <= 1, "{failed} reads failed with live readers idle");
+        as_admin(&admin, format!("ALTER ROLE {role} LOGIN; {}", end(""))).await?;
         // The first write after the loss can fail (its outcome is unknown);
         // the next one reconnects.
         until_ok(2, || async {
@@ -382,7 +435,7 @@ fn lost_sessions_reconnect_and_revalidate() -> TestResult {
         &[&StoreId::new().to_string()],
     )?;
     run(async {
-        end_sessions(&admin, role.clone()).await?;
+        as_admin(&admin, end("")).await?;
         let write = until_ok(2, || async {
             store.create_board(&ctx, board("refused")?).await
         })
@@ -418,7 +471,10 @@ fn budgeted_event_reads_stop_at_the_budget() -> TestResult {
         );
         Ok(())
     })?;
-    let release = hold_events_lock(&workspace, "ACCESS EXCLUSIVE")?;
+    let release = hold(
+        &workspace,
+        "LOCK TABLE ONLY {s}.events IN ACCESS EXCLUSIVE MODE",
+    )?;
     let spent = run(async {
         let spent = store.events_after_budgeted(&start, &filter, 10).await;
         assert!(

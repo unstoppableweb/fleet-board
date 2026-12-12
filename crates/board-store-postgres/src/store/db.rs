@@ -16,7 +16,10 @@ use postgres::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Outcome, RETRY, Result};
+use super::{CANCELED, Outcome, RETRY, Result};
+
+/// The `settings` key of the row that serializes writers.
+pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
 
 pub(crate) type Params<'p> = &'p [&'p (dyn ToSql + Sync)];
 
@@ -43,8 +46,8 @@ pub(crate) fn error(error: postgres::Error) -> StoreError {
     };
     match code {
         "40001" | "40P01" => StoreError::Unavailable(RETRY.into()),
-        // Only a budgeted read sets `statement_timeout` (`PgStore::lease`).
-        "57014" => StoreError::QueryBudget("PostgreSQL statement timeout".into()),
+        // A budgeted read turns this into `QueryBudget` (`PgStore::lease`).
+        "57014" => StoreError::Unavailable(CANCELED.into()),
         "55P03" | "53300" => StoreError::Unavailable(format!("PostgreSQL busy (SQLSTATE {code})")),
         _ if code.starts_with("08") || code.starts_with("57") => {
             StoreError::Unavailable(format!("PostgreSQL unavailable (SQLSTATE {code})"))
@@ -283,11 +286,20 @@ pub(super) fn write_once<T: Serialize>(
     c.tx.batch_execute("SET LOCAL lock_timeout = '5s'")
         .map_err(error)?;
     // One writer per workspace at a time, across processes: `events.seq` is
-    // the next number, so the log order is the commit order. The lock mode
-    // conflicts with itself and with inserts, not with reads, and needs
-    // write access to this workspace's `events`.
-    let lock = c.sql("LOCK TABLE ONLY @.events IN SHARE ROW EXCLUSIVE MODE");
-    c.tx.batch_execute(&lock).map_err(error)?;
+    // the next number, so the log order is the commit order. A row lock on
+    // the workspace's own `settings` row conflicts with no table lock, so
+    // VACUUM and ANALYZE never wait for it. The first write adds the row.
+    let lock = format!("SELECT 1 FROM @.settings WHERE key='{WRITE_LOCK}' FOR UPDATE");
+    if c.opt(&lock, &[])?.is_none() {
+        c.exec(
+            &format!(
+                "INSERT INTO @.settings(key,value) VALUES('{WRITE_LOCK}','') ON CONFLICT DO NOTHING"
+            ),
+            &[],
+        )?;
+        c.opt(&lock, &[])?
+            .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
+    }
     authorize_write(&mut c, ctx)?;
     // Retention uses the caller's time and runs before the replay lookup,
     // so an expired key can be used again.
@@ -555,13 +567,4 @@ pub(crate) fn events(
             }))
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn hidden_bind_values_show_no_value() {
-        let shown = format!("{:?}", super::Hidden(&"token-digest-or-text"));
-        assert_eq!(shown, "<hidden>");
-    }
 }

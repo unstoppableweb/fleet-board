@@ -104,7 +104,16 @@ pub(crate) fn register_agent(
         delivery: None,
         delivery_prefs: board_core::DeliveryPrefs::default(),
     };
-    let inserted = m.c.guarded(
+    // Writers are serialized, so these checks stand until commit. A refused
+    // insert would make the server log the row's values, the digest too.
+    if m.c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.agents WHERE token_sha256=$1 OR lower(name)=lower($2))",
+        &[&digest.as_bytes().as_slice(), &agent.name.as_str()],
+    )? {
+        // SQLite refuses a taken name or token digest as `name_taken`.
+        return Err(StoreError::Conflict(ConflictReason::NameTaken));
+    }
+    m.c.exec(
         "INSERT INTO @.agents(id,name,token_sha256,kind,display_name,harness,harness_ref,state,\
          created_at,parent,expires_at,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
         &[
@@ -122,14 +131,6 @@ pub(crate) fn register_agent(
             &encode(&agent)?,
         ],
     )?;
-    // SQLite refuses a taken name or token digest as `name_taken`.
-    inserted.map_err(|e| {
-        if unique_violation(&e).is_some() {
-            StoreError::Conflict(ConflictReason::NameTaken)
-        } else {
-            error(e)
-        }
-    })?;
     m.emit(
         None,
         EventBody::AgentRegistered {
@@ -144,11 +145,17 @@ pub(crate) fn rotate_agent_token(
     (id, digest): (AgentId, TokenDigest),
 ) -> Result<Agent> {
     let agent: Agent = m.c.data("agents", id, "agent")?;
-    m.c.guarded(
+    // As at registration: no refused statement, so no digest in server logs.
+    if m.c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.agents WHERE token_sha256=$1 AND id<>$2)",
+        &[&digest.as_bytes().as_slice(), &id.to_string()],
+    )? {
+        return Err(StoreError::Internal("token digest already in use".into()));
+    }
+    m.c.exec(
         "UPDATE @.agents SET token_sha256=$1 WHERE id=$2",
         &[&digest.as_bytes().as_slice(), &id.to_string()],
-    )?
-    .map_err(error)?;
+    )?;
     m.emit(
         None,
         EventBody::AgentUpdated {
@@ -158,7 +165,11 @@ pub(crate) fn rotate_agent_token(
     Ok(agent)
 }
 
-pub(crate) fn list_agents(c: &mut Conn<'_, '_>, query: &AgentListQuery) -> Result<Vec<Agent>> {
+pub(crate) fn agent_page(
+    c: &mut Conn<'_, '_>,
+    store: board_core::StoreId,
+    query: &AgentListQuery,
+) -> Result<Page<Agent>> {
     // shortcut: the presence filter comes with presence and delivery state.
     if query.presence.is_some() {
         return Err(deferred("the agent presence filter"));
@@ -175,15 +186,7 @@ pub(crate) fn list_agents(c: &mut Conn<'_, '_>, query: &AgentListQuery) -> Resul
          AND ($2::text IS NULL OR a.parent=$2) AND ($3::text IS NULL OR EXISTS(\
          SELECT 1 FROM @.board_members m WHERE m.agent_id=a.id AND m.board_id=$3)) \
          ORDER BY lower(a.name) LIMIT $4";
-    c.datas(sql, &[&after, &parent, &board, &limit])
-}
-
-pub(crate) fn agent_page(
-    c: &mut Conn<'_, '_>,
-    store: board_core::StoreId,
-    query: &AgentListQuery,
-) -> Result<Page<Agent>> {
-    let agents = list_agents(c, query)?;
+    let agents = c.datas(sql, &[&after, &parent, &board, &limit])?;
     page(
         agents,
         &query.page,
@@ -250,13 +253,14 @@ pub(crate) fn resolve_board(c: &mut Conn<'_, '_>, reference: &BoardRef) -> Resul
     }
 }
 
-pub(crate) fn list_boards(
+pub(crate) fn board_page(
     c: &mut Conn<'_, '_>,
+    store: board_core::StoreId,
     request: &PageRequest,
     member: Option<AgentId>,
-) -> Result<Vec<Board>> {
+) -> Result<Page<Board>> {
     let after: String = token(request)?.unwrap_or_default();
-    c.datas(
+    let boards = c.datas(
         "SELECT b.data FROM @.boards b WHERE b.slug>$1 AND ($2::text IS NULL OR EXISTS(\
          SELECT 1 FROM @.board_members m WHERE m.board_id=b.id AND m.agent_id=$2)) \
          ORDER BY b.slug LIMIT $3",
@@ -265,21 +269,11 @@ pub(crate) fn list_boards(
             &member.map(|member| member.to_string()),
             &i64::from(request.limit + 1),
         ],
-    )
-}
-
-pub(crate) fn board_page(
-    c: &mut Conn<'_, '_>,
-    store: board_core::StoreId,
-    request: &PageRequest,
-    member: Option<AgentId>,
-) -> Result<Page<Board>> {
-    let boards = list_boards(c, request, member)?;
+    )?;
     page(boards, request, super::db::head(c, store)?, |b: &Board| {
         b.slug.to_string()
     })
 }
-
 /// The board other than `board` that holds `slug` as its slug or an alias.
 fn slug_holder(c: &mut Conn<'_, '_>, slug: &str, board: BoardId) -> Result<StoreError> {
     let holder = col::<Option<&str>>(
@@ -713,6 +707,24 @@ fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
             error(e)
         }
     })
+}
+
+pub(crate) fn resolve_status(
+    c: &mut Conn<'_, '_>,
+    board: BoardId,
+    kind: ItemKind,
+    reference: &board_core::StatusRef,
+) -> Result<StatusId> {
+    statuses(c, board, kind)?
+        .into_iter()
+        .find(|s| match reference {
+            board_core::StatusRef::Id(id) => s.id == *id,
+            board_core::StatusRef::Name(name) => {
+                s.name.as_str().eq_ignore_ascii_case(name.as_str())
+            }
+        })
+        .map(|s| s.id)
+        .ok_or(StoreError::NotFound { what: "status" })
 }
 
 pub(crate) fn create_status(
