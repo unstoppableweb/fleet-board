@@ -598,7 +598,7 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
 }
 
 /// With every statement logged for the runtime role, no sentinel (all hold
-/// `7e7e`: a token digest, an agent name, a slug and a status name, also in
+/// `7e7e7e7e7e7e`: a token digest, an agent name, a slug and a status name, also in
 /// refused writes) reaches the server log. CI and the local run read the
 /// log: the marker must show and no sentinel may.
 pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
@@ -619,7 +619,7 @@ pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
         let digest = TokenDigest::new([0x7e; 32]);
         let new_agent = || -> Result<NewAgent, StoreError> {
             Ok(NewAgent {
-                name: AgentName::parse("sentinel-agent-7e7e")?,
+                name: AgentName::parse("sentinel-agent-7e7e7e7e7e7e")?,
                 parent: None,
                 ttl_secs: None,
                 kind: AgentKind::Agent,
@@ -647,8 +647,10 @@ pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
             },
             ..admin(2)
         };
-        let id = store_board(&store, &ctx, "sentinel-slug-7e7e").await?;
-        let taken = store.create_board(&ctx, board("sentinel-slug-7e7e")?).await;
+        let id = store_board(&store, &ctx, "sentinel-slug-7e7e7e7e7e7e").await?;
+        let taken = store
+            .create_board(&ctx, board("sentinel-slug-7e7e7e7e7e7e")?)
+            .await;
         expect!(taken, Err(StoreError::Conflict(ConflictReason::SlugTaken)));
         let status = |name: &str| -> Result<board_core::input::NewStatus, StoreError> {
             Ok(board_core::input::NewStatus {
@@ -662,7 +664,7 @@ pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
                 &ctx,
                 id,
                 ItemKind::Task,
-                status("sentinel-status-7e7e")?,
+                status("sentinel-status-7e7e7e7e7e7e")?,
                 None,
             )
             .await?;
@@ -671,7 +673,7 @@ pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
                 &ctx,
                 id,
                 ItemKind::Task,
-                status("Sentinel-Status-7e7e")?,
+                status("Sentinel-Status-7e7e7e7e7e7e")?,
                 None,
             )
             .await;
