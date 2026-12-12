@@ -1002,6 +1002,8 @@ test("the rich comment input pastes text only, and a hostile display name stays 
 // backstop watches both identities' pages.
 const WAIT = { id: "b6".repeat(26), prompt: "c7".repeat(26), label: "d2".repeat(26), description: "e3".repeat(26), context: "f4".repeat(26) };
 const WAIT_ALL = Object.values(WAIT);
+const SPLIT_LABEL = `bat_${"a".repeat(26)}`;
+const SPLIT_DESCRIPTION = "j".repeat(26);
 
 test("a structured wait's questions, options and context show no token, to the waited-on agent and to another viewer", async ({ page, browser }) => {
   const state = readState();
@@ -1011,7 +1013,7 @@ test("a structured wait's questions, options and context show no token, to the w
   // boardd refuses a token in caller text: it stores seeds, and the page gets the tokens.
   const shown = new Shown();
   const asker = await registerAgent(state.socket, shown.seed(`bat_${askerTail}`), "agent");
-  const secrets = [...WAIT_ALL, askerTail];
+  const secrets = [...WAIT_ALL, askerTail, `${SPLIT_LABEL}${SPLIT_DESCRIPTION}`];
   const reader = await newAgent(state, "token-wait-reader", "human");
   await joinBoard(state, board, asker);
   await joinBoard(state, board, reader);
@@ -1022,7 +1024,11 @@ test("a structured wait's questions, options and context show no token, to the w
       id: shown.seed(`bat_${WAIT.id}`),
       header: "Deploy key",
       question: `Use ${shown.seed(`bat_${WAIT.prompt}`)} for the deploy?`,
-      options: [{ label: shown.seed(`bat_${WAIT.label}`), description: `Rotate ${shown.seed(`bat_${WAIT.description}`)} after` }, { label: "No" }],
+      options: [
+        { label: shown.seed(`bat_${WAIT.label}`), description: `Rotate ${shown.seed(`bat_${WAIT.description}`)} after` },
+        { label: "No" },
+        { label: shown.seed(SPLIT_LABEL), description: shown.seed(SPLIT_DESCRIPTION) },
+      ],
       recommended: 0,
       context: `${state.httpUrl}/#/b/${board}&token=${shown.seed(`bat_${WAIT.context}`)}`,
     },
