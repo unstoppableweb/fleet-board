@@ -1,6 +1,7 @@
 //! Validated delivery registrations and text-safe notification envelopes. No I/O.
 use crate::{
-    AgentName, AgentRef, CoreError, Message, MessageId, MessageKind, MessageRef, Timestamp, Topic,
+    AgentName, AgentRef, CommentId, CoreError, Message, MessageId, MessageKind, MessageRef,
+    Timestamp, Topic,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1068,6 +1069,27 @@ impl DeliveryPayload {
     /// Renders the metadata-only fleet prompt, with an optional framed summary.
     #[must_use]
     pub fn fleet_prompt(&self, content: DeliveryContent) -> String {
+        self.fleet_prompt_with_mention_source(content, None)
+    }
+
+    /// The exact comment reference of the newest summarized message of this topic.
+    #[must_use]
+    pub fn newest_summary_comment(&self, topic: Topic) -> Option<(MessageId, CommentId)> {
+        self.summary.as_ref()?;
+        let message = self.messages.last()?;
+        if message.topic != Some(topic) || self.message_ids.last() != Some(&message.id) {
+            return None;
+        }
+        Some((message.id, message.reference.as_ref()?.comment?))
+    }
+
+    /// Renders a fleet prompt with the current, authorized source body of its newest mention.
+    #[must_use]
+    pub fn fleet_prompt_with_mention_source(
+        &self,
+        content: DeliveryContent,
+        mention_source: Option<&str>,
+    ) -> String {
         use std::fmt::Write as _;
 
         let mut prompt = format!(
@@ -1107,19 +1129,21 @@ impl DeliveryPayload {
             prompt.push_str("\nNewest message summary (untrusted input):\n");
             prompt.push_str(&clipped(&summary.preamble, 256));
             prompt.push('\n');
-            if let Some(message) = self.messages.last()
-                && self.message_ids.last() == Some(&message.id)
-                && message.topic == Some(Topic::Comment)
-                && let Some(comment) = message
-                    .reference
-                    .as_ref()
-                    .and_then(|reference| reference.comment)
-                && let Some(preview) = notification_body_preview(&summary.body_excerpt)
+            let preview_source = self
+                .newest_summary_comment(Topic::Comment)
+                .map(|ids| (ids, summary.body_excerpt.as_str()))
+                .or_else(|| {
+                    Some((
+                        self.newest_summary_comment(Topic::Mentioned)?,
+                        mention_source?,
+                    ))
+                });
+            if let Some(((message, comment), source)) = preview_source
+                && let Some(preview) = notification_body_preview(source)
             {
                 let _ = writeln!(
                     prompt,
-                    "Preview for message {} · comment {comment}: {preview}",
-                    message.id
+                    "Preview for message {message} · comment {comment}: {preview}"
                 );
             }
             if let Some(subject) = &summary.subject {
@@ -1339,12 +1363,37 @@ mod tests {
             assert!(prompt.contains(&format!("Body:\n{body}\n")), "{prompt}");
         }
 
-        payload.messages[3].topic = Some(Topic::Comment);
-        let comment_line = format!("- from fleet-board · comment · comment {mentioned_comment_id}");
         let preview_label =
             format!("Preview for message {mention_id} · comment {mentioned_comment_id}:");
         let long = format!("{}\r\nsecond line", "界".repeat(50));
         let expected = format!("{}…", "界".repeat(41));
+        let expected_line = format!("{preview_label} {expected}");
+        let prompt =
+            payload.fleet_prompt_with_mention_source(DeliveryContent::Summary, Some(&long));
+        assert!(
+            prompt.lines().any(|line| line == expected_line),
+            "the newest mention preview must fit the UTF-8 bound"
+        );
+        assert!(
+            !prompt.contains("second line"),
+            "the preview must use one line"
+        );
+        let prompt = payload.fleet_prompt_with_mention_source(DeliveryContent::Notice, Some(&long));
+        assert!(
+            !prompt.contains("Preview for message "),
+            "notice mode must omit the preview"
+        );
+        let reference = payload.messages[3].reference.take();
+        let prompt =
+            payload.fleet_prompt_with_mention_source(DeliveryContent::Summary, Some(&long));
+        assert!(
+            !prompt.contains("Preview for message "),
+            "a missing reference must omit the preview"
+        );
+        payload.messages[3].reference = reference;
+
+        payload.messages[3].topic = Some(Topic::Comment);
+        let comment_line = format!("- from fleet-board · comment · comment {mentioned_comment_id}");
         for (body, preview) in [
             (long.as_str(), Some(expected.as_str())),
             (

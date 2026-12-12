@@ -1269,6 +1269,7 @@ accepts only validated types. All limits are constants in
   | `add_member`, `remove_member`, `set_member_role` (board membership administration; any board) | yes | board admins | no |
   | `backup` (local administrator; writes a snapshot and blob copies to a directory it names) | yes | no | no |
   | attachment download, `GET /api/v1/attachments/{id}/content` | yes | yes | no |
+  | wiki write, `POST /api/v1/wiki/write` | no: 401 | board members | no: 401 |
   | reads, item and board mutations, inbox, streams | no (an actor is required) | yes | no |
   | `POST /mcp` (only with `boardd --mcp-http`; §8.3) | no: **401**, never the local administrator | yes (the token's own agent; never-exposed methods are not tools) | no: 401 |
 
@@ -1627,6 +1628,60 @@ The manifest feature `item.owner_activity` announces `owner_active_at` on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
+
+### Wiki write transport
+
+The `wiki.write` feature announces `POST /api/v1/wiki/write` on both listeners.
+The route takes raw UTF-8 Markdown with `Content-Type: text/markdown`. A full
+page does not fit in the shared JSON request when JSON escapes or metadata add
+bytes. `/api/v1/rpc` keeps its 2,097,152-byte request cap.
+
+| Header | Value |
+| --- | --- |
+| `X-Board-Wiki-Operation` | `create`, `replace`, or `append` |
+| `X-Board-Wiki-Board` | Stable board ID |
+| `X-Board-Wiki-Path` | Percent-encoded UTF-8 vault-relative path, for create only |
+| `X-Board-Wiki-Page` | Stable page ID, for replace or append only |
+| `X-Board-Wiki-Expected-Revision` | Positive decimal revision, for replace or append only |
+| `X-Board-Idempotency-Key` | Optional retry key, with the same syntax as an RPC retry key |
+
+The server rejects duplicate fields and fields for the wrong operation. The
+combined encoded values of these headers, `Content-Type`, and `Content-Length`
+must not exceed 8,192 bytes. The server decodes the path once, then validates
+the decoded path.
+
+The route authenticates an agent before it reads the body. It refuses a
+declared length over the cap without reading the body. Without a declared
+length, it stops as soon as the bytes exceed the cap. Both cases return HTTP
+413. The body must arrive within 10 seconds or the route returns HTTP 408.
+Daemon shutdown cancels the read with HTTP 503. No Store transaction stays
+open during the read.
+The Store checks credentials and membership before it checks the revision or
+returns a keyed result. A non-member gets the existing `not_a_member` conflict.
+The Store checks the resulting page and vault byte caps, and
+saves the revision and metadata-only event in one transaction. `replace` uses
+the body as the full page. `append` adds the body exactly, with no separator.
+A retry key binds the operation, board, target, expected revision, and body.
+An equal authorized retry returns the first result and writes no event.
+Success returns HTTP 200 with `{"ok":true,"result":{"id":"…","revision":2,"cursor":"…","replayed":false}}`.
+No response includes the path or Markdown. An unrelated text deletion does
+not replace a successful wiki reply. A replay still checks the credential at
+handoff. Only an authorized caller can receive the current revision in a
+revision conflict.
+
+The manifest has an optional `limits.wiki_max_page_bytes` field for the active
+body and page cap. Set the daemon's limits at startup:
+
+| Environment variable (`boardd` flag) | Default | Allowed range |
+| --- | ---: | ---: |
+| `BOARD_WIKI_MAX_PAGE_BYTES` (`--wiki-max-page-bytes`) | 1 MiB | 1 byte to 2 MiB |
+| `BOARD_WIKI_MAX_PRIOR_REVISIONS` (`--wiki-max-prior-revisions`) | 20 | 1 to 100 |
+| `BOARD_WIKI_MAX_VAULT_BYTES` (`--wiki-max-vault-bytes`) | 1 GiB | page cap to 4 GiB |
+| `BOARD_WIKI_MAX_IMPORT_PAGES` (`--wiki-max-import-pages`, reserved for import) | 1,000 | 1 to 5,000 |
+
+Byte counts accept `K`, `M`, or `G` suffixes for binary multiples. An invalid
+limit prevents startup. Lower limits do not change existing pages. This route
+does not supply a CLI command, UI, or import or export surface.
 
 ### Attachment transport and blob I/O
 
@@ -5254,11 +5309,14 @@ Whether it carries **text** depends on the channel's `content` setting:
 In `notice` mode the text prompt carries titles and refs but no message
 subject or body; in `summary` mode it adds the newest subject and body
 excerpt inside the frame. Only the newest message can have a first-line
-preview, derived from that same excerpt when it is a `comment` notice
-with a comment reference and the first line is nonblank. The summary labels
-the preview with the message id and the comment id. The preview escapes
-controls and fits in 128 UTF-8 bytes. It omits redaction placeholders and
-is not part of the JSON envelope. A channel's optional `quiet_secs` (CLI `quiet=N`,
+preview. A `comment` notice uses the first line of the excerpt. A `mentioned`
+notice uses the current first line of the exact referenced comment. The
+worker reads that comment by id on each delivery attempt, including retries.
+The preview is not stored in the batch. The summary labels it with the message
+id and the comment id. It escapes controls and fits in 128 UTF-8 bytes.
+There is no preview for a missing reference, unavailable text, a blank first
+line, or a redaction placeholder. The JSON envelope is unchanged.
+A channel's optional `quiet_secs` (CLI `quiet=N`,
 at most 3,600) holds its next unfrozen batch until that long after the
 batch's first message, so later messages join it; the window is fixed (not
 reset by each arrival) and never shortens a retry delay, and frozen batches
@@ -6199,6 +6257,9 @@ default is a later step.
     matches. The work is linear, and text with nothing that can start a
     token skips it. The web uses the same rules, and both sides run the
     shared vectors in `crates/board-core/tests/vectors/token-shape.json`.
+  - **Wiki writes:** The daemon checks the decoded page path, Markdown body,
+    and retry key. The Store also checks the assembled Markdown for append
+    before it saves the page or a revision.
   - **The error:** `invalid_request`, not retryable, `details: {"reason":
     "token_in_text", "field": "<path>"}`, and a message that names the field
     and says what to do (remove the token; if it is real, rotate it). The

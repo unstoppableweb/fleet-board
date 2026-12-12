@@ -1,5 +1,8 @@
 //! Real HTTP/1.1 transport tests over both listeners, with isolated databases.
 
+#[path = "http/wiki_write.rs"]
+mod wiki_write;
+
 use std::{
     error::Error,
     net::SocketAddr,
@@ -233,6 +236,25 @@ impl Harness {
         egress: Option<Arc<board_http::test_support::EgressGate>>,
         hosted_read_scope: bool,
     ) -> TestResult<Self> {
+        Self::start_configured(
+            attachment_max_bytes,
+            presence_window,
+            bind,
+            mcp,
+            egress,
+            board_core::WikiLimits::default(),
+        )
+        .await
+    }
+
+    async fn start_configured(
+        attachment_max_bytes: Option<u64>,
+        presence_window: Option<Duration>,
+        bind: &str,
+        mcp: McpMode,
+        egress: Option<Arc<board_http::test_support::EgressGate>>,
+        wiki_limits: board_core::WikiLimits,
+    ) -> TestResult<Self> {
         let temp = tempfile::Builder::new()
             .prefix("fb-http-")
             .tempdir_in("/tmp")?;
@@ -281,6 +303,7 @@ impl Harness {
         }
         let board = Arc::new(
             board
+                .with_wiki_limits(wiki_limits)
                 .with_mcp_http(matches!(
                     mcp,
                     McpMode::On(_) | McpMode::Events | McpMode::EventsTuned(_)

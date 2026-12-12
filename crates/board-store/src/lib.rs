@@ -1634,6 +1634,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Gets one comment by id. A deleted comment returns its tombstone.
     async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError>;
 
+    /// Reads the current body by exact id without loading attachments or reactions.
+    /// A deleted or redacted comment has no body for delivery.
+    async fn get_live_comment_body(
+        &self,
+        comment: CommentId,
+    ) -> Result<Option<CommentBody>, StoreError>;
+
     /// Lists an item's comments in creation order.
     async fn list_comments(
         &self,
@@ -1975,6 +1982,24 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         limits: WikiLimits,
     ) -> Result<Written<WikiPageHead>, StoreError> {
         let _ = (ctx, board, page, expected_revision, markdown, limits);
+        Err(wiki::unavailable())
+    }
+
+    /// Appends exact UTF-8 bytes, with no separator, at the required revision.
+    /// The update authorization, retention, size and event rules apply to the
+    /// resulting page. Check the revision and join the text inside the write
+    /// transaction. A retry is bound to the append operation and its suffix,
+    /// not the resulting page text.
+    async fn append_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        expected_revision: u64,
+        suffix: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>, StoreError> {
+        let _ = (ctx, board, page, expected_revision, suffix, limits);
         Err(wiki::unavailable())
     }
 
@@ -2550,6 +2575,12 @@ pub enum StoreError {
     /// The request or its cross-entity references are invalid.
     #[error("invalid request: {0}")]
     Invalid(String),
+    /// A stored text field would contain an agent token.
+    #[error("remove the agent token from {field}")]
+    TokenInText {
+        /// Fixed schema field name, never caller text.
+        field: &'static str,
+    },
     /// The requested event cursor cannot be served; take a new snapshot.
     #[error("snapshot required")]
     SnapshotRequired,

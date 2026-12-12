@@ -6872,6 +6872,14 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn get_live_comment_body(&self, id: CommentId) -> Result<Option<CommentBody>> {
+        self.read(move |conn, _| {
+            let comment: Comment = db::one(conn, "comments", id, "comment")?;
+            Ok((!comment.is_deleted() && !comment.redacted).then_some(comment.body))
+        })
+        .await
+    }
+
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
         self.read(move |c, b| queries::comments(c, b, id, &page, None))
             .await
@@ -7333,7 +7341,48 @@ impl Store for SqliteStore {
             ctx,
             false,
             move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.update", now),
-            move |m| crate::wiki::update(m, board, page, expected_revision, &markdown, limits),
+            move |mutation| {
+                crate::wiki::edit(
+                    mutation,
+                    board,
+                    page,
+                    expected_revision,
+                    crate::wiki::Edit::Replace(&markdown),
+                    limits,
+                )
+            },
+        )
+        .await
+    }
+    async fn append_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        expected_revision: u64,
+        suffix: String,
+        limits: board_core::WikiLimits,
+    ) -> Result<Written<board_store::WikiPageHead>> {
+        let ctx = crate::wiki::bind_key(
+            ctx,
+            board,
+            crate::wiki::ReplayTarget::Append(page, expected_revision),
+            &suffix,
+        );
+        self.write_job(
+            ctx,
+            false,
+            move |conn, ctx, now| crate::wiki::authorize(conn, ctx, board, "wiki.append", now),
+            move |mutation| {
+                crate::wiki::edit(
+                    mutation,
+                    board,
+                    page,
+                    expected_revision,
+                    crate::wiki::Edit::Append(&suffix),
+                    limits,
+                )
+            },
         )
         .await
     }

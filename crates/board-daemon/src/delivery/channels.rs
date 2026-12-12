@@ -963,9 +963,15 @@ impl DeliveryChannel for FleetChannel {
         payload: &DeliveryPayload,
         _key: &str,
     ) -> Attempt {
-        self.deliver_checked(registration, channel_id, payload, &super::SendCheck::ALWAYS)
-            .await
-            .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+        self.deliver_checked(
+            registration,
+            channel_id,
+            payload,
+            None,
+            &super::SendCheck::ALWAYS,
+        )
+        .await
+        .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 
@@ -980,6 +986,7 @@ impl FleetChannel {
         registration: &DeliveryChannelRegistration,
         channel_id: &str,
         payload: &DeliveryPayload,
+        mention_source: Option<&str>,
         check: &super::SendCheck<'_>,
     ) -> Result<Attempt, Stale> {
         let DeliveryChannelRegistration::Fleet {
@@ -1042,6 +1049,10 @@ impl FleetChannel {
         };
         let input = if registration.fleet_format_json() {
             fleet_json_envelope(payload)
+        } else if mention_source.is_some() {
+            Ok(payload
+                .fleet_prompt_with_mention_source(*content, mention_source)
+                .into_bytes())
         } else {
             Ok(payload.fleet_prompt(*content).into_bytes())
         };

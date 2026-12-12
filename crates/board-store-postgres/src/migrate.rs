@@ -203,7 +203,7 @@ JOIN pg_catalog.pg_class aliases ON aliases.relnamespace OPERATOR(pg_catalog.=) 
 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
   AND p.proname OPERATOR(pg_catalog.=) 'guard_board_slug'::pg_catalog.name
 UNION ALL
-SELECT ARRAY['acl', 'board_slug_locks', (NOT EXISTS (
+SELECT ARRAY['acl', c.relname::pg_catalog.text, (NOT EXISTS (
     SELECT 1 FROM pg_catalog.aclexplode(c.relacl) AS acl
     WHERE acl.grantee OPERATOR(pg_catalog.<>) c.relowner
     UNION ALL
@@ -215,7 +215,8 @@ SELECT ARRAY['acl', 'board_slug_locks', (NOT EXISTS (
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
-  AND c.relname OPERATOR(pg_catalog.=) 'board_slug_locks'::pg_catalog.name
+  AND c.relname OPERATOR(pg_catalog.=) ANY (ARRAY['board_slug_locks', 'migration_lock']::pg_catalog.name[])
+  AND c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog."char"
 "#;
 
 /// The expected catalog rows for migration 0001.
@@ -676,6 +677,7 @@ table|statuses|r|p|false|false
 /// The additional catalog rows for migration 0004.
 const V4_FACTS: &str = "
 acl|board_slug_locks|true
+acl|migration_lock|true
 column|board_slug_locks|1|slug|text|true||||pg_catalog.C
 constraint|board_slug_locks|board_slug_locks_pkey|p|{1}|true|false|false|||||||
 function|guard_board_slug|plpgsql|true
@@ -688,7 +690,7 @@ trigger|boards|boards_slug_not_alias_insert|7||O|guard_board_slug|true|true
 trigger|boards|boards_slug_not_alias_update|19|2|O|guard_board_slug|true|true
 ";
 
-const SCHEMA_FACTS: [&str; 4] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS];
+pub(crate) const SCHEMA_FACTS: [&str; 4] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS];
 
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
@@ -801,8 +803,15 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 ///
 /// Opens a dedicated connection with `config` and `tls`. Requires PostgreSQL
 /// 17 and UTF8 encoding. Provision the schema with an empty `migration_lock`
-/// table owned by the migrator. Do not grant any privileges on that table to
-/// runtime roles or `PUBLIC`. The 5 s lock timeout bounds each lock wait,
+/// table owned by the migrator. Grant the runtime role access only to the 19
+/// ported tables by name: `agents`, `board_aliases`, `board_members`,
+/// `board_watches`, `boards`, `deliveries`, `delivery_channels`, `events`,
+/// `hook_cursors`, `idempotency`, `inbox_events`, `inbox_overflow_items`,
+/// `inbox_overflow_topics`, `instruction_revisions`, `labels`, `messages`,
+/// `meta`, `settings` and `statuses`. Never grant any privilege on
+/// `migration_lock` or `board_slug_locks` to another role or `PUBLIC`, so do
+/// not use a schema-wide `GRANT ... ON ALL TABLES IN SCHEMA`. The verifier
+/// refuses a workspace with such a grant. The 5 s lock timeout bounds each lock wait,
 /// not total lock hold time. A lock wait can return [`MigrateError::LockTimeout`].
 ///
 /// The schema owner (the migrating role) is trusted. The verifier detects
@@ -873,21 +882,7 @@ where
         if !layout.try_get::<_, bool>(0)? {
             return Err(MigrateError::SchemaCorrupt);
         }
-        let rows = transaction.query(
-            &format!(
-                "SELECT value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
-                     OPERATOR(pg_catalog.=) $1::pg_catalog.text"
-            ),
-            &[&VERSION_KEY],
-        )?;
-        let [row] = rows.as_slice() else {
-            return Err(MigrateError::VersionUnreadable);
-        };
-        row.try_get::<_, &str>(0)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .filter(|&version| version >= 1)
-            .ok_or(MigrateError::VersionUnreadable)?
+        read_version(&mut transaction, &meta, None)?
     } else {
         let has_other_objects: bool = transaction
             .query_one(FRESH_SCHEMA_OBJECTS, &[&schema])?
@@ -901,7 +896,7 @@ where
         return Err(MigrateError::Newer { found: version });
     }
     if (1..CURRENT_VERSION).contains(&version) {
-        verify_schema(&mut transaction, schema, &meta, &version.to_string())?;
+        verify_schema(&mut transaction, schema, &meta, &version.to_string(), None)?;
     }
     let current_version = CURRENT_VERSION.to_string();
     if version < CURRENT_VERSION {
@@ -934,7 +929,7 @@ where
             )?;
         }
     }
-    verify_schema(&mut transaction, schema, &meta, &current_version)?;
+    verify_schema(&mut transaction, schema, &meta, &current_version, None)?;
     transaction
         .commit()
         .map_err(|error| MigrateError::CommitOutcomeUnknown {
@@ -976,13 +971,15 @@ pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result
     Ok(())
 }
 
+/// Takes `ACCESS SHARE` locks on the tables named in `facts`.
 pub(crate) fn lock_runtime_tables(
     transaction: &mut Transaction<'_>,
     schema: &str,
+    facts: &[&str],
 ) -> Result<(), MigrateError> {
-    let tables = SCHEMA_FACTS
+    let tables = facts
         .iter()
-        .flat_map(|facts| facts.lines())
+        .flat_map(|set| set.lines())
         .filter_map(|fact| fact.strip_prefix("table|")?.split_once('|'))
         .filter(|&(table, _)| table != "board_slug_locks")
         .map(|(table, _)| format!("ONLY \"{schema}\".\"{table}\""))
@@ -992,11 +989,40 @@ pub(crate) fn lock_runtime_tables(
     Ok(())
 }
 
+/// The stored schema version in `meta`, which is at least 1. With
+/// `meta_oid`, only a row of that relation counts.
+pub(crate) fn read_version(
+    transaction: &mut Transaction<'_>,
+    meta: &str,
+    meta_oid: Option<u32>,
+) -> Result<i64, MigrateError> {
+    let rows = transaction.query(
+        &format!(
+            "SELECT value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
+                 OPERATOR(pg_catalog.=) $1::pg_catalog.text \
+             AND ($2::pg_catalog.oid IS NULL OR tableoid OPERATOR(pg_catalog.=) $2::pg_catalog.oid)"
+        ),
+        &[&VERSION_KEY, &meta_oid],
+    )?;
+    let [row] = rows.as_slice() else {
+        return Err(MigrateError::VersionUnreadable);
+    };
+    row.try_get::<_, &str>(0)
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|&version| version >= 1)
+        .ok_or(MigrateError::VersionUnreadable)
+}
+
+/// Checks the workspace against the facts of `version` and returns its
+/// `store_id`. With `meta_oid`, only rows of that relation count, so a `meta`
+/// name that moved to another relation reads as corrupt.
 pub(crate) fn verify_schema(
     transaction: &mut Transaction<'_>,
     schema: &str,
     meta: &str,
     version: &str,
+    meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
     let (query, facts) = match version {
         "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
@@ -1036,9 +1062,10 @@ pub(crate) fn verify_schema(
     let rows = transaction.query(
         &format!(
             "SELECT key, value FROM {meta} WHERE key COLLATE pg_catalog.\"C\" \
-            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', $1::pg_catalog.text])"
+            OPERATOR(pg_catalog.=) ANY (ARRAY['store_id', 'sqlite_schema', $1::pg_catalog.text]) \
+            AND ($2::pg_catalog.oid IS NULL OR tableoid OPERATOR(pg_catalog.=) $2::pg_catalog.oid)"
         ),
-        &[&VERSION_KEY],
+        &[&VERSION_KEY, &meta_oid],
     )?;
     let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {

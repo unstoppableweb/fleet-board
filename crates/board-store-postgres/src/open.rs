@@ -3,11 +3,11 @@
 use std::fmt;
 
 use board_core::StoreId;
-use postgres::{Client, IsolationLevel};
+use postgres::{Client, IsolationLevel, Transaction, error::SqlState};
 
 use crate::migrate::{
-    CURRENT_VERSION, MigrateError, check_server_settings, lock_runtime_tables,
-    set_verifier_settings, valid_schema_name, verify_schema,
+    CURRENT_VERSION, MigrateError, SCHEMA_FACTS, check_server_settings, lock_runtime_tables,
+    read_version, set_verifier_settings, valid_schema_name, verify_schema,
 };
 
 /// Why a runtime session could not read a current workspace's identity.
@@ -21,8 +21,31 @@ pub enum RuntimeOpenError {
     UnsupportedServerVersion,
     /// The database server encoding is not UTF8.
     UnsupportedEncoding,
-    /// The workspace schema or its metadata is invalid or unreadable.
-    MetadataUnreadable,
+    /// The workspace schema does not exist.
+    SchemaMissing,
+    /// The runtime role cannot use the workspace schema or read its tables.
+    PermissionDenied,
+    /// A lock wait passed 5 s. The caller can retry.
+    LockTimeout,
+    /// The workspace is not migrated to the current version. `found` is 0
+    /// when the workspace has no metadata table.
+    Older {
+        /// The version in the schema.
+        found: i64,
+    },
+    /// The schema is at a version this code does not know.
+    Newer {
+        /// The version in the schema.
+        found: i64,
+    },
+    /// `meta` exists but has no valid version row.
+    VersionUnreadable,
+    /// The workspace structure or metadata differs from the expected schema.
+    SchemaCorrupt,
+    /// The workspace has a different `store_id` than the caller expected.
+    StoreIdMismatch,
+    /// Another database error.
+    Database,
 }
 
 impl fmt::Display for RuntimeOpenError {
@@ -31,14 +54,51 @@ impl fmt::Display for RuntimeOpenError {
             Self::InvalidSchemaName => f.write_str("the workspace schema name is not valid"),
             Self::UnsupportedServerVersion => f.write_str("PostgreSQL 17 is required"),
             Self::UnsupportedEncoding => f.write_str("the database encoding must be UTF8"),
-            Self::MetadataUnreadable => {
-                f.write_str("the workspace schema or its metadata is invalid or unreadable")
+            Self::SchemaMissing => f.write_str("the workspace schema does not exist"),
+            Self::PermissionDenied => {
+                f.write_str("the runtime role cannot read the workspace schema")
             }
+            Self::LockTimeout => f.write_str("workspace lock wait timed out; retry the open"),
+            Self::Older { found } => write!(
+                f,
+                "the workspace schema is at version {found}, older than {CURRENT_VERSION}; \
+                 run the migration"
+            ),
+            Self::Newer { found } => write!(
+                f,
+                "the workspace schema is at version {found}, newer than {CURRENT_VERSION}"
+            ),
+            Self::VersionUnreadable => f.write_str("the workspace schema version is unreadable"),
+            Self::SchemaCorrupt => f.write_str("the workspace schema is incomplete or corrupt"),
+            Self::StoreIdMismatch => {
+                f.write_str("the workspace store_id is not the expected store_id")
+            }
+            Self::Database => f.write_str("database error"),
         }
     }
 }
 
+// No `source`: the driver error is dropped on purpose (see the type's doc).
 impl std::error::Error for RuntimeOpenError {}
+
+/// Maps a verifier or driver error to its redacted runtime error.
+fn redact(error: impl Into<MigrateError>) -> RuntimeOpenError {
+    match error.into() {
+        MigrateError::UnsupportedServerVersion => RuntimeOpenError::UnsupportedServerVersion,
+        MigrateError::UnsupportedEncoding => RuntimeOpenError::UnsupportedEncoding,
+        MigrateError::LockTimeout => RuntimeOpenError::LockTimeout,
+        MigrateError::Newer { found } => RuntimeOpenError::Newer { found },
+        MigrateError::VersionUnreadable => RuntimeOpenError::VersionUnreadable,
+        MigrateError::SchemaCorrupt => RuntimeOpenError::SchemaCorrupt,
+        MigrateError::Database { sqlstate } => match sqlstate.as_deref() {
+            Some("42501") => RuntimeOpenError::PermissionDenied,
+            Some("3F000") => RuntimeOpenError::SchemaMissing,
+            Some("42P01") => RuntimeOpenError::SchemaCorrupt,
+            _ => RuntimeOpenError::Database,
+        },
+        _ => RuntimeOpenError::Database,
+    }
+}
 
 /// Validates the current workspace schema and reads its stable `store_id`.
 ///
@@ -47,16 +107,24 @@ impl std::error::Error for RuntimeOpenError {}
 /// Run this blocking check off Tokio worker threads. It uses a read-only
 /// transaction and does not change session settings or run migrations. It
 /// locks the workspace tables against exclusive DDL before taking fresh
-/// catalog and metadata snapshots. It needs read access to those tables.
+/// catalog and metadata snapshots, and reads `meta` only from the relation it
+/// locked. Each lock wait is bounded at 5 s. It needs read access to those
+/// tables. With `expected`, it also refuses a workspace with another
+/// `store_id`.
 ///
 /// The verifier detects accidental changes to the workspace. It does not
 /// defend against a hostile schema owner or establish writer ownership.
 ///
 /// # Errors
 ///
-/// Returns a redacted error for invalid schema names, unsupported server
-/// settings, incompatible workspaces or database errors.
-pub fn open_runtime(client: &mut Client, schema: &str) -> Result<StoreId, RuntimeOpenError> {
+/// Returns a redacted [`RuntimeOpenError`] for invalid schema names,
+/// unsupported server settings, missing access, lock timeouts, older, newer
+/// or incompatible workspaces, a `store_id` mismatch, or database errors.
+pub fn open_runtime(
+    client: &mut Client,
+    schema: &str,
+    expected: Option<StoreId>,
+) -> Result<StoreId, RuntimeOpenError> {
     if !valid_schema_name(schema) {
         return Err(RuntimeOpenError::InvalidSchemaName);
     }
@@ -66,24 +134,86 @@ pub fn open_runtime(client: &mut Client, schema: &str) -> Result<StoreId, Runtim
         .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(true)
         .start()
-        .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
-    check_server_settings(&mut transaction).map_err(|error| match error {
-        MigrateError::UnsupportedServerVersion => RuntimeOpenError::UnsupportedServerVersion,
-        MigrateError::UnsupportedEncoding => RuntimeOpenError::UnsupportedEncoding,
-        _ => RuntimeOpenError::MetadataUnreadable,
-    })?;
-    set_verifier_settings(&mut transaction).map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
-    lock_runtime_tables(&mut transaction, schema)
-        .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
+        .map_err(redact)?;
+    check_server_settings(&mut transaction).map_err(redact)?;
+    transaction
+        .batch_execute("SET LOCAL lock_timeout = '5s'")
+        .map_err(redact)?;
+    set_verifier_settings(&mut transaction).map_err(redact)?;
+    let meta = format!("\"{schema}\".meta");
+    transaction
+        .batch_execute(&format!("LOCK TABLE ONLY {meta} IN ACCESS SHARE MODE"))
+        .map_err(|error| match error.code() {
+            Some(&SqlState::UNDEFINED_TABLE) => RuntimeOpenError::Older { found: 0 },
+            _ => redact(error),
+        })?;
+    let (meta_oid, layout_valid) =
+        locked_meta(&mut transaction, schema)?.ok_or(RuntimeOpenError::SchemaCorrupt)?;
+    if !layout_valid {
+        return Err(RuntimeOpenError::SchemaCorrupt);
+    }
+    // Every version has the first migration's tables.
+    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[..1]).map_err(redact)?;
+    let version = match read_version(&mut transaction, &meta, Some(meta_oid)) {
+        Err(MigrateError::VersionUnreadable)
+            if locked_meta(&mut transaction, schema)?.map(|(oid, _)| oid) != Some(meta_oid) =>
+        {
+            return Err(RuntimeOpenError::SchemaCorrupt);
+        }
+        version => version.map_err(redact)?,
+    };
+    if version > CURRENT_VERSION {
+        return Err(RuntimeOpenError::Newer { found: version });
+    }
+    if version < CURRENT_VERSION {
+        return Err(RuntimeOpenError::Older { found: version });
+    }
+    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[1..]).map_err(redact)?;
     let store_id = verify_schema(
         &mut transaction,
         schema,
-        &format!("\"{schema}\".meta"),
+        &meta,
         &CURRENT_VERSION.to_string(),
+        Some(meta_oid),
     )
-    .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
-    transaction
-        .commit()
-        .map_err(|_| RuntimeOpenError::MetadataUnreadable)?;
+    .map_err(redact)?;
+    if expected.is_some_and(|expected| expected != store_id) {
+        return Err(RuntimeOpenError::StoreIdMismatch);
+    }
+    transaction.commit().map_err(redact)?;
     Ok(store_id)
+}
+
+/// The OID of the `meta` relation that `schema` names, if this transaction
+/// holds a lock on it, and whether it has text `key` and `value` columns.
+fn locked_meta(
+    transaction: &mut Transaction<'_>,
+    schema: &str,
+) -> Result<Option<(u32, bool)>, RuntimeOpenError> {
+    let Some(row) = transaction
+        .query_opt(
+            "SELECT c.oid, (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.=) 2 \
+                 FROM pg_catalog.pg_attribute a \
+                 WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid AND NOT a.attisdropped \
+                   AND a.attname OPERATOR(pg_catalog.=) ANY (ARRAY['key', 'value']::pg_catalog.name[]) \
+                   AND a.atttypid OPERATOR(pg_catalog.=) 'pg_catalog.text'::pg_catalog.regtype) \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+             WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name \
+               AND c.relname OPERATOR(pg_catalog.=) 'meta'::pg_catalog.name \
+               AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
+                   WHERE l.locktype OPERATOR(pg_catalog.=) 'relation'::pg_catalog.text \
+                     AND l.relation OPERATOR(pg_catalog.=) c.oid \
+                     AND l.pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() \
+                     AND l.granted)",
+            &[&schema],
+        )
+        .map_err(redact)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.try_get(0).map_err(redact)?,
+        row.try_get(1).map_err(redact)?,
+    )))
 }

@@ -89,12 +89,13 @@ without a comment reference omit it. The prompt ends with a ready-to-run
 In `notice` mode, fleet receives item titles and refs but no message subject or
 body. `content=summary` adds the newest subject and bounded body excerpt under
 the untrusted-input frame. If that newest message is a `comment` notice with
-a comment reference, the summary previews the excerpt's first line. Its label
-names the message ID and the comment ID. The preview escapes controls and fits
-in 128 UTF-8 bytes. A `mentioned` notice, blank first line, or redaction
-placeholder has no preview. Use `board comment show <cmt_id>` to read the
-exact comment. `format=json` keeps the existing JSON envelope with no preview
-field.
+a comment reference, the summary previews the excerpt's first line. If it is
+a `mentioned` notice, the summary previews the current first line of the
+exact referenced comment. The label names the message ID and the comment ID.
+The preview escapes controls and fits in 128 UTF-8 bytes. There is no preview
+for a missing comment reference, unavailable text, a blank first line, or a
+redaction placeholder. Use `board comment show <cmt_id>` to read the exact
+comment. `format=json` keeps the existing JSON envelope with no preview field.
 
 `agent show` displays configured routes and their health. `agent test-delivery`
 probes all configured channels for the caller when using an agent token. A
