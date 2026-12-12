@@ -749,17 +749,33 @@ fn forward(client: std::net::TcpStream, endpoint: &Endpoint) -> std::io::Result<
 /// reconnect that outlives it) closes, and never stays in the pool.
 pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
     let (workspace, store) = workspace(new)?;
+    let mut admin = workspace.admin.connect(NoTls)?;
+    // Idle readers, and a reconnect still in flight when the store is
+    // dropped: its checks wait on a lock of `meta` until after the drop.
+    let idle = std::mem::replace(&mut pool(&store.readers)?.slots, [Slot::Empty].into());
+    let schema = &workspace.schema;
+    admin.batch_execute(&format!(
+        "BEGIN; LOCK TABLE ONLY {schema}.meta IN ACCESS EXCLUSIVE MODE"
+    ))?;
+    let start = board_core::Cursor::start(store.store_id());
+    let polled = run(async {
+        Ok(store
+            .events_after_budgeted(&start, &EventFilter::default(), 10)
+            .await)
+    })?;
+    expect!(polled, Err(StoreError::QueryBudget(_)));
+    pool(&store.readers)?.slots.extend(idle);
     let readers = Arc::clone(&store.readers);
     let (reconnect, store_id) = (Arc::clone(&store.reconnect), store.store_id);
     drop(store);
+    admin.batch_execute("ROLLBACK")?;
     let (client, _) = reconnect.open.as_ref()(Some(store_id), Some(reconnect.attempt))?;
     check_in(&readers, Slot::Live(Box::new(client)))?;
     assert!(
         pool(&readers)?.slots.is_empty(),
         "a session stayed in the pool of a dropped store"
     );
-    // No runtime session stays open: the writer, the readers, the late one.
-    let mut admin = workspace.admin.connect(NoTls)?;
+    // No runtime session stays open: the writer, the readers, the late ones.
     let role = format!("{}_rt", workspace.schema);
     let count = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
     let mut open = -1;
@@ -772,6 +788,23 @@ pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
     }
     assert_eq!(open, 0, "runtime sessions stayed open after the drop");
     Ok(())
+}
+
+/// A refused write ends its transaction before it returns: another handle
+/// on the workspace writes at once, with no wait for the write lock.
+pub fn refused_writes_release_the_write_lock(new: NewFixture<'_>) -> TestResult {
+    let (workspace, first) = workspace(new)?;
+    let second = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    run(async {
+        let ctx = agent(&first, "lock-holder").await?;
+        store_board(&first, &ctx, "taken").await?;
+        let refused = first.create_board(&ctx, board("taken")?).await;
+        expect!(refused, Err(StoreError::Conflict(_)));
+        let begun = std::time::Instant::now();
+        store_board(&second, &ctx, "after").await?;
+        assert!(begun.elapsed() < std::time::Duration::from_secs(2));
+        Ok(())
+    })
 }
 
 /// A reconnect to a server that accepts and never answers: the budgeted
@@ -884,8 +917,14 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         assert_eq!(accepted.load(Ordering::SeqCst), before + READERS + 4);
         Ok(())
     });
-    held.lock().map(|mut held| held.clear()).ok();
     result?;
+    // Each stalled attempt closed its socket at its deadline: after what
+    // it sent, the proxy's end reads the end of the stream.
+    for socket in held.lock().map_err(|e| e.to_string())?.iter_mut() {
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+        while std::io::Read::read(socket, &mut [0; 512])? > 0 {}
+    }
+    held.lock().map(|mut held| held.clear()).ok();
     // A first host that never answers (a listener that never accepts).
     let dead = TcpListener::bind("127.0.0.1:0")?;
     let mut failover = Config::new();

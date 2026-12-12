@@ -97,12 +97,12 @@ impl std::fmt::Debug for PgStore {
     }
 }
 
-/// Whether a session can serve the next statement, checked after a
-/// failure: a terminated session can look open until it is used.
-/// Only a connection-class failure (`Unavailable`) is probed: a domain
-/// error leaves the session as it is, with no extra round trip.
+/// Whether a session can serve the next statement, checked after any
+/// failure: a terminated session can look open until it is used, and the
+/// round trip also runs the `ROLLBACK` that a dropped transaction only
+/// queues, so a refused write never keeps the write lock.
 fn lost_session<T>(result: &Result<T>, client: &mut PgClient) -> bool {
-    matches!(result, Err(StoreError::Unavailable(_))) && !alive(client)
+    result.is_err() && !alive(client)
 }
 
 fn alive(client: &mut PgClient) -> bool {
