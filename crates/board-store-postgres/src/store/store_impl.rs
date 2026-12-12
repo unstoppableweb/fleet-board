@@ -391,5 +391,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>, StoreError> { Err(deferred("attachment_keys_referenced")) }
     #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission, StoreError> { Err(deferred("attachment_admission")) }
     #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64, StoreError> { Err(deferred("attachment_bytes_total")) }
+    #[rustfmt::skip]    async fn get_comment(&self, _comment: CommentId) -> Result<Comment, StoreError> { Err(deferred("get_comment")) }
+    #[rustfmt::skip]    async fn get_live_comment_body(&self, _comment: CommentId) -> Result<Option<CommentBody>, StoreError> { Err(deferred("get_live_comment_body")) }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>, StoreError> { Err(deferred("backup")) }
 }

@@ -17,7 +17,8 @@ use std::{
 
 use board_core::{
     ActorRef, AgentKind, AgentName, BoardRef, BoardSlug, ConflictReason, EventBody, Fingerprint,
-    IdempotencyKey, NewAgent, PageRequest, Seq, StoreId, Timestamp, TokenDigest,
+    IdempotencyKey, ItemKind, NewAgent, PageRequest, Seq, StatusName, StatusRef, StoreId,
+    Timestamp, TokenDigest,
     input::{BoardPatch, NewBoard},
 };
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
@@ -424,7 +425,8 @@ fn lost_sessions_reconnect_and_revalidate() -> TestResult {
             store.create_board(&ctx, board("after")?).await
         })
         .await?;
-        until_ok(2, || store.head()).await?;
+        // Each idle reader still looks open and fails once: at most five.
+        until_ok(6, || store.head()).await?;
         Ok::<_, Box<dyn Error>>(ctx)
     })?;
     migrator.execute(
@@ -444,7 +446,7 @@ fn lost_sessions_reconnect_and_revalidate() -> TestResult {
             matches!(&write, Err(StoreError::Unavailable(text)) if text.contains("store_id")),
             "{write:?}"
         );
-        let read = until_ok(3, || store.head()).await;
+        let read = until_ok(7, || store.head()).await;
         assert!(
             matches!(&read, Err(StoreError::Unavailable(text)) if text.contains("store_id")),
             "{read:?}"

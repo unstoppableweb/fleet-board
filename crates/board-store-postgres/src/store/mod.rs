@@ -239,13 +239,13 @@ impl PgStore {
             };
             // One absolute deadline: a read that cannot start in time is busy.
             let timeout_ms = match deadline {
-                Some((budget, at)) => match at.checked_duration_since(Instant::now()) {
-                    Some(left) => Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)),
-                    None => {
+                Some((budget, at)) => {
+                    let Some(left) = at.checked_duration_since(Instant::now()) else {
                         pool(&readers)?.push_back(Some(client));
                         return Err(busy(budget));
-                    }
-                },
+                    };
+                    Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1))
+                }
                 None => None,
             };
             let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
