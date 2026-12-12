@@ -101,6 +101,11 @@ before.
   or deletes the item, the open item stays in place with a note rather than
   advancing automatically. A move to another board rebinds the pane to the
   item there once nothing is unsaved; a restored store remounts it.
+- **Ended waits stay in the list**, dimmed, until Refresh, a reset's
+  reread or leaving the view. A server event for that exact wait marks it
+  "Answered" when the viewer ends it or "Cleared" when another actor
+  ends it. A new wait on the item shows it waiting again. J/K, Home/End,
+  the count and the automatic advance skip marked rows.
 - **The item's properties** fold under its title when the pane is 900 px
   wide or less, as the task page does on a window of that width.
 - **Project tabs** change the content of the pane. The waiting address,

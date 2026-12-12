@@ -750,14 +750,14 @@ test("captures the Waiting on you view, light and dark, and narrow", async ({ pa
     await target.goto(`${state.httpUrl}/#/waiting`);
     const rows = target.locator('[data-testid="waiting-row"]');
     await expect(rows).toHaveCount(6);
-    // Answer the second row's question in the panel: it leaves the list, and the next one opens.
+    // Answer the second row's question in the panel: it stays marked, and the next one opens.
     await rows.nth(1).click();
     const panel = target.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]');
     const form = panel.locator('[data-testid="waiting-questions-form"]');
     await form.getByLabel("SQLite").check();
     await form.locator('[data-testid="question-form-submit"]').click();
-    await expect(rows).toHaveCount(5);
-    await expect(rows.nth(1)).toHaveAttribute("aria-selected", "true");
+    await expect(rows.nth(1)).toHaveAttribute("data-mark", "Answered");
+    await expect(rows.nth(2)).toHaveAttribute("aria-selected", "true");
     await expect(panel).toHaveAttribute("data-loaded", "true");
     await expect(panel.locator('[data-testid="waiting-section"]')).toBeVisible();
     await target.screenshot({ path: join(output, `waiting-view${suffix}.png`), animations: "disabled" });

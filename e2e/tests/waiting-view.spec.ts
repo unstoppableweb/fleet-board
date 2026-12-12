@@ -2,7 +2,7 @@
 // part opens it; the list shows the waits on the viewer newest first, the
 // first one selected and open in the main panel; J, K and the arrows move the
 // selection, Enter goes into the panel and Esc back to the list; an answer
-// ends the wait, its row leaves the list and the next row takes the
+// ends the wait, its marked row stays and the next row takes the
 // selection, with the list's scroll kept; the entry's chevron
 // still opens the quick view.
 import { test, expect } from "../backstop";
@@ -32,6 +32,8 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   const middle = await ask("Pick the database", true);
   const newest = await ask("Choose the cache", true);
   const number = (ref: string): string => ref.slice(ref.indexOf("#") + 1);
+  const waitId = async (ref: string): Promise<string> => (await rpc(state, "get_item", { item: ref })).item.wait_id;
+  const answerWait = await waitId(middle);
 
   // A short window, so the list scrolls.
   await page.setViewportSize({ width: 1280, height: 330 });
@@ -87,20 +89,36 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   const form = panel.locator('[data-testid="waiting-questions-form"]');
   await form.getByLabel("SQLite").check();
   await form.locator('[data-testid="question-form-submit"]').click();
-  await expect(page.locator(`[data-testid="waiting-row"][data-ref="${middle}"]`)).toHaveCount(0);
+  const row = (ref: string) => page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
+  await expect(row(middle)).toHaveAttribute("data-mark", "Answered");
   await expect(selected).toHaveAttribute("data-ref", oldest);
   await expect(panel).toHaveAttribute("data-item", number(oldest));
   await expect(panel).toBeFocused();
   expect(answers).toHaveLength(1);
-  expect(answers[0]?.params?.wait).toMatch(/^wqt_/);
+  expect(answerWait).toMatch(/^wqt_/);
+  expect(answers[0]?.params?.wait).toBe(answerWait);
   expect(await list.evaluate((el) => el.scrollTop)).toBe(scrolled);
   await expect.poll(async () => ((await rpc(state, "get_item", { item: middle })).item as { waiting_on?: unknown }).waiting_on).toBeUndefined();
-  await expect(rows).toHaveCount(4);
+  await expect(rows).toHaveCount(5);
 
   // The chevron opens the quick view, and the address stays.
   const before = page.url();
   await page.getByTestId("waiting-toggle").click();
   await expect(page.getByTestId("waiting-panel")).toBeVisible();
   expect(page.url()).toBe(before);
+  await page.getByTestId("waiting-toggle").click();
+
+  await rpc(state, "clear_waiting", { item: newest, wait: await waitId(newest) }, asker);
+  await expect(row(newest)).toHaveAttribute("data-mark", "Cleared");
+  await expect(selected).toHaveAttribute("data-ref", oldest);
+
+  const clearWait = await waitId(oldest);
+  const clear = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && r.postDataJSON()?.method === "clear_waiting");
+  await page.getByTestId("waiting-clear").click();
+  expect(clearWait).toMatch(/^wqt_/);
+  expect((await clear).postDataJSON().params.wait).toBe(clearWait);
+  await expect(row(oldest)).toHaveAttribute("data-mark", "Answered");
+  await page.getByTestId("waiting-refresh").click();
+  await expect(rows).toHaveCount(2);
   expect(errors).toEqual([]);
 });
