@@ -485,6 +485,18 @@ pub async fn board_status_contract(store: Arc<dyn Store>) -> CaseResult {
             .await,
         Err(StoreError::Conflict(ConflictReason::NameTaken))
     ));
+    // Names fold ASCII letters only (SQLite NOCASE): both of these exist.
+    for name in ["\u{fc}ber", "\u{dc}ber"] {
+        store
+            .create_status(
+                &context(store.as_ref(), 105).await?,
+                board.board.id,
+                board_core::ItemKind::Task,
+                status_input(name, StatusCategory::Review)?,
+                None,
+            )
+            .await?;
+    }
     let updated = store
         .update_status(
             &context(store.as_ref(), 106).await?,
@@ -2284,6 +2296,275 @@ pub async fn claim_next_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
     Ok(elapsed)
 }
 
+/// Hosted mode on board operations: enrollment needs a grant, a hosted
+/// dispatch resolves only its member's boards and statuses, and a keyed
+/// replay is refused after the member lost the access its write proved.
+#[doc(hidden)]
+pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::{
+        ForbiddenReason,
+        write_scope::{Target, run},
+    };
+    let owner = context_as(store.as_ref(), "hosted-owner", 1).await?;
+    let member = context_as(store.as_ref(), "hosted-member", 1).await?;
+    let outsider = context_as(store.as_ref(), "hosted-outsider", 1).await?;
+    let id_of = |ctx: &WriteCtx| ctx.actor.id().ok_or(StoreError::Unauthorized);
+    let (member_id, outsider_id) = (id_of(&member)?, id_of(&outsider)?);
+    let board = store
+        .create_board(&owner, board_input("hosted", None)?)
+        .await?
+        .value;
+    let (id, status) = (board.board.id, board.task_statuses[0].id);
+    store.join_board(&member, id).await?;
+    // Former slugs: one of a board the member cannot see, one of its own.
+    let rename = |slug: &str| -> CaseResult<BoardPatch> {
+        Ok(BoardPatch {
+            slug: Some(BoardSlug::parse(slug)?),
+            ..BoardPatch::default()
+        })
+    };
+    let mut boards = Vec::new();
+    for (ctx, slug) in [
+        (&owner, "hosted-hidden"),
+        (&member, "hosted-mine"),
+        (&member, "hosted-other"),
+    ] {
+        let new = board_input(slug, None)?;
+        boards.push(store.create_board(ctx, new).await?.value.board.id);
+    }
+    let (hidden, mine, other) = (boards[0], boards[1], boards[2]);
+    store
+        .update_board(&owner, hidden, rename("hosted-hidden-new")?)
+        .await?;
+    store
+        .update_board(&member, other, rename("hosted-other-new")?)
+        .await?;
+    store.set_admin_grants_only(true);
+    let slug = BoardRef::Slug(board.board.slug.clone());
+    let join = run(
+        outsider_id,
+        "join_board",
+        Target::Global,
+        store.join_board(&outsider, id),
+    )
+    .await;
+    assert!(
+        matches!(
+            join,
+            Err(StoreError::Forbidden(
+                ForbiddenReason::MembershipGrantRequired
+            ))
+        ),
+        "{join:?}"
+    );
+    let target = || Target::Board(slug.clone());
+    let join = run(
+        outsider_id,
+        "join_board",
+        target(),
+        store.join_board(&outsider, id),
+    )
+    .await;
+    assert!(matches!(join, Err(StoreError::NotFound { .. })), "{join:?}");
+    let seen = run(
+        outsider_id,
+        "get_board",
+        Target::Global,
+        store.resolve_board(&slug),
+    )
+    .await;
+    assert!(matches!(seen, Err(StoreError::NotFound { .. })), "{seen:?}");
+    let by_id = StatusRef::Id(status);
+    let task = board_core::ItemKind::Task;
+    let seen = run(
+        outsider_id,
+        "get_board",
+        Target::Global,
+        store.resolve_status(id, task, &by_id),
+    )
+    .await;
+    assert!(matches!(seen, Err(StoreError::NotFound { .. })), "{seen:?}");
+    assert_eq!(
+        run(
+            member_id,
+            "get_board",
+            Target::Global,
+            store.resolve_board(&slug)
+        )
+        .await?,
+        id
+    );
+    // A reserved slug names its board only to that board's members.
+    let mut onto = Vec::new();
+    for slug in ["hosted-hidden", "hosted-other"] {
+        let write = store.update_board(&member, mine, rename(slug)?);
+        let target = Target::Board(BoardRef::Id(mine));
+        onto.push(run(member_id, "update_board", target, write).await);
+    }
+    assert!(
+        matches!(
+            onto[0],
+            Err(StoreError::Conflict(ConflictReason::SlugTaken))
+        ),
+        "{:?}",
+        onto[0]
+    );
+    assert!(
+        matches!(onto[1], Err(StoreError::Conflict(ConflictReason::SlugReserved { board })) if board == other),
+        "{:?}",
+        onto[1]
+    );
+    let mut keyed = member.clone();
+    keyed.idempotency = Some(Idempotency {
+        key: IdempotencyKey::parse("hosted-replay")?,
+        method: "update_board".into(),
+        fingerprint: Fingerprint::from_bytes([3; 32]),
+    });
+    let update = || store.update_board(&keyed, id, BoardPatch::default());
+    run(member_id, "update_board", target(), update()).await?;
+    assert!(
+        run(member_id, "update_board", target(), update())
+            .await?
+            .replayed
+    );
+    let lookup = || store.lookup_scoped_idempotency(&keyed);
+    assert!(
+        run(member_id, "update_board", target(), lookup())
+            .await?
+            .is_some()
+    );
+    // Hosted mode has no unscoped lookup.
+    let key = IdempotencyKey::parse("hosted-replay")?;
+    let fingerprint = Fingerprint::from_bytes([3; 32]);
+    let direct =
+        store.lookup_idempotency(member_id, &key, "update_board", &fingerprint, Timestamp(1));
+    assert!(direct.await.is_err());
+    // Hosted members neither leave nor create boards on their own.
+    let leave = run(
+        member_id,
+        "leave_board",
+        target(),
+        store.leave_board(&member, id),
+    )
+    .await;
+    assert!(
+        matches!(
+            leave,
+            Err(StoreError::Forbidden(
+                ForbiddenReason::MembershipGrantRequired
+            ))
+        ),
+        "{leave:?}"
+    );
+    let created = run(
+        member_id,
+        "create_board",
+        Target::Global,
+        store.create_board(&member, board_input("hosted-new", None)?),
+    )
+    .await;
+    assert!(
+        matches!(created, Err(StoreError::LocalAdminRequired)),
+        "{created:?}"
+    );
+    // Access is lost: the member leaves while grants are open.
+    store.set_admin_grants_only(false);
+    store.leave_board(&member, id).await?;
+    store.set_admin_grants_only(true);
+    let replay = run(member_id, "update_board", target(), update()).await;
+    assert!(
+        matches!(replay, Err(StoreError::NotFound { .. })),
+        "{replay:?}"
+    );
+    // With no board in the request, the stored proof alone refuses it.
+    let replay = run(member_id, "update_board", Target::Global, update()).await;
+    assert!(
+        matches!(replay, Err(StoreError::NotFound { .. })),
+        "{replay:?}"
+    );
+    let lookup = run(member_id, "update_board", target(), lookup()).await;
+    assert!(
+        matches!(lookup, Err(StoreError::NotFound { .. })),
+        "{lookup:?}"
+    );
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
+/// A rotated token replaces the old one at once: the old digest finds no
+/// agent and cannot write; the new one can.
+#[doc(hidden)]
+pub async fn token_rotation_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{ActorRef, TokenDigest};
+    let old = context_as(store.as_ref(), "rotating", 1).await?;
+    let ActorRef::Agent {
+        agent,
+        token_digest,
+    } = old.actor.clone()
+    else {
+        return Err(StoreError::Unauthorized);
+    };
+    let digest = TokenDigest::new([0x5a; 32]);
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(2),
+        idempotency: None,
+        surface: None,
+    };
+    store.rotate_agent_token(&admin, agent.id, digest).await?;
+    assert!(store.agent_by_token(&token_digest).await?.is_none());
+    assert_eq!(
+        store.agent_by_token(&digest).await?.map(|found| found.id),
+        Some(agent.id)
+    );
+    let refused = store
+        .create_board(&old, board_input("rotated-old", None)?)
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Unauthorized)),
+        "{refused:?}"
+    );
+    let new = WriteCtx {
+        actor: ActorRef::Agent {
+            agent,
+            token_digest: digest,
+        },
+        ..old
+    };
+    store
+        .create_board(&new, board_input("rotated-new", None)?)
+        .await?;
+    Ok(())
+}
+
+/// The sole active admin of a board cannot leave it; a member can.
+#[doc(hidden)]
+pub async fn sole_admin_departure_contract(store: Arc<dyn Store>) -> CaseResult {
+    let admin = context_as(store.as_ref(), "sole-admin", 1).await?;
+    let member = context_as(store.as_ref(), "departing-member", 1).await?;
+    let board = store
+        .create_board(&admin, board_input("departure", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&member, board).await?;
+    let refused = store.leave_board(&admin, board).await;
+    assert!(
+        matches!(
+            refused,
+            Err(StoreError::Conflict(ConflictReason::LastAdmin { .. }))
+        ),
+        "{refused:?}"
+    );
+    store.leave_board(&member, board).await?;
+    let left = store
+        .list_boards(PageRequest::first(), member.actor.id())
+        .await?;
+    assert!(left.items.is_empty(), "{left:?}");
+    Ok(())
+}
+
 /// A board write with an idempotency key replays its first value and cursor
 /// with no new event; the same key with another request is refused.
 #[doc(hidden)]
@@ -2350,14 +2631,15 @@ pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResul
         events.iter().map(|event| event.seq.0).collect::<Vec<_>>(),
         expected
     );
-    let logged: HashSet<BoardId> = events
-        .iter()
-        .filter_map(|event| match &event.body {
-            EventBody::BoardCreated { board, .. } => Some(board.id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(logged, created);
+    // Exactly one `board_created` event for each created board.
+    let mut logged = BTreeMap::<BoardId, usize>::new();
+    for event in &events {
+        if let EventBody::BoardCreated { board, .. } = &event.body {
+            *logged.entry(board.id).or_default() += 1;
+        }
+    }
+    assert_eq!(logged.keys().copied().collect::<HashSet<_>>(), created);
+    assert!(logged.values().all(|count| *count == 1), "{logged:?}");
     Ok(())
 }
 
@@ -2745,6 +3027,9 @@ where
     events_feed_cursor_contract(factory().await).await?;
     concurrent_event_order_contract(factory().await).await?;
     idempotent_board_replay_contract(factory().await).await?;
+    hosted_board_scope_contract(factory().await).await?;
+    token_rotation_contract(factory().await).await?;
+    sole_admin_departure_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
     Box::pin(item_key_precondition_contract(factory().await)).await?;
     idempotency_contract(factory().await).await?;
@@ -3569,6 +3854,27 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::idempotent_board_replay_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_board_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_board_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn token_rotation_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::token_rotation_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn sole_admin_departure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::sole_admin_departure_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

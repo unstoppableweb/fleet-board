@@ -74,6 +74,7 @@ impl Workspace {
                  END $$; \
                  ALTER ROLE {runtime} SET log_parameter_max_length = 0; \
                  ALTER ROLE {runtime} SET log_parameter_max_length_on_error = 0; \
+                 ALTER ROLE {runtime} SET debug_print_plan = off; \
                  CREATE SCHEMA {schema} AUTHORIZATION {migrator}; \
                  SET LOCAL ROLE {migrator}; \
                  CREATE TABLE {schema}.migration_lock (); RESET ROLE; \
@@ -130,8 +131,14 @@ impl Workspace {
         self.grant_runtime_access()?;
         self.migrator()?
             .batch_execute(&format!(
-                "GRANT INSERT, UPDATE, DELETE ON {schema}.settings, {schema}.idempotency, \
-                     {schema}.board_members, {schema}.statuses, {schema}.instruction_revisions \
+                "REVOKE INSERT, UPDATE, DELETE ON {schema}.agents, {schema}.events, \
+                     {schema}.messages, {schema}.inbox_events, {schema}.boards, \
+                     {schema}.board_aliases FROM {runtime}; \
+                 GRANT INSERT ON {schema}.events, {schema}.instruction_revisions TO {runtime}; \
+                 GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings \
+                     TO {runtime}; \
+                 GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
+                 GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses \
                      TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,
