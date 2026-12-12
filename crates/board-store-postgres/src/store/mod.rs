@@ -342,8 +342,9 @@ impl PgStore {
         match joined(result) {
             Err(StoreError::QueryBudget(_)) => Err(spent()),
             Err(StoreError::Unavailable(text)) if text == CANCELED => Err(spent()),
-            // A result that arrives after the deadline is not delivered.
-            Ok(_) if Instant::now() > at => Err(spent()),
+            // A result (an error from a stopped reconnect too) that arrives at
+            // or after the deadline is not delivered.
+            _ if Instant::now() >= at => Err(spent()),
             result => result,
         }
     }

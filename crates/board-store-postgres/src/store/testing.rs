@@ -407,18 +407,20 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
             let begun = std::time::Instant::now();
             let spent = store.events_after_budgeted(&start, &filter, 10).await;
             let waited = begun.elapsed();
+            // The stopped work ends near the deadline, while the lock is still
+            // held, and gives both permits back.
+            let back = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                store.hold_query_permits(),
+            );
+            let back = back.await.is_ok();
             as_admin(&admin, "ROLLBACK".into()).await?;
             expect!(spent, Err(StoreError::QueryBudget(_)));
             assert!(
                 waited < std::time::Duration::from_secs(2),
                 "{table}: waited {waited:?}"
             );
-            // The stopped work ends near the deadline and gives both permits back.
-            let back = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                store.hold_query_permits(),
-            );
-            assert!(back.await.is_ok(), "{table}: the permits did not come back");
+            assert!(back, "{table}: the permits did not come back");
         }
         let _held = store.hold_query_permits().await?;
         let busy = store.events_after_budgeted(&start, &filter, 10).await;
