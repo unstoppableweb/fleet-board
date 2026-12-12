@@ -3124,8 +3124,11 @@ appends `comment_revisions_purged` when it removed anything.
   RPC page. Hosted callers receive no daemon-wide events or payloads that
   reference an ungranted board. The server omits historical dependency counts
   from permitted events and marks those cards with `dependency_counts_omitted`.
-  Clients keep the last scoped counts until they can refresh the snapshot.
-  The log skips events that only record a recount before it computes the page.
+  In hosted mode a count-only recount keeps the dependent's item version.
+  The event names the dependency's board in `dependency_recount_from`.
+  The event reaches only members of both boards. A recount that predates
+  this field is skipped. The web store refreshes permitted counts from
+  `get_item` and reads new partial cards before it displays them.
   If a withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
   identifiers. A stream also resets or closes when access to a selected board
@@ -3133,14 +3136,21 @@ appends `comment_revisions_purged` when it removed anything.
   The store registers a scoped watch before each check and flags matching
   grant losses before commit. A flagged watch closes the stream or withholds
   the RPC event page, including a page read by stdio MCP. Hosted
-  `activity` and `item_history` apply event access checks before pagination.
+  `activity` and `item_history` check the current board and filter events in
+  the page's read transaction. SQLite applies a server-side time budget
+  to hosted replay, polling, activity, and history. Each page decodes
+  at most 4,096 candidates after the initial SQL filters.
   A hosted `events_after` reply can include `snapshot_required: true`: reload
   the snapshot before applying events. `has_more` signals that the store page
   may have more rows, even if the response has no visible events. Use the
   returned cursor to continue scans. Filtered gaps do not invalidate a cursor.
   The live hub skips events on boards outside the caller's grants before
   it queues frames. HTTP MCP checks selected boards before it resumes a
-  stream. An inbox stream reads only the authenticated agent's inbox.
+  stream. Its all-board wake filter uses a grant snapshot and updates it
+  from membership events. The hosted Unified view uses all-board SSE and
+  polling above 200 loaded boards. It checks the grant list every 15 s
+  while that fallback runs. An inbox stream reads only the authenticated
+  agent's inbox.
   Each hosted agent can open up to 16 SSE streams across both listeners
   and both event routes. A disconnect frees one slot.
   In local mode, `?presence=1` adds global `event: presence` frames without

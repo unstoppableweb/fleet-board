@@ -515,6 +515,16 @@ impl Mutation<'_, '_> {
     }
 }
 
+/// Rejects filters whose membership predicate this backend cannot apply.
+pub(crate) fn check_event_filter(filter: &board_store::EventFilter) -> Result<()> {
+    if filter.member.is_some() {
+        return Err(StoreError::Unavailable(
+            "member-scoped event reads are unavailable in PostgreSQL".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Events after `after`, in log order.
 pub(crate) fn events(
     c: &mut Conn<'_, '_>,

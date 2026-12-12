@@ -2637,6 +2637,7 @@ mod tests {
                 reactivated: false,
                 target_expired: false,
             }]),
+            dependency_recount_from: None,
         };
         let mut active = [owner.id, waited.id, subscriber.id];
         active.sort_unstable();
@@ -2693,6 +2694,7 @@ mod tests {
                 reactivated: true,
                 target_expired: false,
             }]),
+            dependency_recount_from: None,
         };
         let mut active = [asker.id, target.id, subscriber.id];
         active.sort_unstable();
@@ -2807,6 +2809,7 @@ mod tests {
                     reactivated: false,
                     target_expired: true,
                 }]),
+                dependency_recount_from: None,
             };
             for notify_self in [false, true] {
                 let notices = notifications(change(
@@ -2861,6 +2864,7 @@ mod tests {
                 reactivated: false,
                 target_expired: true,
             }]),
+            dependency_recount_from: None,
         };
         let notices = notifications(change(
             &no_asker_event,

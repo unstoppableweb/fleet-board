@@ -923,6 +923,7 @@ fn emit_dependents_changes(
                 item: item.card,
                 fields: vec!["dependents".to_owned()],
                 changes: Some(vec![ItemChange::Dependents { added, removed }]),
+                dependency_recount_from: None,
             },
             before,
         )?;
@@ -1009,16 +1010,18 @@ fn dependent_tasks(
 
 fn refresh_dependents(
     m: &mut Mutation<'_>,
+    source_board: BoardId,
     sources: impl IntoIterator<Item = TaskId>,
 ) -> Result<()> {
     let dependents = dependent_tasks(m, sources)?;
-    refresh_dependent_items(m, dependents, BTreeMap::new())
+    refresh_dependent_items(m, dependents, BTreeMap::new(), Some(source_board))
 }
 
 fn refresh_dependent_items(
     m: &mut Mutation<'_>,
     dependents: BTreeSet<TaskId>,
     mut removed_by_dependent: BTreeMap<TaskId, Vec<ItemSnapshot>>,
+    source_board: Option<BoardId>,
 ) -> Result<()> {
     for task in dependents {
         let mut item: ItemDetail = db::one(m.conn, "items", task, "item")?;
@@ -1049,7 +1052,8 @@ fn refresh_dependent_items(
         };
         // A recount follows a change to another item, so it is not the
         // dependent's owner acting on the dependent: its activity stays.
-        changed_without_activity(m, &mut item)?;
+        let dependency_recount_from =
+            save_dependency_update(m, &mut item, changes.is_empty(), source_board)?;
         m.emit_with_before(
             item.card.board_id,
             Some(item.card.id),
@@ -1057,11 +1061,30 @@ fn refresh_dependent_items(
                 item: item.card.clone(),
                 fields,
                 changes: Some(changes),
+                dependency_recount_from,
             },
             before,
         )?;
     }
     Ok(())
+}
+
+fn save_dependency_update(
+    m: &Mutation<'_>,
+    item: &mut ItemDetail,
+    count_only: bool,
+    source_board: Option<BoardId>,
+) -> Result<Option<BoardId>> {
+    if m.admin_grants_only && count_only {
+        // The count is a projection. An unseen recount must not make an
+        // otherwise current item fail its guarded write.
+        db::project_item_detail(m.conn, item)?;
+        db::save_item(m.conn, item, None)?;
+        Ok(source_board)
+    } else {
+        changed_without_activity(m, item)?;
+        Ok(None)
+    }
 }
 
 fn status_snapshot(conn: &rusqlite::Connection, id: StatusId) -> Result<StatusSnapshot> {
@@ -1481,6 +1504,7 @@ fn copy_duplicate_subscribers(
                 item: canonical.card.clone(),
                 fields: vec!["subscribers".into()],
                 changes: Some(changes),
+                dependency_recount_from: None,
             },
             before.clone(),
         )?;
@@ -1688,6 +1712,7 @@ fn apply_dependency_repoints(
 fn emit_dependency_repoint_events(
     m: &mut Mutation<'_>,
     mut applied: AppliedDependencyRepoints,
+    source_board: BoardId,
 ) -> Result<()> {
     for dependent in applied.before.keys().copied().collect::<Vec<_>>() {
         let before = applied
@@ -1719,7 +1744,8 @@ fn emit_dependency_repoint_events(
             fields.push("dependencies".to_owned());
             vec![ItemChange::Dependencies { added, removed }]
         };
-        changed_without_activity(m, &mut item)?;
+        let dependency_recount_from =
+            save_dependency_update(m, &mut item, changes.is_empty(), Some(source_board))?;
         m.emit_with_before(
             item.card.board_id,
             Some(item.card.id),
@@ -1727,6 +1753,7 @@ fn emit_dependency_repoint_events(
                 item: item.card.clone(),
                 fields,
                 changes: Some(changes),
+                dependency_recount_from,
             },
             before,
         )?;
@@ -2113,13 +2140,13 @@ fn mark_duplicate(
     }
 
     if let Some(applied) = applied_dependencies {
-        emit_dependency_repoint_events(m, applied)?;
+        emit_dependency_repoint_events(m, applied, duplicate.card.board_id)?;
     } else if !options.repoint_deps
         && let ItemId::Task(task) = item_id
         && is_open(m.conn, old_card.status_id)?
         && !is_open(m.conn, duplicate.card.status_id)?
     {
-        refresh_dependents(m, [task])?;
+        refresh_dependents(m, duplicate.card.board_id, [task])?;
     }
 
     // The dependency recount above can save a newer canonical (one that
@@ -3152,7 +3179,7 @@ fn move_item_board(
     if let ItemId::Task(task) = id
         && old_open != new_open
     {
-        refresh_dependents(m, [task])?;
+        refresh_dependents(m, detail.card.board_id, [task])?;
     }
 
     let to_position = ItemBoardPosition {
@@ -3273,6 +3300,7 @@ fn move_item_board(
                 item: duplicate.card,
                 fields: vec!["duplicate_of".to_owned()],
                 changes: Some(Vec::new()),
+                dependency_recount_from: None,
             },
             before_duplicate,
         )?;
@@ -4806,7 +4834,7 @@ impl Store for SqliteStore {
                 .execute("DELETE FROM items WHERE board_id=?", [id.to_string()])
                 .map_err(db::error)?;
             let dependents = removed_by_dependent.keys().copied().collect();
-            refresh_dependent_items(m, dependents, removed_by_dependent)?;
+            refresh_dependent_items(m, dependents, removed_by_dependent, None)?;
             emit_dependents_changes(m, removed_by_dependency)?;
             // A board delete cascades grants without emitting member events.
             m.deleted_board_grants.extend(
@@ -5536,6 +5564,7 @@ impl Store for SqliteStore {
                         item: item.card.clone(),
                         fields: vec!["subscribers".into()],
                         changes: Some(changes),
+                        dependency_recount_from: None,
                     },
                 )?;
                 m.emit(
@@ -5918,7 +5947,7 @@ impl Store for SqliteStore {
                 db::save_status(m.conn, s)?;
             }
             if !dependency_sources.is_empty() {
-                refresh_dependents(m, dependency_sources)?;
+                refresh_dependents(m, s.board_id, dependency_sources)?;
             }
             m.emit(
                 s.board_id,
@@ -6500,6 +6529,7 @@ impl Store for SqliteStore {
                         item: t.card.clone(),
                         fields,
                         changes: Some(changes),
+                        dependency_recount_from: None,
                     },
                     old.clone(),
                 )?;
@@ -6755,7 +6785,7 @@ impl Store for SqliteStore {
                 if old_open != is_open(m.conn, t.card.status_id)?
                     && let ItemId::Task(task) = id
                 {
-                    refresh_dependents(m, [task])?;
+                    refresh_dependents(m, t.card.board_id, [task])?;
                 }
             }
             Ok(ItemTransition {
@@ -6830,6 +6860,7 @@ impl Store for SqliteStore {
                             item: task.card.clone(),
                             fields: vec!["project".into()],
                             changes: Some(changes),
+                            dependency_recount_from: None,
                         },
                     )?;
                 }
@@ -6873,7 +6904,7 @@ impl Store for SqliteStore {
         newest_first: bool,
         member: AgentId,
     ) -> Result<Page<Event>> {
-        self.read(move |conn, timeline| {
+        self.read_budgeted(move |conn, timeline, deadline| {
             queries::history_page(
                 conn,
                 timeline,
@@ -6881,7 +6912,7 @@ impl Store for SqliteStore {
                 since,
                 &page,
                 newest_first,
-                Some(member),
+                Some((member, deadline.expiry())),
             )
         })
         .await
@@ -6900,8 +6931,14 @@ impl Store for SqliteStore {
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<Event>> {
-        self.read(move |conn, timeline| {
-            queries::activity(conn, timeline, &query, &page, Some(member))
+        self.read_budgeted(move |conn, timeline, deadline| {
+            queries::activity(
+                conn,
+                timeline,
+                &query,
+                &page,
+                Some((member, deadline.expiry())),
+            )
         })
         .await
     }
@@ -7134,6 +7171,7 @@ impl Store for SqliteStore {
                         item: t.card.clone(),
                         fields: vec!["waiting_on".into()],
                         changes: Some(vec![change]),
+                        dependency_recount_from: None,
                     },
                     before,
                 )?;
@@ -7824,11 +7862,14 @@ impl Store for SqliteStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
+        if filter.member.is_some() {
+            return self.events_after_budgeted(cursor, filter, limit).await;
+        }
         let cursor = *cursor;
         let filter = filter.clone();
         self.read(move |c, b| {
             db::check_cursor(c, b, &cursor)?;
-            queries::events(c, cursor.seq.0, &filter, limit)
+            queries::events(c, cursor.seq.0, &filter, limit, None)
         })
         .await
     }
@@ -7851,9 +7892,9 @@ impl Store for SqliteStore {
         let filter = filter.clone();
         // The progress handler stops the scan at the deadline: a selective
         // filter over an old cursor cannot hold a reader.
-        self.read_budgeted(move |c, b, _| {
+        self.read_budgeted(move |c, b, deadline| {
             db::check_cursor(c, b, &cursor)?;
-            queries::events(c, cursor.seq.0, &filter, limit)
+            queries::events(c, cursor.seq.0, &filter, limit, Some(deadline.expiry()))
         })
         .await
     }
@@ -7911,7 +7952,7 @@ fn move_one(
         if old_open != is_open(m.conn, t.card.status_id)?
             && let ItemId::Task(task) = id
         {
-            refresh_dependents(m, [task])?;
+            refresh_dependents(m, t.card.board_id, [task])?;
         }
     }
     Ok(ItemTransition {
@@ -8019,6 +8060,7 @@ fn claim_one(
                 item: t.card.clone(),
                 fields: vec!["subscribers".into()],
                 changes: Some(changes),
+                dependency_recount_from: None,
             },
         )?;
         m.emit(
@@ -8034,7 +8076,7 @@ fn claim_one(
     if was_open != is_open(m.conn, t.card.status_id)?
         && let ItemId::Task(task) = id
     {
-        refresh_dependents(m, [task])?;
+        refresh_dependents(m, t.card.board_id, [task])?;
     }
     Ok(ItemTransition {
         item: t.card,
@@ -8149,7 +8191,7 @@ fn delete_tree(
         count += 1;
     }
     let dependents = removed_by_dependent.keys().copied().collect();
-    refresh_dependent_items(m, dependents, removed_by_dependent)?;
+    refresh_dependent_items(m, dependents, removed_by_dependent, None)?;
     emit_dependents_changes(m, removed_by_dependency)?;
     // Last, after the delete wrote its own events.
     removal.apply(m)?;
@@ -8604,6 +8646,7 @@ fn mark_wait(
                 reactivated: false,
                 target_expired: true,
             }]),
+            dependency_recount_from: None,
         },
     )
     .map_err(|_| Skip::EmitFailed)
@@ -8787,6 +8830,7 @@ fn set_waiting(
                 reactivated: false,
                 target_expired: false,
             }]),
+            dependency_recount_from: None,
         },
         before,
     )?;
@@ -8994,6 +9038,7 @@ fn answer_wait(
                 reactivated: false,
                 target_expired: false,
             }]),
+            dependency_recount_from: None,
         },
         before,
     )?;
@@ -9071,6 +9116,7 @@ fn reactivate_wait(
                 reactivated: true,
                 target_expired: false,
             }]),
+            dependency_recount_from: None,
         },
         before,
     )?;
@@ -9123,6 +9169,7 @@ fn clear_waiting(
                 reactivated: false,
                 target_expired: false,
             }]),
+            dependency_recount_from: None,
         },
         before,
     )?;
@@ -9216,6 +9263,7 @@ fn subscribers(
                 item: item.card.clone(),
                 fields: vec!["subscribers".into()],
                 changes: Some(changes),
+                dependency_recount_from: None,
             },
         )?;
         if !added.is_empty() || !removed.is_empty() {
@@ -9270,6 +9318,7 @@ fn set_subscription_level(
             item: item.card.clone(),
             fields: vec!["subscribers".into()],
             changes: Some(changes),
+            dependency_recount_from: None,
         },
     )?;
     Ok(item.card)
@@ -9723,6 +9772,7 @@ fn delete_label(m: &mut Mutation<'_>, id: LabelId) -> Result<()> {
                 item: item.card.clone(),
                 fields: vec!["labels".into()],
                 changes: Some(changes),
+                dependency_recount_from: None,
             },
         )?;
     }
@@ -9871,6 +9921,7 @@ fn update_status(m: &mut Mutation<'_>, id: StatusId, patch: StatusPatch) -> Resu
                         item: item.card.clone(),
                         fields,
                         changes,
+                        dependency_recount_from: None,
                     },
                 )?;
             }
@@ -9889,12 +9940,13 @@ fn update_status(m: &mut Mutation<'_>, id: StatusId, patch: StatusPatch) -> Resu
                             item: item.card,
                             fields: vec!["completed_at".to_owned()],
                             changes: Some(Vec::new()),
+                            dependency_recount_from: None,
                         },
                     )?;
                 }
             }
             if !dependency_sources.is_empty() {
-                refresh_dependents(m, dependency_sources)?;
+                refresh_dependents(m, s.board_id, dependency_sources)?;
             }
         }
     }

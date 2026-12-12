@@ -597,6 +597,26 @@ impl EventFilter {
             _ => false,
         }
     }
+
+    /// Updates the live membership snapshot used by all-board subscriptions.
+    pub fn update_grants(&self, grants: &mut HashSet<BoardId>, event: &Event) {
+        match &event.body {
+            board_core::EventBody::MemberJoined {
+                board_id, agent, ..
+            } if Some(agent.id) == self.member => {
+                grants.insert(*board_id);
+            }
+            board_core::EventBody::MemberLeft {
+                board_id, agent, ..
+            } if Some(agent.id) == self.member => {
+                grants.remove(board_id);
+            }
+            board_core::EventBody::BoardDeleted { board_id } => {
+                grants.remove(board_id);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A subscriber to the store's bounded event feed.

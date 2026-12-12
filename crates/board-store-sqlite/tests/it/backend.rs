@@ -5943,6 +5943,56 @@ async fn a_budgeted_replay_waits_for_a_query_permit_within_its_budget() -> TestR
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hosted_event_reads_require_a_budget_without_client_opt_in() -> TestResult {
+    use board_store_sqlite::test_support;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("hosted-replay.db"))?;
+    let board = budget_fixture(&store, "hosted-replay", 3).await?;
+    let member = board_core::AgentId::new();
+    let start = board_core::Cursor::start(store.store_id());
+    let filter = EventFilter {
+        member: Some(member),
+        ..EventFilter::default()
+    };
+    test_support::set_query_budget(&store, Duration::from_millis(50));
+    let held = test_support::hold_query_permits(&store).await?;
+    assert!(matches!(
+        store.events_after(&start, &filter, 10).await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    assert!(matches!(
+        store
+            .item_history_for_member(
+                board_core::ItemId::Task(board_core::TaskId::new()),
+                None,
+                PageRequest::first(),
+                true,
+                member
+            )
+            .await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    assert!(matches!(
+        store
+            .activity_for_member(
+                board_core::ActivityQuery {
+                    scope: board_core::ActivityScope::Board(board),
+                    kinds: Vec::new(),
+                    since: None,
+                },
+                PageRequest::first(),
+                member
+            )
+            .await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    drop(held);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn budgeted_pages_leave_read_connections_for_other_reads() -> TestResult {
     use board_core::filter::{Direction, QueryOrder, ResolvedFilter};
     use board_store_sqlite::test_support::{self, Step};

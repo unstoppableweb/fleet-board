@@ -2218,7 +2218,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         EventBody::ItemUpdated {
             fields,
             changes: Some(changes),
-            item,
+            item, ..
         } if fields == &["waiting_on"]
             && item.waiting_on.as_ref().is_some_and(|agent| agent.id == target_id)
             && item.waiting_by.as_ref().is_some_and(|agent| agent.id == asker_id)
@@ -5390,7 +5390,7 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         EventBody::ItemUpdated {
             item,
             fields,
-            changes: Some(changes),
+            changes: Some(changes), ..
         } if item.id == active_task.id
             && fields == &["waiting_on"]
             && changes.iter().any(|change| matches!(
