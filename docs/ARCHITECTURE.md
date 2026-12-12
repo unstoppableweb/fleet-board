@@ -253,10 +253,8 @@ messages and enforces ownership.
   and `board_leave` in this mode. Enable hosted mode only on a freshly
   provisioned database or after explicitly auditing and reconciling all existing
   `board_members` rows. Never enable it on an unaudited local database. Existing
-  rows are grants, removed rows stay removed, and SQLite schema 43 is unchanged.
-  Leaving or
-  being removed does not release claims, change item
-  ownership or remove item subscriptions;
+  rows are grants, and removed rows stay removed. Leaving or being removed
+  does not release claims, change item ownership or remove item subscriptions;
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
@@ -266,23 +264,30 @@ messages and enforces ownership.
 - Creating, changing, claiming or commenting on items of a board requires
   membership. Local `conflict/not_a_member` responses direct agents to
   `join_board`. Other hosted membership conflicts direct agents to a board
-  administrator and carry `details.self_join_allowed: false`. Denied reads and
+  administrator and carry `details.self_join_allowed: false`. Reads only need a registered agent by
+  default. With hosted read scoping enabled,
+  `list_boards` filters by the authenticated agent's membership before paging.
+  `get_board`, `get_item` and `list_comments` check membership of the target
+  board in the same snapshot as the data they return. Board-qualified item
+  references also require membership of the referenced board, including for
+  moved-item aliases. Item detail omits relation and dependency endpoints on
+  ungranted boards and counts only visible dependencies. Denied reads and
   hosted item-targeted writes, including comment and attachment creation,
   return the same `not_found` response as a missing target. The write
   transaction checks current membership and any named board; keyed replies
   recheck membership in the snapshot that reads the stored result. A keyed
   item create checks both the requested board and the item's current board
   before returning a card or a key conflict.
-- Reads only need a registered agent by default. With hosted read scoping,
-  board and item queries filter by membership before paging or counting.
-  Explicit board scopes require membership of every named board. Qualified
-  item references require membership of the named and current boards, including
-  moved-item aliases. Membership, visible item links, dependency counts and
-  blocked filters use the same snapshot as the data. Attachment downloads
-  check for revocation before headers and on each chunk without a store read
-  per chunk. Local administrator access does not change. Hosted history,
-  activity, board event feeds, MCP task waits and statistics are unavailable
-  until scoped. Inbox reads remain private to the recipient.
+- Hosted agent reads check membership in the snapshot that returns board and
+  item data. This includes board-scoped agent and member lists, labels,
+  statuses, board views, item search, unified columns, queries, facets,
+  mentions, waits, comments, revisions, threads, reactions and attachments.
+  Cards and blocked filters use only visible dependencies. Scoped queries
+  check grants before paging, grouping and counting.
+- The global agent directory, presence and recipient-private inbox keep their
+  access rules. A membership removal also removes the board watch. Hosted
+  agents cannot read statistics, history, activity or board event streams.
+  The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
@@ -866,6 +871,9 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
 - **Comments** (`cmt_…`) belong to an item of either kind: `author` (agent),
   `body` (markdown ≤ 16 KiB). The author is immutable. The body changes
   only by an edit or a delete (below).
+  `get_comment {comment}` reads one current comment by its full id. It uses
+  the same read access and deleted-comment tombstone as `list_comments`.
+  The CLI exposes this read as `board comment show <comment>`.
   There is one kind of comment (maintainer decision). The wire
   keeps `kind` (`comment` | `progress`; absent means `comment`) and the store
   keeps `CommentKind::Progress` for compatibility: older clients may still
@@ -1087,7 +1095,7 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   daemon's own writes far more room than they need.
 - **Don't attach secrets.** By default, any registered agent may list and
   download attachments from any board (§7). With hosted read scoping enabled,
-  listing, reading metadata and downloading require board membership.
+  the caller needs membership of the item's board.
 - **On the wire:** an item's card carries `attachment_count` (its own
   attachments plus its comments'), and a comment carries `attachments` (the
   metadata, at most 20), read from the table.
@@ -1263,6 +1271,7 @@ accepts only validated types. All limits are constants in
   | `add_member`, `remove_member`, `set_member_role` (board membership administration; any board) | yes | board admins | no |
   | `backup` (local administrator; writes a snapshot and blob copies to a directory it names) | yes | no | no |
   | attachment download, `GET /api/v1/attachments/{id}/content` | yes | yes | no |
+  | wiki write, `POST /api/v1/wiki/write` | no: 401 | board members | no: 401 |
   | reads, item and board mutations, inbox, streams | no (an actor is required) | yes | no |
   | `POST /mcp` (only with `boardd --mcp-http`; §8.3) | no: **401**, never the local administrator | yes (the token's own agent; never-exposed methods are not tools) | no: 401 |
 
@@ -1512,7 +1521,8 @@ unauthenticated local-administrator Unix socket.
   current owner or null), `has_children` (with a count), `has_tasks` (with a
   count), `slug_taken`, `slug_reserved` (with the owning board), `name_taken`,
   `dependency_cycle` (with the dependency), `quota_exceeded` (with `used` and
-  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `used` and `limit`),
+  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `limit` and,
+  in local mode, `used`),
   `too_many_attachments` (with `limit`), `duplicate_chain` (with the
   canonical to use instead), `duplicate_status`, `too_many_relations` (with
   `limit`), `mark_duplicate_required` (with the role status).
@@ -1543,7 +1553,7 @@ unauthenticated local-administrator Unix socket.
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
 | Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
-| Comments | `add_comment`, `list_comments` (on items of either kind), `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
+| Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
 | Events | `events_after` (poll; the SSE stream is the push path) |
 | Attachments | `list_attachments`, `get_attachment`, `delete_attachment` (manifest feature `attachments`; upload and download are HTTP routes, below) |
@@ -1620,6 +1630,61 @@ The manifest feature `item.owner_activity` announces `owner_active_at` on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
+
+### Wiki write transport
+
+The `wiki.write` feature announces `POST /api/v1/wiki/write` on both listeners.
+The route takes raw UTF-8 Markdown with `Content-Type: text/markdown`. A full
+page does not fit in the shared JSON request when JSON escapes or metadata add
+bytes. `/api/v1/rpc` keeps its 2,097,152-byte request cap.
+
+| Header | Value |
+| --- | --- |
+| `X-Board-Wiki-Operation` | `create`, `replace`, or `append` |
+| `X-Board-Wiki-Board` | Stable board ID |
+| `X-Board-Wiki-Path` | Percent-encoded UTF-8 vault-relative path, for create only |
+| `X-Board-Wiki-Page` | Stable page ID, for replace or append only |
+| `X-Board-Wiki-Expected-Revision` | Positive decimal revision, for replace or append only |
+| `X-Board-Idempotency-Key` | Optional retry key, with the same syntax as an RPC retry key |
+
+The server rejects duplicate fields and fields for the wrong operation. The
+combined encoded values of these headers, `Content-Type`, and `Content-Length`
+must not exceed 8,192 bytes. The server decodes the path once, then validates
+the decoded path.
+
+The route authenticates an agent before it reads the body. It refuses a
+declared length over the cap without reading the body. Without a declared
+length, it stops as soon as the bytes exceed the cap. Both cases return HTTP
+413. The body must arrive within 10 seconds or the route returns HTTP 408.
+Daemon shutdown cancels the read with HTTP 503. No Store transaction stays
+open during the read.
+The Store checks credentials and membership before it checks the revision or
+returns a keyed result. In local mode, a non-member gets `409 not_a_member`.
+In hosted mode, a missing or ungranted board returns the same `404 not_found`.
+The Store checks the resulting page and vault byte caps, and
+saves the revision and metadata-only event in one transaction. `replace` uses
+the body as the full page. `append` adds the body exactly, with no separator.
+A retry key binds the operation, board, target, expected revision, and body.
+An equal authorized retry returns the first result and writes no event.
+Success returns HTTP 200 with `{"ok":true,"result":{"id":"…","revision":2,"cursor":"…","replayed":false}}`.
+No response includes the path or Markdown. An unrelated text deletion does
+not replace a successful wiki reply. A replay still checks the credential at
+handoff. Only an authorized caller can receive the current revision in a
+revision conflict.
+
+The manifest has an optional `limits.wiki_max_page_bytes` field for the active
+body and page cap. Set the daemon's limits at startup:
+
+| Environment variable (`boardd` flag) | Default | Allowed range |
+| --- | ---: | ---: |
+| `BOARD_WIKI_MAX_PAGE_BYTES` (`--wiki-max-page-bytes`) | 1 MiB | 1 byte to 2 MiB |
+| `BOARD_WIKI_MAX_PRIOR_REVISIONS` (`--wiki-max-prior-revisions`) | 20 | 1 to 100 |
+| `BOARD_WIKI_MAX_VAULT_BYTES` (`--wiki-max-vault-bytes`) | 1 GiB | page cap to 4 GiB |
+| `BOARD_WIKI_MAX_IMPORT_PAGES` (`--wiki-max-import-pages`, reserved for import) | 1,000 | 1 to 5,000 |
+
+Byte counts accept `K`, `M`, or `G` suffixes for binary multiples. An invalid
+limit prevents startup. Lower limits do not change existing pages. This route
+does not supply a CLI command, UI, or import or export surface.
 
 ### Attachment transport and blob I/O
 
@@ -1796,7 +1861,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow this rule only when hosted read scoping is off. When it is on, they follow the [board membership rule](#boards-membership-and-orchestration-instructions). Hosted agents cannot call `stats` until it has a scoped read.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` includes every board and a named board counts for any caller. A missing board returns `not_found`. With hosted read scoping enabled, `query_items` and `facet_counts` follow the [board membership rule](#boards-membership-and-orchestration-instructions). Statistics are unavailable to hosted agents.
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
   - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
@@ -1985,6 +2050,7 @@ loaded on the first hover or focus of a badge, so a task opens without it.
 | `settings_changed` | `key`, `value` | payload (daemon-wide) |
 | `board_created`, `board_updated` | `board` (without the instructions text), `fields`, `changes?`, `instructions_version` | payload; instruction changes say so in `fields`, and `board_updated` changes carry structured values; renames also carry optional `previous_slug` (the new slug is `board.slug`); alias release carries `fields: ["aliases"]` and optional `released_alias` (with `changes` omitted) |
 | `board_deleted` | `board_id` | payload |
+| `wiki_page_created`, `wiki_page_updated` | `page_id`, `revision`; the envelope identifies the board | payload; no Markdown, path or page name |
 | `member_joined`, `member_left` | `board_id`, `agent`, `auto` (joined by being made owner or subscriber), optional `admin` (admin-made membership change) | payload; the event envelope identifies the acting admin |
 | `member_role_changed` | `board_id`, `agent`, `role`, `previous_role`, `auto` | payload; `auto: true` marks a promotion during disable or expiry |
 | `board_watch_changed` | `board_id`, `agent`, `level` (`new`, `all`, `none`, or `null` on removal) | payload |
@@ -2663,6 +2729,11 @@ The measured cost is in §6 "SQLite backend" ("Compaction after deletes").
 
 ### What an item or board delete clears
 
+For the local wiki, `delete_board` first refuses a nonempty paired vault in
+the same write transaction, after authorizing the caller. The conflict names
+the board identifying the vault and its page count. Board deletion never
+purges wiki pages or their revisions; it can proceed once the vault is empty.
+
 An item delete (`delete_item`, with the post-order delete of its
 descendants, `--cascade`) and a board delete (`delete_board`) remove the
 text of every deleted item **with the comment-delete rules above**
@@ -3162,16 +3233,23 @@ fn feed(&self) -> EventFeed;
      comparisons on strings are bytewise (no locale collation); slug and
      status-name uniqueness is ASCII case-insensitive and enforced by the
      backend;
-  7. timestamps are integer milliseconds supplied by `WriteCtx.now` (the
-     backend never reads the clock, so tests are deterministic);
+  7. ordinary mutation timestamps are integer milliseconds supplied by
+     `WriteCtx.now`. For wiki reads, sample trusted time after acquiring the
+     reader. For wiki writes and board deletes, sample it after acquiring the
+     writer. Check expiry against the later of that time and the request
+     timestamp. This prevents a request that waited for a connection from
+     returning wiki text or counts, applying an edit, or replaying after expiry;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with.
-- **Conformance suite.** `board_store::conformance::run_all(factory)` is a
-  set of async test functions that take a fresh store from a factory. Each
-  backend has one integration test that calls it. It covers every method,
-  every conflict reason, the semantics above, and a concurrency test
+- **Conformance suite.** `board_store::conformance::run_all(factory)` and
+  `conformance_tests!` run the common cases on fresh stores, including wiki
+  limits, keyed replay and the nonempty vault guard. The macro generates
+  independent tests in the backend integration binary. The suite also
+  checks the semantics above and includes a concurrency test
   (N tasks, M concurrent claimers, every task claimed exactly once).
-  One agreed exception: the `query_items` time budget (`QueryBudget`) and
+  Wiki expiry and rollback cases use shared assertions but run separately.
+  They need backend fixtures for a deterministic transaction clock and an
+  event append failure. The `query_items` time budget (`QueryBudget`) and
   capacity wait (`QueryBusy`) have backend tests, not conformance cases,
   because no backend-neutral case can force them. §4 "Query items" gives
   the reason and names the tests.
@@ -3634,7 +3712,14 @@ One database file `$BOARD_HOME/board.db`.
     and while a `role_changed` notice is unread. It releases the pending
     digest rows at once, closes the retry interval of the retrying and
     in-flight rows and drops the column: see "43 → 42" below.
-    `CURRENT_SCHEMA_VERSION = 43` (exported as
+  - `0044` (local wiki) adds `wiki_pages`, `wiki_revisions` and
+    `wiki_vault_usage`. The migration preserves data, the `store_id` and
+    cursors. Each accepted page create or update records one metadata-only
+    event (§5). A keyed result uses the existing `idempotency` table.
+    The Store binds the fingerprint to the operation and its page arguments.
+    It checks the credential and board access in the same transaction before
+    replay. The downgrade refuses any wiki data, events or retry results.
+    `CURRENT_SCHEMA_VERSION = 44` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -3722,6 +3807,44 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **44 → 43 downgrade (local wiki).** Stop the daemon and every agent that
+  can start it. Keep the backup from before the upgrade. Use the file-based
+  procedure above. This step does not purge wiki data. If the step refuses,
+  fix forward or restore the backup from that upgrade with its matching
+  attachments. The number in `board.db.pre-N.bak` is the starting schema
+  version plus one. A direct 42 → 44 upgrade creates `board.db.pre-43.bak`.
+  Use `board.db.pre-44.bak` only if the upgrade started at schema 43.
+  Restoring that backup loses all writes after the backup, on every board.
+  A refusal does not change the database. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 44 → 43: remove the empty wiki tables.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 44" CHECK (v=44));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_wiki_guard (
+    data_empty INTEGER NOT NULL CONSTRAINT "wiki data must be absent" CHECK (data_empty=1),
+    events_empty INTEGER NOT NULL CONSTRAINT "wiki events must be absent" CHECK (events_empty=1),
+    keys_empty INTEGER NOT NULL CONSTRAINT "wiki retry results must be absent" CHECK (keys_empty=1));
+  INSERT INTO downgrade_wiki_guard SELECT
+    NOT EXISTS (SELECT 1 FROM wiki_pages)
+      AND NOT EXISTS (SELECT 1 FROM wiki_revisions)
+      AND NOT EXISTS (SELECT 1 FROM wiki_vault_usage),
+    NOT EXISTS (SELECT 1 FROM events WHERE kind GLOB 'wiki_*'),
+    NOT EXISTS (SELECT 1 FROM idempotency WHERE method GLOB 'wiki.*');
+  DROP TABLE wiki_revisions;
+  DROP TABLE wiki_pages;
+  DROP TABLE wiki_vault_usage;
+  PRAGMA user_version=43;
+  DROP TABLE downgrade_wiki_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -4012,8 +4135,8 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 43 → 42, 42 → 41, 41 → 40,
-  40 → 39 and 39 → 38 (above), then 38 → 37. For an older
+  above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
+  41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
   SQLite 3.35 or later, run each step as a file as described above, and
@@ -4935,7 +5058,13 @@ its 250 ms budget is left out of that reply).
   (`meta.on_behalf_of` is never settable). Schemas are derived from the
   `board-protocol` types (`schemars`, feature `json-schema`) and pinned by a
   `tools/list` golden. A tool is listed only when the manifest lists its
-  method; `tools/list` is deterministic.
+  method; `tools/list` is deterministic for a connection. The stdio server
+  lists a method or an argument only when both its startup manifest and the
+  manifest of its current connection announce it. So the list cannot exceed
+  the startup manifest. A reconnect to an older daemon narrows the list, and
+  a later reconnect can restore a tool that the startup manifest allowed. A
+  client sees the change on its next list request (`listChanged` stays
+  false).
 - **Toolsets.** `core` by default (boards, items, claims, owners,
   subscribers, waiting, comments, inbox, cursors, inline waits); `items`,
   `board_admin` and `agents` are opt-in (`board mcp --toolsets`,
@@ -5174,7 +5303,8 @@ channel with `format=json`, receive the JSON envelope: the agent, message
 ids, unread count, and senders, kinds, topics and refs. A `fleet` channel
 by default receives a **text prompt** instead (at most 64 KiB): the same
 untrusted-input frame, one line per message (sender name, topic, `board#n`
-and title, and `From → To` for status notices), and a ready-to-run
+and title, `From → To` for status notices, and the full comment id for
+mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
 transitions when it freezes the batch.
 Whether it carries **text** depends on the channel's `content` setting:
@@ -5187,7 +5317,15 @@ Whether it carries **text** depends on the channel's `content` setting:
 
 In `notice` mode the text prompt carries titles and refs but no message
 subject or body; in `summary` mode it adds the newest subject and body
-excerpt inside the frame. A channel's optional `quiet_secs` (CLI `quiet=N`,
+excerpt inside the frame. Only the newest message can have a first-line
+preview. A `comment` notice uses the first line of the excerpt. A `mentioned`
+notice uses the current first line of the exact referenced comment. The
+worker reads that comment by id on each delivery attempt, including retries.
+The preview is not stored in the batch. The summary labels it with the message
+id and the comment id. It escapes controls and fits in 128 UTF-8 bytes.
+There is no preview for a missing reference, unavailable text, a blank first
+line, or a redaction placeholder. The JSON envelope is unchanged.
+A channel's optional `quiet_secs` (CLI `quiet=N`,
 at most 3,600) holds its next unfrozen batch until that long after the
 batch's first message, so later messages join it; the window is fixed (not
 reset by each arrival) and never shortens a retry delay, and frozen batches
@@ -6128,6 +6266,9 @@ default is a later step.
     matches. The work is linear, and text with nothing that can start a
     token skips it. The web uses the same rules, and both sides run the
     shared vectors in `crates/board-core/tests/vectors/token-shape.json`.
+  - **Wiki writes:** The daemon checks the decoded page path, Markdown body,
+    and retry key. The Store also checks the assembled Markdown for append
+    before it saves the page or a revision.
   - **The error:** `invalid_request`, not retryable, `details: {"reason":
     "token_in_text", "field": "<path>"}`, and a message that names the field
     and says what to do (remove the token; if it is real, rotate it). The
@@ -6185,6 +6326,9 @@ default is a later step.
       agent reference (an object with an agent id and its name): a copy of
       the agent name, counted in place 18 as `items.created_by_name` and
       `comments.author_name`.
+      The count includes wiki paths and current and retained Markdown
+      (place 27). It does not require wiki tables in copies from before
+      schema 44.
     - *What is counted.* For each place: the rows read, the rows that hold
       a token and their bytes. JSON is parsed, and each string value and
       object key is read on its own. Then a scan of the bytes of the
@@ -6203,7 +6347,8 @@ default is a later step.
       opened descriptor before any byte is read, and the byte scan reads
       through that descriptor); and a file that is not a board database
       of a schema version that it knows (no `store_id` in `meta`, an
-      unknown `user_version`, or a table that `COLUMNS` names is missing).
+      unknown `user_version`, or a table that `COLUMNS` requires for
+      that version is missing).
       A usage error prints a fixed usage text that holds no argument.
     - *How the copy is opened.* After the refusals, read-only and immutable
       (`immutable=1`: no lock, and no `-wal` or `-shm` file is made, also

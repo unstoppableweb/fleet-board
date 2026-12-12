@@ -376,7 +376,7 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
         || new.blob.size > new.total_quota_bytes.saturating_sub(total_used)
     {
         return Err(StoreError::Conflict(ConflictReason::StorageFull {
-            used: total_used,
+            used: Some(total_used),
             limit: new.total_quota_bytes,
         }));
     }
@@ -491,7 +491,7 @@ pub(crate) fn delete(
         .owner
         .as_ref()
         .is_some_and(|value| value.id == actor);
-    if !uploader && !owner && !board_admin(mutation.conn, attachment.board_id, actor)? {
+    if !uploader && !owner && !mutation.uses_board_admin(attachment.board_id)? {
         return Err(StoreError::Forbidden(ForbiddenReason::AttachmentRemoval {
             board: attachment.board_id,
         }));
@@ -651,17 +651,6 @@ fn redacted_attachment(attachment: &Attachment) -> Result<Attachment> {
         sha256: Sha256Hex::parse(DELETED_ATTACHMENT_SHA256).map_err(db::invalid)?,
         ..attachment.clone()
     })
-}
-
-/// Whether `agent` is an admin of `board` (phase 10's role). An admin may
-/// remove any attachment on the board.
-fn board_admin(conn: &Connection, board: board_core::BoardId, agent: AgentId) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-        params![board.to_string(), agent.to_string()],
-        |row| row.get(0),
-    )
-    .map_err(db::error)
 }
 
 pub(crate) fn subtract_item_quota(

@@ -748,6 +748,17 @@ pub(crate) fn all() -> &'static [ToolSpec] {
     &TOOLS
 }
 
+/// The manifest that `tools/list` is built from: what both the startup
+/// manifest and the manifest of the current connection announce.
+pub(crate) fn listed_manifest(startup: &Manifest, current: &Manifest) -> Manifest {
+    let mut listed = startup.clone();
+    listed.methods.retain(|method| current.has_method(method));
+    listed
+        .features
+        .retain(|feature| current.has_feature(feature));
+    listed
+}
+
 /// The tools listed for `toolsets` against a daemon's manifest, in order.
 pub(crate) fn listed(
     toolsets: Toolsets,
@@ -782,7 +793,12 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// Schema yet. `facet_counts` and `stats` wait for a later
 /// change that names their toolset; `query_items` and `parse_filter` are the
 /// tools `board_item_query` and `board_filter_parse`.
-pub const NOT_YET_EXPOSED: [&str; 3] = ["release_board_alias", "facet_counts", "stats"];
+pub const NOT_YET_EXPOSED: [&str; 4] = [
+    "release_board_alias",
+    "facet_counts",
+    "stats",
+    "get_comment",
+];
 
 /// The tool names a server lists for `toolsets` against `manifest`.
 pub fn tool_names(toolsets: Toolsets, manifest: &Manifest) -> Vec<&'static str> {

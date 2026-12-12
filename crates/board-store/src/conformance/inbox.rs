@@ -505,8 +505,10 @@ pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(second_reply.author.id, second_id);
     let outsider = context_as(store.as_ref(), "thread-outsider", 120).await?;
     assert!(matches!(
-        store.list_thread_for_member(root.id, PageRequest::first(), actor_id(&outsider)?).await,
-        Err(StoreError::Conflict(ConflictReason::NotAMember { board: id })) if id == board.board.id
+        store
+            .list_thread_for_member(root.id, PageRequest::first(), actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "comment" })
     ));
     let thread_first = store
         .list_thread_for_member(root.id, PageRequest::new(Some(1), None)?, root_id)

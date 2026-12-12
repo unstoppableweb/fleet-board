@@ -15,11 +15,11 @@
 //   event, or one the loaded history does not reach) is placed by time:
 //   after the last sequenced entry whose `at` is at or before its
 //   `created_at`; several in the same place go by `(created_at, id)`;
-// - while the history is still paging (oldest first), a list comment newer
-//   than the last loaded event is held back, so the feed stays a contiguous
-//   stretch of time instead of jumping ahead of the events between; with no
-//   history page in at all (still loading, or failed), the comments show on
-//   their own (`HistoryProgress` "none");
+// - while the history is still paging (newest first), a list comment older
+//   than the oldest loaded event (`min at`) is held back, so the feed stays
+//   a contiguous stretch of time instead of showing comments before the
+//   loaded window; with no history page in at all (still loading, or
+//   failed), the comments show on their own (`HistoryProgress` "none");
 // - `item_counters` are bookkeeping and `owner_activity` is liveness, not
 //   activity; an `item_updated`
 //   recording only subscribers echoes its `subscribers_changed` event (the
@@ -96,8 +96,8 @@ export function historyProgress(list: { loaded: boolean; complete: boolean }): H
 export function mergeFeed(history: readonly EventEnvelope[], comments: readonly Comment[], progress: HistoryProgress, cache?: FeedCache): FeedEntry[] {
   const sequenced: FeedEntry[] = [];
   const seen = new Set<string>();
-  let lastAt = Number.NEGATIVE_INFINITY;
-  for (const event of history) if (event.at > lastAt) lastAt = event.at;
+  let oldestAt = Number.POSITIVE_INFINITY;
+  for (const event of history) if (event.at < oldestAt) oldestAt = event.at;
   for (const event of withoutSubscriberPairs(history)) {
     if (event.kind === "item_counters" || event.kind === "owner_activity" || event.kind === "thread_resolved" || event.kind === "thread_reopened" || isSubscriberEcho(event) || isDeparture(event)) continue;
     const comment = event.kind === "comment_added" ? readComment((event.data as { comment?: unknown } | null)?.comment) : undefined;
@@ -110,10 +110,10 @@ export function mergeFeed(history: readonly EventEnvelope[], comments: readonly 
     }
   }
   sequenced.sort((a, b) => a.seq - b.seq);
-  const horizon = progress === "partial" ? lastAt : Number.POSITIVE_INFINITY;
+  const horizon = progress === "partial" ? oldestAt : Number.NEGATIVE_INFINITY;
   const unsequenced: FeedEntry[] = [];
   for (const comment of comments) {
-    if (seen.has(comment.id) || comment.created_at > horizon) continue;
+    if (seen.has(comment.id) || comment.created_at < horizon) continue;
     seen.add(comment.id);
     unsequenced.push({ type: "comment", key: `c:${comment.id}`, at: comment.created_at, seq: NO_SEQ, comment });
   }

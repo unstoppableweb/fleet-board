@@ -53,8 +53,11 @@ const INBOX_EVENT_KINDS_SCHEMA_VERSION: u32 = 42;
 /// live head index.
 const DELIVERY_LANES_SCHEMA_VERSION: u32 = 43;
 
+/// Migration 0044 adds local wiki pages, retained revisions and vault usage.
+pub(crate) const WIKI_SCHEMA_VERSION: u32 = 44;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = DELIVERY_LANES_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = WIKI_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1003,6 +1006,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", DELIVERY_LANES_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < WIKI_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0044_wiki.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", WIKI_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1300,6 +1309,9 @@ pub(crate) fn save_item(
     stored_detail.card.status_category = None;
     // Occurrences live in `mentions`; every read fills them from there.
     stored_detail.mentions.clear();
+    stored_detail.dependencies.clear();
+    stored_detail.dependents.clear();
+    stored_detail.relations = board_core::ItemRelations::default();
     let detail_data = encode(&stored_detail)?;
     let prior_subscribers = item_subscribers(conn, c.id)?;
     let prior_levels = prior_subscribers
@@ -1653,22 +1665,23 @@ pub(crate) fn require_admin(conn: &Connection, ctx: &WriteCtx, board: BoardId) -
     require_board_admin(conn, board, agent)
 }
 
-fn require_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<()> {
+pub(crate) fn require_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<()> {
     require_board_member(conn, board, agent)?;
-    let is_admin: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-            params![board.to_string(), agent.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(error)?;
-    if is_admin {
+    if is_board_admin(conn, board, agent)? {
         Ok(())
     } else {
         Err(StoreError::Forbidden(
             board_store::ForbiddenReason::AdminRequired { board },
         ))
     }
+}
+fn is_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
+        params![board.to_string(), agent.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(error)
 }
 pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
     conn.execute("INSERT INTO labels(id,board_id,name,name_fold,color,description,group_id,applies_to,version,created_by,created_at,updated_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,name_fold=excluded.name_fold,color=excluded.color,description=excluded.description,group_id=excluded.group_id,applies_to=excluded.applies_to,version=excluded.version,updated_at=excluded.updated_at,data=excluded.data",params![l.id.to_string(),l.board_id.to_string(),l.name.as_str(),l.name.fold(),l.color.as_ref().map(Color::as_str),l.description,l.group.map(|g|g.to_string()),enum_text(&l.applies_to)?,integer(l.version)?,l.created_by.id.to_string(),l.created_at.0,l.updated_at.0,encode(l)?]).map_err(|e|if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation){StoreError::Conflict(ConflictReason::NameTaken)}else{error(e)})?;
@@ -1677,11 +1690,29 @@ pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
 /// Runs on the writer connection under the job savepoint. The same transaction
 /// observes credential revocation and applies the mutation, so a request cannot
 /// outlive the authority of the token it originally authenticated with.
-pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
+pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx, now: Timestamp) -> Result<()> {
+    authorize_actor(conn, &ctx.actor, now)?;
+    if ctx
+        .idempotency
+        .as_ref()
+        .is_some_and(|key| crate::wiki::is_write_method(&key.method))
+    {
+        return Err(StoreError::Invalid(
+            "wiki idempotency requires a wiki write".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_actor(
+    conn: &Connection,
+    actor: &board_core::ActorRef,
+    now: Timestamp,
+) -> Result<()> {
     let board_core::ActorRef::Agent {
         agent,
         token_digest,
-    } = &ctx.actor
+    } = actor
     else {
         return Ok(());
     };
@@ -1689,7 +1720,7 @@ pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
     let valid: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state='active' AND token_sha256=? AND (expires_at IS NULL OR expires_at>?))",
-            params![agent.id.to_string(), token_digest.as_bytes().as_slice(), ctx.now.0],
+            params![agent.id.to_string(), token_digest.as_bytes().as_slice(), now.0],
             |row| row.get(0),
         )
         .map_err(error)?;
@@ -1703,107 +1734,24 @@ pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
 /// Decodes a stored replay result and refuses an `answer_wait` result whose stored text a new wait
 /// would refuse.
 pub(crate) fn decode_replayed_result(method: &str, raw: &str) -> Result<serde_json::Value> {
+    let mut value = decode(raw)?;
+    check_replayed_result(method, std::mem::take(crate::hosted::payload(&mut value)))
+}
+
+pub(crate) fn check_replayed_result(
+    method: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value> {
     if method == "answer_wait" {
-        let answered: board_store::WaitAnswered = decode(raw)?;
+        let answered: board_store::WaitAnswered =
+            serde_json::from_value(value.clone()).map_err(json_error)?;
         if crate::operations::replayed_answer_is_refused(&answered) {
             return Err(StoreError::Invalid(
                 crate::operations::WAIT_TEXT_REFUSED.into(),
             ));
         }
     }
-    decode(raw)
-}
-
-pub(crate) fn authorize_hosted_replay(
-    conn: &Connection,
-    member: AgentId,
-    method: &str,
-    value: &serde_json::Value,
-    target: Option<&board_store::write_scope::Target>,
-) -> Result<()> {
-    match method {
-        "create_board" => return Err(StoreError::LocalAdminRequired),
-        "join_board" | "leave_board" => {
-            return Err(StoreError::Forbidden(
-                board_store::ForbiddenReason::MembershipGrantRequired,
-            ));
-        }
-        _ => {}
-    }
-    let target_item = authorize_hosted_target(conn, member, target)?;
-    let pointer = match method {
-        "create_item" => "/item/id",
-        "add_comment" => "/comment/item_id",
-        "attachment.add" => "/item_id",
-        _ => return Ok(()),
-    };
-    let raw = value
-        .pointer(pointer)
-        .ok_or(StoreError::NotFound { what: "item" })?;
-    let item: board_core::ItemId = serde_json::from_value(raw.clone()).map_err(json_error)?;
-    if target_item.is_some_and(|target| target != item) {
-        return Err(StoreError::NotFound { what: "item" });
-    }
-    crate::queries::hosted_item(conn, &board_core::ItemRef::Id(item), member)?;
-    if method == "create_item" {
-        let board = value
-            .pointer("/item/board_id")
-            .ok_or(StoreError::NotFound { what: "item" })?;
-        let board: BoardId = serde_json::from_value(board.clone()).map_err(json_error)?;
-        require_board_member(conn, board, member)
-            .map_err(|error| crate::queries::hosted_target_error(error, "item"))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn authorize_hosted_target(
-    conn: &Connection,
-    member: AgentId,
-    target: Option<&board_store::write_scope::Target>,
-) -> Result<Option<ItemId>> {
-    use board_store::write_scope::Target;
-    let (table, id) = match target {
-        Some(Target::Board(board)) => {
-            crate::queries::hosted_board(conn, board, member)?;
-            return Ok(None);
-        }
-        Some(Target::AdminBoard(reference)) => {
-            let board = crate::queries::resolve_board(conn, reference)?;
-            require_board_admin(conn, board, member)?;
-            return Ok(None);
-        }
-        Some(Target::Item(item)) => {
-            return crate::queries::hosted_item(conn, item, member).map(Some);
-        }
-        Some(Target::Relation(item, other)) => {
-            let item = crate::queries::hosted_item(conn, item, member)?;
-            crate::queries::hosted_item(conn, other, member)?;
-            return Ok(Some(item));
-        }
-        Some(Target::Move(item, board)) => {
-            let item = crate::queries::hosted_item(conn, item, member)?;
-            crate::queries::hosted_board(conn, board, member)?;
-            return Ok(Some(item));
-        }
-        Some(Target::Comment(id)) => ("comments", id.to_string()),
-        Some(Target::Attachment(id)) => ("attachments", id.to_string()),
-        None => return Ok(None),
-    };
-    let item: String = conn
-        .query_row(
-            &format!("SELECT item_id FROM {table} WHERE id=?"),
-            [id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(error)?
-        .ok_or(StoreError::NotFound { what: "item" })?;
-    crate::queries::hosted_item(
-        conn,
-        &board_core::ItemRef::Id(item.parse().map_err(invalid)?),
-        member,
-    )
-    .map(Some)
+    Ok(value)
 }
 
 pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome>> {
@@ -1846,6 +1794,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
+        erasure: None,
         value: decode_replayed_result(&method, &result)?,
         events: vec![],
         inbox_events: vec![],
@@ -1858,9 +1807,14 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         generation: 0,
     }))
 }
-pub(crate) fn remember(conn: &Connection, ctx: &WriteCtx, result: &Outcome) -> Result<()> {
+pub(crate) fn remember(
+    conn: &Connection,
+    ctx: &WriteCtx,
+    result: &Outcome,
+    ledger: &serde_json::Value,
+) -> Result<()> {
     if let Some(idem) = &ctx.idempotency {
-        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string(),idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(&result.value)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
+        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string(),idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(ledger)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
     }
     Ok(())
 }
@@ -1869,6 +1823,7 @@ pub(crate) struct Mutation<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) ctx: &'a WriteCtx,
     pub(crate) admin_grants_only: bool,
+    pub(crate) replay_admin_boards: Vec<BoardId>,
     /// Writer-side timestamp computed when the job starts (`max(ctx.now, clock)`).
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
@@ -1889,6 +1844,26 @@ enum EventProject {
 }
 
 impl Mutation<'_> {
+    fn record_admin_board(&mut self, board: BoardId) {
+        if self.admin_grants_only && !self.replay_admin_boards.contains(&board) {
+            self.replay_admin_boards.push(board);
+        }
+    }
+    pub(crate) fn require_admin(&mut self, board: BoardId) -> Result<()> {
+        require_admin(self.conn, self.ctx, board)?;
+        self.record_admin_board(board);
+        Ok(())
+    }
+    pub(crate) fn uses_board_admin(&mut self, board: BoardId) -> Result<bool> {
+        let Some(agent) = self.ctx.actor.id() else {
+            return Ok(false);
+        };
+        let admin = is_board_admin(self.conn, board, agent)?;
+        if admin {
+            self.record_admin_board(board);
+        }
+        Ok(admin)
+    }
     pub(crate) fn emit(
         &mut self,
         board: impl Into<Option<BoardId>>,

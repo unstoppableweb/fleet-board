@@ -264,6 +264,7 @@ Labels belong to the default board. Name matching is case-insensitive; names can
 ```bash
 board comment add <item> <body|-> [--reply-to ROOT] [--if-version N] [--attach FILE...]... [--if-owner A|--if-unowned]
 board comment list <item> [--limit N] [--after TOKEN]
+board comment show <cmt_id>
 board comment resolve <root> [--answer REPLY]
 board comment reopen <root>
 board comment edit <comment> <body|-> [--if-revision N]

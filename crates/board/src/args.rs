@@ -1277,6 +1277,8 @@ pub(crate) enum Comment {
         #[command(flatten)]
         page: Page,
     },
+    /// Show one comment by its exact ID.
+    Show { comment: CommentId },
     /// Resolve one comment thread.
     Resolve {
         root: CommentId,

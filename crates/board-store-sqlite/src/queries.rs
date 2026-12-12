@@ -65,7 +65,24 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
     item_lookup(conn, reference, None)
 }
 
-pub(crate) use item_for_member as hosted_item;
+pub(crate) fn item_for_member(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    item_lookup(conn, reference, Some(member)).map_err(|error| match error {
+        StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
+        error => hosted_target_error(error, "item"),
+    })
+}
+
+pub(crate) fn hosted_item(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    crate::hosted::HostedGate::new(conn, member).item(reference)
+}
 
 pub(crate) fn hosted_board(
     conn: &Connection,
@@ -74,9 +91,18 @@ pub(crate) fn hosted_board(
 ) -> Result<BoardId> {
     resolve_board(conn, reference)
         .and_then(|board| {
-            db::require_board_member(conn, board, member)?;
+            require_hosted_board(conn, board, member)?;
             Ok(board)
         })
+        .map_err(|error| hosted_target_error(error, "board"))
+}
+
+pub(crate) fn require_hosted_board(
+    conn: &Connection,
+    board: BoardId,
+    member: AgentId,
+) -> Result<()> {
+    db::require_board_member(conn, board, member)
         .map_err(|error| hosted_target_error(error, "board"))
 }
 
@@ -149,30 +175,6 @@ fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) 
         "item reference resolution was skipped".into(),
     ))
 }
-pub(crate) fn item_for_member(
-    conn: &Connection,
-    reference: &ItemRef,
-    member: AgentId,
-) -> Result<ItemId> {
-    let id = item_lookup(conn, reference, Some(member)).map_err(|error| match error {
-        StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
-        error => hosted_target_error(error, "item"),
-    })?;
-    if conn
-        .prepare_cached(
-            "SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id
-             WHERE i.id=?1 AND m.agent_id=?2",
-        )
-        .map_err(db::error)?
-        .exists([id.to_string(), member.to_string()])
-        .map_err(db::error)?
-    {
-        Ok(id)
-    } else {
-        Err(StoreError::NotFound { what: "item" })
-    }
-}
-
 pub(crate) fn board_snapshot(
     conn: &Connection,
     store: StoreId,
@@ -181,7 +183,8 @@ pub(crate) fn board_snapshot(
 ) -> Result<Snapshot<BoardWithStatuses>> {
     let board = db::one(conn, "boards", id, "board")?;
     if let Some(member) = member {
-        db::require_board_member(conn, id, member)?;
+        db::require_board_member(conn, id, member)
+            .map_err(|error| hosted_target_error(error, "board"))?;
     }
     Ok(Snapshot {
         value: BoardWithStatuses {
@@ -668,8 +671,11 @@ pub(crate) fn item_detail(
     member: Option<AgentId>,
 ) -> Result<ItemDetail> {
     let mut detail: ItemDetail = db::one(conn, "items", id, "item")?;
+    detail.dependencies.clear();
+    detail.dependents.clear();
     if let Some(member) = member {
-        db::require_board_member(conn, detail.card.board_id, member)?;
+        db::require_board_member(conn, detail.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
     }
     db::project_item_detail(conn, &mut detail)?;
     detail.mentions = db::item_mentions(conn, id)?;
@@ -1007,7 +1013,8 @@ pub(crate) fn board_view(
 fn check_comment_item(conn: &Connection, item: ItemId, member: Option<AgentId>) -> Result<()> {
     let item: ItemDetail = db::one(conn, "items", item, "item")?;
     if let Some(member) = member {
-        db::require_board_member(conn, item.card.board_id, member)?;
+        db::require_board_member(conn, item.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
     }
     Ok(())
 }
@@ -1033,6 +1040,11 @@ pub(crate) fn comments(
         ],
     )?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         (c.created_at.0, c.id.to_string())
@@ -1070,6 +1082,11 @@ pub(crate) fn comments_newest_first(
     values.push(i64::from(request.limit + 1).into());
     let mut rows = db::rows(conn, &sql, values)?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         newest(
@@ -1081,6 +1098,14 @@ pub(crate) fn comments_newest_first(
     })
 }
 
+pub(crate) fn comment(conn: &Connection, id: CommentId) -> Result<Comment> {
+    let mut comment = db::one(conn, "comments", id, "comment")?;
+    let comments = std::slice::from_mut(&mut comment);
+    crate::attachments::hydrate_comments(conn, comments)?;
+    crate::comment_edits::hydrate_reactions(conn, comments)?;
+    Ok(comment)
+}
+
 pub(crate) fn thread(
     conn: &Connection,
     store_id: StoreId,
@@ -1090,7 +1115,8 @@ pub(crate) fn thread(
 ) -> Result<Page<Comment>> {
     let root: Comment = db::one(conn, "comments", root_id, "comment")?;
     if member.is_some() {
-        check_comment_item(conn, root.item_id, member)?;
+        check_comment_item(conn, root.item_id, member)
+            .map_err(|error| hosted_target_error(error, "comment"))?;
     }
     if let Some(root) = root.reply_to {
         return Err(StoreError::Invalid(format!(
@@ -1112,6 +1138,11 @@ pub(crate) fn thread(
         ],
     )?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(
         rows,
@@ -1852,6 +1883,9 @@ pub(crate) fn lookup_idempotency(
     fingerprint: &board_core::Fingerprint,
     now: Timestamp,
 ) -> Result<Option<board_store::StoredResult>> {
+    if crate::wiki::is_write_method(method) {
+        return Ok(None);
+    }
     let row = conn.query_row(
         "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
         rusqlite::params![agent.to_string(), key.as_str(), now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
@@ -1866,6 +1900,7 @@ pub(crate) fn lookup_idempotency(
         ));
     }
     Ok(Some(board_store::StoredResult {
+        erasure: None,
         value: db::decode_replayed_result(&stored_method, &value)?,
         cursor: cursor.parse().map_err(db::invalid)?,
         inbox_cursor: inbox_cursor

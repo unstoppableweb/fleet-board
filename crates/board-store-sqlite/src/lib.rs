@@ -9,6 +9,7 @@ mod comment_edits;
 mod db;
 mod delivery;
 mod group;
+mod hosted;
 mod inbox;
 mod item_redaction;
 mod operations;
@@ -16,6 +17,7 @@ mod queries;
 mod query;
 mod stats;
 pub mod token_pass;
+mod wiki;
 
 use board_core::{Cursor, Event, StoreId, Timestamp};
 use board_store::{StoreError, WriteCtx, Written};
@@ -118,7 +120,7 @@ impl CommitProbeSlot {
     }
 }
 
-/// Clock read on the writer thread when a write job starts (`Timestamp::now`
+/// Clock read inside a Store transaction (`Timestamp::now`
 /// by default; tests can override it with `test_support::set_writer_clock`).
 #[cfg(feature = "test-support")]
 #[derive(Clone)]
@@ -155,7 +157,7 @@ impl std::fmt::Debug for WriterClockSlot {
     }
 }
 
-/// Without `test-support` the writer reads the real clock directly.
+/// Without `test-support` the Store reads the real clock directly.
 #[cfg(not(feature = "test-support"))]
 #[derive(Debug, Clone)]
 struct WriterClockSlot;
@@ -196,6 +198,7 @@ impl std::fmt::Debug for CommitProbeSlot {
     }
 }
 struct Outcome {
+    erasure: Option<board_store::ErasureSource>,
     value: serde_json::Value,
     events: Vec<Arc<Event>>,
     inbox_events: Vec<Arc<board_core::InboxEvent>>,
@@ -525,7 +528,13 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx, false, f).await
+        self.write_job(
+            ctx.clone(),
+            false,
+            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
+            f,
+        )
+        .await
     }
 
     /// A write that commits in a writer batch of its own (see [`Job::alone`]).
@@ -537,61 +546,69 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(ctx, true, f).await
+        self.write_job(
+            ctx.clone(),
+            true,
+            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
+            f,
+        )
+        .await
     }
 
     async fn write_job<T>(
         &self,
-        ctx: &WriteCtx,
+        ctx: WriteCtx,
         alone: bool,
+        authorize: impl FnOnce(&Connection, &WriteCtx, Timestamp) -> Result<()> + Send + 'static,
         f: impl FnOnce(&mut db::Mutation<'_>) -> Result<T> + Send + 'static,
     ) -> Result<Written<T>>
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
         let now = ctx.now.0;
-        let ctx = ctx.clone();
         let store_id = self.store_id;
         let writer_clock = self.writer_clock.clone();
-        let target = board_store::write_scope::target();
-        let references = board_store::write_scope::references();
+        let scope = board_store::write_scope::capture();
         let (reply, receive) = oneshot::channel();
         let work = Box::new(move |conn: &Connection, admin_grants_only| {
-            db::authorize_write(conn, &ctx)?;
-            let member = match &ctx.actor {
-                board_core::ActorRef::Agent { agent, .. } if admin_grants_only => Some(agent.id),
+            let now_at_write = ctx.now.max(writer_clock.now());
+            authorize(conn, &ctx, now_at_write)?;
+            let hosted = match (&ctx.actor, &scope) {
+                (board_core::ActorRef::Agent { agent, .. }, scope) if admin_grants_only => {
+                    let scope = scope
+                        .as_ref()
+                        .ok_or_else(board_store::write_scope::missing_scope)?;
+                    scope.check_agent(agent.id)?;
+                    Some((hosted::HostedGate::new(conn, agent.id), scope))
+                }
                 _ => None,
             };
-            if let Some(member) = member {
-                db::authorize_hosted_target(conn, member, target.as_ref())?;
-                for (reference, board) in &references.boards {
-                    if queries::hosted_board(conn, reference, member)? != *board {
-                        return Err(StoreError::NotFound { what: "board" });
-                    }
+            let proof = if let Some((gate, scope)) = &hosted {
+                if let Some(stored) = gate.replay(&ctx, scope)? {
+                    return Ok(Outcome {
+                        erasure: stored.erasure,
+                        value: stored.value,
+                        cursor: stored.cursor,
+                        inbox_cursor: stored.inbox_cursor,
+                        events: vec![],
+                        inbox_events: vec![],
+                        replayed: true,
+                        checkpoint: false,
+                        generation: 0,
+                    });
                 }
-                for (reference, item) in &references.items {
-                    if queries::hosted_item(conn, reference, member)? != *item {
-                        return Err(StoreError::NotFound { what: "item" });
-                    }
+                Some(gate.authorize(scope)?)
+            } else {
+                if let Some(outcome) = db::replay(conn, &ctx)? {
+                    return Ok(outcome);
                 }
-            }
-            if let Some(outcome) = db::replay(conn, &ctx)? {
-                if let (Some(member), Some(identity)) = (member, &ctx.idempotency) {
-                    db::authorize_hosted_replay(
-                        conn,
-                        member,
-                        &identity.method,
-                        &outcome.value,
-                        target.as_ref(),
-                    )?;
-                }
-                return Ok(outcome);
-            }
-            let now_at_write = ctx.now.max(writer_clock.now());
+                None
+            };
             let mut mutation = db::Mutation {
                 conn,
                 ctx: &ctx,
                 admin_grants_only,
+                replay_admin_boards: Vec::new(),
                 now_at_write,
                 events: Vec::new(),
                 inbox_events: Vec::new(),
@@ -599,7 +616,12 @@ impl SqliteStore {
                 replayed: false,
                 checkpoint: false,
             };
-            let value = f(&mut mutation)?;
+            let value = f(&mut mutation)
+                .and_then(|value| serde_json::to_value(value).map_err(db::json_error));
+            let mut value = match (&hosted, value) {
+                (Some((gate, scope)), Err(error)) => gate.finish(scope.method, Err(error))?,
+                (_, value) => value?,
+            };
             let inbox_cursor = if let Some(agent) = ctx.actor.id() {
                 if mutation
                     .inbox_events
@@ -617,9 +639,22 @@ impl SqliteStore {
                 // In this write's own transaction.
                 db::mark_vacuum_pending(conn)?;
             }
-            let mut value = serde_json::to_value(value).map_err(db::json_error)?;
             db::strip_presence(&mut value);
+            let ledger = match (&hosted, proof) {
+                (Some(_), Some(proof)) if ctx.idempotency.is_some() => {
+                    Some(hosted::HostedGate::remember(
+                        proof,
+                        mutation.replay_admin_boards,
+                        value.clone(),
+                    )?)
+                }
+                _ => None,
+            };
+            if let Some((gate, scope)) = hosted {
+                value = gate.finish(scope.method, Ok(value))?;
+            }
             let outcome = Outcome {
+                erasure: None,
                 inbox_cursor,
                 value,
                 cursor: db::head(conn, store_id)?,
@@ -629,7 +664,12 @@ impl SqliteStore {
                 checkpoint: mutation.checkpoint,
                 generation: 0,
             };
-            db::remember(conn, &ctx, &outcome)?;
+            db::remember(
+                conn,
+                &ctx,
+                &outcome,
+                ledger.as_ref().unwrap_or(&outcome.value),
+            )?;
             Ok(outcome)
         });
         self.sender
@@ -648,6 +688,7 @@ impl SqliteStore {
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
         board_store::commit_note::record(result.generation, result.checkpoint);
         Ok(Written {
+            erasure: result.erasure,
             value: serde_json::from_value(result.value).map_err(db::json_error)?,
             events: result.events,
             cursor: result.cursor,
@@ -1381,6 +1422,15 @@ pub mod test_support {
     use board_store::StoreError;
     use std::sync::Arc;
 
+    /// Projects a stored reply through the hosted gate for integration tests.
+    pub fn hosted_reply(
+        conn: &Connection,
+        method: &str,
+        payload: serde_json::Value,
+    ) -> crate::Result<serde_json::Value> {
+        crate::hosted::HostedGate::new(conn, board_core::AgentId::new()).finish(method, Ok(payload))
+    }
+
     pub use crate::CommitProbe;
 
     tokio::task_local! {
@@ -1621,7 +1671,7 @@ pub mod test_support {
         crate::delivery::hides_item_title(conn, topic, seq)
     }
 
-    /// Sets the clock that write jobs read on the writer thread when they start.
+    /// Sets the transaction clock for writes and wiki reads.
     pub fn set_writer_clock(
         store: &crate::SqliteStore,
         clock: Arc<dyn Fn() -> board_core::Timestamp + Send + Sync>,

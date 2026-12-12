@@ -20,6 +20,7 @@ import { redactText } from "../safeLinks";
 import { cursorSeq, cursorStoreId, type ActivityKind, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
 
 export const ACTIVITY_PAGE = 50;
+export const PROJECT_ACTIVITY_PAGE = 200;
 /** Live events held while the first page loads (more and the page is simply read again). */
 export const MAX_HELD = 1000;
 
@@ -127,6 +128,8 @@ export class ActivityFeed {
     private readonly board: string,
     /** The project whose task activity to read instead of the board's activity. */
     private readonly scope?: { project: string },
+    /** Page size for `activity` reads (default: `ACTIVITY_PAGE`). */
+    private readonly limit = ACTIVITY_PAGE,
   ) {}
 
   subscribe(fn: () => void): () => void {
@@ -201,7 +204,7 @@ export class ActivityFeed {
     try {
       const page = await this.rpc(
         "activity",
-        { ...(this.scope ?? { board: this.board }), limit: ACTIVITY_PAGE, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
+        { ...(this.scope ?? { board: this.board }), limit: this.limit, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
         this.abort.signal,
       );
       if (epoch !== this.epoch) return;
