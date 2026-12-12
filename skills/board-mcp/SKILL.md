@@ -106,6 +106,7 @@ A daemon started with `boardd --mcp-events` also serves the MCP Events draft (pi
 ## Cursors
 
 If `board_events_after` returns `snapshot_required: true`, read a new snapshot before you apply more events. A hosted HTTP `events/stream` can close when board access changes. Reconnect with the last cursor and read a new snapshot if the response reports a gap.
+If a selected board grant ends, a hosted HTTP stream resume returns `not_found` before it activates.
 
 For `board_events_after`, use `has_more` when the reply includes it. If it is true, call again with the returned cursor, even if `events` is empty. If it is absent, use the full-page rule. For `events/poll`, use `hasMore` even if the page is empty.
 

@@ -80,6 +80,7 @@ impl EventEnvelope {
         if let Some(card) = envelope.data.get_mut("item").and_then(Value::as_object_mut) {
             card.remove("dep_count");
             card.remove("open_deps");
+            envelope.data["dependency_counts_omitted"] = Value::Bool(true);
         }
         if let Some(fields) = envelope
             .data

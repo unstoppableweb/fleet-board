@@ -2187,6 +2187,19 @@ async fn hosted_board_events_keep_updates_without_historical_dependency_counts()
             .0,
         StatusCode::OK
     );
+    let (status, recount) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({
+                "method":"events_after","params":{"after":after,"boards":["granted"],"limit":1}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recount["result"]["cursor"], json!(after));
+    assert_eq!(recount["result"]["has_more"], false);
+    assert_eq!(recount["result"]["events"], json!([]));
     assert_eq!(
         h.rpc(json!({"method":"update_item","params":{"item":"granted#1","title":"Renamed"}}))
             .await?
@@ -2208,6 +2221,7 @@ async fn hosted_board_events_keep_updates_without_historical_dependency_counts()
     let assert_update = |data: &Value| {
         assert_eq!(data["kind"], "item_updated");
         assert_eq!(data["data"]["item"]["title"], "Renamed");
+        assert_eq!(data["data"]["dependency_counts_omitted"], true);
         assert!(data["data"]["item"].get("dep_count").is_none());
         assert!(data["data"]["item"].get("open_deps").is_none());
     };
@@ -2619,6 +2633,69 @@ async fn hosted_mcp_drops_buffered_board_frames_after_membership_changes() -> Te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_resume_refuses_revoked_board_before_activation() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let mut params =
+        json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null});
+    let mut stream = h.open_stream(&token, &params).await?;
+    let active = stream
+        .next_where(|m| notification(m) == "notifications/events/active")
+        .await?;
+    drop(stream);
+    params["cursor"] = active["params"]["cursor"].clone();
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await?;
+    let first = h
+        .open_stream(&token, &params)
+        .await?
+        .next(Duration::from_secs(5))
+        .await?
+        .ok_or("missing access error")?;
+    assert_eq!(first["error"]["code"], -32602);
+    assert_eq!(first["error"]["data"]["reason"], "not_found");
+    assert_eq!(first["error"]["message"], "board not found");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_sse_limit_is_shared_and_released_on_disconnect() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut streams = Vec::new();
+    for i in 0..16 {
+        let path = if i % 2 == 0 {
+            "/api/v1/events"
+        } else {
+            "/api/v1/inbox/events"
+        };
+        let stream = h.tcp(path, &auth).await?;
+        assert_eq!(stream.status(), StatusCode::OK);
+        streams.push(stream);
+    }
+    assert_eq!(
+        h.tcp("/api/v1/events", &auth).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(streams.pop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = h.tcp("/api/v1/events", &auth).await?.status();
+            if status == StatusCode::OK {
+                return Ok::<(), Box<dyn Error + Send + Sync>>(());
+            }
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    drop(streams);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult {
     for referenced in [false, true] {
         let (gate, queued) = board_http::test_support::EgressGate::new();
@@ -2734,8 +2811,19 @@ async fn hosted_board_events_recheck_queued_events_and_revocation() -> TestResul
         )
         .await?;
     assert_eq!(status, StatusCode::OK);
-    event_test_write(&h, "removed").await?;
+    let ungranted = event_test_write(&h, "removed").await?;
     let retained = event_test_write(&h, "retained").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = queued.recv().await {
+            let text = String::from_utf8_lossy(&chunk);
+            assert!(!text.contains(&ungranted));
+            if text.contains(&retained) {
+                return Ok(());
+            }
+        }
+        Err("egress gate closed")
+    })
+    .await??;
     gate.open();
     assert_eq!(
         next_message(&mut body, &mut SseParser::new())
@@ -2747,6 +2835,18 @@ async fn hosted_board_events_recheck_queued_events_and_revocation() -> TestResul
     assert_eq!(
         h.tcp("/api/v1/events?board=removed", &auth).await?.status(),
         StatusCode::NOT_FOUND
+    );
+    h.fixture_membership("add_member", "removed", "event-reader")
+        .await?;
+    let granted = event_test_write(&h, "removed").await?;
+    let mut parser = SseParser::new();
+    assert_eq!(
+        next_message(&mut body, &mut parser).await?.event.as_deref(),
+        Some("member_joined")
+    );
+    assert_eq!(
+        next_message(&mut body, &mut parser).await?.id.as_deref(),
+        Some(granted.as_str())
     );
 
     let (status, _) = h

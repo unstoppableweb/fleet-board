@@ -1,14 +1,14 @@
 //! A pull-based fan-out over the store's durable event log and bounded feed.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use board_core::{Cursor, Event, Seq, StoreId};
+use board_core::{BoardId, Cursor, Event, EventBody, Seq, StoreId};
 use board_store::{EventFeed, EventFilter, FeedError, Store, StoreError};
 use futures::{Stream, StreamExt, stream};
 
@@ -78,6 +78,7 @@ impl EventHub {
             store_id,
             feed,
             filter,
+            grants: None,
             resume,
             cursor: Cursor::start(store_id),
             replay_until: None,
@@ -117,6 +118,7 @@ struct Subscription {
     store_id: StoreId,
     feed: EventFeed,
     filter: EventFilter,
+    grants: Option<HashSet<BoardId>>,
     resume: Option<Cursor>,
     cursor: Cursor,
     replay_until: Option<Cursor>,
@@ -259,6 +261,24 @@ impl Subscription {
                         self.done = true;
                         return Some(HubItem::Reset(self.cursor));
                     }
+                    if let Some(grants) = &mut self.grants {
+                        match &event.body {
+                            EventBody::MemberJoined {
+                                board_id, agent, ..
+                            } if Some(agent.id) == self.filter.member => {
+                                grants.insert(*board_id);
+                            }
+                            EventBody::MemberLeft {
+                                board_id, agent, ..
+                            } if Some(agent.id) == self.filter.member => {
+                                grants.remove(board_id);
+                            }
+                            _ => {}
+                        }
+                        if event.board.is_none_or(|board| !grants.contains(&board)) {
+                            continue;
+                        }
+                    }
                     if matches_filter(&self.filter, &event) {
                         return Some(HubItem::Event(event));
                     }
@@ -354,14 +374,17 @@ impl Subscription {
     async fn scoped_head(&mut self, operation: &'static str) -> Result<Cursor, Option<HubItem>> {
         let read = async {
             let head = self.store.head().await?;
-            let allowed = if let Some(member) = self.filter.member
-                && !self.filter.boards.is_empty()
-            {
-                self.store
+            let allowed = if let Some(member) = self.filter.member {
+                let grants = self
+                    .store
                     .board_memberships(member, &self.filter.boards)
-                    .await?
-                    .len()
-                    == self.filter.boards.len()
+                    .await?;
+                if self.filter.boards.is_empty() {
+                    self.grants = Some(grants);
+                    true
+                } else {
+                    grants.len() == self.filter.boards.len()
+                }
             } else {
                 true
             };

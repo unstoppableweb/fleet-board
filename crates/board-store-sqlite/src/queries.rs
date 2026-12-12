@@ -1205,6 +1205,7 @@ pub(crate) fn events(
     }
     if let Some(member) = filter.member {
         sql.push_str(" AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)");
+        sql.push_str(" AND (kind<>'item_updated' OR json_array_length(board_event_scope(board_id,kind,data))>0)");
         values.push(member.to_string().into());
     }
     sql.push_str(" ORDER BY seq LIMIT ?");

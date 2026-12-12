@@ -3109,8 +3109,10 @@ appends `comment_revisions_purged` when it removed anything.
   uses one membership snapshot for all boards in each outgoing SSE event or
   RPC page. Hosted callers receive no daemon-wide events or payloads that
   reference an ungranted board. The server omits historical dependency counts
-  from permitted events and skips events that only record a recount. If a
-  withheld cross-board event concerns a visible board, SSE sends a
+  from permitted events and marks those cards with `dependency_counts_omitted`.
+  Clients keep the last scoped counts until they can refresh the snapshot.
+  The log skips events that only record a recount before it computes the page.
+  If a withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
   identifiers. A stream also resets or closes when access to a selected board
   ends. SSE and HTTP MCP check selected and referenced boards before handoff.
@@ -3122,7 +3124,11 @@ appends `comment_revisions_purged` when it removed anything.
   the snapshot before applying events. `has_more` signals that the store page
   may have more rows, even if the response has no visible events. Use the
   returned cursor to continue scans. Filtered gaps do not invalidate a cursor.
-  An inbox stream reads only the authenticated agent's inbox.
+  The live hub skips events on boards outside the caller's grants before
+  it queues frames. HTTP MCP checks selected boards before it resumes a
+  stream. An inbox stream reads only the authenticated agent's inbox.
+  Each hosted agent can open up to 16 SSE streams across both listeners
+  and both event routes. A disconnect frees one slot.
   In local mode, `?presence=1` adds global `event: presence` frames without
   `id:` to board and inbox streams. These frames are ephemeral and neither
   replayed nor stored. A lagged presence receiver stays connected and receives

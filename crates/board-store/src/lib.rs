@@ -1160,7 +1160,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<board_core::BoardWatch>, StoreError>;
     /// Returns which of the requested boards the agent belongs to in one read
-    /// snapshot. Missing boards do not grant access.
+    /// snapshot. An empty selection returns all board grants for the agent.
     async fn board_memberships(
         &self,
         agent: AgentId,

@@ -771,6 +771,13 @@ export class BoardStore {
       this.currentLastSeq = event.seq;
       this.forceNotify = true;
       const data = isRecord(event.data) ? event.data : {};
+      const partialCounts = data.dependency_counts_omitted === true;
+      const eventCard = () => {
+        const item = readItem(data.item);
+        if (!partialCounts || item === undefined) return item;
+        const held = this.cards.get(item.id);
+        return { ...item, dep_count: item.dep_count ?? held?.dep_count, open_deps: item.open_deps ?? held?.open_deps };
+      };
       /** Whether an item of `kind` belongs to this view; the other kind's items only feed the project list. */
       const ours = (kind: unknown): boolean => kind === undefined || kind === this.kind;
 
@@ -855,7 +862,8 @@ export class BoardStore {
         case "subscribers_changed":
         // Carries the card when its `duplicate_of` changed (re-pointed, its canonical deleted): by version.
         case "relations_changed": {
-          const item = readItem(data.item);
+          const item = eventCard();
+          if (partialCounts && (event.kind === "relations_changed" || (Array.isArray(data.fields) && data.fields.includes("dependencies")))) reload = true;
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
             this.applyCategory(item, event.seq);
@@ -872,8 +880,10 @@ export class BoardStore {
         case "item_moved":
         case "item_claimed":
         case "item_released": {
-          const item = readItem(data.item);
+          const item = eventCard();
           const fromStatus = stringField(data, "from_status");
+          if (partialCounts && item?.kind === "task" && fromStatus !== undefined
+            && (this.status(fromStatus)?.category === "done") !== (this.status(item.status_id)?.category === "done")) reload = true;
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined) {
             if (fromStatus !== undefined && fromStatus !== item.status_id) {

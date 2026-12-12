@@ -320,6 +320,10 @@ async fn membership_snapshot(store: &Arc<dyn Store>, admin: &WriteCtx) -> CaseRe
     assert!(consistent, "the agent never had both grants at once");
     store.add_member(admin, right, lookup, None).await?;
     assert_eq!(
+        store.board_memberships(member, &[]).await?,
+        [left, right].into_iter().collect()
+    );
+    assert_eq!(
         store.board_memberships(member, &boards).await?,
         [left, right].into_iter().collect()
     );

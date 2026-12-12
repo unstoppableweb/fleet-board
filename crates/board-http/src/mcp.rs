@@ -1952,10 +1952,15 @@ impl Backend for HttpBackend {
         &self.manifest
     }
 
-    fn note_board_subscription(&self, boards: &[BoardId]) {
+    async fn note_board_subscription(&self, boards: &[BoardId]) -> Result<(), ApiError> {
         if self.hosted_stream {
-            let _ = self.calls.event_boards.set(boards.to_vec());
+            let filter = self
+                .board
+                .event_filter(boards.to_vec(), &self.auth.actor())
+                .await?;
+            let _ = self.calls.event_boards.set(filter.boards);
         }
+        Ok(())
     }
 
     async fn call(

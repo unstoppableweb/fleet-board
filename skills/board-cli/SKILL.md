@@ -576,7 +576,9 @@ board task wait web/phase-6/client --status Done
 `task wait` takes exactly one of `--status` (a status name on the task's current board) or `--category` (`backlog`, `queued`, `active`, `review`, `blocked` or `done`). It follows the task if it moves to another board and evaluates the condition against that board's task statuses. A move that reaches the condition exits **2**; otherwise the wait continues on the destination board. It exits 2 at once if the task already matches, and exit **5** means the task was deleted while waiting. Both commands exit **0** on timeout or Ctrl-C and print no JSON on success. One exception: when `task wait` had to skip events (its event stream reset) and then times out, it prints one line, because the task may have reached and left the status meanwhile. With `--json` that line is `{"matched":false,"reason":"timeout","may_have_missed":true}` on stdout; without it, a `board: task wait timed out after its event stream reset; ...` line on stderr. Check the task before you rely on such a timeout. An unknown status or a project reference exits **64**. Usage errors never exit 2.
 
 Hosted agents can use `board task wait` and `board watch` on boards they can
-read. Use `board inbox watch` for notifications you receive.
+read. After a move, `board task wait` follows the returned cursor through
+short pages. If a page requests a new snapshot, the wait marks a gap.
+Use `board inbox watch` for notifications you receive.
 
 ## Retry after an unknown outcome
 

@@ -5133,16 +5133,20 @@ impl Store for SqliteStore {
         agent: AgentId,
         boards: &[BoardId],
     ) -> Result<HashSet<BoardId>> {
-        let boards = serde_json::to_string(boards).map_err(db::invalid)?;
+        let sql = if boards.is_empty() {
+            "SELECT board_id FROM board_members WHERE agent_id=?"
+        } else {
+            "SELECT board_id FROM board_members WHERE agent_id=?
+             AND board_id IN (SELECT value FROM json_each(?))"
+        };
+        let mut values = vec![agent.to_string()];
+        if !boards.is_empty() {
+            values.push(serde_json::to_string(boards).map_err(db::invalid)?);
+        }
         self.read(move |conn, _| {
-            let mut statement = conn
-                .prepare_cached(
-                    "SELECT board_id FROM board_members WHERE agent_id=?
-                 AND board_id IN (SELECT value FROM json_each(?))",
-                )
-                .map_err(db::error)?;
+            let mut statement = conn.prepare_cached(sql).map_err(db::error)?;
             let rows = statement
-                .query_map(params![agent.to_string(), boards], |row| {
+                .query_map(rusqlite::params_from_iter(values), |row| {
                     row.get::<_, String>(0)
                 })
                 .map_err(db::error)?;

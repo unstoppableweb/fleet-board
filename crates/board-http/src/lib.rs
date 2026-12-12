@@ -45,8 +45,8 @@ use axum::{
     routing::{any, get, post, put},
 };
 use board_core::{
-    ActorRef, AgentLookup, AttachmentId, BoardId, BoardRef, CommentId, Cursor, IdempotencyKey,
-    ItemRef,
+    ActorRef, AgentId, AgentLookup, AttachmentId, BoardId, BoardRef, CommentId, Cursor,
+    IdempotencyKey, ItemRef,
 };
 use board_daemon::{Authenticated, Board, HubItem, map_store_error};
 use board_protocol::{
@@ -185,6 +185,7 @@ struct HttpState {
     /// Present when `/mcp` is served (`boardd --mcp-http`): one set of
     /// per-agent caps shared by both listeners.
     mcp: Option<Arc<mcp::McpLimits>>,
+    hosted_streams: HostedStreams,
     /// A test's hold on the SSE egress queues (`test_support::EgressGate`);
     /// `None` in production.
     egress: Option<test_support::Hold>,
@@ -376,7 +377,7 @@ pub fn router(board: Arc<Board>, transport: Transport) -> Router {
     if let Some(limits) = &mcp {
         test_support::note_mcp_limits(limits);
     }
-    router_with(board, transport, mcp, None)
+    router_with(board, transport, mcp, HostedStreams::default(), None)
 }
 
 /// [`router`] with the `/mcp` caps given, so both listeners share them.
@@ -384,6 +385,7 @@ fn router_with(
     board: Arc<Board>,
     transport: Transport,
     mcp: Option<Arc<mcp::McpLimits>>,
+    hosted_streams: HostedStreams,
     egress: Option<test_support::Hold>,
 ) -> Router {
     let serve_mcp = mcp.is_some();
@@ -391,6 +393,7 @@ fn router_with(
         board,
         policy: transport.into(),
         mcp,
+        hosted_streams,
         egress,
     });
     let router = Router::new();
@@ -449,10 +452,12 @@ async fn serve_with(
     if let Some(limits) = &mcp {
         test_support::note_mcp_limits(limits);
     }
+    let hosted_streams = HostedStreams::default();
     let unix_router = router_with(
         Arc::clone(&board),
         Transport::Unix,
         mcp.clone(),
+        Arc::clone(&hosted_streams),
         egress.clone(),
     );
     let tcp_router = router_with(
@@ -461,6 +466,7 @@ async fn serve_with(
             address: listeners.address,
         },
         mcp,
+        hosted_streams,
         egress,
     );
     // A write that stalls past the deadline closes its connection: a client
@@ -1818,10 +1824,10 @@ async fn events(
             Err(error) => return api_error(error),
         }
     }
-    let hosted_stream = hosted.then(|| HostedSse {
-        auth: authentication.clone(),
-        selected: filter.boards.clone(),
-    });
+    let hosted_stream = match state.hosted_sse(&authentication, filter.boards.clone()) {
+        Ok(stream) => stream,
+        Err(error) => return api_error(error),
+    };
     let subscription = state.board.hub().subscribe_tagged(filter, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -1948,6 +1954,10 @@ async fn inbox_events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
+    let hosted_stream = match state.hosted_sse(&auth, Vec::new()) {
+        Ok(stream) => stream,
+        Err(error) => return api_error(error),
+    };
     let subscription = state.board.inbox_stream_tagged(auth.agent.id, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -2027,10 +2037,7 @@ async fn inbox_events(
                 receiver,
                 Arc::clone(state.board.store()),
                 state.egress.clone(),
-                hosted.then_some(HostedSse {
-                    auth,
-                    selected: Vec::new(),
-                }),
+                hosted_stream,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
             .take_until(wait_revoked(stream_revoked))
@@ -2058,6 +2065,53 @@ struct HostedEvent {
 struct HostedSse {
     auth: Authenticated,
     selected: Vec<BoardId>,
+    _permit: HostedStreamPermit,
+}
+
+const MAX_HOSTED_SSE_STREAMS_PER_AGENT: usize = 16;
+type HostedStreams = Arc<std::sync::Mutex<std::collections::HashMap<AgentId, usize>>>;
+
+struct HostedStreamPermit(HostedStreams, AgentId);
+
+impl Drop for HostedStreamPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(self.1) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+impl HttpState {
+    fn hosted_sse(
+        &self,
+        auth: &Authenticated,
+        selected: Vec<BoardId>,
+    ) -> Result<Option<HostedSse>, ApiError> {
+        let Some(agent) = self.board.hosted_read_member(&auth.actor()) else {
+            return Ok(None);
+        };
+        let mut counts = self
+            .hosted_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = counts.entry(agent).or_default();
+        if *count >= MAX_HOSTED_SSE_STREAMS_PER_AGENT {
+            return Err(ApiError::rate_limited("too many hosted event streams"));
+        }
+        *count += 1;
+        Ok(Some(HostedSse {
+            auth: auth.clone(),
+            selected,
+            _permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
+        }))
+    }
 }
 
 async fn hosted_egress(
