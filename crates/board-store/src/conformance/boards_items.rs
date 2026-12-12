@@ -838,7 +838,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     .await?;
     store.remove_member(&local, target, lookup, false).await?;
     store.set_admin_grants_only(false);
-    store
+    let destination_edit = store
         .update_item(
             &admin,
             item.id,
@@ -848,7 +848,9 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
             },
             Precondition::default(),
         )
-        .await?;
+        .await?
+        .cursor
+        .seq;
     store.set_admin_grants_only(true);
     for name in ["Queued", "Absent"] {
         let status = name.parse()?;
@@ -903,7 +905,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     for alias in &aliases {
         assert_scoped_reads_denied(store.as_ref(), source, alias, member).await;
     }
-    Box::pin(scoped_event_pages(store, item.id, &admin, member)).await?;
+    Box::pin(scoped_event_pages(store, item.id, member, destination_edit)).await?;
     Box::pin(scoped_item_relations(store, source, target, &admin, member)).await
 }
 
@@ -1008,20 +1010,10 @@ async fn scoped_item_relations(
 async fn scoped_event_pages(
     store: &Arc<dyn Store>,
     item: ItemId,
-    admin: &WriteCtx,
     member: AgentId,
+    destination_edit: board_core::Seq,
 ) -> CaseResult {
-    let written = store
-        .update_item(
-            admin,
-            item,
-            ItemPatch {
-                title: Some(board_core::ItemTitle::parse("Visible update")?),
-                ..ItemPatch::default()
-            },
-            Precondition::default(),
-        )
-        .await?;
+    // The current grant covers the edit made before the regrant.
     for newest_first in [false, true] {
         let page = store
             .item_history_for_member(
@@ -1037,7 +1029,7 @@ async fn scoped_event_pages(
             .await?;
         assert_eq!(
             page.items.iter().map(|event| event.seq).collect::<Vec<_>>(),
-            vec![written.cursor.seq]
+            vec![destination_edit]
         );
         assert!(page.next.is_none());
     }
@@ -1061,7 +1053,7 @@ async fn scoped_event_pages(
             .iter()
             .map(|event| event.seq)
             .collect::<Vec<_>>(),
-        vec![written.cursor.seq]
+        vec![destination_edit]
     );
     assert!(activity.next.is_none());
     Ok(())

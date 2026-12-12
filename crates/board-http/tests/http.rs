@@ -2681,7 +2681,9 @@ async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult
             .await?;
         assert_eq!(status, StatusCode::OK);
         release.send(()).map_err(|()| "frame was not held")?;
-        if !referenced {
+        if referenced {
+            assert!(stream.next(Duration::from_secs(5)).await?.is_none());
+        } else {
             let buffered = stream
                 .next_where(|message| notification(message) == "notifications/events/event")
                 .await?;
@@ -2691,8 +2693,6 @@ async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult
                 .next_where(|message| notification(message) == "notifications/events/event")
                 .await?;
             assert_eq!(fresh["params"]["data"]["cursor"], cursor);
-        } else {
-            assert!(stream.next(Duration::from_secs(5)).await?.is_none());
         }
         drop(stream);
         h.finish().await?;
