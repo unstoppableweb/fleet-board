@@ -1164,9 +1164,11 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - a wait is set or replaced → `waiting_on` to the waited-on agent regardless
     of subscription level, and to the owner and `status`/`all` subscribers;
     when cleared, or replaced with another agent, the previous target is
-    also notified unless they are the actor ("No longer waiting on you"), so
-    their "Waiting on you" list never keeps a wait that moved on; a clear
-    notice says who cleared it and whether by comment. `answer_wait` also
+    also notified unless they are the actor ("No longer waiting on you").
+    When item history proves a wait ended, the "Waiting on you" view keeps
+    it dimmed and marks it "Answered" or "Cleared" until Refresh, a reset's
+    reread or leaving the view. A clear notice says who cleared the wait
+    and whether by comment. `answer_wait` also
     notifies the active asker, unless they are the actor or `notify_self` is
     disabled for an actor match, and includes resolved `answers[]` in the
     durable inbox message and private stream summary. When the expiry sweep
@@ -5228,17 +5230,20 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 303,277 B (about 296.2 KB)
+  and the total JS and CSS stays at or below 304,738 B (about 297.6 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
-  total cap is the fleet-board lead's, each raise sent to the orchestrator
-  first (the previous 302,862 B cap for the "Waiting on you" view: the
-  2026-12-11 main measurement of 294,429 B, plus 8,333 B, plus
-  100 B of room; 288 KB from 2026-11-15, the UI budget plan, for
+  total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
+  The current cap is main's CI-measured total after the hosted stream change
+  (303,177 B), plus 1,461 B for the wait marks and 100 B of room. The cap
+  before it (303,277 B) was 302,862 B plus 315 B plus 100 B of room; 302,862 B
+  for the "Waiting on you" view was the 2026-12-11 main measurement of
+  294,429 B, plus 8,333 B, plus 100 B of room. The UI budget plan set 288 KB
+  on 2026-11-15 for
   Linear Visual Parity's phases 2 and 3, with main at 231,132 B; earlier
-  144, 160, 168, 184, 192, 208 and 240 KB as features landed). A
+  144, 160, 168, 184, 192, 208 and 240 KB as features landed. A
   new
   rarely opened panel is lazy too. A 5,000-card board renders its first
   frame in < 200 ms on a laptop; applying an event touches O(1) DOM nodes.
