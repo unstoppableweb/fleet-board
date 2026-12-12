@@ -1202,8 +1202,8 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   causes them, so a change and its notifications are never half-applied.
   Membership, the active-agent checks and the recipient list are all
   resolved inside that transaction. In hosted mode, the recipient must hold
-  a current grant on the board referenced by a new notification. The store
-  admits the explicit `member_removed` notice after the grant ends.
+  a current grant on each board that a new notification references or quotes.
+  The store admits the explicit `member_removed` notice after the grant ends.
 - **Read state.** `read_messages { ids }` returns the full messages and marks
   them read; `mark_read` marks without returning, and can mark all unread
   at once. Reading an already read message keeps its first `read_at`.
