@@ -157,7 +157,8 @@ export class MultiBoardStream<E extends BoardEntry> {
     // The daemon scopes an unfiltered hosted stream to current grants.
     const boards = ids.length > 200 ? [] : ids;
     const localFilter = boards.length === 0 ? new Set(ids) : null;
-    if (localFilter !== null && !allowsBoardSelfJoin(this.opts.client.manifest?.features)) {
+    const hostedFallback = localFilter !== null && !allowsBoardSelfJoin(this.opts.client.manifest?.features);
+    if (hostedFallback) {
       this.scheduleGrantCheck();
     } else {
       this.cancelGrantChecks();
@@ -180,7 +181,15 @@ export class MultiBoardStream<E extends BoardEntry> {
         event: (envelope) => {
           if (localFilter !== null && (envelope.board === undefined || !localFilter.has(envelope.board))) return;
           const entry = envelope.board === undefined ? undefined : this.opts.entries.get(envelope.board);
-          if (entry !== undefined) entry.controller.applyEvent(envelope);
+          if (entry !== undefined) {
+            const self = this.opts.client.agent?.id;
+            if (hostedFallback && envelope.kind === "member_joined" && self !== undefined &&
+                envelope.seq > entry.controller.store.lastSeq &&
+                (envelope.data as { agent?: { id?: string } } | null)?.agent?.id === self) {
+              void entry.controller.reset().catch(() => undefined);
+            }
+            entry.controller.applyEvent(envelope);
+          }
           this.opts.onEvent(envelope, entry);
           for (const tap of this.taps) {
             try {

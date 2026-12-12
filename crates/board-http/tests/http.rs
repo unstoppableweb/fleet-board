@@ -2436,6 +2436,75 @@ async fn assert_hosted_board_event_reset(mutation: Value, raw_field: &str) -> Te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await.map(|result| result.0) };
+    assert_eq!(write(json!({"method":"update_item","params":{"item":"granted#1","add_dependencies":["hidden#1"]}})).await?, StatusCode::OK);
+    let start = h.board.store().head().await?;
+    assert_eq!(
+        write(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+            .await?,
+        StatusCode::OK
+    );
+    let recount = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let duplicate = || -> TestResult {
+        let db =
+            board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+            [recount],
+        )?;
+        Ok(())
+    };
+    duplicate()?;
+    assert_eq!(write(json!({"method":"update_item","params":{"item":"granted#1","title":"Visible between scans"}})).await?, StatusCode::OK);
+    duplicate()?;
+    for (method, newest) in [
+        ("events_after", false),
+        ("activity", true),
+        ("item_history", false),
+        ("item_history", true),
+    ] {
+        let mut params = json!({"item":"granted#1","limit":1});
+        let (items, next) = if method == "events_after" {
+            params["after"] = json!(start);
+            ("events", "cursor")
+        } else {
+            params["since"] = json!(start);
+            if method == "item_history" {
+                params["newest_first"] = json!(newest);
+            }
+            ("items", "next")
+        };
+        let (status, first) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(first["result"][items], json!([]));
+        assert!(first["result"][next].is_string());
+        if method == "events_after" {
+            assert_eq!(first["result"]["has_more"], true);
+        }
+        params["after"] = first["result"][next].clone();
+        let (status, second) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{method} continuation");
+        assert_eq!(
+            second["result"][items][0]["data"]["item"]["title"],
+            "Visible between scans"
+        );
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_board_events_loss_of_selected_board_resets_item_stream() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["removed", "deleted"]).await?;
@@ -2826,6 +2895,17 @@ async fn hosted_mcp_idle_wake_skips_membership_queries_for_hidden_events() -> Te
 
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
     let store = h.board.store();
     let hidden = store.resolve_board(&"hidden".parse()?).await?;
     let (finished, mut reads_finished) = tokio::sync::mpsc::unbounded_channel();
@@ -2894,6 +2974,20 @@ async fn hosted_mcp_idle_wake_skips_membership_queries_for_hidden_events() -> Te
         reads.load(Relaxed),
         before,
         "hidden traffic must not query grants"
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"hidden#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), reads_finished.recv())
+            .await
+            .is_err(),
+        "a recount with an ungranted source must not wake the stream"
     );
     assert_eq!(
         h.rpc_as(

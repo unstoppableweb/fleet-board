@@ -607,6 +607,55 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
                         if added.iter().any(|snapshot| snapshot.id == dependent.id)
                             && removed.is_empty()))
     )));
+    let destination = make_board(&store, "cross-deps-recount-destination", 3).await?;
+    let before = store.get_item(dependent.id).await?.value.card.version;
+    let admin = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..at(4)
+    };
+    store.set_admin_grants_only(true);
+    let moved = store
+        .move_item_board(
+            &admin,
+            blocker.id,
+            destination.board.id,
+            Some(board_core::StatusRef::Id(destination.task_statuses[5].id)),
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    let recount = moved
+        .events
+        .iter()
+        .find(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount())
+        .ok_or_else(|| StoreError::Internal("missing cross-board recount".into()))?;
+    let mut scope = vec![
+        blocker_board.board.id,
+        dependent_board.board.id,
+        destination.board.id,
+    ];
+    scope.sort_unstable();
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.version,
+        before
+    );
+    assert_eq!(recount.board_scope(), scope);
+    store
+        .move_item_board(
+            &admin,
+            blocker.id,
+            blocker_board.board.id,
+            Some(board_core::StatusRef::Id(blocker_board.task_statuses[0].id)),
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    store.set_admin_grants_only(false);
+
     let done_status = blocker_board.task_statuses[5].id;
     store
         .move_item(

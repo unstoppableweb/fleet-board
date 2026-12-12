@@ -4369,12 +4369,12 @@ impl Board {
                 let injected = self.hooks().take_events_after_error();
                 #[cfg(not(feature = "test-support"))]
                 let injected: Option<StoreError> = None;
-                let events = if let Some(error) = injected {
+                let (events, continuation) = if let Some(error) = injected {
                     Err(error)
                 } else if params.budgeted || filter.member.is_some() {
                     let read = self
                         .store
-                        .events_after_budgeted(&params.after, &filter, limit)
+                        .events_after_page(&params.after, &filter, limit)
                         .await;
                     if let Err(StoreError::QueryBudget(_) | StoreError::QueryBusy(_)) = &read {
                         // The stop and the read's shape, never its ids.
@@ -4391,20 +4391,26 @@ impl Board {
                             "budgeted read stopped"
                         );
                     }
-                    read
+                    read.map(|page| (page.events, page.continuation))
                 } else {
-                    self.store.events_after(&params.after, &filter, limit).await
+                    self.store
+                        .events_after(&params.after, &filter, limit)
+                        .await
+                        .map(|events| (events, None))
                 }
                 .map_err(events_read_error)?;
                 let board = self.store.store_id();
-                let cursor = events.last().map_or(params.after, |event| Cursor {
-                    store_id: board,
-                    seq: event.seq,
-                    tag: event.tag,
+                let cursor = continuation.unwrap_or_else(|| {
+                    events.last().map_or(params.after, |event| Cursor {
+                        store_id: board,
+                        seq: event.seq,
+                        tag: event.tag,
+                    })
                 });
-                let has_more = filter
-                    .member
-                    .map(|_| events.len() >= usize::try_from(limit).unwrap_or(usize::MAX));
+                let has_more = filter.member.map(|_| {
+                    continuation.is_some()
+                        || events.len() >= usize::try_from(limit).unwrap_or(usize::MAX)
+                });
                 let (events, snapshot_required) = self
                     .event_envelopes(events.iter().map(Arc::as_ref), &filter)
                     .await?;

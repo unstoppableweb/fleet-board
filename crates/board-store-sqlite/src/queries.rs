@@ -10,8 +10,8 @@ use board_core::{
     ItemChange, ItemSort, OwnerFilter, WaitId, WaitRead, WaitState, WaitView, WaitingSnapshot,
 };
 use board_store::{
-    BoardColumn, BoardView, BoardWithStatuses, EventFilter, FindItemsQuery, FindItemsSelector,
-    ItemSearch, Snapshot, StoreError,
+    BoardColumn, BoardView, BoardWithStatuses, EventFilter, EventScan, FindItemsQuery,
+    FindItemsSelector, ItemSearch, Snapshot, StoreError,
 };
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
@@ -1182,18 +1182,20 @@ pub(crate) fn thread(
 
 pub(crate) fn events(
     conn: &Connection,
-    after: u64,
+    cursor: Cursor,
     filter: &EventFilter,
     limit: u32,
     expiry: Option<Expiry>,
-) -> Result<Vec<Arc<Event>>> {
+) -> Result<EventScan> {
     if limit == 0 || limit > 500 {
         return Err(StoreError::Invalid("event limit must be 1 to 500".into()));
     }
     let mut sql = String::from(
         "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE seq>?",
     );
-    let mut values = vec![Value::Integer(i64::try_from(after).map_err(db::invalid)?)];
+    let mut values = vec![Value::Integer(
+        i64::try_from(cursor.seq.0).map_err(db::invalid)?,
+    )];
     if !filter.boards.is_empty() {
         sql.push_str(" AND board_id IN (");
         sql.push_str(&vec!["?"; filter.boards.len()].join(","));
@@ -1210,9 +1212,13 @@ pub(crate) fn events(
     }
     sql.push_str(" ORDER BY seq LIMIT ?");
     values.push(i64::from(event_scan_limit(limit, filter.member)).into());
-    let mut events = read_event_rows(conn, &sql, values, limit, filter.member, true, expiry)?;
+    let (mut events, scanned) =
+        read_event_rows(conn, &sql, values, limit, filter.member, true, expiry)?;
     attachments::hydrate_comment_events(conn, &mut events, None)?;
-    Ok(events.into_iter().map(Arc::new).collect())
+    Ok(EventScan {
+        events: events.into_iter().map(Arc::new).collect(),
+        continuation: scanned.map(|(seq, tag)| Cursor { seq, tag, ..cursor }),
+    })
 }
 
 /// The latest wait of an item that is not active: the wait and the event
@@ -1434,6 +1440,8 @@ fn event_scan_limit(limit: u32, member: Option<AgentId>) -> u32 {
     member.map_or(limit, |_| HOSTED_EVENT_SCAN_ROWS + 1)
 }
 
+type EventRows = (Vec<Event>, Option<(Seq, EventTag)>);
+
 /// Apply the cheap SQL selectors before decoding a bounded number of rows.
 /// Replay keeps ordinary partial-scope events for the transport's reset
 /// decision. History and activity page only through fully visible events.
@@ -1445,23 +1453,25 @@ fn read_event_rows(
     member: Option<AgentId>,
     replay: bool,
     expiry: Option<Expiry>,
-) -> Result<Vec<Event>> {
+) -> Result<EventRows> {
     let mut statement = conn.prepare(sql).map_err(db::error)?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(values), event_row)
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(values))
         .map_err(db::error)?;
     let mut events = Vec::new();
     let mut grants = HashMap::new();
-    for (index, row) in rows.enumerate() {
+    let mut scanned = None;
+    let mut candidates = 0;
+    while let Some(row) = rows.next().map_err(db::error)? {
         if let Some(expiry) = expiry {
             expiry.check()?;
         }
-        if member.is_some() && index >= HOSTED_EVENT_SCAN_ROWS as usize {
-            return Err(StoreError::QueryBudget(
-                "the event scan used all of its row budget; narrow the scope".into(),
-            ));
+        if member.is_some() && candidates == HOSTED_EVENT_SCAN_ROWS {
+            return Ok((events, scanned));
         }
-        let event = event(row.map_err(db::error)?)?;
+        let event = event(event_row(row).map_err(db::error)?)?;
+        candidates += 1;
+        scanned = Some((event.seq, event.tag));
         if let Some(member) = member
             && (!replay || event.body.is_dependency_recount())
         {
@@ -1491,7 +1501,21 @@ fn read_event_rows(
             break;
         }
     }
-    Ok(events)
+    Ok((events, None))
+}
+
+// A visible lookahead wins over the scan boundary so it appears on the next page.
+fn event_page_boundary(
+    items: &mut Vec<Event>,
+    limit: u32,
+    scanned: Option<(Seq, EventTag)>,
+) -> Option<u64> {
+    if items.len() > limit as usize {
+        items.truncate(limit as usize);
+        items.last().map(|event| event.seq.0)
+    } else {
+        scanned.map(|(seq, _)| seq.0)
+    }
 }
 
 pub(crate) fn history(
@@ -1611,7 +1635,7 @@ pub(crate) fn history_page(
         values.push(member.to_string().into());
     }
     values.push(i64::from(event_scan_limit(request.limit + 1, member)).into());
-    let mut items = read_event_rows(
+    let (mut items, scanned) = read_event_rows(
         conn,
         &sql,
         values,
@@ -1621,23 +1645,16 @@ pub(crate) fn history_page(
         access.map(|(_, expiry)| expiry),
     )?;
     attachments::hydrate_comment_events(conn, &mut items, member)?;
-    let more = items.len() > usize::try_from(request.limit).map_err(db::invalid)?;
-    items.truncate(usize::try_from(request.limit).map_err(db::invalid)?);
-    let next = if more {
-        items
-            .last()
-            .map(|event| {
-                if newest_first {
-                    db::encode(&newest(event.seq.0, NewestRead::History, item, bound))
-                } else {
-                    db::encode(&event.seq.0)
-                }
-                .map(PageToken)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let next = event_page_boundary(&mut items, request.limit, scanned)
+        .map(|seq| {
+            if newest_first {
+                db::encode(&newest(seq, NewestRead::History, item, bound))
+            } else {
+                db::encode(&seq)
+            }
+            .map(PageToken)
+        })
+        .transpose()?;
     Ok(Page {
         items,
         next,
@@ -1748,7 +1765,7 @@ pub(crate) fn activity(
         extra_filters,
         event_scan_limit(request.limit + 1, member),
     )?;
-    let mut items = read_event_rows(
+    let (mut items, scanned) = read_event_rows(
         conn,
         &sql,
         values,
@@ -1758,16 +1775,9 @@ pub(crate) fn activity(
         access.map(|(_, expiry)| expiry),
     )?;
     attachments::hydrate_comment_events(conn, &mut items, member)?;
-    let more = items.len() > usize::try_from(request.limit).map_err(db::invalid)?;
-    items.truncate(usize::try_from(request.limit).map_err(db::invalid)?);
-    let next = if more {
-        items
-            .last()
-            .map(|event| db::encode(&event.seq.0).map(PageToken))
-            .transpose()?
-    } else {
-        None
-    };
+    let next = event_page_boundary(&mut items, request.limit, scanned)
+        .map(|seq| db::encode(&seq).map(PageToken))
+        .transpose()?;
     Ok(Page {
         items,
         next,

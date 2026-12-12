@@ -3125,9 +3125,10 @@ appends `comment_revisions_purged` when it removed anything.
   reference an ungranted board. The server omits historical dependency counts
   from permitted events and marks those cards with `dependency_counts_omitted`.
   In hosted mode a count-only recount keeps the dependent's item version.
-  The event names the dependency's board in `dependency_recount_from`.
-  The event reaches only members of both boards. A recount that predates
-  this field is skipped. The web store refreshes permitted counts from
+  The event records the boards that caused the recount in
+  `dependency_recount_boards`. A cross-board move records its origin and
+  destination. The viewer must hold grants on those boards and the
+  dependent's board. A recount that predates this field is skipped. The web store refreshes permitted counts from
   `get_item` and reads new partial cards before it displays them.
   If a withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
@@ -3139,7 +3140,9 @@ appends `comment_revisions_purged` when it removed anything.
   `activity` and `item_history` check the current board and filter events in
   the page's read transaction. SQLite applies a server-side time budget
   to hosted replay, polling, activity, and history. Each page decodes
-  at most 4,096 candidates after the initial SQL filters.
+  at most 4,096 candidates after the initial SQL filters. A capped history,
+  activity, or polling page returns a continuation even when every candidate
+  is filtered. SSE resets if replay needs a new snapshot at that boundary.
   A hosted `events_after` reply can include `snapshot_required: true`: reload
   the snapshot before applying events. `has_more` signals that the store page
   may have more rows, even if the response has no visible events. Use the
@@ -3149,7 +3152,7 @@ appends `comment_revisions_purged` when it removed anything.
   stream. Its all-board wake filter uses a grant snapshot and updates it
   from membership events. The hosted Unified view uses all-board SSE and
   polling above 200 loaded boards. It checks the grant list every 15 s
-  while that fallback runs. An inbox stream reads only the authenticated
+  while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated
   agent's inbox.
   Each hosted agent can open up to 16 SSE streams across both listeners
   and both event routes. A disconnect frees one slot.

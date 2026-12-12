@@ -2089,16 +2089,22 @@ impl Backend for HttpBackend {
                 match self
                     .board
                     .store()
-                    .events_after_budgeted(&after, &filter, 1)
+                    .events_after_page(&after, &filter, 1)
                     .await
                 {
-                    Ok(events) if events.is_empty() => loop {
+                    Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {
                         match feed.recv().await {
                             Ok(event) if filter.matches_access_loss(&event) => break true,
                             Ok(event) => {
                                 if let Some(grants) = &mut grants {
                                     filter.update_grants(grants, &event);
                                     if event.board.is_none_or(|board| !grants.contains(&board)) {
+                                        continue;
+                                    }
+                                    let scope = event.board_scope();
+                                    if scope.is_empty()
+                                        || !scope.iter().all(|board| grants.contains(board))
+                                    {
                                         continue;
                                     }
                                 }

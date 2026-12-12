@@ -623,7 +623,8 @@ export class BoardController {
     if (effect.refreshBoard) void this.refreshBoard(this.epoch);
     if (effect.rerank !== undefined) void this.reloadRerankedColumn(effect.rerank.status, effect.rerank.generation, this.epoch);
     if (effect.reload || this.store.takeReloadRequest()) void this.startLoad().catch(() => undefined);
-    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch, true);
+    const scoped = isRecord(event.data) && event.data.dependency_counts_omitted === true;
+    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch, true, scoped);
   }
 
   /**
@@ -751,7 +752,7 @@ export class BoardController {
    * only by the strictly-newer version rule. Otherwise it is dropped: the
    * conflicting change's own event, and the columns' fresh pages, decide.
    */
-  private async repullConflictedItem(item: ItemId, epoch: number, incomplete = false): Promise<void> {
+  private async repullConflictedItem(item: ItemId, epoch: number, incomplete = false, scoped = false): Promise<void> {
     const mark = this.store.generationMark;
     // A read for an incomplete event is dropped only when the column that receives the card changed meanwhile.
     const columns = incomplete ? this.store.columnGenerations() : undefined;
@@ -769,7 +770,9 @@ export class BoardController {
       this.store.applyFetchedItem(result.item, result.cursor);
       this.reloadOnOverflow();
     } catch (error) {
-      if (epoch === this.epoch && hasCode(error, "snapshot_required")) await this.resetQuietly();
+      if (epoch !== this.epoch || this.disposed) return;
+      if (hasCode(error, "snapshot_required")) await this.resetQuietly();
+      else if (scoped && !isPermanent(error)) await this.startLoad().catch(() => undefined);
     }
   }
 

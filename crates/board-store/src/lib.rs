@@ -582,6 +582,15 @@ pub struct EventFilter {
     pub member: Option<AgentId>,
 }
 
+/// A durable event page and its cursor when the scan hits the candidate cap.
+#[derive(Debug)]
+pub struct EventScan {
+    /// Events retained by the store's filters.
+    pub events: Vec<Arc<Event>>,
+    /// The opaque progress cursor of a capped scan, even on an empty page.
+    pub continuation: Option<Cursor>,
+}
+
 impl EventFilter {
     /// Whether this event invalidates a hosted subscription's selected boards.
     #[must_use]
@@ -2442,6 +2451,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>, StoreError>;
+
+    /// Reads a budgeted event page that can continue after a filtered scan.
+    async fn events_after_page(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+    ) -> Result<EventScan, StoreError> {
+        Ok(EventScan {
+            events: self.events_after_budgeted(cursor, filter, limit).await?,
+            continuation: None,
+        })
+    }
 }
 
 /// One selector for cross-board pull-request search.

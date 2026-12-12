@@ -68,6 +68,10 @@ export interface ProjectOption {
 export type CounterName = "comment_count" | "child_count" | "open_child_count" | "task_count" | "open_task_count" | "attachment_count" | "dep_count" | "open_deps";
 const COUNTERS: readonly CounterName[] = ["comment_count", "child_count", "open_child_count", "task_count", "open_task_count", "attachment_count", "dep_count", "open_deps"];
 
+function dependencyCounter(counter: CounterName): counter is "dep_count" | "open_deps" {
+  return counter === "dep_count" || counter === "open_deps";
+}
+
 export interface MoveTicket {
   readonly token: symbol;
   readonly task: ItemId;
@@ -772,12 +776,7 @@ export class BoardStore {
       this.forceNotify = true;
       const data = isRecord(event.data) ? event.data : {};
       const partialCounts = data.dependency_counts_omitted === true;
-      const eventCard = () => {
-        const item = readItem(data.item);
-        if (!partialCounts || item === undefined) return item;
-        const held = this.cards.get(item.id);
-        return { ...item, dep_count: item.dep_count ?? held?.dep_count, open_deps: item.open_deps ?? held?.open_deps };
-      };
+      const eventCard = () => readItem(data.item);
       const needsCounts = (item: ItemCard) => partialCounts && item.kind === "task" && !this.cards.has(item.id);
       const readCard = (item: ItemCard) => {
         if (!this.mayHold(item)) return;
@@ -787,7 +786,7 @@ export class BoardStore {
       };
       const mergeReady = (item: ItemCard) => {
         if (needsCounts(item)) readCard(item);
-        else this.mergeCard(item, event.seq);
+        else this.mergeCard(item, event.seq, false, true, partialCounts);
       };
       /** Whether an item of `kind` belongs to this view; the other kind's items only feed the project list. */
       const ours = (kind: unknown): boolean => kind === undefined || kind === this.kind;
@@ -874,14 +873,14 @@ export class BoardStore {
         // Carries the card when its `duplicate_of` changed (re-pointed, its canonical deleted): by version.
         case "relations_changed": {
           const item = eventCard();
-          if (partialCounts && item !== undefined && ours(item.kind) && typeof data.dependency_recount_from === "string") {
+          if (partialCounts && item !== undefined && ours(item.kind) && Array.isArray(data.dependency_recount_boards)) {
             if (this.cards.has(item.id) || this.floor.has(item.id)) readCard(item);
             break;
           }
           if (partialCounts && (event.kind === "relations_changed" || (Array.isArray(data.fields) && data.fields.includes("dependencies")))) reload = true;
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined && !needsCounts(item) && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
-            this.applyCategory(item, event.seq);
+            this.applyCategory(item, event.seq, partialCounts);
           } else if (item !== undefined && event.kind === "item_updated" && item.status_category === undefined && !this.cards.has(item.id)) {
             // A card without a status category is incomplete: a card that is not held is read, not stored from this event.
             readCard(item);
@@ -1535,10 +1534,10 @@ export class BoardStore {
    * card shown elsewhere (an optimistic move) keeps its own; a newer
    * version merges as usual.
    */
-  private applyCategory(card: ItemCard, sourceSeq: number): void {
+  private applyCategory(card: ItemCard, sourceSeq: number, partialCounts: boolean): void {
     const held = this.cards.get(card.id);
     if (held === undefined || card.version !== held.version) {
-      this.mergeCard(card, sourceSeq);
+      this.mergeCard(card, sourceSeq, false, true, partialCounts);
       return;
     }
     if (this.tombstones.has(card.id) || this.provisional.has(card.id) || held.status_id !== card.status_id) return;
@@ -1550,7 +1549,7 @@ export class BoardStore {
     this.changedCards.add(card.id);
   }
 
-  private mergeCard(card: ItemCard, sourceSeq: number, allowEqual = false, place = true): boolean {
+  private mergeCard(card: ItemCard, sourceSeq: number, allowEqual = false, place = true, partialCounts = false): boolean {
     // Deleted, moved away (and not back since), or on another board now
     // (an answer read through an old number's alias).
     if (!this.mayHold(card)) return false;
@@ -1565,11 +1564,11 @@ export class BoardStore {
       }
     }
     if (previous !== undefined && (allowEqual ? card.version < previous.version : card.version <= previous.version)) {
-      this.mergeIncomingCounters(previous, card, sourceSeq);
+      this.mergeIncomingCounters(previous, card, sourceSeq, partialCounts);
       return false;
     }
     const previousSeq = this.cardCounterSeq.get(card.id);
-    const patched = this.patchFromCounterMap(card, sourceSeq, previous === undefined ? undefined : { card: previous, seq: previousSeq });
+    const patched = this.patchFromCounterMap(card, sourceSeq, previous === undefined ? undefined : { card: previous, seq: previousSeq }, partialCounts);
     this.reconcileActivity(patched, sourceSeq, previous);
     const shown = this.priorityShown.get(card.id);
     if (shown !== undefined) {
@@ -1591,7 +1590,7 @@ export class BoardStore {
     this.cards.set(card.id, patched);
     this.staleRank.delete(card.id);
     this.provisional.delete(card.id);
-    this.cardCounterSeq.set(card.id, this.freshestCounterSeqs(card.id, sourceSeq, previousSeq));
+    this.cardCounterSeq.set(card.id, this.freshestCounterSeqs(card, sourceSeq, previousSeq, partialCounts));
     if (placementChanged) {
       if (place) this.placeCard(patched);
       else this.addUnplaced(card.id, patched.status_id);
@@ -1600,26 +1599,28 @@ export class BoardStore {
     return true;
   }
 
-  private patchFromCounterMap(card: ItemCard, sourceSeq: number, previous?: { card: ItemCard; seq: CardCounterSeq | undefined }): ItemCard {
+  private patchFromCounterMap(card: ItemCard, sourceSeq: number, previous?: { card: ItemCard; seq: CardCounterSeq | undefined }, partialCounts = false): ItemCard {
     const entry = this.counters.get(card.id);
     const previousSeq = previous?.seq;
     const patched: ItemCard = { ...card };
     for (const counter of COUNTERS) {
       let value = card[counter];
-      // The held card's count is newer than this source's.
-      if (previous !== undefined && previousSeq !== undefined && previousSeq[counter] > sourceSeq) value = previous.card[counter];
+      const omitted = partialCounts && dependencyCounter(counter) && value === undefined;
+      const incomingSeq = omitted ? -1 : sourceSeq;
+      if (previous !== undefined && (omitted || (previousSeq?.[counter] ?? -1) > incomingSeq)) value = previous.card[counter];
       // The counter map's event is newer than both.
       const mapped = entry?.[counter];
-      if (mapped !== undefined && mapped.seq > Math.max(sourceSeq, previousSeq?.[counter] ?? -1)) value = mapped.value;
+      if (mapped !== undefined && mapped.seq > Math.max(incomingSeq, previousSeq?.[counter] ?? -1)) value = mapped.value;
       if (value !== undefined) patched[counter] = value;
+      else if (dependencyCounter(counter)) delete patched[counter];
     }
     return patched;
   }
 
-  private mergeIncomingCounters(previous: ItemCard, incoming: ItemCard, sourceSeq: number): void {
+  private mergeIncomingCounters(previous: ItemCard, incoming: ItemCard, sourceSeq: number, partialCounts: boolean): void {
     const freshness = this.cardCounterSeq.get(previous.id);
-    const patched = this.patchFromCounterMap(incoming, sourceSeq, { card: previous, seq: freshness });
-    this.cardCounterSeq.set(previous.id, this.freshestCounterSeqs(previous.id, sourceSeq, freshness));
+    const patched = this.patchFromCounterMap(incoming, sourceSeq, { card: previous, seq: freshness }, partialCounts);
+    this.cardCounterSeq.set(previous.id, this.freshestCounterSeqs(incoming, sourceSeq, freshness, partialCounts));
     // Not newer by version, but possibly newer by seq in `owner_active_at`
     // (a heartbeat or an owner's comment bumps no version).
     const activity = this.newerActivity(previous, incoming, sourceSeq);
@@ -1628,6 +1629,7 @@ export class BoardStore {
     for (const counter of COUNTERS) {
       const value = patched[counter];
       if (value !== undefined) next[counter] = value;
+      else if (dependencyCounter(counter)) delete next[counter];
     }
     if (activity !== undefined) {
       next.owner_active_at = activity;
@@ -1691,9 +1693,12 @@ export class BoardStore {
     this.changedCards.add(item);
   }
 
-  private freshestCounterSeqs(item: ItemId, sourceSeq: number, previous?: CardCounterSeq): CardCounterSeq {
-    const entry = this.counters.get(item);
-    const freshest = (counter: CounterName): number => Math.max(sourceSeq, previous?.[counter] ?? -1, entry?.[counter]?.seq ?? -1);
+  private freshestCounterSeqs(card: ItemCard, sourceSeq: number, previous: CardCounterSeq | undefined, partialCounts: boolean): CardCounterSeq {
+    const entry = this.counters.get(card.id);
+    const freshest = (counter: CounterName): number => {
+      const omitted = partialCounts && dependencyCounter(counter) && card[counter] === undefined;
+      return Math.max(omitted ? -1 : sourceSeq, previous?.[counter] ?? -1, entry?.[counter]?.seq ?? -1);
+    };
     return {
       comment_count: freshest("comment_count"),
       child_count: freshest("child_count"),
