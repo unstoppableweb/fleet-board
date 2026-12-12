@@ -6,7 +6,7 @@ use board_core::{
     BoardRef, BoardRole, BoardSlug, Color, CommentId, Cursor, DueDate, Estimate, EstimateScale,
     FieldFilter, Harness, IdempotencyKey, ItemKey, ItemSort, ItemTitle, LabelAppliesTo, LabelName,
     LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef, StatusCategory,
-    StatusName, StatusRef, Timestamp, WaitId,
+    StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -31,6 +31,25 @@ pub(crate) struct Cli {
     pub idempotency_key: Option<IdempotencyKey>,
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Finds the command when Clap stops before it can record the subcommand.
+pub(crate) fn wiki_invocation() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_encoded_bytes() {
+            // Root options that take a separate value.
+            b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
+                args.next();
+            }
+            b"wiki" => return true,
+            b"help" => return args.next().is_some_and(|subcommand| subcommand == "wiki"),
+            b"--" => return false,
+            [b'-', _, ..] => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(Debug, Subcommand)]
@@ -106,6 +125,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: Attach,
     },
+    /// List, read and edit pages in the board's wiki.
+    Wiki {
+        #[command(subcommand)]
+        command: Wiki,
+    },
     /// Run local-administrator operations.
     Admin {
         #[command(subcommand)]
@@ -170,6 +194,7 @@ impl Command {
             Self::Label { .. } => "label",
             Self::Comment { .. } => "comment",
             Self::Attach { .. } => "attach",
+            Self::Wiki { .. } => "wiki",
             Self::Admin { .. } => "admin",
             Self::View { .. } => "view",
             Self::Watch { .. } => "watch",
@@ -237,6 +262,44 @@ pub(crate) struct Page {
     /// Opaque continuation token from the previous page.
     #[arg(long)]
     pub after: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Wiki {
+    /// List wiki pages in path order.
+    List {
+        #[command(flatten)]
+        page: Page,
+    },
+    /// Read the exact Markdown at a vault-relative path.
+    Read { path: String },
+    /// Create a page at an unused vault-relative path.
+    Create {
+        path: String,
+        /// Read Markdown from a file or '-' for stdin.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Replace a page's Markdown by page ID.
+    Update {
+        page_id: WikiPageId,
+        /// Current revision of the page.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_revision: u64,
+        /// Read Markdown from a file or '-' for stdin.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Add Markdown at the end of the page at a vault-relative path.
+    Append {
+        path: String,
+        /// Current revision of the page.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_revision: u64,
+        /// Read Markdown from a file or '-' for stdin.
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 /// `board task query` and `board project query`.
@@ -1279,6 +1342,14 @@ pub(crate) enum Comment {
         item: String,
         #[command(flatten)]
         page: Page,
+        /// Read the newest N comments (1 to 500), in creation order. Keep this flag to page to older comments.
+        #[arg(
+            long,
+            value_name = "N",
+            conflicts_with = "limit",
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(board_core::limits::MAX_PAGE_LIMIT))
+        )]
+        last: Option<u32>,
     },
     /// Show one comment by its exact ID.
     Show { comment: CommentId },

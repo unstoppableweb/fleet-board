@@ -285,7 +285,7 @@ messages and enforces ownership.
   Cards and blocked filters use only visible dependencies. Scoped queries
   check grants before paging, grouping and counting.
 - The global agent directory, presence and recipient-private inbox keep their
-  access rules. A membership removal also removes the board watch. Hosted
+  read access rules. A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
   membership grants. Statistics and HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.
@@ -1202,7 +1202,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
 - Notifications are written **in the same transaction** as the change that
   causes them, so a change and its notifications are never half-applied.
   Membership, the active-agent checks and the recipient list are all
-  resolved inside that transaction.
+  resolved inside that transaction. In hosted mode, the recipient must hold
+  a current grant on the board referenced by a new notification. The store
+  admits the explicit `member_removed` notice after the grant ends.
 - **Read state.** `read_messages { ids }` returns the full messages and marks
   them read; `mark_read` marks without returning, and can mark all unread
   at once. Reading an already read message keeps its first `read_at`.
@@ -1692,8 +1694,8 @@ body and page cap. Set the daemon's limits at startup:
 | `BOARD_WIKI_MAX_IMPORT_PAGES` (`--wiki-max-import-pages`, reserved for import) | 1,000 | 1 to 5,000 |
 
 Byte counts accept `K`, `M`, or `G` suffixes for binary multiples. An invalid
-limit prevents startup. Lower limits do not change existing pages. This route
-does not supply a CLI command, UI, or import or export surface.
+limit prevents startup. Lower limits do not change existing pages. The local
+CLI sends `wiki create`, `wiki update` and `wiki append` through this route.
 
 ### Wiki read transport
 
@@ -1820,13 +1822,15 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     the key form. Deduplication stays inside one workspace.
   - **Replies.** Each JSON request names its `fields`, and the reply must
     match a strict type for exactly those fields: an unknown field (also
-    `error` in a 200 reply), a `null`, a missing required field, an invalid
-    generation (0 or not a decimal string) or any other status is
-    `Unavailable`. The bucket request selects nested fields
-    (`uniformBucketLevelAccess/enabled`,
+    `error` in a 200 reply), a `null`, a missing required field, a duplicate
+    field, an array where an object belongs, an invalid generation or any
+    other status is `Unavailable`. One parser reads every generation, in
+    replies and in the `x-goog-generation` header: decimal digits only, no
+    sign, greater than 0, and exactly one header. The bucket request selects
+    nested fields (`uniformBucketLevelAccess/enabled`,
     `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
-    `lockedTime` stay out. Times are RFC 3339 in UTC, checked against the
-    calendar and compared to the nanosecond.
+    `lockedTime` stay out. Times are RFC 3339 with `Z` or a numeric offset,
+    checked against the calendar and compared in UTC to the nanosecond.
   - **Create-only publish.** Staged bytes are bound to one endpoint, bucket
     and workspace; another handle refuses them as `Corrupt` before any
     request. `publish_new` checks the staged size and digest and the bucket
@@ -1847,8 +1851,10 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     retention lock, is `Unavailable`, so the caller keeps its erasure record.
     `delete` and `delete_many` read the live generation and delete it the same
     way, never without a fence. A changed generation is `Unavailable`, and a
-    missing key still gets the erasure check below. `delete_many` counts only
-    `Deleted` keys.
+    missing key still gets the erasure check below. `delete_many` erases each
+    distinct key once, so a key listed twice cannot delete a replacement, and
+    counts only `Deleted` keys. A delete for generation 0 is refused before
+    any request.
   - **Bucket settings.** `timeCreated` and `iamConfiguration` are required,
     with `publicAccessPrevention` `enforced` and uniform bucket-level access
     enabled, so no object ACL applies and no object can be made public. An
@@ -1862,7 +1868,11 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     is refused. An omitted `softDeletePolicy` is off at `open` and at upload,
     but after a delete it cannot prove that no earlier soft-deleted copy
     remains (see below). Cloud Storage turns soft delete on by default for a
-    new bucket, so the operator turns it off.
+    new bucket, so the operator creates a production bucket with soft delete
+    off: turned off later, it blocks deletes for up to 90 days. The service
+    time is the `Date` header of the bucket reply, never the local clock; it
+    has whole seconds, so it is a lower bound. A bucket time a second or more
+    after it is in the future and is `Unavailable`.
   - **Settings can change.** The backend reads the settings again before each
     upload, after it, after a 412 reuse and after each delete. An upload has
     no bucket-settings precondition, so this is a named limit: deployment
@@ -1877,20 +1887,21 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
     So after each delete the backend lists the object name with
     `versions=true`, then with `softDeleted=true`, each for at most 1,000
-    pages. Every version item must be well formed. A noncurrent version of the
-    name (any `timeDeleted`), the requested generation, or any soft-deleted
-    object under the prefix (also another name) is a kept copy. A kept copy, a
-    setting that is on or the page limit gives `Unavailable`, and the caller
-    keeps its erasure record and tries again. A newer live generation is not a
-    kept copy. A bucket without a soft delete policy answers the
-    `softDeleted=true` listing with 400. That answer proves no soft-deleted
-    copy only on the first page, only as a strict JSON error (read up to 64
-    KiB, never shown) with code 400 and exactly one error of reason
-    `SoftDeletePolicyRequired`, and only when soft delete is proven off:
-    `softDeletePolicy` is present with a zero duration, and its
-    `effectiveTime` is at or before the bucket's `timeCreated`, or more than
-    90 days (the longest retention) before now. Any other answer is
-    `Unavailable`.
+    pages; every listing, also the workspace listing, stops with `Unavailable`
+    at that limit or when a page token repeats. Every version item must be
+    well formed. A noncurrent version of the name (any `timeDeleted`), the
+    requested generation, or any soft-deleted object under the prefix (also
+    another name) is a kept copy. A kept copy, a setting that is on or the
+    page limit gives `Unavailable`, and the caller keeps its erasure record
+    and tries again. A newer live generation is not a kept copy. A bucket
+    without a soft delete policy answers the `softDeleted=true` listing with
+    400. That answer proves no soft-deleted copy only on the first page, only
+    as a strict JSON error (read up to 64 KiB, never shown) with code 400 and
+    exactly one error of reason `SoftDeletePolicyRequired`, and only when soft
+    delete is proven off: `softDeletePolicy` is present with a zero duration,
+    and its `effectiveTime` is at or before the bucket's `timeCreated`, or
+    more than 90 days (the longest retention) before the service time. Any
+    other answer is `Unavailable`.
   - **Reads.** Media reads accept only a full 200 reply: a 206, a redirect or
     a `Content-Range` fails. The size comes from the metadata of the same
     generation; a `Content-Length`, when sent, must equal it. A body shorter
@@ -1899,7 +1910,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
     fixed text or the HTTP status only, never a response body, a token, a URL
-    or the text of an I/O or transport error. Redirects and proxies are off.
+    or the text of an I/O or transport error. The same holds for
+    `copy_to_dir`, which keeps the `Corrupt` and `Unavailable` classes.
+    Redirects and proxies are off.
   - **Current limits.** Staged bytes stay in memory, so the file cap bounds
     each upload. `stat` returns no modification time, so the collector's age
     check never passes. `presign_get` returns no URL, the store identity calls
@@ -4760,6 +4773,17 @@ event `seq` allocation must be serialised so commit order equals `seq` order
 writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
+
+`PgStore` (crate private, built only with `pg-tests`) stages the first part of
+the trait (`store/store_impl.rs` lists it). It is not wired into `boardd` and
+is not ready for production use until the store wiring follow-up lands. The
+crate README lists the per-table privileges and server
+settings it needs. Each write takes a row lock on the workspace's `settings`
+row `postgres_write_lock` before it reads the next `seq` (no table lock, so
+`VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after
+a serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
+transaction. The feed carries only the events of the same handle until
+`LISTEN/NOTIFY` is added.
 
 #### PostgreSQL migrations
 

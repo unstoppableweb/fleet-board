@@ -263,7 +263,7 @@ Labels belong to the default board. Name matching is case-insensitive; names can
 
 ```bash
 board comment add <item> <body|-> [--reply-to ROOT] [--if-version N] [--mentions-members-only] [--attach FILE...]... [--if-owner A|--if-unowned]
-board comment list <item> [--limit N] [--after TOKEN]
+board comment list <item> [--limit N | --last N] [--after TOKEN]
 board comment show <cmt_id>
 board comment resolve <root> [--answer REPLY]
 board comment reopen <root>
@@ -279,15 +279,46 @@ board view [<b>] [--projects] [--per-status N]
 board watch [--board B]... [--item I] [--after CURSOR]
 ```
 
+`comment list --last N` reads the newest N comments (1 to 500). The CLI
+prints the page from oldest to newest in both text and JSON. In text, each
+reply shows its parent comment ID. Keep `--last N` and add `--after TOKEN`
+to read the next older page. `--last` and `--limit`
+are mutually exclusive. A daemon without `list.newest_first` returns
+`unsupported` (exit 1) for `--last`. Without `--last`, the text view groups
+replies under their roots and warns above the page when newer comments exist.
+
 `comment add --if-version N` adds the comment only if the item is still at version N (the version you read, for example from `task show --json`). A newer version is `conflict/version_mismatch` with `current_version` (exit 4) and writes nothing: read the item again before you reply. A daemon without the feature `comment.if_version` makes the flag fail with `unsupported` (exit 1).
 
 `comment add --mentions-members-only` checks board membership when the daemon writes the comment. It keeps the mention in the comment. A mention of a non-member sends no `mentioned` notice and adds no membership or subscription. Existing subscriptions and ownership still route notices as usual. Omit the flag to allow mentions to add members. The flag requires the `comment.mentions_members_only` feature. A daemon without it returns `unsupported` (exit 1).
 
 `comment.edit` enables `edit` and `revisions`. Only the comment's author can edit it: another agent, a board admin and the local administrator get `forbidden/author_required` (exit 7). A structured wait answer cannot be edited (`forbidden/structured_answer`, exit 7). Use `--if-revision N` when you edit text that you read: the edit applies only when the comment is still at revision N (its number of edits); otherwise `conflict/revision_mismatch` (exit 4) gives the current revision. The same text again changes nothing. An edit keeps the replaced text as a revision (the newest 20 stay); `revisions` lists them oldest first. A newly mentioned agent gets one `mentioned` notice; a removed mention stops counting in `board mentions`. `comment.delete` enables `delete` and `purge-revisions`. The author, a board admin or the local administrator (`--admin`) can delete a comment or purge its revisions; anyone else gets `forbidden/comment_delete_required` (exit 7). A delete keeps a tombstone (`deleted_at`, `deleted_by`, body `(deleted comment)`), so a thread keeps its replies. It removes the text from the board's store: the comment, its revisions, mentions and reactions, stored events, keyed results and inbox notices, and the comment's attachments. A delete cannot remove copies that already left boardd (events that clients received, deliveries already sent, message text already shown to an agent), a reply's quote of the comment, a file that another comment also uses, older backups such as the `board.db.pre-<version>.bak` that an upgrade wrote, or the 7-day fingerprint of a keyed request or a keyed attachment upload (it can confirm a guess of the text, the file name or the file). Rotate a pasted secret (for an agent token, `board agent rotate-token`) even after the delete. A second delete changes nothing. After a retryable `unavailable` (exit 1), run the same command again with the same `--idempotency-key`, if you gave one. An edit, a reaction or an `attach add --comment` on a deleted comment is `conflict/comment_deleted` (exit 4). `purge-revisions` removes the saved earlier texts and every earlier text in stored copies, and keeps the current text: use it when an earlier text held a secret. `comment.reactions` enables `react`, `unreact` and `reactions`. A name is one of `+1`, `-1`, `eyes`, `check`, `heart`, `tada`, `rocket` or `thinking` (the manifest lists them in `reactions`); any other name is a usage error (exit 64). Without `--comment`, the target is the item's description. You have at most one reaction of each name on a target; a repeat, or an unreact of an absent reaction, changes nothing. The comment's author gets one `reaction` notice per reactor, comment and name, never for an own reaction; a description reaction notifies nobody. Human `comment list` marks edited comments, shows reaction counts and prints a tombstone as `(deleted comment by @author)`; `--json` adds `revision`, `edited_at`, `deleted_at`, `deleted_by` and `reactions`. Every mutation accepts the global `--idempotency-key`. Against a daemon without the feature, the command returns `unsupported` (exit 1).
 
-There is one kind of comment. The `comment.threads` feature enables `--reply-to`, `resolve` and `reopen`. A reply must name a root comment on the same item. Human `comment list` groups replies under their roots and marks resolved roots. `--json` returns the flat creation-ordered page with optional `reply_to`, `resolved_at`, `resolved_by` and `resolved_by_comment` fields. `resolve` accepts a root and optional `--answer` reply. `reopen` accepts a root. Both mutations accept the global `--idempotency-key`. Their JSON results include the resulting `root` and `changed` flag, plus `cursor`, `replayed` and optional `inbox_cursor`. A no-op keeps the original answer and returns `changed: false`. Keyed replay preserves that outcome. Resolve and reopen retry rows written before schema 35 contain no `changed`. Replay returns the saved root and omits `changed` from the client result. The client cannot infer whether the original call changed the root. Resolve and reopen send no notices. Participant reply notices reach only current board members. Mention routing stays unchanged. View shows task columns by default, project columns with `--projects`, using an explicit board or the default board. `--per-status` bounds cards per column. Watch filters repeatable boards and an optional item and runs until Ctrl-C. Its `--after` is an event cursor, not a page token. It replays then follows live events and retains resolved IDs across reconnects. After a reset notice, re-read the snapshot. New event kinds must be skipped safely by scripts that do not understand them.
+There is one kind of comment. The `comment.threads` feature enables `--reply-to`, `resolve` and `reopen`. A reply must name a root comment on the same item. The default `comment list` text view groups replies under their roots and marks resolved roots. `--json` returns the flat creation-ordered page with optional `reply_to`, `resolved_at`, `resolved_by` and `resolved_by_comment` fields. `resolve` accepts a root and optional `--answer` reply. `reopen` accepts a root. Both mutations accept the global `--idempotency-key`. Their JSON results include the resulting `root` and `changed` flag, plus `cursor`, `replayed` and optional `inbox_cursor`. A no-op keeps the original answer and returns `changed: false`. Keyed replay preserves that outcome. Resolve and reopen retry rows written before schema 35 contain no `changed`. Replay returns the saved root and omits `changed` from the client result. The client cannot infer whether the original call changed the root. Resolve and reopen send no notices. Participant reply notices reach only current board members. Mention routing stays unchanged. View shows task columns by default, project columns with `--projects`, using an explicit board or the default board. `--per-status` bounds cards per column. Watch filters repeatable boards and an optional item and runs until Ctrl-C. Its `--after` is an event cursor, not a page token. It replays then follows live events and retains resolved IDs across reconnects. After a reset notice, re-read the snapshot. New event kinds must be skipped safely by scripts that do not understand them.
 
 Activity requires exactly one board or project scope; `-b` accepts one board here. Repeat `--kind` to combine filters. `handoff` includes claims, releases and owner changes; `status`, `edits`, `comments`, `subscribers` and `deps` filter their corresponding event groups; `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`. Board `edits` includes `board_updated` policy values; `subscribers` includes board membership and role changes, and subscription level changes in `item_updated`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change). `fields` remains reserved. Activity is newest-first and uses `--after TOKEN` for keyset paging. `--since` accepts a cursor or Unix timestamp in milliseconds. `--json` returns `items`, `next` and `cursor`; the registered agent can read activity without joining the board. A subscriber add or remove is written twice (a `subscribers_changed` event and an `item_updated` with `subscribers` and `subscription_level` changes); text output shows it once, keeping an existing subscriber's level change made by the same request, while `--json` returns both, so a JSON reader of `--kind edits` should skip an `item_updated` whose only changes are `subscribers` and `subscription_level` entries that add or remove an agent (`from` or `to` null). A comment mention's auto-subscription (at `status`) is written once, as `subscribers_changed`; the `comment_added` event carries only its `mentions` change. `BOARD_SLUG` supplies the board scope unless `--project` is used.
+
+## Wiki pages
+
+```sh
+board wiki list --board web --limit 50
+board wiki list --board web --after '<next token>'
+board wiki read 'Notes/Release.md' --board web
+board wiki create 'Notes/Release.md' --board web --file release.md
+board wiki update '<page id>' --board web --expected-revision 1 --file release.md
+board wiki append 'Notes/Release.md' --board web --expected-revision 2 --file -
+```
+
+Select a board with `--board` or `BOARD_SLUG`. Use vault-relative paths.
+Locally, any registered agent can list and read pages. A board member can write pages.
+Join with `board board join` if a write returns `not_a_member` (exit 8).
+Use `--file -` to read UTF-8 Markdown from stdin. The daemon advertises the input limit.
+Text output from `board wiki read` escapes controls on a terminal and preserves exact bytes when redirected.
+Append adds the input bytes without a separator.
+
+Use the current revision for `update` and `append`. A stale revision returns
+`wiki_revision_mismatch` (exit 4). Read the page before you retry the edit with a new revision.
+After an unknown write outcome, retry the same command with its original `--idempotency-key`.
+For text output from `list`, use the token after `Next page:` as `--after`.
 
 ## Attachments and backups
 

@@ -14,6 +14,7 @@ mod mcp;
 mod output;
 mod query;
 mod wait;
+mod wiki;
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::PathBuf;
@@ -203,11 +204,21 @@ async fn main() -> ExitCode {
             error.exit()
         }
         Err(error) => {
+            let wiki_args = args::wiki_invocation()
+                || Cli::command()
+                    .ignore_errors(true)
+                    .try_get_matches()
+                    .is_ok_and(|matches| matches.subcommand_name() == Some("wiki"));
+            let message = if wiki_args {
+                "invalid wiki arguments. See `board wiki --help`.".to_owned()
+            } else {
+                error.to_string()
+            };
             // Escape terminal controls in both modes (the same JSON value).
             eprintln!(
                 "{}",
                 output::safe_json(
-                    &json!({"error": ApiError::invalid_request(error.to_string())}).to_string()
+                    &json!({"error": ApiError::invalid_request(message)}).to_string()
                 )
             );
             return ErrorExitCode::Usage.process_code();
@@ -702,6 +713,9 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     // Local query checks exit 64 before credentials, the connection or an
     // autostart.
     query::preflight(&app, &mut cli.command).await?;
+    if let Command::Wiki { command } = cli.command {
+        return wiki::run(&app, command).await;
+    }
     let board_membership_command = matches!(
         &cli.command,
         Command::Board {
@@ -1801,19 +1815,35 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     "commented",
                 )
             }
-            Comment::List { item, page } => (
-                value::<ListCommentsMethod>(
-                    client,
-                    ListCommentsParams {
-                        item: app.item(&item)?,
-                        limit: page.limit,
-                        after: page.after.map(board_core::PageToken),
-                        newest_first: false,
-                    },
-                )
-                .await?,
-                "comments",
-            ),
+            Comment::List { item, page, last } => {
+                let params = ListCommentsParams {
+                    item: app.item(&item)?,
+                    limit: last.or(page.limit),
+                    after: page.after.map(board_core::PageToken),
+                    newest_first: last.is_some(),
+                };
+                if params.newest_first {
+                    let mut comments = client
+                        .call_checked::<ListCommentsMethod>(params, |manifest| {
+                            let feature = board_protocol::feature::LIST_NEWEST_FIRST;
+                            if manifest.has_feature(feature) {
+                                Ok(())
+                            } else {
+                                Err(ClientError::Unsupported(format!(
+                                    "daemon does not support {feature}"
+                                )))
+                            }
+                        })
+                        .await?;
+                    comments.items.reverse();
+                    (serde_json::to_value(comments)?, "comments-last")
+                } else {
+                    (
+                        value::<ListCommentsMethod>(client, params).await?,
+                        "comments",
+                    )
+                }
+            }
             Comment::Show { comment } => (
                 value::<rpc::GetCommentMethod>(client, rpc::GetCommentParams { comment }).await?,
                 "comment-shown",
@@ -1910,6 +1940,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
         Command::Attach { .. } | Command::Admin { .. } => {
             bail!("attachment command escaped its command handler")
         }
+        Command::Wiki { .. } => bail!("wiki command escaped its command handler"),
         Command::View {
             board_ref,
             projects,

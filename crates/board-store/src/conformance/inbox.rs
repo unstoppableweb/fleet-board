@@ -47,6 +47,122 @@ async fn unread_topic_count(store: &dyn Store, agent: AgentId, topic: Topic) -> 
         .items
         .len())
 }
+
+/// Board notifications follow the store's configured access policy.
+pub async fn inbox_board_access_contract(
+    store: &dyn Store,
+    admin: &WriteCtx,
+    board: board_core::BoardId,
+    recipient: AgentId,
+) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    let actor = actor_id(admin)?;
+    let agent = board_core::AgentLookup::Id(recipient);
+    let agent_name = store.get_agent(&agent).await?.name;
+    let board_ref = board_core::BoardRef::Id(board);
+    let admin_target = Target::AdminBoard(board_ref.clone());
+    run(
+        actor,
+        "add_member",
+        admin_target.clone(),
+        store.add_member(admin, board, agent.clone(), None),
+    )
+    .await?;
+    let item = run(
+        actor,
+        "create_item",
+        Target::Board(board_ref),
+        store.create_item(
+            admin,
+            super::item_input(board, None, "Inbox access", Position::Bottom, None, None)?,
+            None,
+        ),
+    )
+    .await?
+    .value
+    .item;
+    let item_target = Target::Item(board_core::ItemRef::Id(item.id), None);
+    run(
+        actor,
+        "add_subscribers",
+        item_target.clone(),
+        store.add_subscribers(
+            admin,
+            item.id,
+            vec![recipient],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    let add_comment = |body| {
+        run(
+            actor,
+            "add_comment",
+            item_target.clone(),
+            store.add_comment(
+                admin,
+                item.id,
+                body,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            ),
+        )
+    };
+    let first = add_comment(CommentBody::parse("First comment")?)
+        .await?
+        .value
+        .comment
+        .id;
+    let removal = run(
+        actor,
+        "remove_member",
+        admin_target,
+        store.remove_member(admin, board, agent, false),
+    )
+    .await?;
+    let next = add_comment(CommentBody::parse("Next comment")?)
+        .await?
+        .value
+        .comment
+        .id;
+    let mention = add_comment(CommentBody::parse(&format!("For @{agent_name}"))?)
+        .await?
+        .value;
+    let inbox = store
+        .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let got_notice = |topic, id| {
+        inbox.items.iter().any(|message| {
+            message.topic == Some(topic)
+                && message.reference.as_ref().and_then(|r| r.comment) == Some(id)
+        })
+    };
+    assert!(got_notice(Topic::Comment, first));
+    assert!(inbox.items.iter().any(|message| {
+        message.topic == Some(Topic::MemberRemoved)
+            && removal
+                .events
+                .iter()
+                .any(|event| message.reference.as_ref().and_then(|r| r.seq) == Some(event.seq))
+    }));
+    assert_eq!(
+        got_notice(Topic::Comment, next),
+        !store.admin_grants_only(),
+        "fresh comment notice must follow current board access"
+    );
+    assert_eq!(
+        got_notice(Topic::Mentioned, mention.comment.id),
+        !store.admin_grants_only()
+    );
+    assert_eq!(
+        mention.mentions.mention_notices.is_empty(),
+        store.admin_grants_only()
+    );
+    Ok(())
+}
+
 async fn subscription_levels(
     store: &dyn Store,
     item: ItemId,

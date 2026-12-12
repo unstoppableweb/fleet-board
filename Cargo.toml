@@ -39,6 +39,9 @@ serde_path_to_error = "0.1.20"
 thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1.44"
+# The log facade the sync PostgreSQL client writes to; already in the lock.
+# Only board-store-postgres's tests read it.
+log = "0.4"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
 # Unicode data for the token guard (board-core::secret). Both are in the lock

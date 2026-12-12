@@ -77,7 +77,23 @@ struct Bucket {
     /// object replies.
     content_range: bool,
     meta_extra: bool,
+    /// Adds `crc32c` to object metadata and leaves it out of upload replies.
+    cross_projection: bool,
+    /// `x-goog-generation` values for media reads instead of the generation.
+    generation_header: Vec<String>,
+    /// The `Date` headers of bucket replies; none sends `DATE`.
+    dates: Vec<&'static str>,
+    /// Listing requests by kind: `list`, `versions` or `softDeleted`.
+    listings: HashMap<&'static str, u64>,
+    /// Pages of the `softDeleted` listing, by page index.
+    soft_pages: Vec<(u16, Value)>,
+    /// Makes a listing (`list`, `versions` or `softDeleted`) send only a
+    /// next page token: the same one when `true`, a new one when `false`.
+    stall: Option<(&'static str, bool)>,
 }
+
+/// The service time of the fixture; bucket times are before it.
+const DATE: &str = "Mon, 01 Jun 2026 00:00:00 GMT";
 
 /// Leaves a field out of the bucket metadata (JSON `null` is sent as is).
 const OMIT: &str = "<omit>";
@@ -225,15 +241,28 @@ fn precondition(query: &HashMap<String, String>) -> Option<u64> {
 
 /// An object reply with the fields that `query` names.
 fn meta(query: &HashMap<String, String>, name: &str, bytes: &[u8], generation: u64) -> Value {
-    let fields = query
-        .get("fields")
-        .expect("a JSON request names its fields");
+    let fields = query.get("fields").map(String::as_str);
+    let upload = match fields {
+        Some("name,generation,size") => false,
+        Some("name,generation,size,crc32c") => true,
+        other => panic!("unexpected object fields {other:?}"),
+    };
     let (generation, size) = (generation.to_string(), bytes.len().to_string());
     let mut meta = json!({ "name": name, "generation": generation, "size": size });
-    if fields.contains("crc32c") {
+    if upload {
         meta["crc32c"] = json!(board_blob::fixture_crc32c(bytes));
     }
     meta
+}
+
+/// Sends the other projection of an object reply.
+fn cross(meta: &mut Value) {
+    let crc32c = json!(board_blob::fixture_crc32c(b""));
+    if let Some(meta) = meta.as_object_mut()
+        && meta.remove("crc32c").is_none()
+    {
+        meta.insert("crc32c".to_owned(), crc32c);
+    }
 }
 
 /// A listing page; `nextPageToken` is left out on the last page.
@@ -262,8 +291,16 @@ async fn bucket_policy(
         query.contains_key("fields"),
         "a JSON request names its fields"
     );
-    let policy = state.lock().expect("bucket lock").policy.clone();
-    Json(bucket_metadata(policy.as_ref())).into_response()
+    let bucket = state.lock().expect("bucket lock");
+    let mut dates = HeaderMap::new();
+    for date in if bucket.dates.is_empty() {
+        &[DATE][..]
+    } else {
+        &bucket.dates[..]
+    } {
+        dates.append(header::DATE, date.parse().expect("date header"));
+    }
+    (dates, Json(bucket_metadata(bucket.policy.as_ref()))).into_response()
 }
 
 async fn upload(
@@ -310,6 +347,9 @@ async fn upload(
     if bucket.meta_extra {
         response["error"] = json!({ "code": 500 });
     }
+    if bucket.cross_projection {
+        cross(&mut response);
+    }
     Json(response).into_response()
 }
 
@@ -327,7 +367,17 @@ async fn read(
         return StatusCode::NOT_FOUND.into_response();
     };
     if query.get("alt").map(String::as_str) == Some("media") {
-        let header = [("x-goog-generation", generation.to_string())];
+        let mut header = HeaderMap::new();
+        if bucket.generation_header.is_empty() {
+            let value = generation.to_string().parse().expect("generation header");
+            header.insert("x-goog-generation", value);
+        }
+        for value in &bucket.generation_header {
+            header.append(
+                "x-goog-generation",
+                value.parse().expect("generation header"),
+            );
+        }
         if let Some(code) = bucket.media_status {
             let location = [(header::LOCATION, format!("/storage/v1/b/{BUCKET}/o/x"))];
             return (status(code), header, location, bytes.clone()).into_response();
@@ -354,6 +404,9 @@ async fn read(
         let mut response = meta(&query, &object, bytes, *generation);
         if bucket.meta_extra {
             response["error"] = json!({ "code": 500 });
+        }
+        if bucket.cross_projection {
+            cross(&mut response);
         }
         Json(response).into_response()
     }
@@ -390,7 +443,7 @@ async fn remove(
         return StatusCode::PRECONDITION_FAILED;
     }
     let (bytes, _) = bucket.objects.remove(&object).expect("checked object");
-    if bucket.republish_on_delete {
+    if std::mem::take(&mut bucket.republish_on_delete) {
         let generation = bucket.next_generation();
         bucket.objects.insert(object, (bytes, generation));
     }
@@ -415,8 +468,34 @@ async fn list(
         query.contains_key("fields"),
         "a JSON request names its fields"
     );
-    let bucket = state.lock().expect("bucket lock");
+    let mut bucket = state.lock().expect("bucket lock");
     let listed = |name: &str| query.get(name).is_some_and(|value| value == "true");
+    let kind = ["versions", "softDeleted"]
+        .into_iter()
+        .find(|kind| listed(kind))
+        .unwrap_or("list");
+    *bucket.listings.entry(kind).or_default() += 1;
+    if let Some((_, repeat)) = bucket.stall.filter(|(stalled, _)| *stalled == kind) {
+        let index: usize = token.parse().unwrap_or(0);
+        let next = if repeat {
+            "same".to_owned()
+        } else {
+            (index + 1).to_string()
+        };
+        return Json(json!({ "nextPageToken": next })).into_response();
+    }
+    if kind == "softDeleted" && !bucket.soft_pages.is_empty() {
+        // A token this fixture never sent (also an empty one) is refused.
+        let index = if query.contains_key("pageToken") {
+            token.parse().ok()
+        } else {
+            Some(0)
+        };
+        let Some((code, body)) = index.and_then(|index| bucket.soft_pages.get(index)) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return (status(*code), Json(body.clone())).into_response();
+    }
     if listed("versions") || listed("softDeleted") {
         if let (Some((code, body)), false) = (bucket.page2_error, token.is_empty()) {
             return (status(code), body).into_response();
@@ -586,6 +665,18 @@ async fn open_requires_permanent_erasure() {
         ("invalid", json!({ "defaultEventBasedHold": "false" })),
         ("invalid", json!({ "defaultEventBasedHold": null })),
         ("invalid", json!({ "timeCreated": "2025-02-31T00:00:00Z" })),
+        ("invalid", json!({ "timeCreated": "2026-06-01T00:00:01Z" })),
+        (
+            "invalid",
+            soft(
+                json!({ "retentionDurationSeconds": "0", "effectiveTime": "2026-06-02T00:00:00Z" }),
+            ),
+        ),
+        (
+            "invalid",
+            json!({ "iamConfiguration": ["enforced", { "enabled": true }] }),
+        ),
+        ("invalid", json!({ "versioning": [false] })),
         ("invalid", json!({ "extra": 1 })),
     ];
     for (expected, policy) in cases {
@@ -670,7 +761,7 @@ fn weak_access(prevention: &str, uniform: bool) -> Value {
 /// Soft delete turned off after the bucket was made, less than 90 days ago.
 fn recently_off() -> Value {
     json!({ "softDeletePolicy": { "retentionDurationSeconds": "0",
-        "effectiveTime": "2099-01-01T00:00:00Z" } })
+        "effectiveTime": "2026-05-01T00:00:00Z" } })
 }
 
 fn keeping_policies() -> [Value; 2] {
@@ -951,6 +1042,7 @@ async fn staged_bytes_stay_with_their_endpoint_and_bucket() -> Result<(), BlobEr
     let targets = [
         open_at(other.base.clone(), BUCKET).await?,
         open_at(server.base.clone(), OTHER_BUCKET).await?,
+        server.open("second").await,
     ];
     for target in targets {
         let mut body = b"bound to one bucket".as_slice();
@@ -969,13 +1061,14 @@ async fn staged_bytes_stay_with_their_endpoint_and_bucket() -> Result<(), BlobEr
 #[tokio::test]
 async fn publish_leaves_an_upload_that_fails_its_checks() -> Result<(), BlobError> {
     let hold = json!({ "defaultEventBasedHold": true });
-    for (fault, policy, extra, existing) in [
-        (Some("size"), None, false, false),
-        (Some("crc"), None, false, false),
-        (None, Some(hold.clone()), false, false),
-        (None, None, true, false),
+    for (fault, policy, reply, existing) in [
+        (Some("size"), None, "", false),
+        (Some("crc"), None, "", false),
+        (None, Some(hold.clone()), "", false),
+        (None, None, "extra", false),
+        (None, None, "cross", false),
         // The settings change while the bytes are reused (412).
-        (None, Some(hold), false, true),
+        (None, Some(hold), "", true),
     ] {
         let server = Server::start().await;
         let store = server.open("first").await;
@@ -984,7 +1077,8 @@ async fn publish_leaves_an_upload_that_fails_its_checks() -> Result<(), BlobErro
         }
         server.bucket().upload_fault = fault;
         server.bucket().policy_after_upload = policy;
-        server.bucket().meta_extra = extra;
+        server.bucket().meta_extra = reply == "extra";
+        server.bucket().cross_projection = reply == "cross";
         let mut body = b"checked after upload".as_slice();
         let staged = store.stage(&mut body, 64).await?;
         let key: BlobKey = format!("sha256/{}", staged.sha256()).parse()?;
@@ -1036,6 +1130,34 @@ async fn unexpected_statuses_fail_closed_without_the_token() -> Result<(), BlobE
         store.stat(&key).await.expect_err("no extra fields")
     ));
     server.bucket().meta_extra = false;
+    server.bucket().cross_projection = true;
+    errors.push(format!(
+        "{:?}",
+        store.stat(&key).await.expect_err("one projection")
+    ));
+    server.bucket().cross_projection = false;
+    // The real generation, with a sign or twice; and 0.
+    let real = generation.to_string();
+    for values in [
+        vec![format!("+{real}")],
+        vec![real.clone(), real],
+        vec!["0".to_owned()],
+    ] {
+        server.bucket().generation_header = values;
+        errors.push(format!(
+            "{:?}",
+            store.get(&key).await.expect_err("one generation")
+        ));
+    }
+    server.bucket().generation_header = Vec::new();
+    let before = server.bucket().requests;
+    let zero = store.delete_if_generation(&key, Generation::new(0)).await;
+    assert!(matches!(zero, Err(BlobError::Internal(_))), "{zero:?}");
+    assert_eq!(
+        server.bucket().requests,
+        before,
+        "no request for generation 0"
+    );
     server.bucket().delete_status = Some(202);
     let deleted = store.delete(&key).await;
     assert!(
@@ -1139,4 +1261,111 @@ async fn errors_never_carry_reader_or_transport_text() {
             "{text}"
         );
     }
+}
+
+#[tokio::test]
+async fn delete_many_erases_a_listed_key_once() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, _) = created(&store, b"listed twice").await?;
+    // A replacement made after the first delete stays.
+    server.bucket().republish_on_delete = true;
+    assert_eq!(store.delete_many(&[key.clone(), key.clone()]).await?, 1);
+    assert!(server.raw("first", &key).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_time_bounds_the_soft_delete_proof() -> Result<(), BlobError> {
+    // Off since 2000 is proven at the fixture time, not 14 days after it.
+    let long_off = json!({ "timeCreated": "1990-01-01T00:00:00Z", "softDeletePolicy":
+        { "retentionDurationSeconds": "0", "effectiveTime": "2000-01-01T00:00:00Z" } });
+    // Exactly 90 days before the fixture time is not proven; half a second
+    // more in the `Date` would be.
+    let cutoff = json!({ "timeCreated": "2026-01-01T00:00:00Z", "softDeletePolicy":
+        { "retentionDurationSeconds": "0", "effectiveTime": "2026-03-03T00:00:00Z" } });
+    let late = "Mon, 01 Jun 2026 00:00:00.5 GMT";
+    for (policy, dates) in [
+        (&long_off, vec!["Sat, 15 Jan 2000 00:00:00 GMT"]),
+        (&long_off, vec!["yesterday"]),
+        (&long_off, vec![DATE, DATE]),
+        (&long_off, vec![DATE, "Tue, 02 Jun 2026 00:00:00 GMT"]),
+        (&long_off, vec!["Tue, 01 Jun 2026 00:00:00 GMT"]),
+        (&cutoff, vec![late]),
+    ] {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, generation) = created(&store, b"service time").await?;
+        server.bucket().policy = Some(policy.clone());
+        server.bucket().dates.clone_from(&dates);
+        let deleted = store.delete_if_generation(&key, generation).await;
+        assert!(
+            matches!(deleted, Err(BlobError::Unavailable(_))),
+            "{dates:?}: {deleted:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn soft_deleted_pages() -> Result<(), BlobError> {
+    let required: Value = serde_json::from_str(REQUIRED_400).expect("error body");
+    let item = json!({ "items": [{ "name": "first/x", "generation": "1" }] });
+    let first = (200, json!({ "nextPageToken": "1" }));
+    // Each case: the pages, the expected outcome and the soft-deleted listings.
+    for (pages, erased, requests) in [
+        (vec![first.clone(), (200, json!({}))], true, 2),
+        (vec![first.clone(), (200, item)], false, 2),
+        (vec![first, (400, required)], false, 2),
+        // An empty or `null` token fails at once, with no second request.
+        (vec![(200, json!({ "nextPageToken": "" }))], false, 1),
+        (vec![(200, json!({ "nextPageToken": null }))], false, 1),
+    ] {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, generation) = created(&store, b"soft-deleted pages").await?;
+        server.bucket().soft_pages = pages.clone();
+        let deleted = store.delete_if_generation(&key, generation).await;
+        assert_eq!(deleted.is_ok(), erased, "{pages:?}: {deleted:?}");
+        assert_eq!(
+            server.bucket().listings["softDeleted"],
+            requests,
+            "{pages:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn listings_stop_without_progress() -> Result<(), BlobError> {
+    let limit = std::time::Duration::from_secs(60);
+    // A repeated token stops at the second page; new tokens at the page cap.
+    for (kind, repeat, requests) in [
+        ("list", true, 2),
+        ("list", false, 1000),
+        ("softDeleted", false, 1000),
+    ] {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, generation) = created(&store, b"no progress").await?;
+        server.bucket().stall = Some((kind, repeat));
+        let result = tokio::time::timeout(limit, async {
+            if kind == "list" {
+                store.list(None, 10).await.map(|_| ())
+            } else {
+                store
+                    .delete_if_generation(&key, generation)
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await
+        .expect("the listing stops");
+        assert!(
+            matches!(result, Err(BlobError::Unavailable(_))),
+            "{kind}: {result:?}"
+        );
+        assert_eq!(server.bucket().listings[kind], requests, "{kind}");
+    }
+    Ok(())
 }

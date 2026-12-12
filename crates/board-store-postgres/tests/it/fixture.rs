@@ -72,6 +72,8 @@ impl Workspace {
                      PERFORM pg_catalog.set_config('board_test.migrator_password', migrator_password, true); \
                      PERFORM pg_catalog.set_config('board_test.runtime_password', runtime_password, true); \
                  END $$; \
+                 ALTER ROLE {runtime} SET log_parameter_max_length = 0; \
+                 ALTER ROLE {runtime} SET log_parameter_max_length_on_error = 0; \
                  CREATE SCHEMA {schema} AUTHORIZATION {migrator}; \
                  SET LOCAL ROLE {migrator}; \
                  CREATE TABLE {schema}.migration_lock (); RESET ROLE; \
@@ -121,6 +123,25 @@ impl Workspace {
                 runtime = self.runtime,
             ))
             .map_err(safe("grant runtime access"))
+    }
+
+    /// Grants the runtime role the table writes that `PgStore` makes so far.
+    pub(crate) fn grant_store_access(&self) -> Result<(), String> {
+        self.grant_runtime_access()?;
+        self.migrator()?
+            .batch_execute(&format!(
+                "GRANT INSERT, UPDATE, DELETE ON {schema}.settings, {schema}.idempotency, \
+                     {schema}.board_members, {schema}.statuses, {schema}.instruction_revisions \
+                     TO {runtime};",
+                schema = self.schema,
+                runtime = self.runtime,
+            ))
+            .map_err(safe("grant store access"))
+    }
+
+    /// The server administrator's connection settings.
+    pub(crate) fn admin_config(&self) -> Config {
+        self.config.clone()
     }
 
     /// A connection as the server's administrator user.

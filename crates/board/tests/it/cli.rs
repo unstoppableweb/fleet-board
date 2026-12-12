@@ -4473,6 +4473,106 @@ fn comment_threads_reply_resolve_and_list_json() -> Result<()> {
     assert_eq!(again["changed"], false);
     let open = board.json(&["comment", "list", "web#1"])?;
     assert!(open["items"][0].get("resolved_at").is_none());
+    check_comment_list_last(&board)
+}
+
+fn check_comment_list_last(board: &Board) -> Result<()> {
+    board.json(&["-b", "web", "task", "create", "Long comment thread"])?;
+    let item = "web#2";
+    let empty = board.json(&["comment", "list", item, "--last", "3"])?;
+    assert_eq!(empty["items"], json!([]));
+    assert!(empty.get("next").is_none());
+
+    for n in 1..=100 {
+        board.json(&["comment", "add", item, &format!("Comment {n:03}")])?;
+    }
+    let root = board.json(&["comment", "add", item, "Comment 101"])?;
+    let root_id = root["comment"]["id"].as_str().context("root comment id")?;
+    board.json(&["comment", "add", item, "Comment 102"])?;
+    board.json(&["comment", "add", item, "Comment 103", "--reply-to", root_id])?;
+
+    let forward = board.json(&["comment", "list", item])?;
+    assert_eq!(
+        forward["items"].as_array().context("comment page")?.len(),
+        100
+    );
+    assert_eq!(forward["items"][0]["body"], "Comment 001");
+    assert_eq!(forward["items"][99]["body"], "Comment 100");
+    let later = forward["next"].as_str().context("newer page token")?;
+    let forward_text = String::from_utf8(board.output(&["comment", "list", item], 0)?.stdout)?;
+    assert!(forward_text.starts_with("Newer comments exist."));
+    let final_text = String::from_utf8(
+        board
+            .output(&["comment", "list", item, "--after", later], 0)?
+            .stdout,
+    )?;
+    assert!(final_text.contains("Comment 103"));
+    assert!(!final_text.contains("Newer comments exist."));
+
+    let latest = board.json(&["comment", "list", item, "--last", "3"])?;
+    let final_page = board.json(&["comment", "list", item, "--after", later])?;
+    assert_eq!(latest["items"], final_page["items"]);
+    assert_eq!(latest["cursor"], final_page["cursor"]);
+    let older = latest["next"].as_str().context("older page token")?;
+    let previous = board.json(&["comment", "list", item, "--last", "3", "--after", older])?;
+    assert_eq!(
+        previous["items"]
+            .as_array()
+            .context("older comment page")?
+            .as_slice(),
+        &forward["items"].as_array().context("comment page")?[97..],
+    );
+    let latest_text = String::from_utf8(
+        board
+            .output(&["comment", "list", item, "--last", "3"], 0)?
+            .stdout,
+    )?;
+    let mut lines = latest_text.lines();
+    for body in ["Comment 101", "Comment 102"] {
+        assert!(lines.next().context("comment line")?.ends_with(body));
+    }
+    let reply = lines.next().context("reply line")?;
+    let labeled_reply = format!("(reply to {root_id}): Comment 103");
+    assert!(
+        reply.ends_with(&labeled_reply),
+        "missing parent ID: {reply}"
+    );
+    assert!(lines.next().context("older page hint")?.contains("--last"));
+
+    let reply_only = String::from_utf8(
+        board
+            .output(&["comment", "list", item, "--last", "1"], 0)?
+            .stdout,
+    )?;
+    assert!(
+        reply_only
+            .lines()
+            .next()
+            .context("reply line")?
+            .ends_with(&labeled_reply),
+        "missing parent ID when the root is outside the page"
+    );
+
+    for flags in [
+        &["--last", "0"][..],
+        &["--last", "501"],
+        &["--last", "3", "--limit", "2"],
+    ] {
+        let mut args = vec!["comment", "list", item];
+        args.extend_from_slice(flags);
+        board.output(&args, 64)?;
+    }
+
+    let _proxy = TestProxy::start(board.home.path(), ProxyMode::NoNewestFirst)?;
+    let out = board.output(&["--json", "comment", "list", item, "--last", "3"], 1)?;
+    let refused: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(refused["error"]["code"], "unsupported");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .context("unsupported message")?
+            .ends_with("daemon does not support list.newest_first")
+    );
     Ok(())
 }
 
@@ -4486,6 +4586,176 @@ fn assert_golden(name: &str, value: &Value) -> Result<()> {
     }
     assert_eq!(actual, fs::read_to_string(&path)?, "{name}");
     Ok(())
+}
+
+#[test]
+fn wiki_cli_json_golden_and_exit_codes() -> Result<()> {
+    const PATH: &str = "Notes/café 100%.md";
+    let board = Board::new()?;
+    let cli = board.cli();
+    cli.with_identity_env(
+        &["agent", "register", "test"],
+        None,
+        None,
+        0,
+        &[("BOARD_WIKI_MAX_PAGE_BYTES", "64")],
+    )?;
+    board.json(&["board", "create", "web"])?;
+    board.json(&["agent", "register", "outsider"])?;
+    let create = ["-b", "web", "wiki", "create", PATH, "--file", "-"];
+    let created = board.json_with_stdin(&create, b"# Draft\n")?;
+    let id = created["id"].as_str().context("wiki page id")?;
+    board.output(&create, 4)?;
+    board.json_with_stdin(
+        &["-b", "web", "wiki", "create", "Second.md", "--file", "-"],
+        "before\u{202e}after".as_bytes(),
+    )?;
+    let redirected = board.output(&["--json", "-b", "web", "wiki", "read", "Second.md"], 0)?;
+    assert!(String::from_utf8(redirected.stdout)?.contains("before\u{202e}after"));
+
+    let source = board.home.path().join("input.md");
+    fs::write(&source, b"# Release\r\n")?;
+    let source = source.to_str().context("wiki input path")?;
+    let updated = board.json(&[
+        "-b",
+        "web",
+        "wiki",
+        "update",
+        id,
+        "--expected-revision",
+        "1",
+        "--file",
+        source,
+    ])?;
+    let append = [
+        "-b",
+        "web",
+        "wiki",
+        "append",
+        PATH,
+        "--expected-revision",
+        "2",
+        "--file",
+        "-",
+        "--idempotency-key",
+        "release-append",
+    ];
+    let appended = board.json_with_stdin(&append, b"Done\ttext")?;
+    let replay = board.json_with_stdin(&append, b"Done\ttext")?;
+    assert_eq!(appended["cursor"], replay["cursor"]);
+
+    let list_args = ["-b", "web", "wiki", "list", "--limit", "1"];
+    let list = board.json_as("outsider", &list_args)?;
+    let next = list["next"].as_str().context("next wiki page")?;
+    let second = board.json_as(
+        "outsider",
+        &["-b", "web", "wiki", "list", "--limit", "1", "--after", next],
+    )?;
+    assert_eq!(second["items"][0]["path"], "Second.md");
+    assert!(second.get("next").is_none());
+    let read = board.json_as("outsider", &["-b", "web", "wiki", "read", PATH])?;
+    let raw = board.output_as_with_env(
+        "outsider",
+        &["wiki", "read", PATH],
+        0,
+        &[("BOARD_SLUG", "web")],
+    )?;
+    assert_eq!(raw.stdout, b"# Release\r\nDone\ttext");
+
+    let stale = [
+        "--json",
+        "-b",
+        "web",
+        "wiki",
+        "append",
+        PATH,
+        "--expected-revision",
+        "2",
+        "--file",
+        "-",
+    ];
+    let conflict = board.output(&stale, 4)?;
+    let error: Value = serde_json::from_slice(&conflict.stderr)?;
+    assert_eq!(
+        error["error"]["details"]["reason"],
+        "wiki_revision_mismatch"
+    );
+    assert_eq!(error["error"]["details"]["current_revision"], 3);
+    let refused = board.output_as("outsider", &stale, 8)?;
+    let error: Value = serde_json::from_slice(&refused.stderr)?;
+    assert_eq!(error["error"]["details"]["reason"], "not_a_member");
+    assert!(error["error"]["details"].get("current_revision").is_none());
+
+    let long_board = format!("--board={PATH}");
+    let short_board = format!("-b{PATH}");
+    for (args, code) in [
+        (vec!["--board", PATH, "wiki", "list"], 64),
+        (vec![&long_board, "wiki", "list"], 64),
+        (vec![&short_board, "wiki", "list"], 64),
+        (vec!["help", "wiki", PATH], 64),
+        (vec!["-b", "web", "wiki", "read", "private-missing.md"], 5),
+        (
+            vec!["-b", "web", "wiki", "read", "../private-missing.md"],
+            64,
+        ),
+        (
+            vec!["-b", "web", "wiki", "read", PATH, "private-missing.md"],
+            64,
+        ),
+        (
+            vec![
+                "-b",
+                "web",
+                "wiki",
+                "update",
+                PATH,
+                "--expected-revision",
+                "2",
+                "--file",
+                "-",
+            ],
+            64,
+        ),
+        (
+            vec![
+                "-b",
+                "web",
+                "wiki",
+                "create",
+                PATH,
+                "--file",
+                "private-missing.md",
+            ],
+            64,
+        ),
+        (vec!["wiki", "list"], 64),
+    ] {
+        let failed = board.output(&args, code)?;
+        let error = String::from_utf8(failed.stderr)?;
+        assert!(!error.contains(PATH));
+        assert!(!error.contains("private-missing.md"));
+        assert_eq!(failed.stdout.len(), 0);
+    }
+    let other_command = board.output(&[&long_board, "task", "show", "wiki"], 64)?;
+    assert!(String::from_utf8(other_command.stderr)?.contains(PATH));
+    let mut unknown_board_create = create;
+    unknown_board_create[1] = "absent";
+    let too_large =
+        cli.with_identity_stdin(&unknown_board_create, Some("test"), &[b'a'; 65], 64)?;
+    let error: Value = serde_json::from_slice(&too_large.stderr)?;
+    assert_eq!(error["error"]["message"], "wiki input exceeds 64 bytes");
+    fs::write(source, [b'a'; 65])?;
+    let too_large = board.output(&["-b", "web", "wiki", "create", PATH, "--file", source], 64)?;
+    let error: Value = serde_json::from_slice(&too_large.stderr)?;
+    assert_eq!(error["error"]["message"], "wiki input exceeds 64 bytes");
+    let invalid = cli.with_identity_stdin(&create, Some("test"), &[0xff], 64)?;
+    let error: Value = serde_json::from_slice(&invalid.stderr)?;
+    assert_eq!(error["error"]["message"], "wiki input must be UTF-8");
+    assert_golden(
+        "wiki-cli.json",
+        &json!({"list":list,"read":read,"created":created,"updated":updated,
+               "appended":appended,"replayed":replay}),
+    )
 }
 
 /// `comment edit`, `revisions`, `react`, `unreact`, `reactions`,
@@ -7392,6 +7662,8 @@ enum ProxyMode {
     /// Removes the `comment.if_version` feature from the hello, as a boardd
     /// older than the feature does.
     NoCommentIfVersion,
+    /// Removes the `list.newest_first` feature from the hello.
+    NoNewestFirst,
     /// Acts as a newer boardd whose filter grammar has a field and an op
     /// that this CLI does not know: `FUTURE_TERM`, `FUTURE_OP_TERM` and
     /// `FUTURE_KEY_OP_TERM` go out of each request, a `parse_filter` result
@@ -7511,6 +7783,7 @@ impl TestProxy {
         let socket = home.join(match &mode {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
+            ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
@@ -7844,6 +8117,7 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
+        ProxyMode::NoNewestFirst => Some("list.newest_first"),
         ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents

@@ -10,25 +10,28 @@
 //! bucket without enforced public access prevention and uniform bucket-level
 //! access, so objects stay private with no object ACLs. Each JSON request
 //! names its `fields`, and each reply must match a strict type: an unknown
-//! field, a `null` or a missing required field is `Unavailable`. The backend
+//! field, a `null`, a missing required field or an array where an object
+//! belongs is `Unavailable`. Create a production bucket with soft delete off:
+//! turned off later, it blocks deletes for up to 90 days. The backend
 //! logs nothing, and its errors carry fixed text only: never the bearer
 //! token, a URL, a response body or the text of an I/O error.
 
 use std::{
+    collections::HashSet,
     fmt, io,
     net::{IpAddr, Ipv4Addr},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use futures::stream;
 use reqwest::{
     Client, RequestBuilder, Response, StatusCode,
-    header::{CONTENT_RANGE, CONTENT_TYPE},
+    header::{CONTENT_RANGE, CONTENT_TYPE, DATE},
 };
 use serde::{
     Deserialize, Deserializer,
-    de::{self, DeserializeOwned, IgnoredAny},
+    de::{self, DeserializeOwned, IgnoredAny, Visitor},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -78,13 +81,13 @@ const BUCKET_FIELDS: &str = "timeCreated,defaultEventBasedHold,versioning/enable
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct BucketReply {
     time_created: String,
-    iam_configuration: Iam,
+    iam_configuration: Obj<Iam>,
     #[serde(default, deserialize_with = "present")]
-    soft_delete_policy: Option<SoftDelete>,
+    soft_delete_policy: Option<Obj<SoftDelete>>,
     #[serde(default, deserialize_with = "present")]
-    retention_policy: Option<RetentionPolicy>,
+    retention_policy: Option<Obj<RetentionPolicy>>,
     #[serde(default, deserialize_with = "present")]
-    versioning: Option<Switch>,
+    versioning: Option<Obj<Switch>>,
     #[serde(default, deserialize_with = "present")]
     default_event_based_hold: Option<bool>,
 }
@@ -93,7 +96,7 @@ struct BucketReply {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Iam {
     public_access_prevention: String,
-    uniform_bucket_level_access: Switch,
+    uniform_bucket_level_access: Obj<Switch>,
 }
 
 #[derive(Deserialize)]
@@ -119,17 +122,27 @@ struct RetentionPolicy {
     is_locked: Option<bool>,
 }
 
-/// Object metadata (`name,generation,size`) or an upload reply (also `crc32c`).
+/// Object metadata for `fields=name,generation,size`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ObjectReply {
+struct ObjectMeta {
     name: String,
-    #[serde(deserialize_with = "decimal")]
-    generation: u64,
+    #[serde(deserialize_with = "generation")]
+    generation: Generation,
     #[serde(deserialize_with = "decimal")]
     size: u64,
-    #[serde(default, deserialize_with = "present")]
-    crc32c: Option<String>,
+}
+
+/// An upload reply for `fields=name,generation,size,crc32c`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadReply {
+    name: String,
+    #[serde(deserialize_with = "generation")]
+    generation: Generation,
+    #[serde(deserialize_with = "decimal")]
+    size: u64,
+    crc32c: String,
 }
 
 /// One listing page; `items` and `nextPageToken` may be omitted, never `null`.
@@ -141,7 +154,7 @@ struct ObjectReply {
 )]
 struct Page<T> {
     #[serde(default, deserialize_with = "present")]
-    items: Option<Vec<T>>,
+    items: Option<Vec<Obj<T>>>,
     #[serde(default, deserialize_with = "present")]
     next_page_token: Option<String>,
 }
@@ -157,8 +170,8 @@ struct Named {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Version {
     name: String,
-    #[serde(deserialize_with = "decimal")]
-    generation: u64,
+    #[serde(deserialize_with = "generation")]
+    generation: Generation,
     /// Set on a noncurrent version that versioning keeps.
     #[serde(default, deserialize_with = "present")]
     time_deleted: Option<String>,
@@ -168,14 +181,14 @@ struct Version {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ErrorReply {
-    error: ErrorBody,
+    error: Obj<ErrorBody>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ErrorBody {
     code: u16,
-    errors: Vec<ErrorEntry>,
+    errors: Vec<Obj<ErrorEntry>>,
     #[serde(default, deserialize_with = "present", rename = "message")]
     _message: Option<String>,
     #[serde(default, deserialize_with = "present", rename = "status")]
@@ -194,6 +207,74 @@ struct ErrorEntry {
     _location_type: Option<String>,
     #[serde(default, deserialize_with = "present", rename = "location")]
     _location: Option<String>,
+}
+
+/// A JSON object read into `T`; an array or any other form fails.
+struct Obj<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Obj<T> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        T::deserialize(ObjectOnly(input)).map(Obj)
+    }
+}
+
+impl<T> std::ops::Deref for Obj<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Reads a struct only from a JSON object. A derived struct otherwise also
+/// accepts a positional array.
+struct ObjectOnly<D>(D);
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for ObjectOnly<D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, D::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+        enum identifier ignored_any
+    }
+}
+
+/// Follows listing page tokens: at most `MAX_PAGES` pages, and a token seen
+/// before means that the listing makes no progress. It keeps a SHA-256 of
+/// each token, so its memory stays fixed whatever the token size.
+#[derive(Default)]
+struct Pages {
+    seen: HashSet<[u8; 32]>,
+}
+
+impl Pages {
+    /// Returns the token of the next page, or `None` after the last page.
+    fn follow(&mut self, next: Option<String>) -> Result<Option<String>, BlobError> {
+        let Some(token) = next else {
+            return Ok(None);
+        };
+        if self.seen.len() + 1 >= MAX_PAGES {
+            return Err(unavailable("the listing has too many pages"));
+        }
+        if !self.seen.insert(Sha256::digest(token.as_bytes()).into()) {
+            return Err(unavailable("the listing repeated a page token"));
+        }
+        Ok(Some(token))
+    }
 }
 
 impl GcsBlobStore {
@@ -244,9 +325,13 @@ impl GcsBlobStore {
         if response.status() != StatusCode::OK {
             return Err(status_error(response.status()));
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
+        // The service's own time, never the local clock, bounds the proof.
+        let mut dates = response.headers().get_all(DATE).iter();
+        let now = match (dates.next(), dates.next()) {
+            (Some(date), None) => date.to_str().ok().and_then(http_date_nanos),
+            _ => None,
+        }
+        .ok_or_else(|| unavailable("blob storage did not report one valid time"))?;
         bucket_settings(&parse(response).await?, now)
     }
 
@@ -322,30 +407,22 @@ impl GcsBlobStore {
             ("versions", "true"),
             ("fields", fields),
         ];
-        let mut token: Option<String> = None;
-        for page in 0..=MAX_PAGES {
-            if page == MAX_PAGES {
-                return Err(unavailable("the kept-copy listing has too many pages"));
-            }
+        let (mut pages, mut token) = (Pages::default(), None::<String>);
+        loop {
             let (items, next) = self.list_page::<Version>(&query, token.as_deref()).await?;
             // Every item must be well formed, before the name is compared.
             for item in &items {
                 let deleted = item.time_deleted.as_deref();
-                if item.name.is_empty()
-                    || item.generation == 0
-                    || deleted.is_some_and(|time| unix_nanos(time).is_none())
-                {
+                if item.name.is_empty() || deleted.is_some_and(|time| unix_nanos(time).is_none()) {
                     return Err(unavailable("blob storage sent an invalid version"));
                 }
-                if item.name == name
-                    && (deleted.is_some() || generation.is_some_and(|g| g.get() == item.generation))
-                {
+                if item.name == name && (deleted.is_some() || generation == Some(item.generation)) {
                     return Err(kept());
                 }
             }
-            match next {
-                Some(next) => token = Some(next),
-                None => break,
+            token = pages.follow(next)?;
+            if token.is_none() {
+                break;
             }
         }
         let query = [
@@ -353,8 +430,8 @@ impl GcsBlobStore {
             ("softDeleted", "true"),
             ("fields", "nextPageToken,items(name,generation)"),
         ];
-        let mut token: Option<String> = None;
-        for _ in 0..MAX_PAGES {
+        let (mut pages, mut token) = (Pages::default(), None::<String>);
+        loop {
             let response = self.list_response(&query, token.as_deref()).await?;
             // A bucket without a soft delete policy refuses this listing.
             // That proves no kept copy only if soft delete was off long
@@ -372,12 +449,11 @@ impl GcsBlobStore {
             if !items.is_empty() {
                 return Err(kept());
             }
-            match next {
-                Some(next) => token = Some(next),
-                None => return Ok(()),
+            token = pages.follow(next)?;
+            if token.is_none() {
+                return Ok(());
             }
         }
-        Err(unavailable("the kept-copy listing has too many pages"))
     }
 
     /// Deletes the live generation of `key` with a fence, then proves
@@ -410,13 +486,12 @@ impl GcsBlobStore {
             StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
             status => return Err(retryable(status_error(status))),
         }
-        let generation = response
-            .headers()
-            .get("x-goog-generation")
-            .and_then(|value| value.to_str().ok()?.parse().ok())
-            .filter(|generation| *generation > 0)
-            .map(Generation::new)
-            .ok_or_else(|| unavailable("blob storage did not report a generation"))?;
+        let mut values = response.headers().get_all("x-goog-generation").iter();
+        let generation = match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok().and_then(parse_generation),
+            _ => None,
+        }
+        .ok_or_else(|| unavailable("blob storage did not report one generation"))?;
         let (stat, current) = self.stat_generation(key).await?;
         if current != generation
             || response.headers().contains_key(CONTENT_RANGE)
@@ -550,12 +625,8 @@ impl BlobStore for GcsBlobStore {
             }
             status => return Err(retryable(status_error(status))),
         }
-        let reply: ObjectReply = parse(response).await?;
-        if reply.name != name
-            || reply.generation == 0
-            || reply.size != size
-            || reply.crc32c != Some(crc32c)
-        {
+        let reply: UploadReply = parse(response).await?;
+        if reply.name != name || reply.size != size || reply.crc32c != crc32c {
             return Err(unavailable(
                 "the upload reply does not match the staged bytes",
             ));
@@ -563,7 +634,7 @@ impl BlobStore for GcsBlobStore {
         self.check_permanent_erasure().await.map_err(retryable)?;
         Ok(PublishOutcome::Created {
             blob,
-            generation: Generation::new(reply.generation),
+            generation: reply.generation,
         })
     }
 
@@ -618,8 +689,8 @@ impl BlobStore for GcsBlobStore {
             StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
             status => return Err(retryable(status_error(status))),
         }
-        let reply: ObjectReply = parse(response).await?;
-        if reply.name != self.object_name(key) || reply.generation == 0 {
+        let reply: ObjectMeta = parse(response).await?;
+        if reply.name != self.object_name(key) {
             return Err(unavailable("blob storage sent invalid object metadata"));
         }
         // shortcut: no modification time, so the collector's age check never
@@ -628,7 +699,7 @@ impl BlobStore for GcsBlobStore {
             size: reply.size,
             modified: None,
         };
-        Ok((stat, Generation::new(reply.generation)))
+        Ok((stat, reply.generation))
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
@@ -640,6 +711,12 @@ impl BlobStore for GcsBlobStore {
         key: &BlobKey,
         generation: Generation,
     ) -> Result<DeleteOutcome, BlobError> {
+        // No delete goes out for a generation that no object can have.
+        if generation.get() == 0 {
+            return Err(BlobError::Internal(
+                "blob generation 0 is invalid".to_owned(),
+            ));
+        }
         let mut url = self.object_url(key);
         url.query_pairs_mut()
             .append_pair("ifGenerationMatch", &generation.to_string());
@@ -657,8 +734,11 @@ impl BlobStore for GcsBlobStore {
     }
 
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
+        // A key listed twice is erased once: a second pass would delete a
+        // replacement made after the first.
+        let mut seen = HashSet::new();
         let mut removed = 0_u64;
-        for key in keys {
+        for key in keys.iter().filter(|key| seen.insert(*key)) {
             if self.erase(key).await? == DeleteOutcome::Deleted {
                 removed += 1;
             }
@@ -671,7 +751,7 @@ impl BlobStore for GcsBlobStore {
         let prefix = format!("{workspace_prefix}sha256/");
         let start = after.map(|key| self.object_name(key));
         let mut keys: Vec<BlobKey> = Vec::new();
-        let mut page_token: Option<String> = None;
+        let (mut pages, mut page_token) = (Pages::default(), None::<String>);
         let max_results = limit.saturating_add(1).to_string();
         let mut query = vec![
             ("prefix", prefix.as_str()),
@@ -698,9 +778,9 @@ impl BlobStore for GcsBlobStore {
                     })
                     .filter(|key| after.is_none_or(|after| key > after)),
             );
-            match next {
-                Some(token) => page_token = Some(token),
-                None => break,
+            page_token = pages.follow(next)?;
+            if page_token.is_none() {
+                break;
             }
         }
         keys.truncate(limit as usize);
@@ -776,6 +856,19 @@ fn decimal<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
     text.parse().map_err(de::Error::custom)
 }
 
+/// Reads a generation (see `parse_generation`).
+fn generation<'de, D: Deserializer<'de>>(input: D) -> Result<Generation, D::Error> {
+    parse_generation(&String::deserialize(input)?)
+        .ok_or_else(|| de::Error::custom("not a generation"))
+}
+
+/// The one generation parser: decimal digits only, no sign, greater than 0.
+fn parse_generation(text: &str) -> Option<Generation> {
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let value: u64 = digits.then(|| text.parse().ok()).flatten()?;
+    (value > 0).then_some(Generation::new(value))
+}
+
 /// Reads a count that Cloud Storage sends as a decimal string or a number.
 fn count<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
     match Value::deserialize(input)? {
@@ -793,7 +886,9 @@ fn unavailable(message: &str) -> BlobError {
 /// Reads a JSON reply into a strict type; any other form is `Unavailable`.
 async fn parse<T: DeserializeOwned>(response: Response) -> Result<T, BlobError> {
     let body = bounded_body(response, MAX_REPLY).await?;
-    serde_json::from_slice(&body).map_err(|_| unavailable("blob storage sent an invalid reply"))
+    serde_json::from_slice::<Obj<T>>(&body)
+        .map(|reply| reply.0)
+        .map_err(|_| unavailable("blob storage sent an invalid reply"))
 }
 
 /// Reads a 200 listing page. An empty page token is invalid.
@@ -807,7 +902,11 @@ async fn page_of<T: DeserializeOwned>(
     if page.next_page_token.as_deref() == Some("") {
         return Err(unavailable("blob storage sent an empty page token"));
     }
-    Ok((page.items.unwrap_or_default(), page.next_page_token))
+    let items = page.items.unwrap_or_default();
+    Ok((
+        items.into_iter().map(|item| item.0).collect(),
+        page.next_page_token,
+    ))
 }
 
 fn size_mismatch() -> io::Error {
@@ -840,7 +939,7 @@ async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>, B
 /// without a soft delete policy: code 400 with exactly one error, of reason
 /// `SoftDeletePolicyRequired`, in the strict error form.
 fn soft_delete_policy_required(body: &[u8]) -> bool {
-    serde_json::from_slice::<ErrorReply>(body).is_ok_and(|reply| {
+    serde_json::from_slice::<Obj<ErrorReply>>(body).is_ok_and(|reply| {
         reply.error.code == 400
             && matches!(&reply.error.errors[..], [entry] if entry.reason == "SoftDeletePolicyRequired")
     })
@@ -850,10 +949,16 @@ fn soft_delete_policy_required(body: &[u8]) -> bool {
 /// private. Returns whether soft delete is proven off for any object that
 /// the bucket can still hold: the policy is present with a zero duration, and
 /// it took effect no later than the bucket's creation or more than 90 days
-/// (the longest retention) before `now`, in nanoseconds since 1970.
+/// (the longest retention) before `now`, the service time in nanoseconds
+/// since 1970. `now` has whole seconds, so it is a lower bound; a time a
+/// second or more after it is in the future and fails.
 fn bucket_settings(bucket: &BucketReply, now: u128) -> Result<bool, BlobError> {
-    let created = unix_nanos(&bucket.time_created)
-        .ok_or_else(|| unavailable("blob storage sent an invalid bucket time"))?;
+    let time = |text: &str| {
+        unix_nanos(text)
+            .filter(|time| *time < now + 1_000_000_000)
+            .ok_or_else(|| unavailable("blob storage sent an invalid or future bucket time"))
+    };
+    let created = time(&bucket.time_created)?;
     let refuse = |message: &str| {
         Err(BlobError::Internal(format!(
             "the blob storage bucket {message}"
@@ -885,24 +990,57 @@ fn bucket_settings(bucket: &BucketReply, now: u128) -> Result<bool, BlobError> {
     let Some(policy) = &bucket.soft_delete_policy else {
         return Ok(false);
     };
-    let effective = unix_nanos(&policy.effective_time)
-        .ok_or_else(|| unavailable("blob storage sent an invalid soft delete time"))?;
+    let effective = time(&policy.effective_time)?;
     Ok(effective <= created || now.saturating_sub(effective) > MAX_SOFT_DELETE_NANOS)
 }
 
-/// Parses an RFC 3339 UTC time (`YYYY-MM-DDTHH:MM:SS`, an optional fraction
-/// of 1 to 9 digits, and `Z` or `+00:00`) from 1970 on as nanoseconds,
-/// checking the calendar.
+/// Parses an IMF-fixdate HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`) as
+/// nanoseconds: whole seconds only, and a weekday that matches the date.
+fn http_date_nanos(text: &str) -> Option<u128> {
+    let (weekday, date) = text.split_once(", ")?;
+    let parts: Vec<&str> = date.split(' ').collect();
+    let [day, month, year, time, "GMT"] = parts[..] else {
+        return None;
+    };
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = months.iter().position(|name| *name == month)? + 1;
+    if time.len() != 8 {
+        return None;
+    }
+    let nanos = unix_nanos(&format!("{year}-{month:02}-{day}T{time}Z"))?;
+    // 1 January 1970 was a Thursday.
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let day_of_week = usize::try_from(nanos / 86_400_000_000_000 % 7).ok()?;
+    (weekdays[day_of_week] == weekday).then_some(nanos)
+}
+
+/// Parses an RFC 3339 time (`YYYY-MM-DDTHH:MM:SS`, an optional fraction of 1
+/// to 9 digits, and `Z` or an offset `+HH:MM` or `-HH:MM`) from 1970 UTC on
+/// as nanoseconds, checking the calendar.
 fn unix_nanos(text: &str) -> Option<u128> {
-    let text = text
-        .strip_suffix('Z')
-        .or_else(|| text.strip_suffix("+00:00"))?;
-    let (date, time) = text.split_once('T')?;
-    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
     let number = |part: &str, length: usize| {
         let digits = part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit());
         digits.then(|| part.parse::<u64>().ok()).flatten()
     };
+    let (text, offset) = if let Some(text) = text.strip_suffix('Z') {
+        (text, 0_i128)
+    } else {
+        let (text, zone) = text.split_at_checked(text.len().checked_sub(6)?)?;
+        let sign = match zone.as_bytes() {
+            [b'+', .., b':', _, _] => 1,
+            [b'-', .., b':', _, _] => -1,
+            _ => return None,
+        };
+        let (hours, minutes) = (number(zone.get(1..3)?, 2)?, number(zone.get(4..)?, 2)?);
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        (text, sign * i128::from(hours * 3_600 + minutes * 60))
+    };
+    let (date, time) = text.split_once('T')?;
+    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
     let (mut date, mut time) = (date.splitn(3, '-'), time.splitn(3, ':'));
     let (year, month, day) = (
         number(date.next()?, 4)?,
@@ -951,7 +1089,8 @@ fn unix_nanos(text: &str) -> Option<u128> {
     let era_day = year % 400 * 365 + year % 400 / 4 - year % 400 / 100;
     let days = year / 400 * 146_097 + era_day + (153 * month + 2) / 5 + day - 1 - 719_468;
     let nanos: u128 = format!("{fraction:0<9}").parse().ok()?;
-    Some(u128::from(days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000_000_000 + nanos)
+    let local = i128::from(days * 86_400 + hour * 3_600 + minute * 60 + second);
+    Some(u128::try_from(local - offset).ok()? * 1_000_000_000 + nanos)
 }
 
 /// The `crc32c` value that Cloud Storage reports for `bytes`, for fixtures.
@@ -1028,10 +1167,71 @@ fn transport(error: reqwest::Error) -> BlobError {
 #[cfg(test)]
 mod tests {
     use super::{
-        BucketReply, bucket_settings, crc32c_base64, soft_delete_policy_required, unix_nanos,
+        BucketReply, Generation, Obj, ObjectMeta, Page, UploadReply, Version, bucket_settings,
+        crc32c_base64, http_date_nanos, parse_generation, soft_delete_policy_required, unix_nanos,
         validate_bucket, validate_endpoint,
     };
     use serde_json::json;
+
+    #[test]
+    fn replies_are_objects_with_one_strict_generation_parser() {
+        let meta = |body: &[u8]| serde_json::from_slice::<Obj<ObjectMeta>>(body).is_ok();
+        assert!(meta(br#"{"name":"n","generation":"7","size":"1"}"#));
+        for body in [
+            &br#"["n","7","1"]"#[..],
+            br#"{"name":"n","name":"n","generation":"7","size":"1"}"#,
+            br#"{"name":"n","generation":"7","size":"1","crc32c":"AAAAAA=="}"#,
+            br#"{"name":"n","generation":"0","size":"1"}"#,
+            br#"{"name":"n","generation":"+7","size":"1"}"#,
+        ] {
+            assert!(!meta(body), "{}", String::from_utf8_lossy(body));
+        }
+        let upload = br#"{"name":"n","generation":"7","size":"1"}"#;
+        assert!(serde_json::from_slice::<Obj<UploadReply>>(upload).is_err());
+        let iam =
+            json!({ "timeCreated": "2026-01-01T00:00:00Z", "iamConfiguration": ["enforced"] });
+        assert!(serde_json::from_value::<Obj<BucketReply>>(iam).is_err());
+        let page = json!({ "items": [["n", "7"]] });
+        assert!(serde_json::from_value::<Obj<Page<Version>>>(page).is_err());
+        let error = br#"{"error":[400,[["SoftDeletePolicyRequired"]]]}"#;
+        assert!(!soft_delete_policy_required(error));
+        assert_eq!(parse_generation("12").map(Generation::get), Some(12));
+        for text in ["", "0", "+1", "-1", " 1", "1.0", "18446744073709551616"] {
+            assert_eq!(parse_generation(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn offsets_and_http_dates() {
+        let same = |offset: &str, utc: &str| {
+            assert!(unix_nanos(offset).is_some());
+            assert_eq!(unix_nanos(offset), unix_nanos(utc), "{offset}");
+        };
+        same("2024-03-01T00:30:00+01:00", "2024-02-29T23:30:00Z");
+        same("2023-12-31T20:00:00.5-05:00", "2024-01-01T01:00:00.5Z");
+        same("2024-02-28T23:15:00-00:45", "2024-02-29T00:00:00Z");
+        for text in [
+            "2024-03-01T00:00:00+24:00",
+            "2024-03-01T00:00:00+01:60",
+            "2024-03-01T00:00:00+0100",
+            "2024-03-01T00:00:00*01:00",
+            "1970-01-01T00:30:00+01:00",
+        ] {
+            assert_eq!(unix_nanos(text), None, "{text}");
+        }
+        let date = http_date_nanos("Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(date, unix_nanos("1994-11-06T08:49:37Z"));
+        for text in [
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37.5 GMT",
+            "Mon, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT ",
+            "x",
+        ] {
+            assert_eq!(http_date_nanos(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn soft_delete_policy_required_needs_one_exact_error() {
@@ -1078,7 +1278,6 @@ mod tests {
             "2024-03-01T00:60:00Z",
             "2024-03-01T00:00:60Z",
             "2024-03-01 00:00:00Z",
-            "2024-03-01T00:00:00+01:00",
             "2024-03-01T00:00:00.Z",
             "2024-03-01T00:00:00.1234567890Z",
             "1969-12-31T23:59:59Z",
@@ -1087,14 +1286,21 @@ mod tests {
         }
         assert_eq!(crc32c_base64(b"123456789"), "4waSgw==");
         let now = at("2026-06-01T00:00:00Z");
-        let clear = |created: &str, effective: &str| {
+        let settings = |created: &str, effective: &str| {
             let bucket: BucketReply = serde_json::from_value(json!({ "timeCreated": created,
                 "softDeletePolicy": { "retentionDurationSeconds": 0, "effectiveTime": effective },
                 "iamConfiguration": { "publicAccessPrevention": "enforced",
                     "uniformBucketLevelAccess": { "enabled": true } } }))
             .expect("valid settings");
-            bucket_settings(&bucket, now).expect("accepted")
+            bucket_settings(&bucket, now)
         };
+        let clear =
+            |created: &str, effective: &str| settings(created, effective).expect("accepted");
+        // A time in the future of the service time fails, also when both are equal.
+        let future = "2026-06-01T00:00:01Z";
+        assert!(settings(future, "2026-01-01T00:00:00Z").is_err());
+        assert!(settings(future, future).is_err());
+        assert!(settings("2026-01-01T00:00:00Z", "2026-06-01T00:00:00.999Z").is_ok());
         // Off since creation, compared to the nanosecond.
         assert!(clear(
             "2026-05-01T00:00:00.900Z",
