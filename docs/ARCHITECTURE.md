@@ -2537,19 +2537,13 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  Hosted downloads also sample the settled grant generation before the
-  first row read. Membership removal, board deletion, item moves between
-  boards, token rotation and agent disable advance the grant fence before
-  commit. The final membership read follows the credential lookup. When
-  the grant generation changes, the download checks the grant and credential
-  again before handing off headers or more bytes. An unsettled fence can
-  return a retryable error or end the stream. Unchanged generations need no
-  store read per chunk.
-  For both modes, each chunk checks `started` after its read and
-  before it goes to hyper; when it changed, the body ends short of its
-  `Content-Length`. An attachment delete without a comment delete does not
-  change the generation: one that commits after the row read is a
-  delivered copy.
+  Hosted downloads register a watch for the caller, board, item and
+  attachment before the final credential and membership reads. Relevant
+  writes flag the watch before they commit. If the flag changes during
+  those reads, the download checks access again before handing off headers.
+  After handoff, each chunk checks the flag in memory. A flagged watch or
+  revoked credential ends the body before the next chunk. Local downloads
+  still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload
   that the delete rewrote (`deliveries.batch_data`). Each channel checks
@@ -2606,7 +2600,7 @@ bytes. A follow-up change closes these open paths:
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
   RPC and upload replies have one, above).
-- **An open download after a revocation.** A download body that already
+- **An open local download after a revocation.** A local download body that already
   streams checks only `started` at each chunk: a revocation of the
   caller's credential does not end it. An attachment delete without a
   comment delete does not end it either (above).

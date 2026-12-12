@@ -902,9 +902,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         RedactionGeneration::default()
     }
 
-    /// Fences buffered hosted reads when a write can revoke read access.
-    fn membership_revocation_generation(&self) -> RedactionGeneration {
-        RedactionGeneration::default()
+    /// Watches for changes that can revoke a hosted attachment read.
+    /// Register before checking access. A relevant write sets the flag
+    /// before commit. Dropping the last reference ends the watch.
+    async fn watch_attachment_grant(
+        &self,
+        agent: AgentId,
+        attachment: &Attachment,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+        let _ = (agent, attachment);
+        Err(hosted_read_unavailable())
     }
 
     /// Reads a claimed delivery batch again by its key, with the payload as

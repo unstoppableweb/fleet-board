@@ -2059,13 +2059,9 @@ pub(crate) fn find_items(
     member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate()?;
-    let (mut base, mut base_values) = find_source(query)?;
-    if let Some(member) = member {
-        if let Some(board) = query.prefer_board {
-            db::require_board_member(conn, board, member)?;
-        }
-        base.push_str(" AND EXISTS(SELECT 1 FROM board_members m WHERE m.board_id=i.board_id AND m.agent_id=?)");
-        base_values.push(member.to_string().into());
+    let (base, base_values, rank_order) = find_source(query, member)?;
+    if let Some((board, member)) = query.prefer_board.zip(member) {
+        db::require_board_member(conn, board, member)?;
     }
     let activity_sort = query.sort == ItemSort::Activity;
     let limit = usize::try_from(request.limit).map_err(db::invalid)?;
@@ -2141,11 +2137,11 @@ pub(crate) fn find_items(
             }
             (None, None) => {}
         }
-        sql.push_str(if activity_sort {
-            " ORDER BY (i.owner_active_at IS NULL),COALESCE(i.owner_active_at,9223372036854775807),i.id LIMIT ?"
+        if activity_sort {
+            sql.push_str(" ORDER BY (i.owner_active_at IS NULL),COALESCE(i.owner_active_at,9223372036854775807),i.id LIMIT ?");
         } else {
-            " ORDER BY i.board_id,i.number LIMIT ?"
-        });
+            sql.push_str(rank_order);
+        }
         // Without a title every row matches, so a pass reads only what the
         // page still needs; a title search reads up to the rest of its budget.
         let wanted = match budget {
@@ -2240,7 +2236,11 @@ pub(crate) fn find_items(
 /// criterion, then the activity order or the owner-state index, then the
 /// pull-request selector. The ninth column says whether a row passes the
 /// criteria not already in `WHERE`.
-fn find_source(query: &FindItemsQuery) -> Result<(String, Vec<Value>)> {
+pub(crate) fn find_source(
+    query: &FindItemsQuery,
+    member: Option<AgentId>,
+) -> Result<(String, Vec<Value>, &'static str)> {
+    let rank = " ORDER BY i.board_id,i.number LIMIT ?";
     let stale = query.active_before;
     let activity_sort = query.sort == ItemSort::Activity;
     let search = &query.search;
@@ -2276,7 +2276,18 @@ fn find_source(query: &FindItemsQuery) -> Result<(String, Vec<Value>)> {
         if let Some(kind) = query.kind {
             values.push(db::enum_text(&kind)?.into());
         }
-        return Ok((format!("{card},({filter}) FROM items i WHERE 1=1"), values));
+        if let Some(member) = member {
+            values.push(member.to_string().into());
+            let sql = format!(
+                "{card},({filter}) FROM board_members bm INDEXED BY board_members_agent CROSS JOIN items i ON i.board_id=bm.board_id WHERE bm.agent_id=?"
+            );
+            return Ok((sql, values, " ORDER BY bm.board_id,i.number LIMIT ?"));
+        }
+        return Ok((
+            format!("{card},({filter}) FROM items i WHERE 1=1"),
+            values,
+            rank,
+        ));
     }
     let card = format!("{card},1");
     let card = card.as_str();
@@ -2315,7 +2326,11 @@ fn find_source(query: &FindItemsQuery) -> Result<(String, Vec<Value>)> {
         sql.push_str(" AND i.kind=?");
         values.push(db::enum_text(&kind)?.into());
     }
-    Ok((sql, values))
+    if let Some(member) = member {
+        sql.push_str(" AND EXISTS(SELECT 1 FROM board_members m WHERE m.board_id=i.board_id AND m.agent_id=?)");
+        values.push(member.to_string().into());
+    }
+    Ok((sql, values, rank))
 }
 
 /// Lists current mentions by save time, deduplicating repeated occurrences in

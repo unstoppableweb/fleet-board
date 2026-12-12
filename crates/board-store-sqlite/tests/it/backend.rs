@@ -1297,8 +1297,8 @@ fn clear_event_answers_is_idempotent() {
     assert!(plain_map.get("answers").is_none());
 }
 
-#[test]
-fn item_searches_use_their_lookup_indexes() -> TestResult {
+#[tokio::test]
+async fn item_searches_use_their_lookup_indexes() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("search-plan.db");
     let store = SqliteStore::open(&path)?;
@@ -1430,6 +1430,34 @@ fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{name} search did not use {index}: {plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "{name} search sorts: {plan}");
+    }
+    let reader = fixture_actor(&store, "title-reader", 22, 10).await?;
+    let member = reader.id().ok_or("missing reader")?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
+    scoped_fixture_board(&store, &admin, "title-private").await?;
+    for granted in [false, true] {
+        if granted {
+            store
+                .add_member(&admin, board, board_core::AgentLookup::Id(member), None)
+                .await?;
+        }
+        let plan = test_support::hosted_title_plan(&connection, member)?;
+        assert!(plan[0].contains("board_members_agent"), "{plan:?}");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH i ") && step.contains("(board_id=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN i ")),
+            "{plan:?}"
+        );
     }
     drop(store);
     Ok(())

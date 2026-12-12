@@ -4106,7 +4106,7 @@ impl Store for SqliteStore {
                     params![digest.as_bytes().as_slice(), id.to_string()],
                 )
                 .map_err(db::error)?;
-            m.revokes_credentials = true;
+            m.revoked_agents.push(id);
             m.emit(
                 None,
                 None,
@@ -4253,8 +4253,22 @@ impl Store for SqliteStore {
         self.redaction.read()
     }
 
-    fn membership_revocation_generation(&self) -> board_store::RedactionGeneration {
-        self.membership_revocation.read()
+    async fn watch_attachment_grant(
+        &self,
+        agent: AgentId,
+        attachment: &board_core::Attachment,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
+        let mut watches = self.attachment_watches.lock().await;
+        watches.retain(|(_, watch)| watch.strong_count() > 0);
+        let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scope = crate::AttachmentScope(
+            agent,
+            attachment.board_id,
+            attachment.item_id,
+            attachment.id,
+        );
+        watches.push((scope, Arc::downgrade(&watch)));
+        Ok(watch)
     }
     async fn delivery_batch(&self, key: &str) -> Result<Option<board_store::DeliveryBatch>> {
         let key = key.to_owned();
@@ -8250,7 +8264,7 @@ fn disable_agent(
     }
     agent.state = board_core::AgentState::Disabled;
     save_agent(m.conn, &agent)?;
-    m.revokes_credentials = true;
+    m.revoked_agents.push(id);
     crate::delivery::cancel_agent(m.conn, id, m.ctx.now)?;
     release_owned_items(m, id, None, false, HandOffReason::AgentDisabled, detail)?;
     // Phase 10: a board left without an active admin promotes its

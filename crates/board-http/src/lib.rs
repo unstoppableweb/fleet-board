@@ -26,8 +26,8 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -889,7 +889,7 @@ enum LastCheck {
     Download {
         generation: u64,
         attachment: AttachmentId,
-        membership: Option<Arc<AtomicU64>>,
+        membership: Option<Arc<DownloadGrant>>,
     },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
@@ -946,23 +946,17 @@ async fn last_check(
             attachment,
             ref membership,
         } => {
-            let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
             if membership.is_none() {
+                let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
                 state.board.read_attachment(attachment, &actor).await?;
                 if let Some(gate) = &state.egress {
                     gate.row_held().await;
                 }
-            }
-            if let Some(authentication) = identity {
-                state.board.still_valid(authentication).await?;
-            }
-            if membership.is_some() {
-                state.board.read_attachment(attachment, &actor).await?;
-                if let Some(gate) = &state.egress {
-                    gate.row_held().await;
+                if let Some(authentication) = identity {
+                    state.board.still_valid(authentication).await?;
                 }
             }
-            Some(generation)
+            membership.is_none().then_some(generation)
         }
         LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
         LastCheck::Credential => None,
@@ -991,14 +985,15 @@ async fn last_check(
         gate.at_credential_read().await;
     }
     if let LastCheck::Download {
-        attachment,
-        membership: Some(ref expected),
+        membership: Some(ref grant),
         ..
     } = check
-        && store.membership_revocation_generation().started != expected.load(Ordering::Relaxed)
     {
         let auth = identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-        refresh_download_grant(&state.board, auth, attachment, expected).await?;
+        check_download_grant(state, auth, grant).await?;
+        if !grant.valid() {
+            return Err(download_grant_busy());
+        }
     }
     let (refused, pending) = credential_answers(&check, identity);
     if let Some(refusal) = refused {
@@ -1016,14 +1011,6 @@ async fn last_check(
     }
     if let Some(pending) = pending {
         return Err(pending);
-    }
-    if let LastCheck::Download {
-        membership: Some(ref expected),
-        ..
-    } = check
-        && store.membership_revocation_generation().started != expected.load(Ordering::Relaxed)
-    {
-        return Err(download_grant_busy());
     }
     if overtaken {
         return Err(ApiError::unavailable(
@@ -1317,9 +1304,8 @@ async fn download_attachment(
     let store = state.board.store();
     let hosted = state.board.hosted_read_member(&actor).is_some();
     let mut runs = 0;
-    let (attachment, object, generation, membership) = loop {
+    let (attachment, object, generation) = loop {
         let generation = store.redaction_generation().finished;
-        let membership = hosted.then(|| store.membership_revocation_generation().finished);
         let (attachment, object) = match state.board.download_attachment(id, &actor).await {
             Ok(download) => download,
             Err(error) => return api_error(error),
@@ -1332,60 +1318,47 @@ async fn download_attachment(
         {
             return api_error(error);
         }
-        let stable_grant = membership
-            .is_none_or(|expected| store.membership_revocation_generation().started == expected);
-        if stable_grant && store.redaction_generation().started == generation {
-            break (attachment, object, generation, membership);
+        if hosted || store.redaction_generation().started == generation {
+            break (attachment, object, generation);
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {
             return api_error(ApiError::unavailable(
-                "attachment access changed while the download started; request it again",
+                "a delete committed while the download started; request it again",
                 true,
             ));
         }
         board_daemon::hub::settled_generation(store.as_ref()).await;
-        if !stable_grant {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
     };
 
     let disposition = format!(
         "attachment; filename*=UTF-8''{}",
         encode_rfc5987_filename(attachment.name.as_str())
     );
-    let membership = membership.map(|expected| Arc::new(AtomicU64::new(expected)));
+    let membership = hosted.then(|| {
+        Arc::new(DownloadGrant {
+            initial: attachment.clone(),
+            watch: OnceLock::new(),
+        })
+    });
     let chunks = {
-        let board = Arc::clone(&state.board);
+        let store = Arc::clone(store);
         let gate = state.egress.clone();
         let authentication = identity.0.filter(|_| hosted).map(Arc::new);
         let membership = membership.clone();
         ReaderStream::new(object.reader).take_while(move |_| {
-            let board = Arc::clone(&board);
+            let store = Arc::clone(&store);
             let gate = gate.clone();
             let authentication = authentication.clone();
             let membership = membership.clone();
             async move {
-                let store = board.store();
-                if let Some((authentication, expected)) = authentication.zip(membership) {
+                if let Some((authentication, grant)) = authentication.zip(membership) {
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    if store.membership_revocation_generation().started
-                        != expected.load(Ordering::Relaxed)
-                        && refresh_download_grant(&board, &authentication, id, &expected)
-                            .await
-                            .is_err()
-                    {
-                        return false;
-                    }
-                    if authentication.refusal().is_some()
-                        || mcp::expired(authentication.agent.expires_at)
-                        || store.membership_revocation_generation().started
-                            != expected.load(Ordering::Relaxed)
-                    {
-                        return false;
-                    }
+                    return authentication.refusal().is_none()
+                        && !mcp::expired(authentication.agent.expires_at)
+                        && grant.valid();
                 }
                 store.redaction_generation().started == generation
             }
@@ -1430,25 +1403,51 @@ async fn download_attachment(
     response
 }
 
-async fn refresh_download_grant(
-    board: &Board,
+#[derive(Debug)]
+struct DownloadGrant {
+    initial: board_core::Attachment,
+    watch: OnceLock<Arc<AtomicBool>>,
+}
+
+impl DownloadGrant {
+    fn valid(&self) -> bool {
+        self.watch
+            .get()
+            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    }
+}
+
+async fn check_download_grant(
+    state: &HttpState,
     auth: &Authenticated,
-    attachment: AttachmentId,
-    expected: &AtomicU64,
+    grant: &DownloadGrant,
 ) -> Result<(), ApiError> {
-    let store = board.store();
+    let mut attachment = grant.initial.clone();
+    let store = state.board.store();
     for _ in 0..RPC_REDACTION_RUNS {
-        let fence = store.membership_revocation_generation();
-        if fence.settled() {
-            board.still_valid(auth).await?;
-            let row = board.read_attachment(attachment, &auth.actor()).await;
-            if store.membership_revocation_generation().started == fence.finished {
-                row?;
-                expected.store(fence.finished, Ordering::Relaxed);
-                return Ok(());
-            }
+        let flag = store
+            .watch_attachment_grant(auth.agent.id, &attachment)
+            .await
+            .map_err(map_store_error)?;
+        state.board.still_valid(auth).await?;
+        let live = state
+            .board
+            .read_attachment(attachment.id, &auth.actor())
+            .await;
+        if let Some(gate) = &state.egress {
+            gate.row_held().await;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        if flag.load(Ordering::Acquire) {
+            continue;
+        }
+        let live = live?.value;
+        if live.board_id == attachment.board_id {
+            return grant
+                .watch
+                .set(flag)
+                .map_err(|_| ApiError::internal("download already checked"));
+        }
+        attachment = live;
     }
     Err(download_grant_busy())
 }

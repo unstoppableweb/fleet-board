@@ -2071,7 +2071,10 @@ impl Board {
                         member,
                     )
                     .await
-                    .map_err(|error| map_read_error(member, error, "board"))?;
+                    .map_err(|error| match error {
+                        StoreError::NotFound { what: "agent" } => map_store_error(error),
+                        error => map_read_error(member, error, "board"),
+                    })?;
                 let ids: Vec<AgentId> = page.items.iter().map(|agent| agent.id).collect();
                 let readable = self.delivery_readable(&ctx.actor, &ids).await?;
                 for agent in &mut page.items {
@@ -3999,7 +4002,12 @@ impl Board {
                         .get_description_revision(item, params.revision)
                         .await
                 }
-                .map_err(|error| map_read_error(member, error, "item"))?;
+                .map_err(|error| match error {
+                    StoreError::NotFound {
+                        what: "description revision",
+                    } => map_store_error(error),
+                    error => map_read_error(member, error, "item"),
+                })?;
                 value(&revision.value)
             }
             RequestBody::PurgeDescriptionRevisions(params) => {

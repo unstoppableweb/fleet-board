@@ -19,14 +19,16 @@ mod stats;
 pub mod token_pass;
 mod wiki;
 
-use board_core::{Cursor, Event, StoreId, Timestamp};
+use board_core::{
+    AgentId, AttachmentId, BoardId, Cursor, Event, EventBody, ItemId, StoreId, Timestamp,
+};
 use board_store::{StoreError, WriteCtx, Written};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -207,10 +209,62 @@ struct Outcome {
     replayed: bool,
     /// The writer truncates the WAL after this job's commit.
     checkpoint: bool,
-    revokes_credentials: bool,
+    revoked_agents: Vec<board_core::AgentId>,
     /// The redaction generation `started` right after this job's commit
     /// (the writer sets it).
     generation: u64,
+}
+
+type AttachmentWatches = tokio::sync::Mutex<Vec<(AttachmentScope, Weak<AtomicBool>)>>;
+
+#[derive(Debug, Clone, Copy)]
+struct AttachmentScope(AgentId, BoardId, ItemId, AttachmentId);
+
+#[derive(Clone, Copy)]
+enum AttachmentRevocation {
+    Agent(AgentId),
+    Grant(AgentId, BoardId),
+    Board(BoardId),
+    Item(ItemId),
+    Attachment(AttachmentId),
+}
+
+impl AttachmentRevocation {
+    fn matches(self, AttachmentScope(agent, board, item, attachment): AttachmentScope) -> bool {
+        match self {
+            Self::Agent(id) => id == agent,
+            Self::Grant(id, source) => id == agent && source == board,
+            Self::Board(id) => id == board,
+            Self::Item(id) => id == item,
+            Self::Attachment(id) => id == attachment,
+        }
+    }
+}
+
+impl Outcome {
+    fn attachment_revocations(&self) -> impl Iterator<Item = AttachmentRevocation> + '_ {
+        use AttachmentRevocation as Revoke;
+        self.revoked_agents
+            .iter()
+            .copied()
+            .map(Revoke::Agent)
+            .chain(self.events.iter().filter_map(|event| match &event.body {
+                EventBody::MemberLeft {
+                    board_id, agent, ..
+                } => Some(Revoke::Grant(agent.id, *board_id)),
+                EventBody::BoardDeleted { board_id } => Some(Revoke::Board(*board_id)),
+                EventBody::ItemBoardChanged {
+                    item,
+                    departure: true,
+                    ..
+                } => Some(Revoke::Item(item.id)),
+                EventBody::ItemDeleted { item_id, .. } => Some(Revoke::Item(*item_id)),
+                EventBody::AttachmentRemoved { attachment, .. } => {
+                    Some(Revoke::Attachment(attachment.id))
+                }
+                _ => None,
+            }))
+    }
 }
 
 /// SQLite implementation of the backend-neutral storage contract.
@@ -255,7 +309,7 @@ pub struct SqliteStore {
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
-    pub(crate) membership_revocation: Arc<RedactionCounters>,
+    attachment_watches: Arc<AttachmentWatches>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
@@ -331,8 +385,8 @@ impl SqliteStore {
         let commit_probe = writer_probe.clone();
         let redaction = Arc::new(RedactionCounters::default());
         let writer_redaction = Arc::clone(&redaction);
-        let membership_revocation = Arc::new(RedactionCounters::default());
-        let writer_membership_revocation = Arc::clone(&membership_revocation);
+        let attachment_watches = Arc::new(AttachmentWatches::default());
+        let writer_attachment_watches = Arc::clone(&attachment_watches);
         let mut writer_compaction = Compaction {
             path: path.to_owned(),
             hooks: Arc::clone(&compaction),
@@ -365,7 +419,7 @@ impl SqliteStore {
                     &inbox_publisher,
                     &writer_probe,
                     &writer_redaction,
-                    &writer_membership_revocation,
+                    &writer_attachment_watches,
                     &writer_grants,
                     writer_truncate,
                     writer_compaction,
@@ -396,7 +450,7 @@ impl SqliteStore {
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
             redaction,
-            membership_revocation,
+            attachment_watches,
             #[cfg(feature = "test-support")]
             compaction,
         })
@@ -595,7 +649,7 @@ impl SqliteStore {
                         inbox_events: vec![],
                         replayed: true,
                         checkpoint: false,
-                        revokes_credentials: false,
+                        revoked_agents: Vec::new(),
                         generation: 0,
                     });
                 }
@@ -617,7 +671,7 @@ impl SqliteStore {
                 mention_notices: Vec::new(),
                 replayed: false,
                 checkpoint: false,
-                revokes_credentials: false,
+                revoked_agents: Vec::new(),
             };
             let value = f(&mut mutation)
                 .and_then(|value| serde_json::to_value(value).map_err(db::json_error));
@@ -665,7 +719,7 @@ impl SqliteStore {
                 inbox_events: mutation.inbox_events,
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
-                revokes_credentials: mutation.revokes_credentials,
+                revoked_agents: mutation.revoked_agents,
                 generation: 0,
             };
             db::remember(
@@ -729,7 +783,7 @@ fn writer_loop(
     inbox_feed: &broadcast::Sender<Arc<board_core::InboxEvent>>,
     commit_probe: &CommitProbeSlot,
     redaction: &RedactionCounters,
-    membership_revocation: &RedactionCounters,
+    attachment_watches: &AttachmentWatches,
     admin_grants_only: &AtomicBool,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
@@ -849,29 +903,24 @@ fn writer_loop(
                 .started
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let revoking = replies.iter().any(|(_, result)| {
-            result.as_ref().is_ok_and(|outcome| {
-                outcome.revokes_credentials
-                    || outcome.events.iter().any(|event| {
-                        matches!(
-                            event.body,
-                            board_core::EventBody::MemberLeft { .. }
-                                | board_core::EventBody::BoardDeleted { .. }
-                                | board_core::EventBody::ItemBoardChanged { .. }
-                        )
-                    })
-            })
-        });
-        if revoking {
-            membership_revocation.started.fetch_add(1, Ordering::SeqCst);
+        let revocations: Vec<_> = replies
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().ok())
+            .flat_map(Outcome::attachment_revocations)
+            .collect();
+        // Registration waits for this commit before its first read.
+        let fence = (!revocations.is_empty()).then(|| attachment_watches.blocking_lock());
+        if let Some(watches) = &fence {
+            for (scope, watch) in watches.iter() {
+                if revocations.iter().any(|change| change.matches(*scope))
+                    && let Some(watch) = watch.upgrade()
+                {
+                    watch.store(true, Ordering::Release);
+                }
+            }
         }
         let committed = conn.execute_batch("COMMIT");
-        if revoking {
-            membership_revocation.finished.store(
-                membership_revocation.started.load(Ordering::SeqCst),
-                Ordering::SeqCst,
-            );
-        }
+        drop(fence);
         if redacting {
             redaction.finished.store(
                 redaction.started.load(std::sync::atomic::Ordering::SeqCst),
@@ -1399,6 +1448,26 @@ fn truncate_wal(conn: &Connection) -> bool {
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support {
+    /// Returns the plan of a hosted title search using its production SQL.
+    pub fn hosted_title_plan(
+        conn: &rusqlite::Connection,
+        member: board_core::AgentId,
+    ) -> Result<Vec<String>, board_store::StoreError> {
+        let query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+            title: Some(board_core::TitleQuery::parse("match").map_err(crate::db::invalid)?),
+            ..Default::default()
+        });
+        let (sql, mut values, order) = crate::queries::find_source(&query, Some(member))?;
+        values.push(10_i64.into());
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}{order}"))
+            .map_err(crate::db::error)?;
+        stmt.query_map(rusqlite::params_from_iter(values), |row| row.get(3))
+            .map_err(crate::db::error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(crate::db::error)
+    }
+
     pub use crate::budget::{Probe, Step};
     pub use crate::queries::activity_sql_without_extra_filters as activity_sql;
     /// The wait lookup statement used by the plan test.

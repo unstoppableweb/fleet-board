@@ -3670,17 +3670,31 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
             assert!(reply["error"]["details"].is_null());
         }
     }
-    for (board, status, message) in [
-        (
-            "z-shared",
-            StatusCode::NOT_FOUND,
-            "label; run board label create not found",
-        ),
-        ("a-private", StatusCode::NOT_FOUND, "board not found"),
-    ] {
-        let params = json!({"board":board,"kind":"task","label":"unknown-label"});
-        let reply = expect(status, "list_items", params).await?;
-        assert_eq!(reply["error"]["message"], message);
+    for board in ["z-shared", "a-private", "absent-board"] {
+        let granted = board == "z-shared";
+        let list = json!({"board":board,"kind":"task","label":"unknown-label"});
+        let agents = json!({"board":board,"parent":"unknown-parent"});
+        let revision = json!({"item":format!("{board}#1"),"revision":99});
+        for (method, params, access, missing) in [
+            ("list_items", list, "board", "label; run board label create"),
+            ("list_agents", agents, "board", "agent"),
+            (
+                "get_description_revision",
+                revision,
+                "item",
+                "description revision",
+            ),
+        ] {
+            let reply = expect(StatusCode::NOT_FOUND, method, params).await?;
+            let subject = if granted { missing } else { access };
+            assert_eq!(
+                reply["error"]["message"],
+                format!("{subject} not found"),
+                "{method}"
+            );
+            assert_eq!(reply["error"]["code"], "not_found");
+            assert!(reply["error"]["details"].is_null());
+        }
     }
     for blocked in [true, false] {
         let list = json!({"board":"z-shared","kind":"task","blocked":blocked});
@@ -3874,18 +3888,13 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     assert!(reply["error"]["details"].is_null());
 
     setup("add_member", membership("z-shared")).await?;
+    setup("add_member", membership("a-private")).await?;
     let (held, release) = gate.hold_next_body_read();
     let (response, permits) =
         tokio::join!(tokio::time::timeout(response_timeout, download()), async {
             tokio::time::timeout(handoff, held).await??;
-            let generation = || h.board.store().membership_revocation_generation();
-            let current = generation();
             read("update_agent", json!({"display_name":"Scope Reader"})).await?;
-            assert_eq!(
-                generation(),
-                current,
-                "profile update changed the download fence"
-            );
+            setup("remove_member", membership("a-private")).await?;
             let hold = board_store_sqlite::test_support::hold_read_permits(&h.sqlite);
             let permits = tokio::time::timeout(handoff, hold).await??;
             let _ = release.send(());
@@ -3894,8 +3903,9 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     let permits = permits?;
     let response = response??;
     assert_eq!(response.status(), StatusCode::OK);
-    let body =
-        tokio::time::timeout(Duration::from_secs(3), response.into_body().collect()).await??;
+    let body = tokio::time::timeout(Duration::from_secs(3), response.into_body().collect())
+        .await?
+        .map_err(|_| "unrelated grant removal interrupted the download")?;
     assert_eq!(body.to_bytes(), download_bytes);
     drop(permits);
 

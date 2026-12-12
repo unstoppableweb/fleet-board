@@ -656,13 +656,16 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     };
     update().await?;
     let admin = context(store.as_ref(), 16).await?;
-    let before = store.membership_revocation_generation().finished;
+    let watch = store.watch_attachment_grant(member, &attachment).await?;
+    let other_watch = store
+        .watch_attachment_grant(subscriber, &attachment)
+        .await?;
+    assert!(!watch.load(Ordering::Acquire));
     store
         .remove_member(&admin, source, AgentLookup::Id(member), false)
         .await?;
-    let after = store.membership_revocation_generation();
-    assert!(after.finished > before);
-    assert_eq!(after.started, after.finished);
+    assert!(watch.load(Ordering::Acquire));
+    assert!(!other_watch.load(Ordering::Acquire));
     assert_opaque(
         &store.get_comment_for_member(comment, member).await,
         "comment",

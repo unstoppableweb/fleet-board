@@ -1804,7 +1804,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
             .transpose()?,
         replayed: true,
         checkpoint: false,
-        revokes_credentials: false,
+        revoked_agents: Vec::new(),
         generation: 0,
     }))
 }
@@ -1836,7 +1836,7 @@ pub(crate) struct Mutation<'a> {
     /// transaction, and the writer truncates the WAL after the commit and
     /// compacts the store later.
     pub(crate) checkpoint: bool,
-    pub(crate) revokes_credentials: bool,
+    pub(crate) revoked_agents: Vec<AgentId>,
 }
 
 #[derive(Clone, Copy)]
