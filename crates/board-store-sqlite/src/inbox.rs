@@ -2,8 +2,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use board_core::{
-    AgentId, Cursor, EventTag, InboxEvent, InboxEventBody, Message, MessageId, MessageKind, Seq,
-    Settings, Timestamp, Topic,
+    AgentId, BoardId, Cursor, EventTag, InboxEvent, InboxEventBody, Message, MessageId,
+    MessageKind, Seq, Settings, Timestamp, Topic,
 };
 use board_store::{InboxCounts, InboxFilter, InboxPage, MessageSent, SendMessage, StoreError};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
@@ -532,8 +532,21 @@ fn cancel_superseded_digest_deliveries(
     crate::delivery::cancel_message(conn, message, now)
 }
 
+fn has_notice_board_access(m: &Mutation<'_>, board: BoardId, recipient: AgentId) -> Result<bool> {
+    Ok(!m.admin_grants_only || db::is_board_member(m.conn, board, recipient)?)
+}
+
 pub(crate) fn admit_notification(m: &mut Mutation<'_>, mut message: Message) -> Result<()> {
     let agent = message.recipient;
+    if message.topic != Some(Topic::MemberRemoved)
+        && let Some(board) = message
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.board)
+        && !has_notice_board_access(m, board, agent)?
+    {
+        return Ok(());
+    }
     if regular_unread(m.conn, agent)? < UNREAD_LIMIT {
         return insert(m, &mut message);
     }
@@ -1064,7 +1077,10 @@ pub(crate) fn notify_event(
     if let Some(item) = &mention_item {
         let mut sent_in_event = 0_u64;
         for (recipient, agent) in mention_recipients {
-            if Some(recipient) == event.actor || !active_agents.contains(&recipient) {
+            if Some(recipient) == event.actor
+                || !active_agents.contains(&recipient)
+                || !has_notice_board_access(m, board_id, recipient)?
+            {
                 continue;
             }
             let notice = mention_notice_status(m, event, item.id, recipient, sent_in_event)?;
