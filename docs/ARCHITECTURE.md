@@ -3114,8 +3114,9 @@ appends `comment_revisions_purged` when it removed anything.
   {"reason": "snapshot_required", "cursor": "<current>"}`) and closes; the
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
+  Board event requests accept up to 200 selectors per list, including repeats.
   Hosted read scoping requires membership of every explicitly selected board.
-  The daemon checks the syntax of all board selectors before lookup, then
+  In hosted mode, the daemon checks all board selector syntax before lookup, then
   checks the selected boards before item selectors. A denied board selector
   returns the same `not_found` response as an unknown board.
   Replay and `events_after` filter by membership before paging. A second check

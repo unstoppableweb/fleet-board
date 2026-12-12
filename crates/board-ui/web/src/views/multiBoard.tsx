@@ -143,8 +143,8 @@ export class MultiBoardStream<E extends BoardEntry> {
     if (ready.length === 0 || after === null) return;
     this.position = after;
     const boards = ready.map((entry) => entry.id);
-    // The daemon accepts at most 64 selectors. Local views can filter the all-board stream.
-    const localFilter = boards.length > 64 && allowsBoardSelfJoin(this.opts.client.manifest?.features) ? new Set(boards) : null;
+    // The daemon accepts at most 200 selectors. Local views can filter the all-board stream.
+    const localFilter = boards.length > 200 && allowsBoardSelfJoin(this.opts.client.manifest?.features) ? new Set(boards) : null;
     const query = localFilter === null ? boards.map((id) => `board=${encodeURIComponent(id)}`).join("&") : "";
     const presenceStream = this.opts.presence !== null && !this.opts.hasInbox;
     this.stream = new EventStream({

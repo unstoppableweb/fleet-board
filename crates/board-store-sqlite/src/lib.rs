@@ -1529,6 +1529,7 @@ pub mod test_support {
         crate::queries::history_sql(newest_first, continuation, since_at, None)
     }
     pub use rusqlite::Connection;
+    pub use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     use board_store::StoreError;
     use std::sync::Arc;

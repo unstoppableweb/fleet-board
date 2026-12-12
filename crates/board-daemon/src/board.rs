@@ -6457,11 +6457,11 @@ fn refuse_scrubbed_env(
 }
 
 fn event_board_selectors(boards: &[BoardRef]) -> Result<impl Iterator<Item = &BoardRef>, ApiError> {
-    const MAX_EVENT_BOARD_SELECTORS: usize = 64;
-    if boards.len() > MAX_EVENT_BOARD_SELECTORS {
-        return Err(ApiError::invalid_request(
-            "at most 64 event board selectors are allowed",
-        ));
+    if boards.len() > limits::MAX_UNIFIED_BOARDS {
+        return Err(ApiError::invalid_request(format!(
+            "at most {} event board selectors are allowed",
+            limits::MAX_UNIFIED_BOARDS,
+        )));
     }
     let mut seen = HashSet::with_capacity(boards.len());
     Ok(boards.iter().filter(move |board| seen.insert(*board)))

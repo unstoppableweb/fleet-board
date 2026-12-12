@@ -2004,6 +2004,71 @@ async fn assert_event_reset(body: &mut Incoming) -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn local_sse_selector_order_limits_and_item_deduplication() -> TestResult {
+    use board_store_sqlite::test_support::{
+        AuthAction, AuthContext, Authorization, on_every_reader,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let h = Harness::start().await?;
+    let first = create_item(&h, "select").await?;
+    event_test_write(&h, "select").await?;
+    let probe = Arc::new((AtomicBool::new(false), AtomicUsize::new(0)));
+    let observer = probe.clone();
+    on_every_reader(&h.sqlite, move |conn| {
+        let observer = observer.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name,
+                column_name,
+            } = ctx.action
+            {
+                match (table_name, column_name) {
+                    ("events", _) if observer.0.load(Relaxed) => return Authorization::Deny,
+                    ("items", "id") => {
+                        observer.1.fetch_add(1, Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    let path = format!(
+        "/api/v1/events?item=select%231&item=select%232&item=SELECT%231&after={}.0.0",
+        h.board.store().store_id()
+    );
+    let reply = h.uds(get(&path)?).await?;
+    let message = next_message(&mut reply.into_body(), &mut SseParser::new()).await?;
+    assert_eq!(serde_json::from_str::<Value>(&message.data)?["item"], first);
+    assert_eq!(probe.1.load(Relaxed), 2);
+
+    let malformed = h.uds(get("/api/v1/events?item=&board=missing")?).await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&malformed.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(error["error"]["details"]["field"], "item");
+    let missing = h
+        .uds(get("/api/v1/events?item=select%23999&board=")?)
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let error: Value = serde_json::from_slice(&missing.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"]["code"], "not_found");
+    assert_eq!(error["error"]["message"], "item not found");
+
+    probe.0.store(true, Relaxed);
+    for selector in ["board=select&", "item=select%231&"] {
+        let path = format!("/api/v1/events?{}", selector.repeat(201));
+        let reply = h.uds(get(&path)?).await?;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{selector}");
+        let body: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+        assert_eq!(body["error"]["code"], "invalid_request");
+    }
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_board_events_authorize_boards_before_items() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
@@ -2014,7 +2079,7 @@ async fn hosted_board_events_authorize_boards_before_items() -> TestResult {
     let expected = json!({"code":"not_found","message":"board not found","retryable":false});
     for (boards, expected) in [
         (vec!["GRANTED", "granted"], StatusCode::OK),
-        (vec!["missing"; 65], StatusCode::BAD_REQUEST),
+        (vec!["missing"; 201], StatusCode::BAD_REQUEST),
     ] {
         let path = format!("/api/v1/events?board={}", boards.join("&board="));
         assert_eq!(h.tcp(&path, &auth).await?.status(), expected);
@@ -10942,9 +11007,18 @@ fn notification(message: &Value) -> &str {
 async fn mcp_events_stream_delivers_resumes_and_reports_a_gap() -> TestResult {
     let h = Harness::start_with_mcp_events().await?;
     let item = create_item(&h, "st").await?;
+    let mut boards = vec!["st".to_owned()];
+    for i in 1..65 {
+        let slug = format!("stream-{i}");
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        boards.push(slug);
+    }
     let params = |cursor: Value| {
         json!({ "name": "fleet_board.board_event",
-            "arguments": { "boards": ["st"], "kinds": ["item_moved"] }, "cursor": cursor })
+            "arguments": { "boards": boards, "kinds": ["item_moved"] }, "cursor": cursor })
     };
     let mut stream = h.open_stream(&h.token, &params(Value::Null)).await?;
     let active = stream.next_where(|m| !notification(m).is_empty()).await?;
@@ -10968,6 +11042,16 @@ async fn mcp_events_stream_delivers_resumes_and_reports_a_gap() -> TestResult {
     assert_eq!(event["params"]["data"]["kind"], "item_moved", "{event}");
     let cursor = event["params"]["cursor"].clone();
     assert!(cursor.is_string(), "the event is not item_moved");
+    let poll = mcp_events(
+        2,
+        "events/poll",
+        &params(active["params"]["cursor"].clone()),
+    );
+    let reply = h.mcp(true, Some(&h.token), &poll).await?;
+    assert_eq!(
+        reply.rpc_ok()["events"][0]["data"]["seq"],
+        event["params"]["data"]["seq"]
+    );
     drop(stream);
 
     // Two more moves while no stream is open: a stream from the cursor gets

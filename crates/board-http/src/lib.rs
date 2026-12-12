@@ -46,7 +46,7 @@ use axum::{
 };
 use board_core::{
     ActorRef, AgentId, AgentLookup, AttachmentId, BoardId, BoardRef, CommentId, Cursor,
-    IdempotencyKey, ItemRef,
+    IdempotencyKey, ItemRef, limits::MAX_UNIFIED_BOARDS,
 };
 use board_daemon::{Authenticated, Board, HubItem, map_store_error};
 use board_protocol::{
@@ -1706,16 +1706,41 @@ fn event_query(uri: &http::Uri) -> Result<Vec<(String, String)>, ApiError> {
         .map_err(|_| ApiError::malformed_request(None))
 }
 
-async fn sse_item(
-    board: &Board,
-    value: &str,
-    actor: &ActorRef,
-) -> Result<board_core::ItemId, ApiError> {
-    match value.parse::<ItemRef>() {
-        Ok(ItemRef::Id(id)) => Ok(id),
-        Ok(item) => board.resolve_event_item(&item, actor).await,
-        Err(_) => Err(ApiError::malformed_request(Some("item"))),
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum EventSelector {
+    Board(BoardRef),
+    Item(ItemRef),
+    Malformed(&'static str),
+}
+
+fn event_selectors(
+    params: &[(String, String)],
+) -> Result<(Vec<EventSelector>, Option<ItemRef>), ApiError> {
+    use EventSelector::{Board, Item, Malformed};
+    let mut counts = [0; 2];
+    let mut seen = std::collections::HashSet::new();
+    let mut selectors = Vec::new();
+    let mut last_item = None;
+    for (key, value) in params {
+        let (index, selector) = match key.as_str() {
+            "board" => (0, value.parse().map_or(Malformed("board"), Board)),
+            "item" => (1, value.parse().map_or(Malformed("item"), Item)),
+            _ => continue,
+        };
+        counts[index] += 1;
+        if counts[index] > MAX_UNIFIED_BOARDS {
+            return Err(ApiError::invalid_request(format!(
+                "at most {MAX_UNIFIED_BOARDS} {key} selectors are allowed"
+            )));
+        }
+        if let Item(item) = &selector {
+            last_item = Some(item.clone());
+        }
+        if seen.insert(selector.clone()) {
+            selectors.push(selector);
+        }
     }
+    Ok((selectors, last_item))
 }
 
 async fn events(
@@ -1735,14 +1760,13 @@ async fn events(
         Ok(params) => params,
         Err(error) => return api_error(error),
     };
-    let Ok(boards) = params
-        .iter()
-        .filter(|(key, _)| key == "board")
-        .map(|(_, value)| value.parse::<BoardRef>())
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return api_error(ApiError::malformed_request(Some("board")));
+    let (selectors, last_item) = match event_selectors(&params) {
+        Ok(selectors) => selectors,
+        Err(error) => return api_error(error),
     };
+    if hosted && selectors.contains(&EventSelector::Malformed("board")) {
+        return api_error(ApiError::malformed_request(Some("board")));
+    }
     let mut hosted_stream = match state.hosted_sse(&authentication) {
         Ok(stream) => stream,
         Err(error) => return api_error(error),
@@ -1775,16 +1799,52 @@ async fn events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let mut filter = match state.board.event_filter_refs(&boards, &actor).await {
+    let filter = async {
+        let mut filter = if hosted {
+            let refs: Vec<_> = selectors
+                .iter()
+                .filter_map(|selector| match selector {
+                    EventSelector::Board(board) => Some(board.clone()),
+                    _ => None,
+                })
+                .collect();
+            state.board.event_filter_refs(&refs, &actor).await?
+        } else {
+            board_store::EventFilter::default()
+        };
+        let store = state.board.store();
+        for selector in selectors {
+            match selector {
+                EventSelector::Board(BoardRef::Id(id)) if !hosted => filter.boards.push(id),
+                EventSelector::Board(board) if !hosted => filter
+                    .boards
+                    .push(store.resolve_board(&board).await.map_err(map_store_error)?),
+                EventSelector::Board(_) => {}
+                EventSelector::Item(reference) => {
+                    let id = match reference {
+                        ItemRef::Id(id) => id,
+                        _ => state.board.resolve_event_item(&reference, &actor).await?,
+                    };
+                    if last_item.as_ref() == Some(&reference) {
+                        filter.item = Some(id);
+                    }
+                }
+                EventSelector::Malformed(field) => {
+                    return Err(ApiError::malformed_request(Some(field)));
+                }
+            }
+        }
+        if !hosted {
+            filter.boards.sort_unstable();
+            filter.boards.dedup();
+        }
+        Ok(filter)
+    }
+    .await;
+    let filter = match filter {
         Ok(filter) => filter,
         Err(error) => return api_error(error),
     };
-    for (_, item) in params.iter().filter(|(key, _)| key == "item") {
-        match sse_item(&state.board, item, &actor).await {
-            Ok(id) => filter.item = Some(id),
-            Err(error) => return api_error(error),
-        }
-    }
     if let Some(stream) = &mut hosted_stream {
         stream.selected.clone_from(&filter.boards);
     }

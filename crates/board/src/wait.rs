@@ -311,7 +311,10 @@ pub(crate) async fn watch(
                         else {
                             return Ok(2);
                         };
-                        let snapshot = if progress.reset && !already_reset {
+                        let snapshot = if progress.reset
+                            && !already_reset
+                            && !snapshot.observed.matches(condition)
+                        {
                             read(client, &item).await?
                         } else {
                             snapshot
