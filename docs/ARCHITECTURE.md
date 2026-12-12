@@ -4736,8 +4736,27 @@ settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so
 `VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after
 a serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
-transaction. The feed carries only the events of the same handle until
-`LISTEN/NOTIFY` is added.
+transaction. Every transaction, read or write, first checks that `meta` still
+holds the store's `store_id`, so a reset or replaced workspace is never served
+by an open session. In hosted mode (`set_admin_grants_only`) the writer checks
+the dispatch's board targets again in its transaction, enrollment needs a
+grant, and a keyed result keeps its proof of access, so its replay is refused
+after the caller lost that access (as in the SQLite store). Expected slug and
+status-name conflicts are refused before the write, so the server never logs
+the refused row. At most one reader reconnect runs at a time; a budgeted read
+never waits for it past its deadline, and a stalled connect holds one thread
+and one socket only (TCP keepalives close a dead peer). The feed carries only
+the events of the same handle until `LISTEN/NOTIFY` is added.
+
+Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
+17 server with the store grants, open one `PgStore` per simulated process and
+measure (1) 50 concurrent writers, each creating boards with idempotency keys
+for 60 s: commits per second, p50 and p99 write latency, and the count of
+serialization retries; and (2) a 10,000-event catch-up: the time for
+`events_after` pages of 500 from the start cursor, and for
+`events_after_budgeted` with the default budget. Record the server version,
+the machine, `shared_buffers`, and the raw numbers with the commit they ran
+on; a regression is a change of more than 20% in either measure.
 
 #### PostgreSQL migrations
 

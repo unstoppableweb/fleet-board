@@ -33,10 +33,12 @@ use board_store::{
     StoredResult, WaitAnswered, WriteCtx, Written,
 };
 
+use board_store::write_scope;
+
 use super::{
     PgStore, Result,
     db::{self, deferred},
-    ops,
+    hosted, ops,
 };
 
 #[async_trait]
@@ -86,6 +88,10 @@ impl Store for PgStore {
         fingerprint: &Fingerprint,
         now: Timestamp,
     ) -> Result<Option<StoredResult>> {
+        // Hosted mode: only the scoped lookup, which checks access again.
+        if self.grants_only() {
+            return Err(write_scope::missing_scope());
+        }
         let input = (
             agent,
             key.clone(),
@@ -103,10 +109,32 @@ impl Store for PgStore {
         now: Timestamp,
     ) -> Result<Option<String>> {
         let key = key.clone();
+        let scope = self.scope()?;
         self.read(move |c, _| {
+            if let Some(scope) = &scope {
+                scope.check_agent(agent)?;
+                hosted::authorize(c, agent, scope)?;
+            }
             ops::idempotency_row(c, agent, &key, now)?
                 .map(|row| db::col(&row, 0))
                 .transpose()
+        })
+        .await
+    }
+    fn admin_grants_only(&self) -> bool {
+        self.grants_only()
+    }
+    fn set_admin_grants_only(&self, enabled: bool) {
+        self.set_grants_only(enabled);
+    }
+    async fn lookup_scoped_idempotency(&self, ctx: &WriteCtx) -> Result<Option<StoredResult>> {
+        let ctx = ctx.clone();
+        let scope = write_scope::capture().ok_or_else(write_scope::missing_scope)?;
+        self.read(move |c, _| {
+            db::authorize_write(c, &ctx)?;
+            let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            scope.check_agent(member)?;
+            hosted::replay(c, member, &ctx, &scope)
         })
         .await
     }
@@ -154,8 +182,19 @@ impl Store for PgStore {
     }
 
     async fn resolve_board(&self, board: &BoardRef) -> Result<BoardId> {
-        let board = board.clone();
-        self.read(move |c, _| ops::resolve_board(c, &board)).await
+        let reference = board.clone();
+        // A hosted dispatch resolves for its member only and records the
+        // binding, which the write checks again.
+        let Some(member) = write_scope::agent() else {
+            return self
+                .read(move |c, _| ops::resolve_board(c, &reference))
+                .await;
+        };
+        let id = self
+            .read(move |c, _| hosted::board(c, &reference, member))
+            .await?;
+        write_scope::record_board(board.clone(), id);
+        Ok(id)
     }
     async fn resolve_status(
         &self,
@@ -164,8 +203,15 @@ impl Store for PgStore {
         status: &StatusRef,
     ) -> Result<StatusId> {
         let status = status.clone();
-        self.read(move |c, _| ops::resolve_status(c, board, kind, &status))
-            .await
+        let scope = write_scope::capture().zip(write_scope::agent());
+        self.read(move |c, _| {
+            if let Some((scope, member)) = &scope {
+                hosted::authorize(c, *member, scope)?;
+                hosted::board(c, &BoardRef::Id(board), *member)?;
+            }
+            ops::resolve_status(c, board, kind, &status)
+        })
+        .await
     }
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
         self.read(move |c, store| {

@@ -2,6 +2,7 @@
 //! the SQLite store's shape, each with the search path `pg_catalog, pg_temp`.
 
 mod db;
+mod hosted;
 mod ops;
 mod store_impl;
 #[doc(hidden)]
@@ -50,6 +51,7 @@ struct Outcome {
     value: serde_json::Value,
     events: Vec<Arc<Event>>,
     cursor: Cursor,
+    inbox_cursor: Option<Cursor>,
     replayed: bool,
 }
 
@@ -78,6 +80,8 @@ pub(crate) struct PgStore {
     readers: Arc<Pool>,
     permits: Arc<Semaphore>,
     query_permits: Arc<Semaphore>,
+    /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
+    admin_grants_only: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -90,13 +94,21 @@ impl std::fmt::Debug for PgStore {
 
 /// Whether a session can serve the next statement, checked after a
 /// failure: a terminated session can look open until it is used.
+/// Only a connection-class failure (`Unavailable`) is probed: a domain
+/// error leaves the session as it is, with no extra round trip.
+fn lost_session<T>(result: &Result<T>, client: &mut Client) -> bool {
+    matches!(result, Err(StoreError::Unavailable(_))) && !alive(client)
+}
+
 fn alive(client: &mut Client) -> bool {
     !client.is_closed() && client.is_valid(Duration::from_secs(2)).is_ok()
 }
 
-/// Whether the server cannot log bind values: both settings are 0, and the
-/// main one is pinned for the role, database or session, not in a
-/// configuration file that a reload can change.
+/// Whether the server cannot log bind values or plans with them: the
+/// parameter limits are 0, plan printing is off, and a loaded `auto_explain`
+/// logs no plan. Each of these, except the session's own `_on_error` limit,
+/// is pinned for the role, database or session, not in a configuration file
+/// that a reload can change.
 fn logs_no_bind_values(settings: &[(String, String, String)]) -> bool {
     let pinned = |source: &str| {
         matches!(
@@ -104,15 +116,24 @@ fn logs_no_bind_values(settings: &[(String, String, String)]) -> bool {
             "user" | "database" | "database user" | "session" | "client" | "command line"
         )
     };
-    // `auto_explain.log_parameter_max_length` is present only when that module is loaded.
-    settings
+    let has = |wanted: &str| settings.iter().any(|(name, ..)| name == wanted);
+    let explain = settings
         .iter()
-        .filter(|(name, ..)| !name.starts_with("auto_explain"))
-        .count()
-        == 2
-        && settings.iter().all(|(name, setting, source)| {
-            setting == "0" && (name == "log_parameter_max_length_on_error" || pinned(source))
-        })
+        .any(|(name, ..)| name.starts_with("auto_explain."));
+    has("log_parameter_max_length")
+        && has("log_parameter_max_length_on_error")
+        && has("debug_print_plan")
+        && (!explain || has("auto_explain.log_min_duration"))
+        && settings
+            .iter()
+            .all(|(name, setting, source)| match name.as_str() {
+                "log_parameter_max_length_on_error" => setting == "0",
+                "log_parameter_max_length" => setting == "0" && pinned(source),
+                "debug_print_plan" => setting == "off" && pinned(source),
+                "auto_explain.log_min_duration" => setting == "-1" && pinned(source),
+                // With no plan logged, `auto_explain`'s own parameter limit is moot.
+                _ => true,
+            })
 }
 
 /// A session that was lost and could not be opened and validated again.
@@ -140,6 +161,12 @@ impl PgStore {
         let mut config = config.clone();
         // The default callback logs the server's text.
         config.notice_callback(|_| {});
+        // Short keepalives close a dead peer under a stalled connect.
+        config
+            .keepalives(true)
+            .keepalives_idle(Duration::from_secs(10))
+            .keepalives_interval(Duration::from_secs(5))
+            .keepalives_retries(3);
         // Writes and snapshots need the primary, never a standby.
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
@@ -166,6 +193,7 @@ impl PgStore {
                 .query(
                     "SELECT name, setting, source FROM pg_settings WHERE name IN \
                      ('log_parameter_max_length', 'log_parameter_max_length_on_error', \
+                     'debug_print_plan', 'auto_explain.log_min_duration', \
                      'auto_explain.log_parameter_max_length')",
                     &[],
                 )
@@ -189,7 +217,10 @@ impl PgStore {
         );
         let (mut writer, store_id) = connect.as_ref()(expected, None)?;
         let readers = (0..READERS)
-            .map(|_| connect.as_ref()(Some(store_id), None).map(|(client, _)| Some(client)))
+            .map(|_| {
+                connect.as_ref()(Some(store_id), None)
+                    .map(|(client, _)| Slot::Live(Box::new(client)))
+            })
             .collect::<std::result::Result<VecDeque<_>, _>>()?;
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
@@ -213,7 +244,7 @@ impl PgStore {
                         }
                     }
                     let result = (job.work)(&mut writer);
-                    stale = result.is_err() && !alive(&mut writer);
+                    stale = lost_session(&result, &mut writer);
                     if let Ok(outcome) = &result {
                         for event in &outcome.events {
                             let _ = publisher.send(Arc::clone(event));
@@ -234,6 +265,7 @@ impl PgStore {
             readers: Arc::new(Mutex::new(readers)),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
+            admin_grants_only: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -274,35 +306,12 @@ impl PgStore {
             if started.swap(true, Ordering::SeqCst) {
                 return Err(StoreError::QueryBusy(String::new()));
             }
-            // A live idle reader first; an empty slot only when none is left.
-            let slot = {
-                let mut pool = pool(&readers)?;
-                let live = pool.iter().position(Option::is_some).unwrap_or(0);
-                pool.remove(live).ok_or_else(|| {
-                    StoreError::Internal("read pool exhausted despite permit".into())
-                })?
-            };
-            let mut client = if let Some(client) = slot.filter(|client| !client.is_closed()) {
-                client
-            } else {
-                let left = deadline.map(|(_, at)| at.saturating_duration_since(Instant::now()));
-                let opened = match left {
-                    Some(left) if left.is_zero() => Err(StoreError::QueryBudget(String::new())),
-                    _ => connect.as_ref()(Some(store_id), left).map_err(lost),
-                };
-                match opened {
-                    Ok((client, _)) => client,
-                    Err(error) => {
-                        pool(&readers)?.push_back(None);
-                        return Err(error);
-                    }
-                }
-            };
+            let mut client = checkout(&readers, &connect, store_id, deadline)?;
             // One absolute deadline: a read that cannot start in time is busy.
             let timeout_ms = match deadline {
                 Some((budget, at)) => {
                     let Some(left) = at.checked_duration_since(Instant::now()) else {
-                        pool(&readers)?.push_back(Some(client));
+                        pool(&readers)?.push_back(Slot::Live(Box::new(client)));
                         return Err(busy(budget));
                     };
                     Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1))
@@ -310,12 +319,14 @@ impl PgStore {
                 None => None,
             };
             let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
-            let keep = if result.is_ok() {
-                !client.is_closed()
+            let slot = if client.is_closed() || lost_session(&result, &mut client) {
+                // A dropped client blocks while it closes: never under the pool lock.
+                drop(client);
+                Slot::Empty
             } else {
-                alive(&mut client)
+                Slot::Live(Box::new(client))
             };
-            pool(&readers)?.push_back(keep.then_some(client));
+            pool(&readers)?.push_back(slot);
             result
         });
         let joined = |joined: std::result::Result<Result<T>, tokio::task::JoinError>| {
@@ -364,10 +375,18 @@ impl PgStore {
         let ctx = ctx.clone();
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
+        // The hosted dispatch scope lives in this task: capture it before the
+        // writer thread runs the job.
+        let scope = board_store::write_scope::capture();
+        let admin_grants_only = Arc::clone(&self.admin_grants_only);
         let work: Work = Box::new(move |client| {
             let mut attempt = 1;
             loop {
-                match db::write_once(client, &schema, store_id, &ctx, |m| f(m, input.clone())) {
+                let grants = admin_grants_only.load(Ordering::SeqCst);
+                let context = (&ctx, grants, scope.as_ref());
+                match db::write_once(client, (&schema, store_id), context, |m| {
+                    f(m, input.clone())
+                }) {
                     Err(StoreError::Unavailable(text))
                         if text == RETRY && attempt < WRITE_ATTEMPTS =>
                     {
@@ -393,16 +412,26 @@ impl PgStore {
             value: serde_json::from_value(outcome.value).map_err(db::json_error)?,
             events: outcome.events,
             cursor: outcome.cursor,
-            inbox_cursor: None,
+            inbox_cursor: outcome.inbox_cursor,
             replayed: outcome.replayed,
         })
     }
 }
 
-/// A FIFO queue of reader slots; `None` is a session to open again.
-type Pool = Mutex<VecDeque<Option<Client>>>;
+/// A reader slot. At most one reader reconnect runs at a time: its slot is
+/// `Reconnecting` until the connect ends, then it holds the session or is
+/// empty again. So a stalled connect holds one thread and one socket at
+/// most (TCP keepalives close a dead peer), and never a caller's permits.
+enum Slot {
+    Live(Box<Client>),
+    Empty,
+    Reconnecting,
+}
 
-fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, VecDeque<Option<Client>>>> {
+/// A FIFO queue of the reader slots.
+type Pool = Mutex<VecDeque<Slot>>;
+
+fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, VecDeque<Slot>>> {
     readers
         .lock()
         .map_err(|e| StoreError::Internal(e.to_string()))
@@ -413,6 +442,85 @@ fn busy(budget: Duration) -> StoreError {
         "the query waited {} ms for a free read connection and did not start; send the same request again after a short wait",
         budget.as_millis()
     ))
+}
+
+/// Takes a live idle reader; with none, opens an empty slot again on its own
+/// thread and waits for it until the deadline. A caller that gives up leaves
+/// the connect running: it puts its session (or an empty slot) back itself.
+fn checkout(
+    readers: &Arc<Pool>,
+    connect: &Connector,
+    store_id: StoreId,
+    deadline: Option<(Duration, Instant)>,
+) -> Result<Client> {
+    loop {
+        let left = deadline.map(|(_, at)| at.saturating_duration_since(Instant::now()));
+        let taken = {
+            let mut pool = pool(readers)?;
+            let live = pool.iter().position(|slot| matches!(slot, Slot::Live(_)));
+            let busy = pool.iter().any(|slot| matches!(slot, Slot::Reconnecting));
+            match (
+                live,
+                busy,
+                pool.iter().position(|slot| matches!(slot, Slot::Empty)),
+            ) {
+                (Some(live), ..) => pool.remove(live),
+                (None, true, _) => {
+                    return Err(StoreError::Unavailable(
+                        "a reader session is reconnecting".into(),
+                    ));
+                }
+                (None, false, Some(_)) if left.is_some_and(|left| left.is_zero()) => {
+                    return Err(StoreError::QueryBudget(String::new()));
+                }
+                (None, false, Some(empty)) => {
+                    pool[empty] = Slot::Reconnecting;
+                    None
+                }
+                (None, false, None) => {
+                    return Err(StoreError::Internal(
+                        "read pool exhausted despite permit".into(),
+                    ));
+                }
+            }
+        };
+        match taken {
+            Some(Slot::Live(client)) if !client.is_closed() => return Ok(*client),
+            Some(_) => pool(readers)?.push_back(Slot::Empty),
+            None => {
+                let (done, finished) = std::sync::mpsc::sync_channel(1);
+                let (shared, connect) = (Arc::clone(readers), Arc::clone(connect));
+                thread::spawn(move || {
+                    let opened = connect.as_ref()(Some(store_id), left);
+                    let failed = opened.as_ref().err().copied();
+                    let mut session = opened.ok().map(|(client, _)| client);
+                    if let Ok(mut pool) = shared.lock()
+                        && let Some(slot) = pool
+                            .iter_mut()
+                            .find(|slot| matches!(slot, Slot::Reconnecting))
+                    {
+                        *slot = session
+                            .take()
+                            .map_or(Slot::Empty, |c| Slot::Live(Box::new(c)));
+                    }
+                    // The store is gone: close the session here, off the lock.
+                    drop(session);
+                    let _ = done.send(failed);
+                });
+                let failed = match left {
+                    Some(left) => finished
+                        .recv_timeout(left)
+                        .map_err(|_| StoreError::QueryBudget(String::new()))?,
+                    None => finished
+                        .recv()
+                        .map_err(|_| StoreError::Internal("reconnect thread ended".into()))?,
+                };
+                if let Some(error) = failed {
+                    return Err(lost(error));
+                }
+            }
+        }
+    }
 }
 
 /// Waits for a permit, until the deadline when there is one.
@@ -443,6 +551,7 @@ fn read_once<T>(
         .read_only(true)
         .start()
         .map_err(db::error)?;
+    db::same_workspace(&mut Conn::new(&mut tx, schema), store_id)?;
     if let Some(ms) = timeout_ms {
         tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
             .map_err(db::error)?;
@@ -453,12 +562,36 @@ fn read_once<T>(
 }
 
 impl PgStore {
+    pub(crate) fn grants_only(&self) -> bool {
+        self.admin_grants_only.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_grants_only(&self, enabled: bool) {
+        self.admin_grants_only.store(enabled, Ordering::SeqCst);
+    }
+
+    /// The hosted dispatch scope, required in hosted mode.
+    pub(crate) fn scope(&self) -> Result<Option<board_store::write_scope::Scope>> {
+        if !self.grants_only() {
+            return Ok(None);
+        }
+        board_store::write_scope::capture()
+            .ok_or_else(board_store::write_scope::missing_scope)
+            .map(Some)
+    }
+}
+
+impl PgStore {
     /// Empties every reader slot, so the next read opens a session (tests
     /// only; call it off the runtime: a client blocks when it closes).
     pub(crate) fn forget_readers(&self) -> Result<()> {
-        pool(&self.readers)?
-            .iter_mut()
-            .for_each(|slot| *slot = None);
+        let mut closed = Vec::new();
+        for slot in pool(&self.readers)?.iter_mut() {
+            if matches!(slot, Slot::Live(_)) {
+                closed.push(std::mem::replace(slot, Slot::Empty));
+            }
+        }
+        drop(closed);
         Ok(())
     }
 

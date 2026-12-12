@@ -8,6 +8,7 @@ use board_core::{
     input::{BoardPatch, NewBoard, NewStatus, StatusPatch},
 };
 use board_store::{AgentListQuery, BoardWithStatuses, StoreError};
+use postgres::types::ToSql;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
@@ -292,33 +293,79 @@ fn slug_holder(c: &mut Conn<'_, '_>, slug: &str, board: BoardId) -> Result<Store
 
 /// Writes a board row. The slug is in the statement only for a new board or
 /// a new slug: the slug guard trigger then locks only a slug that changes.
+/// An expected conflict is refused before the write, so the server never
+/// logs the refused row; the unique indexes and slug guard stay as backstop.
+fn slug_conflict(
+    c: &mut Conn<'_, '_>,
+    slug: &str,
+    board: BoardId,
+    alias: bool,
+) -> Result<Option<StoreError>> {
+    let other = board.to_string();
+    let taken = c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.boards WHERE lower(slug)=lower($1) AND id<>$2)",
+        &[&slug, &other],
+    )?;
+    if taken && !alias {
+        return Ok(Some(StoreError::Conflict(ConflictReason::SlugTaken)));
+    }
+    let reserved = c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.board_aliases WHERE lower(slug)=lower($1) AND board_id<>$2)",
+        &[&slug, &other],
+    )?;
+    if taken || reserved {
+        return slug_holder(c, slug, board).map(Some);
+    }
+    Ok(None)
+}
+/// Writes a board row: an insert, or an update of exactly that row with the
+/// slug in the statement only when it changes (the slug guard then locks
+/// only a changed slug).
 fn save_board(c: &mut Conn<'_, '_>, p: &Board, old_slug: Option<&BoardSlug>) -> Result<()> {
-    let sql = match old_slug {
-        None => {
+    let new_slug = old_slug.is_none_or(|old| *old != p.slug);
+    if new_slug && let Some(conflict) = slug_conflict(c, p.slug.as_str(), p.id, false)? {
+        return Err(conflict);
+    }
+    let (id, data) = (p.id.to_string(), encode(p)?);
+    let (instructions_version, version) = (integer(p.instructions_version)?, integer(p.version)?);
+    let (creator, instructions) = (p.created_by.id.to_string(), p.instructions.as_str());
+    let written = if old_slug.is_none() {
+        #[rustfmt::skip]
+        let params: Params<'_> = &[
+            &id, &p.slug.as_str(), &p.name, &p.description, &instructions,
+            &instructions_version, &version, &creator, &p.created_at.0, &p.updated_at.0, &data,
+        ];
+        c.guarded(
             "INSERT INTO @.boards(id,slug,name,description,instructions,instructions_version,\
              version,created_by,created_at,updated_at,data) \
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
-        }
-        Some(old) if *old == p.slug => {
-            "UPDATE @.boards SET name=$3,description=$4,instructions=$5,instructions_version=$6,\
-             version=$7,updated_at=$10,data=$11 WHERE id=$1 AND slug=$2 AND created_by=$8 \
-             AND created_at=$9"
-        }
-        Some(_) => {
-            "UPDATE @.boards SET slug=$2,name=$3,description=$4,instructions=$5,\
-             instructions_version=$6,version=$7,updated_at=$10,data=$11 WHERE id=$1 \
-             AND created_by=$8 AND created_at=$9"
-        }
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            params,
+        )?
+    } else {
+        #[rustfmt::skip]
+        let mut params: Vec<&(dyn ToSql + Sync)> = vec![
+            &id, &p.name, &p.description, &instructions, &instructions_version,
+            &version, &p.updated_at.0, &data,
+        ];
+        let slug = p.slug.as_str();
+        let set_slug = if new_slug {
+            params.push(&slug);
+            ",slug=$9"
+        } else {
+            ""
+        };
+        c.guarded(
+            &format!(
+                "UPDATE @.boards SET name=$2,description=$3,instructions=$4,\
+                 instructions_version=$5,version=$6,updated_at=$7,data=$8{set_slug} WHERE id=$1"
+            ),
+            &params,
+        )?
     };
-    #[rustfmt::skip]
-    let params: Params<'_> = &[
-        &p.id.to_string(), &p.slug.as_str(), &p.name, &p.description, &p.instructions.as_str(),
-        &integer(p.instructions_version)?, &integer(p.version)?, &p.created_by.id.to_string(),
-        &p.created_at.0, &p.updated_at.0, &encode(p)?,
-    ];
-    let written = c.guarded(sql, params)?;
     match written {
-        Ok(_) => Ok(()),
+        Ok(1) => Ok(()),
+        // The transaction rolls back: no event for a row that did not change.
+        Ok(_) => Err(StoreError::Internal("the board row did not change".into())),
         Err(e) if slug_guard(&e) => Err(slug_holder(c, p.slug.as_str(), p.id)?),
         Err(e) if unique_violation(&e).is_some() => {
             Err(StoreError::Conflict(ConflictReason::SlugTaken))
@@ -326,9 +373,10 @@ fn save_board(c: &mut Conn<'_, '_>, p: &Board, old_slug: Option<&BoardSlug>) -> 
         Err(e) => Err(error(e)),
     }
 }
-
-/// Records `slug` as a former slug of `board`.
 fn insert_board_alias(c: &mut Conn<'_, '_>, slug: &BoardSlug, board: BoardId) -> Result<()> {
+    if let Some(conflict) = slug_conflict(c, slug.as_str(), board, true)? {
+        return Err(conflict);
+    }
     match c.guarded(
         "INSERT INTO @.board_aliases(slug,board_id) VALUES($1,$2)",
         &[&slug.as_str(), &board.to_string()],
@@ -340,32 +388,26 @@ fn insert_board_alias(c: &mut Conn<'_, '_>, slug: &BoardSlug, board: BoardId) ->
         Err(e) => Err(error(e)),
     }
 }
-
 fn is_member(c: &mut Conn<'_, '_>, board: BoardId, agent: AgentId) -> Result<bool> {
     c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2)",
         &[&board.to_string(), &agent.to_string()],
     )
 }
-
-fn member(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
-    let _: Board = m.c.data("boards", board, "board")?;
-    let agent = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-    if is_member(&mut m.c, board, agent)? {
+pub(crate) fn require_member(c: &mut Conn<'_, '_>, board: BoardId, agent: AgentId) -> Result<()> {
+    if is_member(c, board, agent)? {
         Ok(())
     } else {
         Err(StoreError::Conflict(ConflictReason::NotAMember { board }))
     }
 }
-
-fn require_admin(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
-    let _: Board = m.c.data("boards", board, "board")?;
-    if m.ctx.actor.is_local_admin() {
-        return Ok(());
-    }
-    member(m, board)?;
-    let agent = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-    if m.c.flag(
+pub(crate) fn require_board_admin(
+    c: &mut Conn<'_, '_>,
+    board: BoardId,
+    agent: AgentId,
+) -> Result<()> {
+    require_member(c, board, agent)?;
+    if c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2 \
          AND role='admin')",
         &[&board.to_string(), &agent.to_string()],
@@ -377,8 +419,29 @@ fn require_admin(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
         ))
     }
 }
+fn member(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
+    let _: Board = m.c.data("boards", board, "board")?;
+    let agent = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    require_member(&mut m.c, board, agent)
+}
+fn require_admin(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
+    let _: Board = m.c.data("boards", board, "board")?;
+    if m.ctx.actor.is_local_admin() {
+        return Ok(());
+    }
+    let agent = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    require_board_admin(&mut m.c, board, agent)?;
+    // A keyed hosted result keeps this proof, so its replay checks it again.
+    if m.admin_grants_only && !m.admin_boards.contains(&board) {
+        m.admin_boards.push(board);
+    }
+    Ok(())
+}
 
 pub(crate) fn create_board(m: &mut Mutation<'_, '_>, new: NewBoard) -> Result<BoardWithStatuses> {
+    if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+        return Err(StoreError::LocalAdminRequired);
+    }
     new.validate().map_err(invalid)?;
     let board = Board {
         estimate_scale: board_core::EstimateScale::default(),
@@ -586,7 +649,18 @@ pub(crate) fn update_board(
 
 // --- Membership -------------------------------------------------------------
 
+/// Hosted enrollment is a grant: only the local administrator changes it.
+fn require_enrollment_admin(m: &Mutation<'_, '_>) -> Result<()> {
+    if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+        return Err(StoreError::Forbidden(
+            board_store::ForbiddenReason::MembershipGrantRequired,
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn join(m: &mut Mutation<'_, '_>, board: BoardId, agent: AgentId) -> Result<()> {
+    require_enrollment_admin(m)?;
     let record: Agent = m.c.data("agents", agent, "agent")?;
     if record.state != AgentState::Active {
         return Err(StoreError::Invalid(
@@ -624,6 +698,7 @@ pub(crate) fn join(m: &mut Mutation<'_, '_>, board: BoardId, agent: AgentId) -> 
 }
 
 pub(crate) fn leave_board(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
+    require_enrollment_admin(m)?;
     let _: Board = m.c.data("boards", board, "board")?;
     let agent = m
         .ctx
@@ -670,6 +745,18 @@ pub(crate) fn leave_board(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()
 // --- Statuses ---------------------------------------------------------------
 
 fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
+    if c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.statuses WHERE board_id=$1 AND kind=$2 \
+         AND lower(name)=lower($3) AND id<>$4)",
+        &[
+            &s.board_id.to_string(),
+            &enum_text(&s.kind)?,
+            &s.name.as_str(),
+            &s.id.to_string(),
+        ],
+    )? {
+        return Err(StoreError::Conflict(ConflictReason::NameTaken));
+    }
     #[rustfmt::skip]
     let params: Params<'_> = &[
         &s.id.to_string(), &s.board_id.to_string(), &enum_text(&s.kind)?, &s.name.as_str(),
@@ -902,7 +989,7 @@ pub(crate) fn idempotency_row(
         .0
         .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS);
     c.opt(
-        "SELECT method,fingerprint,result,cursor FROM @.idempotency \
+        "SELECT method,fingerprint,result,cursor,inbox_cursor FROM @.idempotency \
          WHERE agent=$1 AND key=$2 AND created_at>=$3",
         &[&agent.to_string(), &key.as_str(), &since],
     )
@@ -918,6 +1005,13 @@ pub(crate) fn lookup_idempotency(
         Timestamp,
     ),
 ) -> Result<Option<board_store::StoredResult>> {
+    // A wiki write's key is bound to its write path: never a direct lookup.
+    if matches!(
+        method.as_str(),
+        "wiki.create" | "wiki.update" | "wiki.append"
+    ) {
+        return Ok(None);
+    }
     let Some(row) = idempotency_row(c, agent, &key, now)? else {
         return Ok(None);
     };
@@ -926,8 +1020,10 @@ pub(crate) fn lookup_idempotency(
     }
     Ok(Some(board_store::StoredResult {
         erasure: None,
-        value: decode(col(&row, 2)?)?,
+        value: super::hosted::payload(decode(col(&row, 2)?)?),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
-        inbox_cursor: None,
+        inbox_cursor: col::<Option<&str>>(&row, 4)?
+            .map(|cursor| cursor.parse().map_err(invalid))
+            .transpose()?,
     }))
 }

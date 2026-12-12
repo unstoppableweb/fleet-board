@@ -147,6 +147,18 @@ jobs:
           cache-on-failure: true
       - run: cargo clippy --locked -p board-store-postgres --all-targets --features pg-tests
       - run: cargo test --locked -p board-store-postgres --features pg-tests --test it
+      # The server log of the service: a test logged a marker and sent
+      # sentinel bind values (all with "7e7e"); only the marker may show.
+      - name: Server log holds no sentinel values
+        run: |
+          id=$(docker ps --filter "publish=5432" --format '{{.ID}}' | head -n 1)
+          test -n "$id" || { echo "postgres service container not found"; exit 1; }
+          docker logs "$id" > "$RUNNER_TEMP/postgres.log" 2>&1
+          grep -q 'board-store-postgres log check marker' "$RUNNER_TEMP/postgres.log" \
+            || { echo "no marker: the server log was not read"; exit 1; }
+          if grep -qi '7e7e' "$RUNNER_TEMP/postgres.log"; then
+            echo "a sentinel value reached the server log"; exit 1
+          fi
 
   web:
     needs: changes

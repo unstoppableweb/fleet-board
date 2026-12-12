@@ -41,4 +41,7 @@ cases! {
     workspaces_are_isolated, two_writers_keep_one_event_order,
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
+    hosted_board_scope_contract, token_rotation_contract, sole_admin_departure_contract,
+    server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
+    rows_and_workspace_are_checked_in_each_transaction, writes_retry_serialization_failures,
 }

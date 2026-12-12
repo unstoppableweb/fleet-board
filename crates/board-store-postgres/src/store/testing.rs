@@ -9,11 +9,12 @@ use std::{
 };
 
 use board_core::{
-    ActorRef, AgentKind, AgentName, BoardRef, BoardSlug, ConflictReason, EventBody, ItemKind,
-    NewAgent, PageRequest, Seq, StatusName, StatusRef, StoreId, Timestamp, TokenDigest,
+    ActorRef, AgentKind, AgentName, BoardRef, BoardSlug, ConflictReason, EventBody, Fingerprint,
+    IdempotencyKey, ItemKind, NewAgent, PageRequest, Seq, StatusName, StatusRef, StoreId,
+    Timestamp, TokenDigest,
     input::{BoardPatch, NewBoard},
 };
-use board_store::{EventFilter, Store, StoreError, WriteCtx, conformance};
+use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
 use postgres::{Config, NoTls};
 
 use super::PgStore;
@@ -215,26 +216,48 @@ pub fn idempotent_board_replay_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::idempotent_board_replay_contract)
 }
 
+pub fn hosted_board_scope_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::hosted_board_scope_contract)
+}
+
+pub fn token_rotation_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::token_rotation_contract)
+}
+
+pub fn sole_admin_departure_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::sole_admin_departure_contract)
+}
+
 pub fn concurrent_event_order_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::concurrent_event_order_contract)
 }
 
 /// Two handles on one workspace stand for two processes. A test trigger
-/// stops writer 1 at its board's first event, before its commit. Writer 2
-/// has no gate: it waits on the store's own write lock (a row lock held by
-/// writer 1), and a reader sees no event of either. After the release both
-/// commit, with one event per number from the head before, writer 1 first.
+/// stops each writer at its board's first event, before its commit, on its
+/// own advisory lock (4242 for `race-one`, 4243 for `race-two`). Writer 2
+/// first waits on the store's write lock, a row lock writer 1 holds. A
+/// reader checks at each commit point: no event, then writer 1's board only,
+/// then both, with one event per number from the head before.
 pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     let (workspace, first) = workspace(new)?;
     let second = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
     let admin = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
     workspace.migrator.connect(NoTls)?.batch_execute(&format!(
         "CREATE FUNCTION {s}.pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-         IF NEW.data LIKE '%race-one%' THEN PERFORM pg_catalog.pg_advisory_xact_lock(4242); \
-         END IF; RETURN NEW; END $$; \
+         IF NEW.data LIKE '%race-%' THEN PERFORM pg_catalog.pg_advisory_xact_lock( \
+         CASE WHEN NEW.data LIKE '%race-two%' THEN 4243 ELSE 4242 END); END IF; \
+         RETURN NEW; END $$; \
          CREATE TRIGGER pause AFTER INSERT ON {s}.events FOR EACH ROW EXECUTE FUNCTION {s}.pause()",
         s = workspace.schema
     ))?;
+    let role = format!("{}_rt", workspace.schema);
+    // Whether a runtime session waits on this kind of lock.
+    let waits = |kind: &str| {
+        format!(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+             WHERE a.usename = '{role}' AND NOT l.granted AND {kind})"
+        )
+    };
     let (first, second) = (Arc::new(first), Arc::new(second));
     let filter = EventFilter::default();
     run(async {
@@ -253,30 +276,46 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
             let seqs: Vec<u64> = events.iter().map(|event| event.seq.0).collect();
             Ok::<_, StoreError>((boards, seqs))
         };
-        as_admin(&admin, "SELECT pg_advisory_lock(4242)".into()).await?;
+        let until = |sql: String| {
+            let admin = Arc::clone(&admin);
+            async move {
+                for _ in 0..50 {
+                    if as_admin(&admin, sql.clone()).await? {
+                        return Ok::<_, Box<dyn Error>>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(format!("never waited: {sql}").into())
+            }
+        };
+        as_admin(
+            &admin,
+            "SELECT pg_advisory_lock(4242), pg_advisory_lock(4243)".into(),
+        )
+        .await?;
         let write = |store: &Arc<PgStore>, slug: &'static str| {
             let (store, ctx) = (Arc::clone(store), ctx.clone());
             tokio::spawn(async move { store.create_board(&ctx, board(slug)?).await })
         };
-        let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
         let one = write(&first, "race-one");
-        pause().await;
+        until(waits("l.locktype = 'advisory' AND l.objid = 4242")).await?;
         let two = write(&second, "race-two");
-        let waits = "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted)";
-        for tries in 0.. {
-            if as_admin(&admin, waits.into()).await? {
-                break;
-            }
-            assert!(tries < 50, "writer 2 never waited for the write lock");
-            pause().await;
-        }
+        until(waits("l.locktype = 'transactionid'")).await?;
         assert_eq!(
             seen().await?,
             (Vec::new(), Vec::new()),
             "an event showed before its commit"
         );
         as_admin(&admin, "SELECT pg_advisory_unlock(4242)".into()).await?;
-        let (one, two) = (one.await??.value.board.id, two.await??.value.board.id);
+        let one = one.await??.value.board.id;
+        until(waits("l.locktype = 'advisory' AND l.objid = 4243")).await?;
+        assert_eq!(
+            seen().await?.0,
+            vec![one],
+            "writer 2 showed before its commit"
+        );
+        as_admin(&admin, "SELECT pg_advisory_unlock(4243)".into()).await?;
+        let two = two.await??.value.board.id;
         let (boards, seqs) = seen().await?;
         assert_eq!(boards, vec![one, two]);
         let from = start.seq.0 + 1;
@@ -402,7 +441,17 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
     };
     run(async {
         for table in ["meta", "events"] {
-            // `meta` stops the reconnect (every reader slot is empty), `events` the read.
+            // `meta` stops the reconnect (every reader slot is empty), `events` the
+            // statement of a live reader, warmed first (a reconnect can still run).
+            if table == "events" {
+                for _ in 0..30 {
+                    if store.head().await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                store.head().await?;
+            }
             as_admin(&admin, lock(table)).await?;
             let begun = std::time::Instant::now();
             let spent = store.events_after_budgeted(&start, &filter, 10).await;
@@ -446,37 +495,44 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
 /// database, session or start-up setting pins the log off, not a reloadable
 /// configuration file or a default.
 pub fn sessions_refuse_parameter_logging(new: NewFixture<'_>) -> TestResult {
-    let settings = |max: &str, source: &str| {
-        [
-            ("log_parameter_max_length", max, source),
-            ("log_parameter_max_length_on_error", "0", "session"),
-        ]
-        .map(|(name, setting, source)| (name.to_owned(), setting.to_owned(), source.to_owned()))
+    let row = |name: &str, setting: &str, source: &str| {
+        (name.to_owned(), setting.to_owned(), source.to_owned())
     };
-    for (max, source, quiet) in [
-        ("0", "user", true),
-        ("0", "database", true),
-        ("0", "configuration file", false),
-        ("0", "default", false),
+    let settings = |max: &str, source: &str, plan: &str| {
+        vec![
+            row("log_parameter_max_length", max, source),
+            row("log_parameter_max_length_on_error", "0", "session"),
+            row("debug_print_plan", plan, source),
+        ]
+    };
+    for (max, source, plan, quiet) in [
+        ("0", "user", "off", true),
+        ("0", "database", "off", true),
+        ("0", "configuration file", "off", false),
+        ("0", "default", "off", false),
+        ("0", "user", "on", false),
     ] {
-        assert_eq!(
-            super::logs_no_bind_values(&settings(max, source)),
-            quiet,
-            "{max} {source}"
-        );
+        let quiet_now = super::logs_no_bind_values(&settings(max, source, plan));
+        assert_eq!(quiet_now, quiet, "{max} {source} {plan}");
     }
-    // A loaded `auto_explain` has its own limit, held to the same rule.
-    let mut explain = settings("0", "user").to_vec();
-    explain.push((
-        "auto_explain.log_parameter_max_length".into(),
-        "-1".into(),
-        "default".into(),
+    // A loaded `auto_explain` must log no plan, pinned: a parameter limit
+    // alone still logs the constants of a custom plan.
+    let mut explain = settings("0", "user", "off");
+    explain.push(row("auto_explain.log_parameter_max_length", "0", "user"));
+    assert!(
+        !super::logs_no_bind_values(&explain),
+        "auto_explain can log plans"
+    );
+    explain.push(row(
+        "auto_explain.log_min_duration",
+        "-1",
+        "configuration file",
     ));
     assert!(
         !super::logs_no_bind_values(&explain),
-        "auto_explain can log bind values"
+        "a reload can turn plans on"
     );
-    explain[2] = (explain[2].0.clone(), "0".into(), "database".into());
+    explain[4] = row("auto_explain.log_min_duration", "-1", "database");
     assert!(super::logs_no_bind_values(&explain));
     let workspace = new()?;
     let role = workspace.runtime.get_user().ok_or("no runtime user")?;
@@ -523,5 +579,284 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
         !text.contains(&format!("{:?}", [17_u8; 32].as_slice())),
         "a digest reached the log"
     );
+    Ok(())
+}
+
+/// With every statement logged for the runtime role, no sentinel (all hold
+/// `7e7e`: a token digest, an agent name, a slug and a status name, also in
+/// refused writes) reaches the server log. CI and the local run read the
+/// log: the marker must show and no sentinel may.
+pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
+    let workspace = new()?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let mut admin_session = workspace.admin.connect(NoTls)?;
+    admin_session.batch_execute(&format!(
+        "ALTER ROLE {role} SET log_statement = 'all'; \
+         ALTER ROLE {role} SET log_min_duration_statement = 0; \
+         SET log_statement = 'all'"
+    ))?;
+    // A query string is logged by the setting when it arrives: a separate one.
+    admin_session.batch_execute("SELECT 'board-store-postgres log check marker'")?;
+    let store = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    run(async {
+        let digest = TokenDigest::new([0x7e; 32]);
+        let new_agent = || -> Result<NewAgent, StoreError> {
+            Ok(NewAgent {
+                name: AgentName::parse("sentinel-agent-7e7e")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            })
+        };
+        let agent = store
+            .register_agent(&admin(1), new_agent()?, digest)
+            .await?
+            .value;
+        assert!(
+            store
+                .register_agent(&admin(1), new_agent()?, digest)
+                .await
+                .is_err()
+        );
+        assert!(store.agent_by_token(&digest).await?.is_some());
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: (&agent).into(),
+                token_digest: digest,
+            },
+            ..admin(2)
+        };
+        let id = store_board(&store, &ctx, "sentinel-slug-7e7e").await?;
+        let taken = store.create_board(&ctx, board("sentinel-slug-7e7e")?).await;
+        expect!(taken, Err(StoreError::Conflict(ConflictReason::SlugTaken)));
+        let status = || -> Result<board_core::input::NewStatus, StoreError> {
+            Ok(board_core::input::NewStatus {
+                name: StatusName::parse("sentinel-status-7e7e")?,
+                category: board_core::StatusCategory::Backlog,
+                color: None,
+            })
+        };
+        store
+            .create_status(&ctx, id, ItemKind::Task, status()?, None)
+            .await?;
+        let named = store
+            .create_status(&ctx, id, ItemKind::Task, status()?, None)
+            .await;
+        expect!(named, Err(StoreError::Conflict(ConflictReason::NameTaken)));
+        Ok(())
+    })
+}
+
+/// A reconnect to a server that accepts and never answers: the budgeted
+/// poll ends at its budget with its permits back at once, and the next poll
+/// starts no second connect while that one is in flight.
+pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
+    use std::{
+        io::copy,
+        net::{TcpListener, TcpStream},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let workspace = new()?;
+    let host = match workspace.runtime.get_hosts().first() {
+        Some(postgres::config::Host::Tcp(name)) => name.clone(),
+        _ => return Err("the fixture server is not on TCP".into()),
+    };
+    let server = (
+        host,
+        *workspace.runtime.get_ports().first().unwrap_or(&5432),
+    );
+    // A local proxy to the server that, once told to stall, accepts and
+    // never answers.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let stall = Arc::new(AtomicBool::new(false));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let proxy = (Arc::clone(&stall), Arc::clone(&accepted), Arc::clone(&held));
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            proxy.1.fetch_add(1, Ordering::SeqCst);
+            if proxy.0.load(Ordering::SeqCst) {
+                proxy.2.lock().map(|mut held| held.push(client)).ok();
+                continue;
+            }
+            let Ok(upstream) = TcpStream::connect((server.0.as_str(), server.1)) else {
+                continue;
+            };
+            let (Ok(mut from_client), Ok(mut from_server)) =
+                (client.try_clone(), upstream.try_clone())
+            else {
+                continue;
+            };
+            let (mut to_client, mut to_server) = (client, upstream);
+            std::thread::spawn(move || copy(&mut from_client, &mut to_server));
+            std::thread::spawn(move || copy(&mut from_server, &mut to_client));
+        }
+    });
+    let mut proxied = Config::new();
+    proxied.host("127.0.0.1").port(port);
+    proxied.user(workspace.runtime.get_user().unwrap_or_default());
+    proxied.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
+    if let Some(password) = workspace.runtime.get_password() {
+        proxied.password(password);
+    }
+    let store = PgStore::open(&proxied, NoTls, &workspace.schema, None)?;
+    stall.store(true, Ordering::SeqCst);
+    store.forget_readers()?;
+    let before = accepted.load(Ordering::SeqCst);
+    let (start, filter) = (
+        board_core::Cursor::start(store.store_id()),
+        EventFilter::default(),
+    );
+    let result = run(async {
+        let begun = std::time::Instant::now();
+        let spent = store.events_after_budgeted(&start, &filter, 10).await;
+        expect!(spent, Err(StoreError::QueryBudget(_)));
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            begun.elapsed()
+        );
+        let permits = store.hold_query_permits();
+        let back = tokio::time::timeout(std::time::Duration::from_millis(200), permits).await;
+        assert!(matches!(back, Ok(Ok(_))), "the permits did not come back");
+        drop(back);
+        let second = store.events_after_budgeted(&start, &filter, 10).await;
+        assert!(second.is_err(), "{second:?}");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            before + 1,
+            "a second connect started"
+        );
+        Ok(())
+    });
+    // Ends the stalled connect: its thread puts an empty slot back.
+    held.lock().map(|mut held| held.clear()).ok();
+    result
+}
+
+/// Row and workspace guards: a board update that changes no row rolls back
+/// with no event, stored JSON that does not decode reports no stored text,
+/// and a workspace whose `store_id` changed under live sessions is never
+/// read or written.
+pub fn rows_and_workspace_are_checked_in_each_transaction(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let (ctx, id) = run(async {
+        let ctx = agent(&store, "row-guards").await?;
+        let id = store_board(&store, &ctx, "row-guards").await?;
+        Ok((ctx, id))
+    })?;
+    let mut migrator = workspace.migrator.connect(NoTls)?;
+    migrator.batch_execute(&format!(
+        "CREATE FUNCTION {s}.skip() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN NULL; END $$; \
+         CREATE TRIGGER skip BEFORE UPDATE ON {s}.boards FOR EACH ROW EXECUTE FUNCTION {s}.skip()",
+        s = workspace.schema
+    ))?;
+    run(async {
+        let head = store.head().await?;
+        let rename = BoardPatch {
+            name: Some("renamed".into()),
+            ..BoardPatch::default()
+        };
+        let renamed = store.update_board(&ctx, id, rename).await;
+        expect!(renamed, Err(StoreError::Internal(_)));
+        assert_eq!(
+            store.head().await?,
+            head,
+            "a failed update committed an event"
+        );
+        Ok(())
+    })?;
+    let schema = &workspace.schema;
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.agents SET data = '\"json-sentinel-91f3\"' WHERE name = 'row-guards'"
+    ))?;
+    run(async {
+        let lookup = board_core::AgentLookup::Name(AgentName::parse("row-guards")?);
+        let broken = store.get_agent(&lookup).await;
+        let shown = broken
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let text = format!("{broken:?} {shown}");
+        assert!(broken.is_err() && !text.contains("91f3"), "{text}");
+        Ok(())
+    })?;
+    let id = StoreId::new();
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{id}' WHERE key = 'store_id'"
+    ))?;
+    run(async {
+        let read = store.head().await;
+        expect!(read, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
+        let write = store.create_board(&ctx, board("after-change")?).await;
+        expect!(write, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
+        Ok(())
+    })
+}
+
+/// A write retries a serialization failure: with three failures it commits
+/// once (one ledger row, one `board_created`); with a failure on every try
+/// it ends `Unavailable` and leaves no ledger row and no event.
+pub fn writes_retry_serialization_failures(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let ctx = run(async { agent(&store, "retrying").await })?;
+    let mut migrator = workspace.migrator.connect(NoTls)?;
+    migrator.batch_execute(&format!(
+        "CREATE SEQUENCE {s}.fails MINVALUE -100; \
+         CREATE FUNCTION {s}.fail() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER \
+         SET search_path = pg_catalog AS $$ BEGIN \
+         IF nextval('{s}.fails') <= 0 THEN RAISE EXCEPTION USING ERRCODE = '40001'; END IF; \
+         RETURN NEW; END $$; \
+         CREATE TRIGGER fail BEFORE INSERT ON {s}.events FOR EACH ROW EXECUTE FUNCTION {s}.fail()",
+        s = workspace.schema
+    ))?;
+    let agent_id = ctx.actor.id().ok_or("no agent")?;
+    let fingerprint = Fingerprint::from_bytes([9; 32]);
+    for (slug, restart, commits) in [("retried", -2, true), ("exhausted", -100, false)] {
+        let schema = &workspace.schema;
+        migrator.batch_execute(&format!("ALTER SEQUENCE {schema}.fails RESTART {restart}"))?;
+        let key = IdempotencyKey::parse(slug)?;
+        let keyed = WriteCtx {
+            idempotency: Some(Idempotency {
+                key: key.clone(),
+                method: "create_board".into(),
+                fingerprint: fingerprint.clone(),
+            }),
+            ..ctx.clone()
+        };
+        run(async {
+            let start = store.head().await?;
+            let written = store.create_board(&keyed, board(slug)?).await;
+            if commits {
+                written?;
+            } else {
+                expect!(written, Err(StoreError::Unavailable(_)));
+            }
+            let now = Timestamp(2);
+            let ledger =
+                store.lookup_idempotency(agent_id, &key, "create_board", &fingerprint, now);
+            assert_eq!(ledger.await?.is_some(), commits, "{slug}: ledger row");
+            let events = store
+                .events_after(&start, &EventFilter::default(), 500)
+                .await?;
+            let created = events
+                .iter()
+                .filter(|event| matches!(&event.body, EventBody::BoardCreated { .. }))
+                .count();
+            assert_eq!(
+                created,
+                usize::from(commits),
+                "{slug}: board_created events"
+            );
+            Ok(())
+        })?;
+    }
     Ok(())
 }
