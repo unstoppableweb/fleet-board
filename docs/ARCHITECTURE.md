@@ -4728,6 +4728,17 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
+`PgStore` (crate private, built only with `pg-tests`) stages the first part of
+the trait (`store/store_impl.rs` lists it). It is not wired into `boardd` and
+is not ready for production use until the store wiring follow-up lands. The
+crate README lists the per-table privileges and server
+settings it needs. Each write takes a row lock on the workspace's `settings`
+row `postgres_write_lock` before it reads the next `seq` (no table lock, so
+`VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after
+a serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
+transaction. The feed carries only the events of the same handle until
+`LISTEN/NOTIFY` is added.
+
 #### PostgreSQL migrations
 
 PostgreSQL migrations (`crates/board-store-postgres/migrations/`) have their
