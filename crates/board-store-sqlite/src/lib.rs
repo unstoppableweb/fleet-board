@@ -1526,7 +1526,7 @@ pub mod test_support {
 
     /// The statement of an item history read, for the plan test.
     pub fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
-        crate::queries::history_sql(newest_first, continuation, since_at, false)
+        crate::queries::history_sql(newest_first, continuation, since_at, None)
     }
     pub use rusqlite::Connection;
 

@@ -1524,7 +1524,7 @@ pub(crate) fn history_sql(
     newest_first: bool,
     continuation: bool,
     since_at: bool,
-    scoped: bool,
+    member: Option<AgentId>,
 ) -> String {
     let mut sql = String::from(
         "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
@@ -1535,7 +1535,7 @@ pub(crate) fn history_sql(
     if since_at {
         sql.push_str(" AND at>=?");
     }
-    if scoped {
+    if member.is_some() {
         sql.push_str(EVENT_SCOPE_PREDICATE);
     }
     sql.push_str(if newest_first {
@@ -1586,7 +1586,7 @@ pub(crate) fn history_page(
         newest_first,
         newest_first && token_seq.is_some(),
         since_at.is_some(),
-        member.is_some(),
+        member,
     );
     let mut values: Vec<Value> = vec![
         item.to_string().into(),
