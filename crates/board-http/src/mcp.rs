@@ -9,7 +9,7 @@
 //! shared across its requests.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{self, StatusCode, header};
@@ -29,7 +29,8 @@ use board_protocol::rpc::{
     ListInboxMethod, ListInboxParams, ListStatusesMethod, ListStatusesParams, Method,
 };
 use board_protocol::{
-    ApiError, ErrorCode, InboxEventEnvelope, Manifest, Request, RequestBody, RequestMeta,
+    ApiError, ErrorCode, EventEnvelope, InboxEventEnvelope, Manifest, Request, RequestBody,
+    RequestMeta,
 };
 use board_store::EventFilter;
 use futures::StreamExt as _;
@@ -490,7 +491,7 @@ async fn serve_request(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if streamed && events_stream {
-        response.map(|body| gate.with_calls(calls).wrap(Body::new(body)))
+        response.map(|body| gate.with_calls(calls, agent).wrap(Body::new(body)))
     } else {
         response.map(Body::new)
     }
@@ -698,7 +699,7 @@ pub(crate) struct EgressGate {
     wait: std::time::Duration,
     /// The redaction generation's `finished` count before the handler ran.
     noted: u64,
-    calls: Option<Arc<Calls>>,
+    calls: Option<(Arc<Calls>, AgentId)>,
     store: Arc<dyn board_store::Store>,
     /// A test's hold on the frames before the checks below; `None` in
     /// production.
@@ -732,8 +733,8 @@ impl EgressGate {
         }
     }
 
-    fn with_calls(mut self, calls: Arc<Calls>) -> Self {
-        self.calls = Some(calls);
+    fn with_calls(mut self, calls: Arc<Calls>, agent: AgentId) -> Self {
+        self.calls = Some((calls, agent));
         self
     }
 
@@ -772,6 +773,32 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
+                    let membership = if let Some((calls, agent)) = &calls {
+                        match calls.event_membership() {
+                            Some(expected)
+                                if store.membership_revocation_generation().started != expected =>
+                            {
+                                let Some(selected) = calls.event_boards.get() else {
+                                    return (frame, Verdict::End);
+                                };
+                                let recheck = recheck_event_frame(
+                                    store.as_ref(),
+                                    *agent,
+                                    selected,
+                                    frame.as_deref().unwrap_or_default(),
+                                );
+                                let Some(checked) =
+                                    tokio::time::timeout(wait, recheck).await.ok().flatten()
+                                else {
+                                    return (frame, Verdict::End);
+                                };
+                                Some(checked)
+                            }
+                            expected => expected,
+                        }
+                    } else {
+                        None
+                    };
                     let Some(_decision) = credential.decide(wait).await else {
                         return (frame, Verdict::End);
                     };
@@ -790,13 +817,9 @@ impl EgressGate {
                         ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return (frame, Verdict::End);
                     }
-                    if calls
-                        .as_ref()
-                        .and_then(|calls| calls.event_membership())
-                        .is_some_and(|expected| {
-                            store.membership_revocation_generation().started != expected
-                        })
-                    {
+                    if membership.is_some_and(|expected| {
+                        store.membership_revocation_generation().started != expected
+                    }) {
                         return (frame, Verdict::End);
                     }
                     let keep = match &frame {
@@ -819,6 +842,44 @@ impl EgressGate {
                 std::future::ready((verdict == Verdict::Keep).then_some(frame))
             });
         Body::from_stream(frames)
+    }
+}
+
+async fn recheck_event_frame(
+    store: &dyn board_store::Store,
+    agent: AgentId,
+    selected: &[BoardId],
+    frame: &[u8],
+) -> Option<u64> {
+    let mut boards = selected.to_vec();
+    for line in std::str::from_utf8(frame).ok()?.lines() {
+        let Some(data) = line
+            .strip_prefix("data:")
+            .map(str::trim_start)
+            .filter(|data| !data.is_empty())
+        else {
+            continue;
+        };
+        let message: Value = serde_json::from_str(data).ok()?;
+        if message.get("method").and_then(Value::as_str) == Some("notifications/events/event") {
+            let envelope: EventEnvelope =
+                serde_json::from_value(message.get("params")?.get("data")?.clone()).ok()?;
+            let scope = envelope.body().ok()??.board_scope(envelope.board);
+            if scope.is_empty() {
+                return None;
+            }
+            boards.extend(scope);
+        }
+    }
+    boards.sort_unstable();
+    boards.dedup();
+    let settled = store.membership_revocation_generation().finished;
+    if boards.is_empty()
+        || store.board_memberships(agent, &boards).await.ok()?.len() == boards.len()
+    {
+        Some(settled)
+    } else {
+        None
     }
 }
 
@@ -1046,6 +1107,7 @@ pub(crate) struct Calls {
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
     event_membership_floor: AtomicU64,
+    event_boards: OnceLock<Vec<BoardId>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
     /// when the change has ended since.
@@ -1059,6 +1121,7 @@ impl Default for Calls {
             wrote: std::sync::atomic::AtomicBool::default(),
             floor: AtomicU64::new(u64::MAX),
             event_membership_floor: AtomicU64::new(u64::MAX),
+            event_boards: OnceLock::new(),
             pending: std::sync::atomic::AtomicBool::default(),
         }
     }
@@ -1912,6 +1975,12 @@ pub async fn recheck<T>(
 impl Backend for HttpBackend {
     fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    fn note_board_subscription(&self, boards: &[BoardId]) {
+        if self.calls.event_membership().is_some() {
+            let _ = self.calls.event_boards.set(boards.to_vec());
+        }
     }
 
     async fn call(

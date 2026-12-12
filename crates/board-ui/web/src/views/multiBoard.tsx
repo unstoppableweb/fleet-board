@@ -147,6 +147,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     const presenceStream = this.opts.presence !== null && !this.opts.hasInbox;
     this.stream = new EventStream({
       token: this.opts.client.token,
+      resetOnSelectorNotFound: true,
       path: `/api/v1/events?${query}`,
       after,
       ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards, limit, budgeted: true }, signal) } : {}),

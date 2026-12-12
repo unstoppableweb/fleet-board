@@ -97,6 +97,8 @@ export interface StreamOptions<E = EventEnvelope> {
   board?: string;
   /** Another stream than the board's (`/api/v1/inbox/events`). */
   path?: string;
+  /** The selectors come from loaded board snapshots that a reset replaces. */
+  resetOnSelectorNotFound?: boolean;
   /** First resume point: the snapshot's (or inbox list's) cursor. */
   after: string;
   /**
@@ -218,7 +220,8 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     } catch (error) {
       const code = errorCode(error);
       const reason = errorReason(error);
-      const reset = code === "snapshot_required";
+      const reset = code === "snapshot_required"
+        || (this.opts.resetOnSelectorNotFound && code === "not_found" && isApiError(error) && error.status === 404);
       const guardStopped = retryGuard && code === "unavailable" && reason === undefined
         && isApiError(error) && error.status === 503 && error.retryable;
       this.finish(reset ? "reset" : code === "unauthorized" ? "unauthorized" : "retry", guardStopped ? () => void this.poll(false) : this.step);
@@ -252,7 +255,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
       if (this.closed) return;
       if (response.status === 401) {
         finished = "unauthorized";
-      } else if (response.status === 410) {
+      } else if (response.status === 410 || (response.status === 404 && this.opts.resetOnSelectorNotFound)) {
         finished = "reset";
       } else if (response.ok && response.body) {
         handlers.state("live");

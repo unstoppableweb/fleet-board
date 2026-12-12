@@ -1800,12 +1800,36 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
 
+    /// Reads a current member's item history, filtering before pagination.
+    async fn item_history_for_member(
+        &self,
+        item: ItemId,
+        since: Option<ActivitySince>,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Event>, StoreError> {
+        let _ = (item, since, page, newest_first, member);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads item-scoped events newest first for one validated activity scope.
     async fn activity(
         &self,
         query: ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
+
+    /// Reads activity for a member, filtering before pagination.
+    async fn activity_for_member(
+        &self,
+        query: ActivityQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Event>, StoreError> {
+        let _ = (query, page, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Reads one retained description revision and its predecessor's text.
     async fn get_description_revision(

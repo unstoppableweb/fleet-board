@@ -869,6 +869,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     for alias in &aliases {
         assert_scoped_reads_denied(store.as_ref(), source, alias, member).await;
     }
+    Box::pin(scoped_event_pages(store, item.id, &admin, member)).await?;
     Box::pin(scoped_item_relations(store, source, target, &admin, member)).await
 }
 
@@ -967,6 +968,68 @@ async fn scoped_item_relations(
     let duplicate = get(&duplicate_ref).await?.value;
     assert!(duplicate.card.duplicate_of.is_none());
     assert!(duplicate.relations.duplicate_of.is_none());
+    Ok(())
+}
+
+async fn scoped_event_pages(
+    store: &Arc<dyn Store>,
+    item: ItemId,
+    admin: &WriteCtx,
+    member: AgentId,
+) -> CaseResult {
+    let written = store
+        .update_item(
+            admin,
+            item,
+            ItemPatch {
+                title: Some(board_core::ItemTitle::parse("Visible update")?),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    for newest_first in [false, true] {
+        let page = store
+            .item_history_for_member(
+                item,
+                None,
+                PageRequest {
+                    limit: 1,
+                    after: None,
+                },
+                newest_first,
+                member,
+            )
+            .await?;
+        assert_eq!(
+            page.items.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![written.cursor.seq]
+        );
+        assert!(page.next.is_none());
+    }
+    let activity = store
+        .activity_for_member(
+            board_core::ActivityQuery {
+                scope: board_core::ActivityScope::Item(item),
+                kinds: Vec::new(),
+                since: None,
+            },
+            PageRequest {
+                limit: 1,
+                after: None,
+            },
+            member,
+        )
+        .await?;
+    assert_eq!(
+        activity
+            .items
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        vec![written.cursor.seq]
+    );
+    assert!(activity.next.is_none());
     Ok(())
 }
 

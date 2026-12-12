@@ -286,7 +286,8 @@ messages and enforces ownership.
   check grants before paging, grouping and counting.
 - The global agent directory, presence and recipient-private inbox keep their
   access rules. A membership removal also removes the board watch. Hosted
-  agents cannot read statistics, history, activity or board event streams.
+  history, activity and event feeds include only events covered by current
+  membership grants. Statistics and HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
@@ -3107,14 +3108,16 @@ appends `comment_revisions_purged` when it removed anything.
   Replay and `events_after` filter by membership before paging. A second check
   uses one membership snapshot for all boards in each outgoing SSE event or
   RPC page. Hosted callers receive no daemon-wide events or payloads that
-  reference an ungranted board or contain unscoped historical dependency
-  counts. If a withheld event concerns a visible board, SSE sends a
+  reference an ungranted board. The server omits historical dependency counts
+  from permitted events and skips events that only record a recount. If a
+  withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
   identifiers. A stream also resets or closes when access to a selected board
   ends. The membership revocation fence can close SSE and buffered HTTP MCP
-  streams before handoff. It also withholds stale RPC event pages, including
-  the pages read by stdio MCP. Hosted `activity` and `item_history` keep
-  their page tokens across omitted rows and use the same event access checks.
+  streams before handoff. HTTP MCP checks selected and referenced boards again
+  after a revocation before it sends a buffered frame. The fence also withholds
+  stale RPC event pages, including the pages read by stdio MCP. Hosted
+  `activity` and `item_history` apply event access checks before pagination.
   A hosted `events_after` reply can include `snapshot_required: true`: reload
   the snapshot before applying events. `has_more` signals that the store page
   may have more rows, even if the response has no visible events. Use the

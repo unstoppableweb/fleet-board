@@ -6833,13 +6833,45 @@ impl Store for SqliteStore {
         self.read(move |c, b| queries::history_newest_first(c, b, id, since, &page))
             .await
     }
+    async fn item_history_for_member(
+        &self,
+        item: ItemId,
+        since: Option<board_core::ActivitySince>,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Event>> {
+        self.read(move |conn, timeline| {
+            queries::history_page(
+                conn,
+                timeline,
+                item,
+                since,
+                &page,
+                newest_first,
+                Some(member),
+            )
+        })
+        .await
+    }
     async fn activity(
         &self,
         query: board_core::ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>> {
-        self.read(move |c, b| queries::activity(c, b, &query, &page))
+        self.read(move |conn, timeline| queries::activity(conn, timeline, &query, &page, None))
             .await
+    }
+    async fn activity_for_member(
+        &self,
+        query: board_core::ActivityQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Event>> {
+        self.read(move |conn, timeline| {
+            queries::activity(conn, timeline, &query, &page, Some(member))
+        })
+        .await
     }
     async fn get_description_revision(
         &self,

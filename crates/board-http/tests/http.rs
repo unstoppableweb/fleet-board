@@ -2090,9 +2090,75 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_history_pages_only_count_granted_events() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    event_test_write(&h, "hidden").await?;
+    assert_eq!(
+        h.rpc(
+            json!({"method":"update_item","params":{"item":"hidden#1","title":"Private history"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.rpc(
+            json!({"method":"move_item_board","params":{"item":"hidden#1","to_board":"granted"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    for title in ["First visible update", "Second visible update"] {
+        assert_eq!(
+            h.rpc(json!({"method":"update_item","params":{"item":"granted#1","title":title}}))
+                .await?
+                .0,
+            StatusCode::OK
+        );
+    }
+    for (method, newest_first) in [
+        ("item_history", false),
+        ("item_history", true),
+        ("activity", true),
+    ] {
+        let mut params = json!({"item":"granted#1","limit":1});
+        if method == "item_history" {
+            params["newest_first"] = json!(newest_first);
+        }
+        let (status, first) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let first = &first["result"];
+        assert!(first["next"].is_string());
+        let titles = if newest_first {
+            ["Second visible update", "First visible update"]
+        } else {
+            ["First visible update", "Second visible update"]
+        };
+        assert_eq!(first["items"][0]["data"]["item"]["title"], titles[0]);
+        params["after"] = first["next"].clone();
+        let (status, last) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            last["result"]["items"][0]["data"]["item"]["title"],
+            titles[1]
+        );
+        assert!(
+            last["result"]["next"].is_null(),
+            "a withheld row cannot extend the page walk"
+        );
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_board_events_reset_for_hidden_links() -> TestResult {
     assert_hosted_board_event_reset(
-        false,
         json!({"method":"mark_duplicate","params":{"item":"granted#1","of":"hidden#1"}}),
         "duplicate_of",
     )
@@ -2100,34 +2166,80 @@ async fn hosted_board_events_reset_for_hidden_links() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_board_events_withhold_historical_dependency_counts() -> TestResult {
-    assert_hosted_board_event_reset(
-        true,
-        json!({"method":"update_item","params":{"item":"granted#1","title":"Renamed"}}),
-        "dep_count",
-    )
-    .await
-}
-
-async fn assert_hosted_board_event_reset(
-    with_dependency: bool,
-    mutation: Value,
-    raw_field: &str,
-) -> TestResult {
+async fn hosted_board_events_keep_updates_without_historical_dependency_counts() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
     let bearer = format!("Bearer {token}");
     let auth = [("Authorization", bearer.as_str())];
     event_test_write(&h, "hidden").await?;
     event_test_write(&h, "granted").await?;
-    if with_dependency {
-        let (status, _) = h
-            .rpc(json!({"method":"update_item","params":{
-                "item":"granted#1","add_dependencies":["hidden#1"]
-            }}))
-            .await?;
-        assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    let path = "/api/v1/events?board=granted&item=granted%231";
+    let mut live = h.tcp(path, &auth).await?.into_body();
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{"item":"granted#1","title":"Renamed"}}))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    assert!(raw.iter().any(
+        |event| EventEnvelope::from_event(store.store_id(), event).data["item"]["dep_count"] == 1
+    ));
+    assert!(raw.iter().any(|event| matches!(&event.body, board_core::EventBody::ItemUpdated { fields, .. } if fields == &["open_deps"])));
+    let mut replay = h
+        .tcp(&format!("{path}&after={after}"), &auth)
+        .await?
+        .into_body();
+    let assert_update = |data: &Value| {
+        assert_eq!(data["kind"], "item_updated");
+        assert_eq!(data["data"]["item"]["title"], "Renamed");
+        assert!(data["data"]["item"].get("dep_count").is_none());
+        assert!(data["data"]["item"].get("open_deps").is_none());
+    };
+    for body in [&mut live, &mut replay] {
+        let message = next_message(body, &mut SseParser::new()).await?;
+        assert_eq!(message.event.as_deref(), Some("item_updated"));
+        assert_update(&serde_json::from_str(&message.data)?);
     }
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{"after":after,"boards":["granted"]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page["result"]["snapshot_required"].is_null());
+    assert_eq!(page["result"]["events"].as_array().map(Vec::len), Some(1));
+    assert_update(&page["result"]["events"][0]);
+    h.finish().await
+}
+
+async fn assert_hosted_board_event_reset(mutation: Value, raw_field: &str) -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "hidden").await?;
+    event_test_write(&h, "granted").await?;
     let after = h.board.store().head().await?;
     let path = "/api/v1/events?board=granted&item=granted%231";
     let mut live = h.tcp(path, &auth).await?.into_body();
@@ -2507,6 +2619,89 @@ async fn hosted_mcp_drops_buffered_board_frames_after_membership_changes() -> Te
             .all(|message| notification(message) != "notifications/events/event")
     );
     h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult {
+    for referenced in [false, true] {
+        let (gate, queued) = board_http::test_support::EgressGate::new();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Events,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        let token = event_test_boards(&h, &["granted", "other"]).await?;
+        event_test_write(&h, "granted").await?;
+        event_test_write(&h, "other").await?;
+        if referenced {
+            let (status, _) = h
+                .rpc(
+                    json!({"method":"mark_duplicate","params":{"item":"granted#1","of":"other#1"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let mut held = StreamHold {
+            queued,
+            buffer: String::new(),
+            messages: Vec::new(),
+        };
+        let mut stream = h.open_stream(&token, &json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null})).await?;
+        held.until("notifications/events/active", 1, "stream did not start")
+            .await?;
+        let (status, updated) = h
+            .rpc(json!({"method":"update_item","params":{"item":"granted#1","title":"Buffered update"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let cursor = &updated["result"]["cursor"];
+        held.until("notifications/events/event", 1, "no buffered board event")
+            .await?;
+        let buffered = held
+            .messages
+            .iter()
+            .find(|message| notification(message) == "notifications/events/event")
+            .ok_or("no buffered board event")?;
+        let envelope = &buffered["params"]["data"];
+        assert_eq!(&envelope["cursor"], cursor);
+        assert_eq!(
+            envelope["data"]["item"].get("duplicate_of").is_some(),
+            referenced
+        );
+        let (status, _) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        gate.open();
+        if !referenced {
+            let buffered = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(&buffered["params"]["data"]["cursor"], cursor);
+            let cursor = event_test_write(&h, "granted").await?;
+            let fresh = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(fresh["params"]["data"]["cursor"], cursor);
+        } else {
+            assert!(
+                drain(&mut stream)
+                    .await?
+                    .iter()
+                    .all(|message| notification(message) != "notifications/events/event")
+            );
+        }
+        drop(stream);
+        h.finish().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

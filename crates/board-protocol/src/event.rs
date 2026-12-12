@@ -74,6 +74,23 @@ impl EventEnvelope {
         }
     }
 
+    /// Projects an authorized hosted event without historical dependency totals.
+    pub fn from_hosted_event(store_id: StoreId, event: &Event) -> Self {
+        let mut envelope = Self::from_event(store_id, event);
+        if let Some(card) = envelope.data.get_mut("item").and_then(Value::as_object_mut) {
+            card.remove("dep_count");
+            card.remove("open_deps");
+        }
+        if let Some(fields) = envelope
+            .data
+            .get_mut("fields")
+            .and_then(Value::as_array_mut)
+        {
+            fields.retain(|field| !matches!(field.as_str(), Some("dep_count" | "open_deps")));
+        }
+        envelope
+    }
+
     /// Decodes a known event body, returning None for unknown future kinds.
     pub fn body(&self) -> Result<Option<EventBody>, serde_json::Error> {
         EventBody::decode(&self.kind, self.data.clone())

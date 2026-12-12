@@ -63,14 +63,30 @@ pub struct Event {
 
 impl Event {
     /// Board access required to send this event, including boards named by
-    /// structured links and moves. Empty for daemon-wide events.
+    /// structured links and moves. Empty for daemon-wide events and private
+    /// dependency recounts.
     #[must_use]
     pub fn board_scope(&self) -> Vec<BoardId> {
-        let Some(board) = self.board else {
+        self.body.board_scope(self.board)
+    }
+}
+
+impl EventBody {
+    /// Board access required to send this payload and its owning board.
+    #[must_use]
+    pub fn board_scope(&self, board: Option<BoardId>) -> Vec<BoardId> {
+        let Some(board) = board else {
             return Vec::new();
         };
+        if matches!(self, Self::ItemUpdated { fields, changes, .. }
+            if !fields.is_empty()
+                && fields.iter().all(|field| matches!(field.as_str(), "dep_count" | "open_deps"))
+                && changes.as_ref().is_none_or(Vec::is_empty))
+        {
+            return Vec::new();
+        }
         let mut boards = vec![board];
-        let changes = match &self.body {
+        let changes = match self {
             EventBody::ItemBoardChanged {
                 from, to, changes, ..
             } => {
@@ -157,7 +173,7 @@ impl Event {
             boards.push(card.board_id);
             boards.extend(card.duplicate_of.iter().map(|item| item.board_id));
         }
-        match &self.body {
+        match self {
             EventBody::AttachmentAdded { attachment, .. }
             | EventBody::AttachmentRemoved { attachment, .. } => boards.push(attachment.board_id),
             EventBody::CommentAdded { comment, .. }
@@ -178,20 +194,8 @@ impl Event {
         boards
     }
 
-    /// Historical events record raw dependency totals, not the per-member
-    /// counts a current snapshot can compute. A counter-only change can also
-    /// disclose the removal of the last dependency even with no totals set.
-    #[must_use]
-    pub fn has_unscoped_dependency_counts(&self) -> bool {
-        self.card()
-            .is_some_and(|card| card.dep_count.is_some() || card.open_deps.is_some())
-            || matches!(&self.body,
-                EventBody::ItemCreated { fields, .. } | EventBody::ItemUpdated { fields, .. }
-                if fields.iter().any(|field| matches!(field.as_str(), "open_deps" | "dep_count")))
-    }
-
     fn card(&self) -> Option<&ItemCard> {
-        match &self.body {
+        match self {
             EventBody::ItemBoardChanged { item, .. }
             | EventBody::ItemCreated { item, .. }
             | EventBody::ItemUpdated { item, .. }

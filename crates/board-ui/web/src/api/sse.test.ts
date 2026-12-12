@@ -34,6 +34,32 @@ describe("SseParser", () => {
 });
 
 describe("EventStream", () => {
+  it.each(["poll", "reconnect"])("reloads a snapshot when its board selector returns 404 during %s", async (mode) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", {});
+    const poll = vi.fn(async () => {
+      throw new ApiError({ code: "not_found", message: "board not found", retryable: false }, 404);
+    });
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(": heartbeat\n\n"))
+      .mockResolvedValue(new Response(null, { status: 404 }));
+    const handlers = { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() };
+    const stream = new EventStream({
+      token: "test", board: "selected", after: "dbs_a.3.t", resetOnSelectorNotFound: true,
+      fetch, minDelay: 20, handlers, ...(mode === "poll" ? { poll } : {}),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(400);
+      expect(handlers.reset).toHaveBeenCalledTimes(1);
+      expect(handlers.unauthorized).not.toHaveBeenCalled();
+      expect(mode === "poll" ? poll : fetch).toHaveBeenCalledTimes(mode === "poll" ? 1 : 2);
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("continues a filtered page, then reloads before applying a reset batch", async () => {
     vi.useFakeTimers();
     const request = vi.fn(async (_name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => use(null));

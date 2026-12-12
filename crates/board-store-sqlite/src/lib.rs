@@ -370,6 +370,7 @@ impl SqliteStore {
             read.execute_batch("PRAGMA foreign_keys=ON;")
                 .map_err(db::error)?;
             query::register_functions(&read)?;
+            queries::register_event_scope(&read)?;
             readers.push(read);
         }
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
@@ -1488,7 +1489,7 @@ pub mod test_support {
 
     /// The statement of an item history read, for the plan test.
     pub fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
-        crate::queries::history_sql(newest_first, continuation, since_at)
+        crate::queries::history_sql(newest_first, continuation, since_at, false)
     }
     pub use rusqlite::Connection;
 

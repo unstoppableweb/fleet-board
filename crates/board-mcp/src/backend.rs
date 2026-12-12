@@ -26,6 +26,9 @@ pub trait Backend: Send + Sync + 'static {
         std::future::ready(self.manifest().clone())
     }
 
+    /// Gives buffered transports the resolved board selectors for egress checks.
+    fn note_board_subscription(&self, _boards: &[BoardId]) {}
+
     /// Calls one method as the agent and returns its `result` unchanged.
     fn call(
         &self,

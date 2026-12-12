@@ -697,15 +697,31 @@ impl Board {
         let mut snapshot_required = false;
         let mut envelopes = Vec::new();
         for (event, scope) in scoped {
-            if !event.has_unscoped_dependency_counts()
-                && scope.iter().all(|board| granted.contains(board))
-            {
-                envelopes.push(envelope(event));
+            if scope.iter().all(|board| granted.contains(board)) {
+                envelopes.push(EventEnvelope::from_hosted_event(store_id, event));
             } else if event.board.is_some_and(|board| granted.contains(&board)) {
                 snapshot_required = true;
             }
         }
         Ok((envelopes, snapshot_required.then_some(true)))
+    }
+
+    fn event_page(&self, page: board_core::Page<Event>, hosted: bool) -> Result<Value, ApiError> {
+        let envelope = if hosted {
+            EventEnvelope::from_hosted_event
+        } else {
+            EventEnvelope::from_event
+        };
+        let store = self.store.store_id();
+        value(&EventPage {
+            items: page
+                .items
+                .iter()
+                .map(|event| envelope(store, event))
+                .collect(),
+            next: page.next,
+            cursor: page.cursor,
+        })
     }
 
     /// Reads attachment metadata for an RPC or the final HTTP download check.
@@ -4003,9 +4019,21 @@ impl Board {
                 })
             }
             RequestBody::ItemHistory(params) => {
+                let member = self.hosted_read_member(&ctx.actor);
                 let item = self.resolve_event_item(&params.item, &ctx.actor).await?;
                 let page = page_request(params.limit, params.after)?;
-                let events = if params.newest_first {
+                let events = if let Some(member) = member {
+                    self.store
+                        .item_history_for_member(
+                            item,
+                            params.since,
+                            page,
+                            params.newest_first,
+                            member,
+                        )
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "item"))?
+                } else if params.newest_first {
                     self.store
                         .item_history_newest_first(item, params.since, page)
                         .await
@@ -4024,16 +4052,7 @@ impl Board {
                             .map_err(map_store_error)?,
                     }
                 };
-                let filter = EventFilter {
-                    member: self.hosted_read_member(&ctx.actor),
-                    ..EventFilter::default()
-                };
-                let (items, _) = self.event_envelopes(&events.items, &filter).await?;
-                value(&EventPage {
-                    items,
-                    next: events.next,
-                    cursor: events.cursor,
-                })
+                self.event_page(events, member.is_some())
             }
             RequestBody::Activity(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
@@ -4072,32 +4091,18 @@ impl Board {
                     }
                 };
                 let page = page_request(params.limit, params.after)?;
-                let events = self
-                    .store
-                    .activity(
-                        ActivityQuery {
-                            scope,
-                            kinds: params.kinds.unwrap_or_default(),
-                            since: params.since,
-                        },
-                        page,
-                    )
-                    .await
-                    .map_err(map_store_error)?;
-                let filter = EventFilter {
-                    boards: match scope {
-                        ActivityScope::Board(board) => vec![board],
-                        _ => Vec::new(),
-                    },
-                    member,
-                    ..EventFilter::default()
+                let query = ActivityQuery {
+                    scope,
+                    kinds: params.kinds.unwrap_or_default(),
+                    since: params.since,
                 };
-                let (items, _) = self.event_envelopes(&events.items, &filter).await?;
-                value(&EventPage {
-                    items,
-                    next: events.next,
-                    cursor: events.cursor,
-                })
+                let events = if let Some(member) = member {
+                    self.store.activity_for_member(query, page, member).await
+                } else {
+                    self.store.activity(query, page).await
+                }
+                .map_err(map_store_error)?;
+                self.event_page(events, member.is_some())
             }
             RequestBody::GetDescriptionRevision(params) => {
                 let member = self.hosted_read_member(&ctx.actor);

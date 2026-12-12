@@ -241,6 +241,9 @@ pub(crate) async fn run<B: Backend, P: Send>(
             "the agent credential changed while the stream started",
         )));
     }
+    if matches!(&request.parsed.subscription, super::Subscription::Board(_)) {
+        backend.note_board_subscription(&opened.cursor.targets.boards);
+    }
     let (watch_closed, closed) = watch::channel(false);
     // The revocation watch alone: once it set `closed`, only its end (or a
     // cancellation) decides how the stream ends (#174 re-check 5).

@@ -1846,14 +1846,14 @@ async fn events(
                 },
                 item = subscription.next() => match item {
                     Some((generation, HubItem::Event(event))) => {
-                        let envelope = EventEnvelope::from_event(store_id, &event);
-                        let access = if hosted {
+                        let (envelope, access) = if hosted {
                             let boards = event.board_scope();
                             if boards.is_empty() { continue; }
+                            let envelope = EventEnvelope::from_hosted_event(store_id, &event);
                             let reconcile = event.board.map(|board| (board, envelope.cursor));
-                            Some(HostedEvent { boards, reconcile, withheld: event.has_unscoped_dependency_counts() })
+                            (envelope, Some(HostedEvent { boards, reconcile }))
                         } else {
-                            None
+                            (EventEnvelope::from_event(store_id, &event), None)
                         };
                         (sse::format_event(&envelope), Some(generation), access, false)
                     },
@@ -2043,7 +2043,6 @@ struct EgressChunk {
 struct HostedEvent {
     boards: Vec<BoardId>,
     reconcile: Option<(BoardId, Cursor)>,
-    withheld: bool,
 }
 
 struct HostedSse {
@@ -2082,9 +2081,7 @@ async fn hosted_egress(
             }
             if !hosted.selected.iter().all(|board| granted.contains(board)) {
                 Some(store.head().await.map_err(|_| ())?)
-            } else if !boards.iter().all(|board| granted.contains(board))
-                || chunk.access.as_ref().is_some_and(|event| event.withheld)
-            {
+            } else if !boards.iter().all(|board| granted.contains(board)) {
                 let Some((_, cursor)) = chunk
                     .access
                     .as_ref()
