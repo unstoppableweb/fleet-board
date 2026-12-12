@@ -370,6 +370,8 @@ impl BlobStore for GcsBlobStore {
             size,
             sha256,
         };
+        // The bucket settings can change after `open`: check them before each upload.
+        self.check_permanent_erasure().await.map_err(retryable)?;
         let mut url = self.url(&["upload", "storage", "v1", "b", &self.bucket, "o"]);
         url.query_pairs_mut()
             .append_pair("uploadType", "media")
@@ -640,24 +642,33 @@ async fn bounded_body(mut response: Response) -> Result<Vec<u8>, BlobError> {
 
 /// Recognizes the Cloud Storage error for a soft-deleted listing on a bucket
 /// without a soft delete policy: code 400 with reason `SoftDeletePolicyRequired`,
-/// or reason `invalidArgument` and a message about soft delete.
+/// or reason `invalidArgument` and a message that names a soft delete policy
+/// and says that it is absent or off.
 fn no_soft_delete_policy(body: &[u8]) -> bool {
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
     let error = &body["error"];
-    let about_soft_delete = |message: &Value| {
+    let names_no_policy = |message: &Value| {
         let message = message.as_str().unwrap_or_default().to_ascii_lowercase();
-        ["soft delete", "soft-delete", "softdeleted"]
-            .iter()
-            .any(|words| message.contains(words))
+        let policy = ["soft delete policy", "soft-delete policy"];
+        let absent = [
+            "without",
+            "not enabled",
+            "disabled",
+            "does not have",
+            "no soft",
+            "must have",
+        ];
+        policy.iter().any(|words| message.contains(words))
+            && absent.iter().any(|words| message.contains(words))
     };
     error["code"].as_u64() == Some(400)
         && error["errors"].as_array().is_some_and(|errors| {
             errors.iter().any(|entry| match entry["reason"].as_str() {
                 Some("SoftDeletePolicyRequired") => true,
                 Some("invalidArgument") => {
-                    about_soft_delete(&entry["message"]) || about_soft_delete(&error["message"])
+                    names_no_policy(&entry["message"]) || names_no_policy(&error["message"])
                 }
                 _ => false,
             })
@@ -704,6 +715,12 @@ mod tests {
         }
         for body in [
             error("invalidArgument", "Invalid prefix."),
+            error(
+                "invalidArgument",
+                "Cannot combine softDeleted with versions.",
+            ),
+            error("invalidArgument", "Invalid soft delete query parameter."),
+            error("invalidArgument", "The soft delete policy is set."),
             error("required", no_policy),
             json!({ "error": { "code": 500, "message": no_policy,
                 "errors": [{ "reason": "invalidArgument" }] } })

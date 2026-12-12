@@ -1700,6 +1700,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Private bucket.** `open` refuses the bucket unless its metadata shows
     `publicAccessPrevention` `enforced` and uniform bucket-level access
     enabled. Then no object ACL applies and no object can be made public.
+    The backend reads the privacy and erasure settings again before each
+    upload in `publish_new` and after each fenced delete. If they changed,
+    the call returns `Unavailable`, and an upload sends no bytes.
   - **Permanent erasure.** `open` reads the bucket's soft delete, versioning,
     retention and default event-based hold settings. It refuses the bucket if
     any of them keeps or holds deleted objects. Cloud Storage turns soft
@@ -1718,8 +1721,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     listing with 400. The backend accepts that answer as "no soft-deleted
     copy" only on the first page, and only when its JSON error has code 400
     and reason `SoftDeletePolicyRequired`, or reason `invalidArgument` with a
-    message about soft delete. It reads at most 64 KiB of that body and never
-    shows it. Any other answer is `Unavailable`.
+    message that names a soft delete policy and says that it is absent or off.
+    It reads at most 64 KiB of that body and never shows it. Any other answer
+    is `Unavailable`.
     `delete` and `delete_many` do not make these checks.
   - **Reads.** A media response without `Content-Length` (chunked) takes its
     size from the metadata of the same generation. A body shorter or longer

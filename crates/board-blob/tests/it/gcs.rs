@@ -55,12 +55,16 @@ struct Bucket {
     republish_on_delete: bool,
     /// Answers the `softDeleted` listing with this status and body.
     soft_list_error: Option<(u16, &'static str)>,
+    /// Upload requests that passed the token and bucket checks.
+    posts: u64,
 }
 
 /// The Cloud Storage answer to a `softDeleted` listing on a bucket without a
 /// soft delete policy.
 const NO_SOFT_DELETE_POLICY: &str = r#"{"error":{"code":400,"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","errors":[{"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","domain":"global","reason":"invalidArgument"}]}}"#;
 const UNRELATED_400: &str = r#"{"error":{"code":400,"message":"Invalid argument.","errors":[{"message":"Invalid argument.","domain":"global","reason":"invalidArgument"}]}}"#;
+const COMBINE_400: &str = r#"{"error":{"code":400,"message":"Cannot combine softDeleted with versions.","errors":[{"message":"Cannot combine softDeleted with versions.","domain":"global","reason":"invalidArgument"}]}}"#;
+const PARAMETER_400: &str = r#"{"error":{"code":400,"message":"Invalid soft delete query parameter.","errors":[{"message":"Invalid soft delete query parameter.","domain":"global","reason":"invalidArgument"}]}}"#;
 
 /// Private bucket metadata with no erasure setting, changed by `policy`: a
 /// `null` value removes a field, and a value that is not an object replaces
@@ -222,6 +226,7 @@ async fn upload(
     assert_eq!(query.get("uploadType").map(String::as_str), Some("media"));
     let name = query.get("name").expect("object name").clone();
     let mut bucket = state.lock().expect("bucket lock");
+    bucket.posts += 1;
     let current = bucket
         .objects
         .get(&name)
@@ -722,6 +727,8 @@ async fn soft_deleted_listing_errors() -> Result<(), BlobError> {
     // Any other answer fails closed.
     for (status, body) in [
         (400, UNRELATED_400),
+        (400, COMBINE_400),
+        (400, PARAMETER_400),
         (400, "Bad Request"),
         (500, NO_SOFT_DELETE_POLICY),
     ] {
@@ -734,6 +741,27 @@ async fn soft_deleted_listing_errors() -> Result<(), BlobError> {
             matches!(deleted, Err(BlobError::Unavailable(_))),
             "{status} {body}: {deleted:?}"
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn publish_fails_closed_after_a_policy_change() -> Result<(), BlobError> {
+    for policy in [
+        weak_access("inherited", true),
+        weak_access("enforced", false),
+        json!({ "defaultEventBasedHold": true }),
+    ] {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        server.bucket().policy = Some(policy.clone());
+        let mut body = b"upload after a policy change".as_slice();
+        let published = store.publish_new(store.stage(&mut body, 64).await?).await;
+        assert!(
+            matches!(published, Err(BlobError::Unavailable(_))),
+            "{policy}: {published:?}"
+        );
+        assert_eq!(server.bucket().posts, 0, "{policy}");
     }
     Ok(())
 }
