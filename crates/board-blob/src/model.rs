@@ -521,10 +521,14 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        let read = reader.read(&mut buffer).await.map_err(|error| {
+            // A backend reports bytes that do not match the blob as invalid data.
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                BlobError::Corrupt(error.to_string())
+            } else {
+                BlobError::Unavailable(error.to_string())
+            }
+        })?;
         if read == 0 {
             break;
         }

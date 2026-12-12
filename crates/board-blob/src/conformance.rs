@@ -121,21 +121,33 @@ pub async fn uncertain_publish_contract(store: &dyn BlobStore) -> Result<(), Blo
     Ok(())
 }
 
+/// Reads one object's bytes and generation from a fixture's storage, outside
+/// the store under test.
+pub type RawProbe<'a> = dyn Fn(&BlobKey) -> Option<(Vec<u8>, Generation)> + Sync + 'a;
+
 /// Verifies that a retry detects different bytes under the same content key.
 /// The harness must substitute different bytes of the same size on the first
 /// write in an empty workspace, then inject a timeout for that publish.
-pub async fn corrupt_retry_contract(store: &dyn BlobStore, bytes: &[u8]) -> Result<(), BlobError> {
+///
+/// `raw` reads the stored bytes and generation from the fixture's storage,
+/// outside the store. A backend may check integrity in `get`, so the contract
+/// does not read the corrupt bytes through the store.
+pub async fn corrupt_retry_contract(
+    store: &dyn BlobStore,
+    bytes: &[u8],
+    raw: &RawProbe<'_>,
+) -> Result<(), BlobError> {
     let blob = publish_with_timeout(store, bytes).await?;
-    let before = store.stat_generation(&blob.key).await?;
-    let corrupt = read_bytes(store, &blob.key).await?;
-    assert_eq!(corrupt.len(), bytes.len());
-    assert_ne!(corrupt, bytes);
+    let Some(before) = raw(&blob.key) else {
+        panic!("the injected write did not store an object");
+    };
+    assert_eq!(before.0.len(), bytes.len());
+    assert_ne!(before.0, bytes);
     assert!(matches!(
         store.publish_new(stage_bytes(store, bytes).await?).await,
         Err(BlobError::Corrupt(_))
     ));
-    assert_eq!(store.stat_generation(&blob.key).await?, before);
-    assert_eq!(read_bytes(store, &blob.key).await?, corrupt);
+    assert_eq!(raw(&blob.key), Some(before));
     Ok(())
 }
 
@@ -488,7 +500,11 @@ mod generations {
         let store = MemoryBackend::default().open("first");
         store.workspace.lock().expect("workspace lock").next_fault =
             Some(PublishFault::CorruptThenTimeout(b"mismatch"));
-        corrupt_retry_contract(&store, b"expected").await
+        let raw = |key: &BlobKey| {
+            let workspace = store.workspace.lock().expect("workspace lock");
+            workspace.objects.get(key).cloned()
+        };
+        corrupt_retry_contract(&store, b"expected", &raw).await
     }
 
     #[tokio::test]

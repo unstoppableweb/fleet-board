@@ -76,7 +76,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd` does not open it yet. `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -1797,6 +1797,129 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   manifest's optional `limits` object carries `attachment_max_bytes`,
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
+- **Hosted object storage** (`GcsBlobStore` in `board-blob`). This backend
+  uses the Google Cloud Storage JSON API over HTTPS. It accepts plain HTTP
+  only for a loopback host, for tests. Its calls are blob I/O under the
+  exception above: they go only to the endpoint and bucket that the operator
+  configures, and only through the `BlobStore` calls of the attachment
+  routes, the collector and `backup`. `boardd` does not wire or open this
+  backend yet, and it is not ready for production use until the store-side
+  wiring, state-row guards, and real-bucket verification land. `open`
+  checks the endpoint and the bucket name (the Cloud Storage rules, also no
+  IPv4 address form, no `goog` prefix and no `google`) before it
+  makes a client or a request, and refuses bad input as `Internal`.
+  - **Workspace keys.** One handle serves one workspace in one bucket. The
+    object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
+    ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
+    lowercase hex digits. So a name cannot hold `.`, a control character or
+    a path into another workspace. Each path segment is percent-encoded.
+    Listing reads only the workspace prefix and skips names that are not in
+    the key form. Deduplication stays inside one workspace.
+  - **Replies.** Each JSON request names its `fields`, and the reply must
+    match a strict type for exactly those fields: an unknown field (also
+    `error` in a 200 reply), a `null`, a missing required field, an invalid
+    generation (0 or not a decimal string) or any other status is
+    `Unavailable`. The bucket request selects nested fields
+    (`uniformBucketLevelAccess/enabled`,
+    `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
+    `lockedTime` stay out. Times are RFC 3339 in UTC, checked against the
+    calendar and compared to the nanosecond.
+  - **Create-only publish.** Staged bytes are bound to one endpoint, bucket
+    and workspace; another handle refuses them as `Corrupt` before any
+    request. `publish_new` checks the staged size and digest and the bucket
+    settings, then uploads with `ifGenerationMatch=0`. The service creates the
+    object with a new generation, or refuses with 412 when an object exists.
+    Only 200 is a create, and the reply must name the object and give a
+    generation, the staged `size` and the staged `crc32c`. On 412 the backend
+    reads the existing object and compares its size and SHA-256 with the
+    staged bytes: a match is `Existed` with that object's generation, a
+    mismatch is `Corrupt`. It never overwrites existing bytes. A timeout or a
+    5xx is `Unavailable`, and the write may have occurred. The caller then
+    stages the same bytes again and retries, and gets `Existed` with the same
+    generation.
+  - **Deletes.** `delete_if_generation` sends `ifGenerationMatch=<generation>`
+    with the delete, so the service compares and deletes in one step. 204 is
+    `Deleted`, 404 is `Gone` and 412 is `GenerationChanged`; the replacement
+    object stays. Any other status, also 202 or a 403 from a hold or a
+    retention lock, is `Unavailable`, so the caller keeps its erasure record.
+    `delete` and `delete_many` read the live generation and delete it the same
+    way, never without a fence. A changed generation is `Unavailable`, and a
+    missing key still gets the erasure check below. `delete_many` counts only
+    `Deleted` keys.
+  - **Bucket settings.** `timeCreated` and `iamConfiguration` are required,
+    with `publicAccessPrevention` `enforced` and uniform bucket-level access
+    enabled, so no object ACL applies and no object can be made public. An
+    omitted `retentionPolicy`, `versioning`, `defaultEventBasedHold` or
+    `softDeletePolicy` is off; a `null` one is `Unavailable`. A present one
+    must be complete: `retentionPolicy` with `retentionPeriod` 0 and
+    `isLocked`, when sent, `false`; `versioning` with `enabled` `false`;
+    `defaultEventBasedHold` `false`; `softDeletePolicy` with
+    `retentionDurationSeconds` 0 and a valid `effectiveTime`. A missing child
+    field is `Unavailable`, and a setting that keeps or holds deleted objects
+    is refused. An omitted `softDeletePolicy` is off at `open` and at upload,
+    but after a delete it cannot prove that no earlier soft-deleted copy
+    remains (see below). Cloud Storage turns soft delete on by default for a
+    new bucket, so the operator turns it off.
+  - **Settings can change.** The backend reads the settings again before each
+    upload, after it, after a 412 reuse and after each delete. An upload has
+    no bucket-settings precondition, so this is a named limit: deployment
+    controls must keep the settings from weakening while writes are admitted.
+    A change found before an upload returns `Unavailable` with no upload. A
+    change found after it, or an upload reply that does not match, returns
+    `Unavailable` and leaves the object: another caller may already use that
+    generation, so the backend never deletes it. The PostgreSQL store does not
+    yet implement the per-key state row or same-generation reuse and erasure
+    guards, so such objects are not reconciled until that store-side follow-up
+    lands.
+  - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
+    So after each delete the backend lists the object name with
+    `versions=true`, then with `softDeleted=true`, each for at most 1,000
+    pages. Every version item must be well formed. A noncurrent version of the
+    name (any `timeDeleted`), the requested generation, or any soft-deleted
+    object under the prefix (also another name) is a kept copy. A kept copy, a
+    setting that is on or the page limit gives `Unavailable`, and the caller
+    keeps its erasure record and tries again. A newer live generation is not a
+    kept copy. A bucket without a soft delete policy answers the
+    `softDeleted=true` listing with 400. That answer proves no soft-deleted
+    copy only on the first page, only as a strict JSON error (read up to 64
+    KiB, never shown) with code 400 and exactly one error of reason
+    `SoftDeletePolicyRequired`, and only when soft delete is proven off:
+    `softDeletePolicy` is present with a zero duration, and its
+    `effectiveTime` is at or before the bucket's `timeCreated`, or more than
+    90 days (the longest retention) before now. Any other answer is
+    `Unavailable`.
+  - **Reads.** Media reads accept only a full 200 reply: a 206, a redirect or
+    a `Content-Range` fails. The size comes from the metadata of the same
+    generation; a `Content-Length`, when sent, must equal it. A body shorter
+    or longer than the size ends the read with an invalid-data error, which
+    `copy_to_dir` reports as `Corrupt`.
+  - **Secrets.** The backend logs nothing. The bearer token goes only in the
+    `Authorization` header, and `Debug` does not show it. An error carries
+    fixed text or the HTTP status only, never a response body, a token, a URL
+    or the text of an I/O or transport error. Redirects and proxies are off.
+  - **Current limits.** Staged bytes stay in memory, so the file cap bounds
+    each upload. `stat` returns no modification time, so the collector's age
+    check never passes. `presign_get` returns no URL, the store identity calls
+    keep their defaults, and the token is static. The backend is not wired into
+    `boardd` and is not ready for production use: the PostgreSQL per-key blob
+    state row, same-generation reuse-vs-removal guards, pending-erasure
+    persistence, and real-bucket verification of the
+    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure)
+    do not exist yet.
+  - **Restore prerequisites (staging).** Restore the database and the bucket
+    objects of each workspace from one recovery point, and verify them
+    together: each referenced key exists with its recorded size and digest.
+    Keep admission and authenticated access closed until reconciliation is
+    complete ([decision 0004](decisions/0004-hosted-federation.md#deployment-and-recovery)).
+    Reconcile generations before access opens: for each key, compare the live
+    generation with the references and the pending erasure records. A
+    restore that writes the same bytes makes a new generation, so a pending
+    erasure gets `GenerationChanged` and its record stays until it is checked
+    again against the live generation.
+    A noncurrent version left from before blocks deletes of its key. After the
+    reference and recovery reconciliation, the operator removes it only by
+    its workspace, key and generation, never in bulk during a restore.
+    Run the conformance suite on disposable storage, never on a live bucket.
 
 ### Pagination and filtering
 
