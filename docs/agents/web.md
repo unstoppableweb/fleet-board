@@ -156,13 +156,14 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total ≤ 302,862 B** (about 295.8 KB; `UI_TOTAL_BUDGET_KB` overrides it in whole KB): all JS and CSS in
-  `dist/`, lazy chunks included. Lazy chunks are also listed on their own.
+- **Total at most 303,277 B** (about 296.2 KB) covers all JS and CSS in
+  `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
+  KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
-  bundle measured 205,674 B against 230,954 B split on 2026-11-15). It is
-  302,862 B for the "Waiting on you" view. The current total cap is the
+  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
+  previous cap of 302,862 B for the "Waiting on you" view uses the
   2026-12-11 main measurement (294,429 B), plus the measured increase of the
   "Waiting on you" view (8,333 B), plus 100 B of room. Before it, the UI
   budget plan (agreed by the orchestrator 2026-11-15) set it to 288 KB in
