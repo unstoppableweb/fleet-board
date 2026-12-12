@@ -893,7 +893,10 @@ enum LastCheck {
         membership: Option<Arc<DownloadGrant>>,
     },
     /// A hosted event page, before its membership snapshot and serialization.
-    HostedEvents { generation: u64, membership: u64 },
+    HostedEvents {
+        generation: u64,
+        membership: Arc<AtomicBool>,
+    },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
     /// waits: a pending or unknown credential change is the retryable
@@ -901,7 +904,7 @@ enum LastCheck {
     /// checks met one (`pending`) and the change has ended since.
     Mcp {
         generation: Option<u64>,
-        membership: Option<u64>,
+        membership: Option<Arc<AtomicBool>>,
         replay: bool,
         pending: bool,
     },
@@ -1023,9 +1026,7 @@ async fn last_check(
         LastCheck::Mcp { membership, .. } => membership,
         _ => None,
     };
-    if event_membership
-        .is_some_and(|expected| store.membership_revocation_generation().started != expected)
-    {
+    if event_membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
         return Err(ApiError::snapshot_required(
             "board access changed; read a new snapshot",
         ));
@@ -1147,9 +1148,18 @@ async fn rpc(
     let (result, last) = loop {
         let generation = store.redaction_generation().finished;
         let actor = identity.actor();
-        let membership = (reads_board_events(&request.body)
-            && state.board.hosted_read_member(&actor).is_some())
-        .then(|| store.membership_revocation_generation().finished);
+        let membership = if let Some(agent) = state
+            .board
+            .hosted_read_member(&actor)
+            .filter(|_| reads_board_events(&request.body))
+        {
+            match store.watch_event_grants(agent, &[]).await {
+                Ok(watch) => Some(watch),
+                Err(error) => return api_error(map_store_error(error)),
+            }
+        } else {
+            None
+        };
         let surface = Some(client_surface(&headers));
         // The scope notes the generation at the request's own commits.
         let (result, note) = board_store::commit_note::scope(async {
@@ -2068,7 +2078,16 @@ async fn hosted_egress(
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let membership = store.membership_revocation_generation().finished;
+        let membership = if required.is_empty() {
+            None
+        } else {
+            Some(
+                store
+                    .watch_event_grants(auth.agent.id, &required)
+                    .await
+                    .map_err(|_| ())?,
+            )
+        };
         let reset = if required.is_empty() {
             None
         } else {
@@ -2099,8 +2118,7 @@ async fn hosted_egress(
             let (refused, pending) = mcp::credential_answers(auth);
             return if refused.is_none()
                 && pending.is_none()
-                && (required.is_empty()
-                    || store.membership_revocation_generation().started == membership)
+                && !membership.is_some_and(|watch| watch.load(Ordering::Acquire))
             {
                 Ok(Some(match reset {
                     Some(cursor) => EgressChunk {

@@ -2651,8 +2651,11 @@ async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult
             messages: Vec::new(),
         };
         let mut stream = h.open_stream(&token, &json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null})).await?;
-        held.until("notifications/events/active", 1, "stream did not start")
+        gate.open();
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
             .await?;
+        let (checked, release) = gate.pause_next_decision();
         let (status, updated) = h
             .rpc(json!({"method":"update_item","params":{"item":"granted#1","title":"Buffered update"}}))
             .await?;
@@ -2671,6 +2674,7 @@ async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult
             envelope["data"]["item"].get("duplicate_of").is_some(),
             referenced
         );
+        tokio::time::timeout(Duration::from_secs(5), checked).await??;
         let (status, _) = h
             .rpc_as(
                 false,
@@ -2679,7 +2683,7 @@ async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult
             )
             .await?;
         assert_eq!(status, StatusCode::OK);
-        gate.open();
+        release.send(()).map_err(|()| "frame was not held")?;
         if !referenced {
             let buffered = stream
                 .next_where(|message| notification(message) == "notifications/events/event")
@@ -2691,12 +2695,7 @@ async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult
                 .await?;
             assert_eq!(fresh["params"]["data"]["cursor"], cursor);
         } else {
-            assert!(
-                drain(&mut stream)
-                    .await?
-                    .iter()
-                    .all(|message| notification(message) != "notifications/events/event")
-            );
+            assert!(stream.next(Duration::from_secs(5)).await?.is_none());
         }
         drop(stream);
         h.finish().await?;

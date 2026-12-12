@@ -3113,10 +3113,10 @@ appends `comment_revisions_purged` when it removed anything.
   withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
   identifiers. A stream also resets or closes when access to a selected board
-  ends. The membership revocation fence can close SSE and buffered HTTP MCP
-  streams before handoff. HTTP MCP checks selected and referenced boards again
-  after a revocation before it sends a buffered frame. The fence also withholds
-  stale RPC event pages, including the pages read by stdio MCP. Hosted
+  ends. SSE and HTTP MCP check selected and referenced boards before handoff.
+  The store registers a scoped watch before each check and flags matching
+  grant losses before commit. A flagged watch closes the stream or withholds
+  the RPC event page, including a page read by stdio MCP. Hosted
   `activity` and `item_history` apply event access checks before pagination.
   A hosted `events_after` reply can include `snapshot_required: true`: reload
   the snapshot before applying events. `has_more` signals that the store page

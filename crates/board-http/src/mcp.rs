@@ -38,7 +38,7 @@ use rmcp::model::{CancelledNotificationParam, RequestId};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -337,18 +337,9 @@ async fn serve_request(
     // nothing.
     let mut cancels = None;
     let mut events_stream = false;
-    let mut board_events = false;
     if let Ok(Value::Object(message)) = serde_json::from_slice::<Value>(&bytes) {
         let method = message.get("method").and_then(Value::as_str);
         events_stream = method == Some("events/stream");
-        board_events = matches!(method, Some("events/stream" | "events/poll"))
-            && matches!(
-                message
-                    .get("params")
-                    .and_then(|params| params.get("name"))
-                    .and_then(Value::as_str),
-                Some("fleet_board.board_event" | "fleet_board.item_status")
-            );
         match method {
             // A poll is cancellable too (ADR 0002, "M2 Events").
             Some("tools/call" | "events/poll") => {
@@ -404,9 +395,7 @@ async fn serve_request(
     // What the calls did, for the reply's last check (ARCHITECTURE §5, the
     // `/mcp` JSON reply).
     let calls = Arc::new(Calls::default());
-    if board_events && board.hosted_read_member(&auth.actor()).is_some() {
-        calls.note_event_membership(board.store().membership_revocation_generation().finished);
-    }
+    let hosted_stream = events_stream && board.hosted_read_member(&auth.actor()).is_some();
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -430,6 +419,7 @@ async fn serve_request(
         credential_wait: limits.credential_wait,
         hold: hold.clone(),
         calls: Arc::clone(&calls),
+        hosted_stream,
         unread,
     };
     // Built per request: the server is bound to this request's agent.
@@ -480,7 +470,7 @@ async fn serve_request(
     if response.status() == StatusCode::OK && json && !calls.wrote.load(Ordering::Relaxed) {
         response.extensions_mut().insert(LastCheck::Mcp {
             generation: calls.generation(),
-            membership: calls.event_membership(),
+            membership: calls.event_grants.get().cloned(),
             replay: calls.replayed.load(Ordering::Relaxed),
             pending: calls.pending.load(Ordering::Relaxed),
         });
@@ -491,7 +481,12 @@ async fn serve_request(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if streamed && events_stream {
-        response.map(|body| gate.with_calls(calls, agent).wrap(Body::new(body)))
+        let gate = if hosted_stream {
+            gate.with_calls(calls, agent)
+        } else {
+            gate
+        };
+        response.map(|body| gate.wrap(Body::new(body)))
     } else {
         response.map(Body::new)
     }
@@ -773,29 +768,20 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
-                    let membership = if let Some((calls, agent)) = &calls {
-                        match calls.event_membership() {
-                            Some(expected)
-                                if store.membership_revocation_generation().started != expected =>
-                            {
-                                let Some(selected) = calls.event_boards.get() else {
-                                    return (frame, Verdict::End);
-                                };
-                                let recheck = recheck_event_frame(
-                                    store.as_ref(),
-                                    *agent,
-                                    selected,
-                                    frame.as_deref().unwrap_or_default(),
-                                );
-                                let Some(checked) =
-                                    tokio::time::timeout(wait, recheck).await.ok().flatten()
-                                else {
-                                    return (frame, Verdict::End);
-                                };
-                                Some(checked)
-                            }
-                            expected => expected,
-                        }
+                    let membership = if let Some((calls, agent)) = &calls
+                        && let Some(selected) = calls.event_boards.get()
+                    {
+                        let check = recheck_event_frame(
+                            store.as_ref(),
+                            *agent,
+                            selected,
+                            frame.as_deref().unwrap_or_default(),
+                        );
+                        let Some(watch) = tokio::time::timeout(wait, check).await.ok().flatten()
+                        else {
+                            return (frame, Verdict::End);
+                        };
+                        Some(watch)
                     } else {
                         None
                     };
@@ -817,9 +803,7 @@ impl EgressGate {
                         ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return (frame, Verdict::End);
                     }
-                    if membership.is_some_and(|expected| {
-                        store.membership_revocation_generation().started != expected
-                    }) {
+                    if membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
                         return (frame, Verdict::End);
                     }
                     let keep = match &frame {
@@ -850,7 +834,7 @@ async fn recheck_event_frame(
     agent: AgentId,
     selected: &[BoardId],
     frame: &[u8],
-) -> Option<u64> {
+) -> Option<Arc<AtomicBool>> {
     let mut boards = selected.to_vec();
     for line in std::str::from_utf8(frame).ok()?.lines() {
         let Some(data) = line
@@ -873,11 +857,11 @@ async fn recheck_event_frame(
     }
     boards.sort_unstable();
     boards.dedup();
-    let settled = store.membership_revocation_generation().finished;
+    let watch = store.watch_event_grants(agent, &boards).await.ok()?;
     if boards.is_empty()
         || store.board_memberships(agent, &boards).await.ok()?.len() == boards.len()
     {
-        Some(settled)
+        Some(watch)
     } else {
         None
     }
@@ -1092,6 +1076,7 @@ struct HttpBackend {
     hold: Option<crate::test_support::Hold>,
     /// What this request's calls did, for its reply's last check.
     calls: Arc<Calls>,
+    hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
 }
@@ -1106,7 +1091,7 @@ pub(crate) struct Calls {
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
-    event_membership_floor: AtomicU64,
+    event_grants: OnceLock<Arc<AtomicBool>>,
     event_boards: OnceLock<Vec<BoardId>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
@@ -1120,7 +1105,7 @@ impl Default for Calls {
             replayed: std::sync::atomic::AtomicBool::default(),
             wrote: std::sync::atomic::AtomicBool::default(),
             floor: AtomicU64::new(u64::MAX),
-            event_membership_floor: AtomicU64::new(u64::MAX),
+            event_grants: OnceLock::new(),
             event_boards: OnceLock::new(),
             pending: std::sync::atomic::AtomicBool::default(),
         }
@@ -1155,16 +1140,6 @@ impl Calls {
             u64::MAX => None,
             noted => Some(noted),
         }
-    }
-
-    fn event_membership(&self) -> Option<u64> {
-        let noted = self.event_membership_floor.load(Ordering::Relaxed);
-        (noted != u64::MAX).then_some(noted)
-    }
-
-    fn note_event_membership(&self, finished: u64) {
-        self.event_membership_floor
-            .fetch_min(finished, Ordering::Relaxed);
     }
 }
 
@@ -1978,7 +1953,7 @@ impl Backend for HttpBackend {
     }
 
     fn note_board_subscription(&self, boards: &[BoardId]) {
-        if self.calls.event_membership().is_some() {
+        if self.hosted_stream {
             let _ = self.calls.event_boards.set(boards.to_vec());
         }
     }
@@ -2005,15 +1980,18 @@ impl Backend for HttpBackend {
         let body: RequestBody =
             serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
-        if crate::reads_board_events(&body)
-            && self.board.hosted_read_member(&self.auth.actor()).is_some()
+        if !self.hosted_stream
+            && crate::reads_board_events(&body)
+            && self.calls.event_grants.get().is_none()
+            && let Some(agent) = self.board.hosted_read_member(&self.auth.actor())
         {
-            self.calls.note_event_membership(
-                self.board
-                    .store()
-                    .membership_revocation_generation()
-                    .finished,
-            );
+            let watch = self
+                .board
+                .store()
+                .watch_event_grants(agent, &[])
+                .await
+                .map_err(crate::map_store_error)?;
+            let _ = self.calls.event_grants.set(watch);
         }
         self.calls
             .note(self.board.store().redaction_generation().finished);

@@ -280,7 +280,7 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
         Err(StoreError::Invalid(_))
     ));
     Box::pin(member_scoped_reads(&store)).await?;
-    membership_snapshot(&store, &admin).await
+    Box::pin(membership_snapshot(&store, &admin)).await
 }
 
 async fn membership_snapshot(store: &Arc<dyn Store>, admin: &WriteCtx) -> CaseResult {
@@ -323,6 +323,40 @@ async fn membership_snapshot(store: &Arc<dyn Store>, admin: &WriteCtx) -> CaseRe
         store.board_memberships(member, &boards).await?,
         [left, right].into_iter().collect()
     );
+    Box::pin(event_grant_watches(store, admin, member, left, right)).await
+}
+
+async fn event_grant_watches(
+    store: &Arc<dyn Store>,
+    admin: &WriteCtx,
+    agent: AgentId,
+    left: BoardId,
+    right: BoardId,
+) -> CaseResult {
+    let left_watch = store.watch_event_grants(agent, &[left]).await?;
+    let all_watch = store.watch_event_grants(agent, &[]).await?;
+    let private = make_board(store, "snapshot-private", 1).await?.board.id;
+    store.delete_board(admin, private).await?;
+    assert!(!all_watch.load(Ordering::Acquire));
+
+    let other = id(&context_as(store.as_ref(), "snapshot-other", 28).await?)?;
+    let other_lookup = AgentLookup::Id(other);
+    store
+        .add_member(admin, left, other_lookup.clone(), None)
+        .await?;
+    store
+        .remove_member(admin, left, other_lookup, false)
+        .await?;
+    assert!(!left_watch.load(Ordering::Acquire));
+    assert!(!all_watch.load(Ordering::Acquire));
+
+    let right_watch = store.watch_event_grants(agent, &[right]).await?;
+    store.delete_board(admin, right).await?;
+    assert!(right_watch.load(Ordering::Acquire));
+    assert!(all_watch.load(Ordering::Acquire));
+    assert!(!left_watch.load(Ordering::Acquire));
+    store.disable_agent(admin, agent).await?;
+    assert!(left_watch.load(Ordering::Acquire));
     Ok(())
 }
 

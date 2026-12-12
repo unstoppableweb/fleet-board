@@ -948,6 +948,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
+    /// Watches board grants for a hosted event read. An empty board list
+    /// watches every grant of this agent. Register before reading access or
+    /// payloads and check the flag before handoff.
+    async fn watch_event_grants(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+        let _ = (agent, boards);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads a claimed delivery batch again by its key, with the payload as
     /// stored now (a delete rewrites a frozen excerpt); none when no row
     /// holds the batch any more.

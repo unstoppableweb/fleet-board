@@ -4250,8 +4250,10 @@ impl Store for SqliteStore {
         agent: AgentId,
         attachment: &board_core::Attachment,
     ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
-        let mut watches = self.attachment_watches.lock().await;
-        watches.retain(|(_, watch)| watch.strong_count() > 0);
+        let mut watches = self.read_watches.lock().await;
+        watches
+            .attachments
+            .retain(|(_, watch)| watch.strong_count() > 0);
         let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let scope = crate::AttachmentScope(
             agent,
@@ -4259,7 +4261,23 @@ impl Store for SqliteStore {
             attachment.item_id,
             attachment.id,
         );
-        watches.push((scope, Arc::downgrade(&watch)));
+        watches.attachments.push((scope, Arc::downgrade(&watch)));
+        Ok(watch)
+    }
+
+    async fn watch_event_grants(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
+        let mut watches = self.read_watches.lock().await;
+        watches
+            .events
+            .retain(|(_, _, watch)| watch.strong_count() > 0);
+        let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        watches
+            .events
+            .push((agent, boards.to_vec(), Arc::downgrade(&watch)));
         Ok(watch)
     }
     async fn delivery_batch(&self, key: &str) -> Result<Option<board_store::DeliveryBatch>> {
@@ -4790,6 +4808,16 @@ impl Store for SqliteStore {
             let dependents = removed_by_dependent.keys().copied().collect();
             refresh_dependent_items(m, dependents, removed_by_dependent)?;
             emit_dependents_changes(m, removed_by_dependency)?;
+            // A board delete cascades grants without emitting member events.
+            m.deleted_board_grants.extend(
+                db::rows::<AgentId>(
+                    m.conn,
+                    "SELECT json_quote(agent_id) FROM board_members WHERE board_id=?",
+                    vec![id.to_string().into()],
+                )?
+                .into_iter()
+                .map(|agent| (agent, id)),
+            );
             m.conn
                 .execute("DELETE FROM boards WHERE id=?", [id.to_string()])
                 .map_err(db::error)?;

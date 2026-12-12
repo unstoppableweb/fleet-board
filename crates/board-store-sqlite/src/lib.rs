@@ -209,19 +209,26 @@ struct Outcome {
     replayed: bool,
     /// The writer truncates the WAL after this job's commit.
     checkpoint: bool,
-    revoked_agents: Vec<board_core::AgentId>,
+    revoked_agents: Vec<AgentId>,
+    deleted_board_grants: Vec<(AgentId, BoardId)>,
     /// The redaction generation `started` right after this job's commit
     /// (the writer sets it).
     generation: u64,
 }
 
-type AttachmentWatches = tokio::sync::Mutex<Vec<(AttachmentScope, Weak<AtomicBool>)>>;
+type ReadWatches = tokio::sync::Mutex<ReadWatchLists>;
+
+#[derive(Debug, Default)]
+struct ReadWatchLists {
+    attachments: Vec<(AttachmentScope, Weak<AtomicBool>)>,
+    events: Vec<(AgentId, Vec<BoardId>, Weak<AtomicBool>)>,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct AttachmentScope(AgentId, BoardId, ItemId, AttachmentId);
 
 #[derive(Clone, Copy)]
-enum AttachmentRevocation {
+enum ReadRevocation {
     Agent(AgentId),
     Grant(AgentId, BoardId),
     Board(BoardId),
@@ -229,8 +236,11 @@ enum AttachmentRevocation {
     Attachment(AttachmentId),
 }
 
-impl AttachmentRevocation {
-    fn matches(self, AttachmentScope(agent, board, item, attachment): AttachmentScope) -> bool {
+impl ReadRevocation {
+    fn matches_attachment(
+        self,
+        AttachmentScope(agent, board, item, attachment): AttachmentScope,
+    ) -> bool {
         match self {
             Self::Agent(id) => id == agent,
             Self::Grant(id, source) => id == agent && source == board,
@@ -239,15 +249,28 @@ impl AttachmentRevocation {
             Self::Attachment(id) => id == attachment,
         }
     }
+
+    fn matches_events(self, agent: AgentId, boards: &[BoardId]) -> bool {
+        match self {
+            Self::Agent(id) => id == agent,
+            Self::Grant(id, board) => id == agent && (boards.is_empty() || boards.contains(&board)),
+            Self::Board(_) | Self::Item(_) | Self::Attachment(_) => false,
+        }
+    }
 }
 
 impl Outcome {
-    fn attachment_revocations(&self) -> impl Iterator<Item = AttachmentRevocation> + '_ {
-        use AttachmentRevocation as Revoke;
+    fn read_revocations(&self) -> impl Iterator<Item = ReadRevocation> + '_ {
+        use ReadRevocation as Revoke;
         self.revoked_agents
             .iter()
             .copied()
             .map(Revoke::Agent)
+            .chain(
+                self.deleted_board_grants
+                    .iter()
+                    .map(|&(agent, board)| Revoke::Grant(agent, board)),
+            )
             .chain(self.events.iter().filter_map(|event| match &event.body {
                 EventBody::MemberLeft {
                     board_id, agent, ..
@@ -309,7 +332,7 @@ pub struct SqliteStore {
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
-    attachment_watches: Arc<AttachmentWatches>,
+    read_watches: Arc<ReadWatches>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
@@ -386,8 +409,8 @@ impl SqliteStore {
         let commit_probe = writer_probe.clone();
         let redaction = Arc::new(RedactionCounters::default());
         let writer_redaction = Arc::clone(&redaction);
-        let attachment_watches = Arc::new(AttachmentWatches::default());
-        let writer_attachment_watches = Arc::clone(&attachment_watches);
+        let read_watches = Arc::new(ReadWatches::default());
+        let writer_read_watches = Arc::clone(&read_watches);
         let mut writer_compaction = Compaction {
             path: path.to_owned(),
             hooks: Arc::clone(&compaction),
@@ -420,7 +443,7 @@ impl SqliteStore {
                     &inbox_publisher,
                     &writer_probe,
                     &writer_redaction,
-                    &writer_attachment_watches,
+                    &writer_read_watches,
                     &writer_grants,
                     writer_truncate,
                     writer_compaction,
@@ -451,7 +474,7 @@ impl SqliteStore {
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
             redaction,
-            attachment_watches,
+            read_watches,
             #[cfg(feature = "test-support")]
             compaction,
         })
@@ -651,6 +674,7 @@ impl SqliteStore {
                         replayed: true,
                         checkpoint: false,
                         revoked_agents: Vec::new(),
+                        deleted_board_grants: Vec::new(),
                         generation: 0,
                     });
                 }
@@ -673,6 +697,7 @@ impl SqliteStore {
                 replayed: false,
                 checkpoint: false,
                 revoked_agents: Vec::new(),
+                deleted_board_grants: Vec::new(),
             };
             let value = f(&mut mutation)
                 .and_then(|value| serde_json::to_value(value).map_err(db::json_error));
@@ -721,6 +746,7 @@ impl SqliteStore {
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
                 revoked_agents: mutation.revoked_agents,
+                deleted_board_grants: mutation.deleted_board_grants,
                 generation: 0,
             };
             db::remember(
@@ -784,7 +810,7 @@ fn writer_loop(
     inbox_feed: &broadcast::Sender<Arc<board_core::InboxEvent>>,
     commit_probe: &CommitProbeSlot,
     redaction: &RedactionCounters,
-    attachment_watches: &AttachmentWatches,
+    read_watches: &ReadWatches,
     admin_grants_only: &AtomicBool,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
@@ -907,13 +933,24 @@ fn writer_loop(
         let revocations: Vec<_> = replies
             .iter()
             .filter_map(|(_, result)| result.as_ref().ok())
-            .flat_map(Outcome::attachment_revocations)
+            .flat_map(Outcome::read_revocations)
             .collect();
         // Registration waits for this commit before its first read.
-        let fence = (!revocations.is_empty()).then(|| attachment_watches.blocking_lock());
+        let fence = (!revocations.is_empty()).then(|| read_watches.blocking_lock());
         if let Some(watches) = &fence {
-            for (scope, watch) in watches.iter() {
-                if revocations.iter().any(|change| change.matches(*scope))
+            for (scope, watch) in &watches.attachments {
+                if revocations
+                    .iter()
+                    .any(|change| change.matches_attachment(*scope))
+                    && let Some(watch) = watch.upgrade()
+                {
+                    watch.store(true, Ordering::Release);
+                }
+            }
+            for (agent, boards, watch) in &watches.events {
+                if revocations
+                    .iter()
+                    .any(|change| change.matches_events(*agent, boards))
                     && let Some(watch) = watch.upgrade()
                 {
                     watch.store(true, Ordering::Release);
