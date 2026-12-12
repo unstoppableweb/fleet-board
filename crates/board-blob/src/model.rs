@@ -684,9 +684,13 @@ mod tests {
     async fn copy_errors_carry_fixed_text_and_keep_their_class() {
         let key: BlobKey = format!("sha256/{}", "a".repeat(64)).parse().expect("key");
         let directory = tempfile::tempdir().expect("directory");
-        for (kind, corrupt) in [
-            (io::ErrorKind::InvalidData, true),
-            (io::ErrorKind::Other, false),
+        // The exact class and fixed text, never the reader's marker text.
+        let corrupt =
+            BlobError::Corrupt("the blob read returned bytes that do not match".to_owned());
+        let unavailable = BlobError::Unavailable("the blob read failed".to_owned());
+        for (kind, expected) in [
+            (io::ErrorKind::InvalidData, corrupt),
+            (io::ErrorKind::Other, unavailable),
         ] {
             let copied = Box::pin(copy_to_dir_streaming(
                 &Failing(kind),
@@ -694,13 +698,7 @@ mod tests {
                 directory.path(),
             ))
             .await;
-            let text = format!("{copied:?}");
-            assert_eq!(
-                matches!(copied, Err(BlobError::Corrupt(_))),
-                corrupt,
-                "{text}"
-            );
-            assert!(copied.is_err() && !text.contains("MARKER"), "{text}");
+            assert_eq!(copied, Err(expected));
         }
     }
 

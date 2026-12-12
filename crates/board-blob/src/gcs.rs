@@ -254,10 +254,11 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for ObjectOnly<D> {
 }
 
 /// Follows listing page tokens: at most `MAX_PAGES` pages, and a token seen
-/// before means that the listing makes no progress.
+/// before means that the listing makes no progress. It keeps a SHA-256 of
+/// each token, so its memory stays fixed whatever the token size.
 #[derive(Default)]
 struct Pages {
-    seen: HashSet<String>,
+    seen: HashSet<[u8; 32]>,
 }
 
 impl Pages {
@@ -269,7 +270,7 @@ impl Pages {
         if self.seen.len() + 1 >= MAX_PAGES {
             return Err(unavailable("the listing has too many pages"));
         }
-        if !self.seen.insert(token.clone()) {
+        if !self.seen.insert(Sha256::digest(token.as_bytes()).into()) {
             return Err(unavailable("the listing repeated a page token"));
         }
         Ok(Some(token))
@@ -325,12 +326,12 @@ impl GcsBlobStore {
             return Err(status_error(response.status()));
         }
         // The service's own time, never the local clock, bounds the proof.
-        let now = response
-            .headers()
-            .get(DATE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(http_date_nanos)
-            .ok_or_else(|| unavailable("blob storage did not report its time"))?;
+        let mut dates = response.headers().get_all(DATE).iter();
+        let now = match (dates.next(), dates.next()) {
+            (Some(date), None) => date.to_str().ok().and_then(http_date_nanos),
+            _ => None,
+        }
+        .ok_or_else(|| unavailable("blob storage did not report one valid time"))?;
         bucket_settings(&parse(response).await?, now)
     }
 
@@ -993,9 +994,10 @@ fn bucket_settings(bucket: &BucketReply, now: u128) -> Result<bool, BlobError> {
     Ok(effective <= created || now.saturating_sub(effective) > MAX_SOFT_DELETE_NANOS)
 }
 
-/// Parses an HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`) as nanoseconds.
+/// Parses an IMF-fixdate HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`) as
+/// nanoseconds: whole seconds only, and a weekday that matches the date.
 fn http_date_nanos(text: &str) -> Option<u128> {
-    let (_, date) = text.split_once(", ")?;
+    let (weekday, date) = text.split_once(", ")?;
     let parts: Vec<&str> = date.split(' ').collect();
     let [day, month, year, time, "GMT"] = parts[..] else {
         return None;
@@ -1004,7 +1006,14 @@ fn http_date_nanos(text: &str) -> Option<u128> {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let month = months.iter().position(|name| *name == month)? + 1;
-    unix_nanos(&format!("{year}-{month:02}-{day}T{time}Z"))
+    if time.len() != 8 {
+        return None;
+    }
+    let nanos = unix_nanos(&format!("{year}-{month:02}-{day}T{time}Z"))?;
+    // 1 January 1970 was a Thursday.
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let day_of_week = usize::try_from(nanos / 86_400_000_000_000 % 7).ok()?;
+    (weekdays[day_of_week] == weekday).then_some(nanos)
 }
 
 /// Parses an RFC 3339 time (`YYYY-MM-DDTHH:MM:SS`, an optional fraction of 1
@@ -1215,6 +1224,9 @@ mod tests {
         for text in [
             "Sun, 06 Nov 1994 08:49:37 UTC",
             "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37.5 GMT",
+            "Mon, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT ",
             "x",
         ] {
             assert_eq!(http_date_nanos(text), None, "{text}");

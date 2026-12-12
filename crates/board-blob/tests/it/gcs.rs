@@ -81,8 +81,10 @@ struct Bucket {
     cross_projection: bool,
     /// `x-goog-generation` values for media reads instead of the generation.
     generation_header: Vec<String>,
-    /// The `Date` of bucket replies; `None` is `DATE`.
-    date: Option<&'static str>,
+    /// The `Date` headers of bucket replies; none sends `DATE`.
+    dates: Vec<&'static str>,
+    /// Listing requests by kind: `list`, `versions` or `softDeleted`.
+    listings: HashMap<&'static str, u64>,
     /// Pages of the `softDeleted` listing, by page index.
     soft_pages: Vec<(u16, Value)>,
     /// Makes a listing (`list`, `versions` or `softDeleted`) send only a
@@ -290,8 +292,15 @@ async fn bucket_policy(
         "a JSON request names its fields"
     );
     let bucket = state.lock().expect("bucket lock");
-    let date = [(header::DATE, bucket.date.unwrap_or(DATE))];
-    (date, Json(bucket_metadata(bucket.policy.as_ref()))).into_response()
+    let mut dates = HeaderMap::new();
+    for date in if bucket.dates.is_empty() {
+        &[DATE][..]
+    } else {
+        &bucket.dates[..]
+    } {
+        dates.append(header::DATE, date.parse().expect("date header"));
+    }
+    (dates, Json(bucket_metadata(bucket.policy.as_ref()))).into_response()
 }
 
 async fn upload(
@@ -459,12 +468,13 @@ async fn list(
         query.contains_key("fields"),
         "a JSON request names its fields"
     );
-    let bucket = state.lock().expect("bucket lock");
+    let mut bucket = state.lock().expect("bucket lock");
     let listed = |name: &str| query.get(name).is_some_and(|value| value == "true");
     let kind = ["versions", "softDeleted"]
         .into_iter()
         .find(|kind| listed(kind))
         .unwrap_or("list");
+    *bucket.listings.entry(kind).or_default() += 1;
     if let Some((_, repeat)) = bucket.stall.filter(|(stalled, _)| *stalled == kind) {
         let index: usize = token.parse().unwrap_or(0);
         let next = if repeat {
@@ -475,7 +485,15 @@ async fn list(
         return Json(json!({ "nextPageToken": next })).into_response();
     }
     if kind == "softDeleted" && !bucket.soft_pages.is_empty() {
-        let (code, body) = &bucket.soft_pages[token.parse().unwrap_or(0)];
+        // A token this fixture never sent (also an empty one) is refused.
+        let index = if query.contains_key("pageToken") {
+            token.parse().ok()
+        } else {
+            Some(0)
+        };
+        let Some((code, body)) = index.and_then(|index| bucket.soft_pages.get(index)) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
         return (status(*code), Json(body.clone())).into_response();
     }
     if listed("versions") || listed("softDeleted") {
@@ -1262,16 +1280,28 @@ async fn service_time_bounds_the_soft_delete_proof() -> Result<(), BlobError> {
     // Off since 2000 is proven at the fixture time, not 14 days after it.
     let long_off = json!({ "timeCreated": "1990-01-01T00:00:00Z", "softDeletePolicy":
         { "retentionDurationSeconds": "0", "effectiveTime": "2000-01-01T00:00:00Z" } });
-    for date in ["Sat, 15 Jan 2000 00:00:00 GMT", "yesterday"] {
+    // Exactly 90 days before the fixture time is not proven; half a second
+    // more in the `Date` would be.
+    let cutoff = json!({ "timeCreated": "2026-01-01T00:00:00Z", "softDeletePolicy":
+        { "retentionDurationSeconds": "0", "effectiveTime": "2026-03-03T00:00:00Z" } });
+    let late = "Mon, 01 Jun 2026 00:00:00.5 GMT";
+    for (policy, dates) in [
+        (&long_off, vec!["Sat, 15 Jan 2000 00:00:00 GMT"]),
+        (&long_off, vec!["yesterday"]),
+        (&long_off, vec![DATE, DATE]),
+        (&long_off, vec![DATE, "Tue, 02 Jun 2026 00:00:00 GMT"]),
+        (&long_off, vec!["Tue, 01 Jun 2026 00:00:00 GMT"]),
+        (&cutoff, vec![late]),
+    ] {
         let server = Server::start().await;
         let store = server.open("first").await;
         let (key, generation) = created(&store, b"service time").await?;
-        server.bucket().policy = Some(long_off.clone());
-        server.bucket().date = Some(date);
+        server.bucket().policy = Some(policy.clone());
+        server.bucket().dates.clone_from(&dates);
         let deleted = store.delete_if_generation(&key, generation).await;
         assert!(
             matches!(deleted, Err(BlobError::Unavailable(_))),
-            "{date}: {deleted:?}"
+            "{dates:?}: {deleted:?}"
         );
     }
     Ok(())
@@ -1282,12 +1312,14 @@ async fn soft_deleted_pages() -> Result<(), BlobError> {
     let required: Value = serde_json::from_str(REQUIRED_400).expect("error body");
     let item = json!({ "items": [{ "name": "first/x", "generation": "1" }] });
     let first = (200, json!({ "nextPageToken": "1" }));
-    for (pages, erased) in [
-        (vec![first.clone(), (200, json!({}))], true),
-        (vec![first.clone(), (200, item)], false),
-        (vec![first, (400, required)], false),
-        (vec![(200, json!({ "nextPageToken": "" }))], false),
-        (vec![(200, json!({ "nextPageToken": null }))], false),
+    // Each case: the pages, the expected outcome and the soft-deleted listings.
+    for (pages, erased, requests) in [
+        (vec![first.clone(), (200, json!({}))], true, 2),
+        (vec![first.clone(), (200, item)], false, 2),
+        (vec![first, (400, required)], false, 2),
+        // An empty or `null` token fails at once, with no second request.
+        (vec![(200, json!({ "nextPageToken": "" }))], false, 1),
+        (vec![(200, json!({ "nextPageToken": null }))], false, 1),
     ] {
         let server = Server::start().await;
         let store = server.open("first").await;
@@ -1295,6 +1327,11 @@ async fn soft_deleted_pages() -> Result<(), BlobError> {
         server.bucket().soft_pages = pages.clone();
         let deleted = store.delete_if_generation(&key, generation).await;
         assert_eq!(deleted.is_ok(), erased, "{pages:?}: {deleted:?}");
+        assert_eq!(
+            server.bucket().listings["softDeleted"],
+            requests,
+            "{pages:?}"
+        );
     }
     Ok(())
 }
@@ -1302,12 +1339,16 @@ async fn soft_deleted_pages() -> Result<(), BlobError> {
 #[tokio::test]
 async fn listings_stop_without_progress() -> Result<(), BlobError> {
     let limit = std::time::Duration::from_secs(60);
-    for (kind, repeat) in [("list", true), ("list", false), ("softDeleted", false)] {
+    // A repeated token stops at the second page; new tokens at the page cap.
+    for (kind, repeat, requests) in [
+        ("list", true, 2),
+        ("list", false, 1000),
+        ("softDeleted", false, 1000),
+    ] {
         let server = Server::start().await;
         let store = server.open("first").await;
         let (key, generation) = created(&store, b"no progress").await?;
         server.bucket().stall = Some((kind, repeat));
-        let before = server.bucket().requests;
         let result = tokio::time::timeout(limit, async {
             if kind == "list" {
                 store.list(None, 10).await.map(|_| ())
@@ -1324,16 +1365,7 @@ async fn listings_stop_without_progress() -> Result<(), BlobError> {
             matches!(result, Err(BlobError::Unavailable(_))),
             "{kind}: {result:?}"
         );
-        // A repeated token stops at once; new tokens stop at the page cap.
-        let requests = server.bucket().requests - before;
-        assert!(
-            if repeat {
-                requests < 5
-            } else {
-                requests >= 1000
-            },
-            "{kind}: {requests}"
-        );
+        assert_eq!(server.bucket().listings[kind], requests, "{kind}");
     }
     Ok(())
 }
