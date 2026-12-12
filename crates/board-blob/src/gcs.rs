@@ -9,7 +9,11 @@
 //! delete is permanent. The backend logs nothing and never puts the bearer
 //! token, a URL or a response body in an error.
 
-use std::{fmt, io, net::IpAddr, time::Duration};
+use std::{
+    fmt, io,
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures::stream;
@@ -59,6 +63,9 @@ struct ListPage {
 struct ListItem {
     name: String,
     generation: Option<String>,
+    /// Set on a noncurrent version that versioning keeps.
+    #[serde(rename = "timeDeleted")]
+    time_deleted: Option<String>,
 }
 
 impl GcsBlobStore {
@@ -185,10 +192,11 @@ impl GcsBlobStore {
         response.json().await.map_err(transport)
     }
 
-    /// After a delete, confirms that the bucket keeps no copy of `generation`:
-    /// the erasure settings are still off, and neither the noncurrent versions
-    /// nor the soft-deleted objects hold it. A failure is `Unavailable`, so the
-    /// caller keeps its erasure record and tries again.
+    /// After a delete, confirms that the bucket keeps no deleted copy of the
+    /// key: the erasure settings are still off, no noncurrent version or
+    /// soft-deleted object of the name exists (of any generation), and
+    /// `generation` is not listed. A newer live generation is not a copy. A
+    /// failure is `Unavailable`, so the caller keeps its erasure record.
     async fn check_erased(&self, key: &BlobKey, generation: Generation) -> Result<(), BlobError> {
         self.check_permanent_erasure()
             .await
@@ -199,15 +207,19 @@ impl GcsBlobStore {
         let name = self.object_name(key);
         let expected = generation.to_string();
         for listing in ["versions", "softDeleted"] {
+            let soft_deleted = listing == "softDeleted";
             let mut page_token: Option<String> = None;
             loop {
                 let query = [("prefix", name.as_str()), (listing, "true")];
                 let page = self.list_page(&query, page_token.as_deref()).await?;
                 if page.items.iter().any(|item| {
-                    item.name == name && item.generation.as_deref() == Some(expected.as_str())
+                    item.name == name
+                        && (soft_deleted
+                            || item.time_deleted.is_some()
+                            || item.generation.as_deref() == Some(expected.as_str()))
                 }) {
                     return Err(BlobError::Unavailable(
-                        "the bucket still keeps the deleted blob generation".to_owned(),
+                        "the bucket still keeps a deleted copy of the blob".to_owned(),
                     ));
                 }
                 match page.next_page_token {
@@ -432,18 +444,15 @@ impl BlobStore for GcsBlobStore {
         url.query_pairs_mut()
             .append_pair("ifGenerationMatch", &generation.to_string());
         let response = self.send(self.client.delete(url)).await?;
-        let deleted = match response.status() {
-            status if status.is_success() => true,
-            StatusCode::NOT_FOUND => false,
-            StatusCode::PRECONDITION_FAILED => return Ok(DeleteOutcome::GenerationChanged),
+        let outcome = match response.status() {
+            status if status.is_success() => DeleteOutcome::Deleted,
+            StatusCode::NOT_FOUND => DeleteOutcome::Gone,
+            // A newer generation is live; the requested one must still be gone.
+            StatusCode::PRECONDITION_FAILED => DeleteOutcome::GenerationChanged,
             status => return Err(status_error(status)),
         };
         self.check_erased(key, generation).await?;
-        Ok(if deleted {
-            DeleteOutcome::Deleted
-        } else {
-            DeleteOutcome::Gone
-        })
+        Ok(outcome)
     }
 
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
@@ -490,7 +499,8 @@ impl BlobStore for GcsBlobStore {
 }
 
 /// Checks the Cloud Storage bucket name rules: 3 to 63 characters, or up to
-/// 222 with dots and at most 63 between dots; a letter or digit at each end.
+/// 222 with dots and at most 63 between dots; a letter or digit at each end;
+/// not an IPv4 address; no `goog` prefix and no `google` or `g00gle`.
 fn validate_bucket(name: &str) -> Result<(), BlobError> {
     let max = if name.contains('.') { 222 } else { 63 };
     let valid = (3..=max).contains(&name.len())
@@ -499,7 +509,11 @@ fn validate_bucket(name: &str) -> Result<(), BlobError> {
         })
         && name.split('.').all(|part| (1..=63).contains(&part.len()))
         && name.starts_with(|first: char| first.is_ascii_alphanumeric())
-        && name.ends_with(|last: char| last.is_ascii_alphanumeric());
+        && name.ends_with(|last: char| last.is_ascii_alphanumeric())
+        && name.parse::<Ipv4Addr>().is_err()
+        && !name.starts_with("goog")
+        && !name.contains("google")
+        && !name.contains("g00gle");
     if valid {
         Ok(())
     } else {
@@ -629,6 +643,10 @@ mod tests {
             "abc.".to_owned(),
             "-abc".to_owned(),
             "abc_".to_owned(),
+            "192.168.5.4".to_owned(),
+            "goog-bucket".to_owned(),
+            "my-google-bucket".to_owned(),
+            "my-g00gle-bucket".to_owned(),
         ] {
             assert!(validate_bucket(&name).is_err(), "accepted {name:?}");
         }

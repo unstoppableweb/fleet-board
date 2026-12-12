@@ -298,27 +298,34 @@ async fn list(
     let listed = |name: &str| query.get(name).is_some_and(|value| value == "true");
     if listed("versions") || listed("softDeleted") {
         // No paging here: these listings are short in the tests.
+        // `timeDeleted` marks a noncurrent version that versioning keeps.
         let live = bucket
             .objects
             .iter()
-            .map(|(name, (_, generation))| (name, *generation));
+            .map(|(name, (_, generation))| (name, *generation, false));
         let noncurrent = bucket
             .noncurrent
             .iter()
-            .map(|(name, generation)| (name, *generation));
+            .map(|(name, generation)| (name, *generation, true));
         let soft = bucket
             .soft_deleted
             .iter()
-            .map(|(name, generation)| (name, *generation));
-        let entries: Vec<(&String, u64)> = if listed("softDeleted") {
+            .map(|(name, generation)| (name, *generation, false));
+        let entries: Vec<(&String, u64, bool)> = if listed("softDeleted") {
             soft.collect()
         } else {
             live.chain(noncurrent).collect()
         };
         let items: Vec<_> = entries
             .into_iter()
-            .filter(|(name, _)| name.starts_with(&prefix))
-            .map(|(name, generation)| json!({ "name": name, "generation": generation.to_string() }))
+            .filter(|(name, _, _)| name.starts_with(&prefix))
+            .map(|(name, generation, kept)| {
+                let mut item = json!({ "name": name, "generation": generation.to_string() });
+                if kept {
+                    item["timeDeleted"] = json!("2026-01-01T00:00:00Z");
+                }
+                item
+            })
             .collect();
         return Json(json!({ "items": items })).into_response();
     }
@@ -508,7 +515,16 @@ async fn open_refuses_invalid_input_without_a_request() {
         let opened = open_at(endpoint, BUCKET).await;
         assert!(matches!(opened, Err(BlobError::Internal(_))));
     }
-    for bucket in ["Fixture-Bucket", "a..b", "fixture-bucket-", &"b".repeat(64)] {
+    for bucket in [
+        "Fixture-Bucket",
+        "a..b",
+        "fixture-bucket-",
+        &"b".repeat(64),
+        "192.168.5.4",
+        "goog-bucket",
+        "my-google-bucket",
+        "my-g00gle-bucket",
+    ] {
         let opened = open_at(server.base.clone(), bucket).await;
         assert!(
             matches!(opened, Err(BlobError::Internal(_))),
@@ -556,23 +572,78 @@ async fn fenced_delete_fails_closed_on_a_kept_copy() -> Result<(), BlobError> {
 }
 
 #[tokio::test]
-async fn fenced_delete_ignores_other_generations() -> Result<(), BlobError> {
+async fn fenced_delete_allows_a_newer_live_generation() -> Result<(), BlobError> {
     let server = Server::start().await;
     let store = server.open("first").await;
     let (key, generation) = created(&store, b"erase one generation").await?;
-    {
-        let mut bucket = server.bucket();
-        let name = format!("first/{key}");
-        let older = generation.get() - 1;
-        bucket.noncurrent.push((name.clone(), older));
-        bucket.soft_deleted.push((name, older));
-        // Another writer publishes a newer generation right after the delete.
-        bucket.republish_on_delete = true;
-    }
+    // Another writer publishes a newer generation right after the delete.
+    server.bucket().republish_on_delete = true;
     assert_eq!(
         store.delete_if_generation(&key, generation).await?,
         DeleteOutcome::Deleted
     );
     assert_ne!(store.stat_generation(&key).await?.1, generation);
+    Ok(())
+}
+
+/// Keeps a deleted copy of `bytes` under `policy`, turns the setting off, and
+/// publishes the same bytes again. Returns the kept and the live generations.
+async fn kept_then_republished(
+    server: &Server,
+    store: &GcsBlobStore,
+    policy: Value,
+    bytes: &[u8],
+) -> Result<(BlobKey, Generation, Generation), BlobError> {
+    let (key, kept) = created(store, bytes).await?;
+    server.bucket().policy = Some(policy);
+    store.delete(&key).await?;
+    server.bucket().policy = None;
+    let (_, live) = created(store, bytes).await?;
+    Ok((key, kept, live))
+}
+
+#[tokio::test]
+async fn fenced_delete_fails_closed_on_an_older_kept_generation() -> Result<(), BlobError> {
+    for policy in keeping_policies() {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, _, live) =
+            kept_then_republished(&server, &store, policy.clone(), b"older kept copy").await?;
+        let deleted = store.delete_if_generation(&key, live).await;
+        assert!(
+            matches!(deleted, Err(BlobError::Unavailable(_))),
+            "{policy}: {deleted:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn generation_changed_checks_for_kept_copies() -> Result<(), BlobError> {
+    // A clean replacement: the stale delete reports the change and keeps it.
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, first) = created(&store, b"replaced cleanly").await?;
+    store.delete(&key).await?;
+    let (_, second) = created(&store, b"replaced cleanly").await?;
+    assert_eq!(
+        store.delete_if_generation(&key, first).await?,
+        DeleteOutcome::GenerationChanged
+    );
+    assert_eq!(store.stat_generation(&key).await?.1, second);
+
+    // The requested generation is still kept: the 412 retry fails closed.
+    for policy in keeping_policies() {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, kept, live) =
+            kept_then_republished(&server, &store, policy.clone(), b"replaced, copy kept").await?;
+        let deleted = store.delete_if_generation(&key, kept).await;
+        assert!(
+            matches!(deleted, Err(BlobError::Unavailable(_))),
+            "{policy}: {deleted:?}"
+        );
+        assert_eq!(store.stat_generation(&key).await?.1, live);
+    }
     Ok(())
 }

@@ -1674,7 +1674,8 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   exception above: they go only to the endpoint and bucket that the operator
   configures, and only through the `BlobStore` calls of the attachment
   routes, the collector and `backup`. `boardd` does not open it yet. `open`
-  checks the endpoint and the bucket name (the Cloud Storage rules) before it
+  checks the endpoint and the bucket name (the Cloud Storage rules, also no
+  IPv4 address form, no `goog` prefix and no `google`) before it
   makes a client or a request, and refuses bad input as `Internal`.
   - **Workspace keys.** One handle serves one workspace in one bucket. The
     object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
@@ -1701,13 +1702,15 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     deleted objects. Cloud Storage turns soft delete on by default for a new
     bucket, so the operator turns it off. A setting can change later, and a
     copy kept earlier stays after the setting goes off. So after a fenced
-    delete gets 204 or 404, `delete_if_generation` reads the settings again
-    and lists the object name with `versions=true` and with
-    `softDeleted=true`, following page tokens. If a setting is on, or a
-    listed item has the deleted generation, it returns `Unavailable`, and the
+    delete gets 204, 404 or 412, `delete_if_generation` reads the settings
+    again and lists the object name with `versions=true` and with
+    `softDeleted=true`, following page tokens. A kept copy is a noncurrent
+    version (`timeDeleted` is set) or a soft-deleted object of that name, of
+    any generation, or a listed item with the requested generation. If a
+    setting is on or a kept copy exists, it returns `Unavailable`, and the
     caller keeps its erasure record and tries again. A newer live generation
-    does not stop the delete. `delete` and `delete_many` do not make these
-    checks.
+    is not a kept copy: it stays, and 412 then gives `GenerationChanged`.
+    `delete` and `delete_many` do not make these checks.
   - **Reads.** A media response without `Content-Length` (chunked) takes its
     size from the metadata of the same generation. A body shorter or longer
     than the size ends the read with an invalid-data error, which
