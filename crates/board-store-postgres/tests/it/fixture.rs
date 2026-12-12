@@ -109,6 +109,32 @@ impl Workspace {
     /// Grants runtime access to the ported tables after migration. The
     /// runtime role can read `meta` but cannot change it.
     pub(crate) fn grant_runtime_access(&self) -> Result<(), String> {
+        self.grant_v3_runtime_access()?;
+        self.migrator()?
+            .batch_execute(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON
+                     {schema}.attachments, {schema}.blob_erasures, {schema}.comments,
+                     {schema}.item_relations, {schema}.item_subscribers, {schema}.items TO {runtime};
+                 GRANT SELECT, INSERT, UPDATE ON
+                     {schema}.blob_states, {schema}.mention_events, {schema}.mention_sources,
+                     {schema}.wiki_pages, {schema}.wiki_vault_usage TO {runtime};
+                 GRANT SELECT, INSERT, DELETE ON
+                     {schema}.comment_reaction_notices, {schema}.comment_reactions,
+                     {schema}.comment_revisions, {schema}.comment_thread_participants,
+                     {schema}.item_description_revisions, {schema}.item_fields, {schema}.item_labels,
+                     {schema}.item_links, {schema}.item_pull_requests, {schema}.mentions,
+                     {schema}.task_deps, {schema}.wiki_revisions TO {runtime};
+                 GRANT SELECT, INSERT ON
+                     {schema}.blob_erasure_sources, {schema}.item_aliases,
+                     {schema}.item_key_aliases TO {runtime};",
+                schema = self.schema,
+                runtime = self.runtime,
+            ))
+            .map_err(safe("grant version 5 runtime access"))
+    }
+
+    /// Grants the runtime access needed by tests that start at version 3 or 4.
+    pub(crate) fn grant_v3_runtime_access(&self) -> Result<(), String> {
         self.migrator()?
             .batch_execute(&format!(
                 "GRANT SELECT ON {schema}.agents, {schema}.board_aliases, {schema}.board_members, \
