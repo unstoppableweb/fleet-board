@@ -3878,10 +3878,11 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     let (response, permits) =
         tokio::join!(tokio::time::timeout(response_timeout, download()), async {
             tokio::time::timeout(handoff, held).await??;
-            let current = h.sqlite.membership_revocation_generation();
+            let generation = || h.board.store().membership_revocation_generation();
+            let current = generation();
             read("update_agent", json!({"display_name":"Scope Reader"})).await?;
             assert_eq!(
-                h.sqlite.membership_revocation_generation(),
+                generation(),
                 current,
                 "profile update changed the download fence"
             );
