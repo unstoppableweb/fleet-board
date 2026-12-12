@@ -184,13 +184,15 @@ const V5_CATALOG_FACTS: &str = catalog_facts!(
 const V5_GUARD_FACTS: &str = r#"
 WITH workspace AS (
     SELECT oid, nspowner FROM pg_catalog.pg_namespace WHERE nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
-), expected(name, body, definer) AS (
-    VALUES ('guard_item_key'::pg_catalog.name, $2::pg_catalog.text, true),
-           ('clear_comment_resolution'::pg_catalog.name, $3::pg_catalog.text, false),
-           ('lock_meta_write'::pg_catalog.name, $4::pg_catalog.text, true)
+), expected(name, body, definer, result_type) AS (
+    VALUES ('guard_item_key'::pg_catalog.name, $2::pg_catalog.text, true, 'pg_catalog.trigger'::pg_catalog.regtype),
+           ('clear_comment_resolution', $3::pg_catalog.text, false, 'pg_catalog.trigger'::pg_catalog.regtype),
+           ('lock_workspace_write', $4::pg_catalog.text, true, 'pg_catalog.trigger'::pg_catalog.regtype),
+           ('acquire_workspace_write_lock', $5::pg_catalog.text, false, 'pg_catalog.void'::pg_catalog.regtype),
+           ('guard_wiki_path', $6::pg_catalog.text, false, 'pg_catalog.trigger'::pg_catalog.regtype)
 )
 SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text,
-             (p.prorettype OPERATOR(pg_catalog.=) 'pg_catalog.trigger'::pg_catalog.regtype
+             (p.prorettype OPERATOR(pg_catalog.=) e.result_type
               AND p.pronargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND NOT p.proretset
               AND NOT p.proisstrict AND NOT p.proleakproof
               AND p.prosecdef OPERATOR(pg_catalog.=) e.definer
@@ -898,10 +900,10 @@ column|wiki_pages|1|id|text|true||||pg_catalog.C
 column|wiki_pages|2|board_id|text|true||||pg_catalog.C
 column|wiki_pages|3|path|text|true||||pg_catalog.C
 column|wiki_pages|4|revision|bigint|true||||
-column|wiki_pages|5|markdown|text|true||||pg_catalog.C
+column|wiki_pages|5|markdown|bytea|true||||
 column|wiki_revisions|1|page_id|text|true||||pg_catalog.C
 column|wiki_revisions|2|revision|bigint|true||||
-column|wiki_revisions|3|markdown|text|true||||pg_catalog.C
+column|wiki_revisions|3|markdown|bytea|true||||
 column|wiki_vault_usage|1|board_id|text|true||||pg_catalog.C
 column|wiki_vault_usage|2|markdown_bytes|bigint|true||||
 constraint|attachments|attachments_blob_key_fkey|f|{5}|true|false|false||blob_states|true|{1}|a|a|s
@@ -1003,7 +1005,6 @@ constraint|task_deps|task_deps_depends_on_fkey|f|{2}|true|false|false||items|tru
 constraint|task_deps|task_deps_pkey|p|{1,2}|true|false|false|||||||
 constraint|task_deps|task_deps_task_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
 constraint|wiki_pages|wiki_pages_board_id_fkey|f|{2}|true|false|false||boards|true|{1}|a|r|s
-constraint|wiki_pages|wiki_pages_board_id_path_key|u|{2,3}|true|false|false|||||||
 constraint|wiki_pages|wiki_pages_pkey|p|{1}|true|false|false|||||||
 constraint|wiki_pages|wiki_pages_revision_check|c|{4}|true|false|false|(revision >= (1)::bigint)||||||
 constraint|wiki_revisions|wiki_revisions_page_id_fkey|f|{1}|true|false|false||wiki_pages|true|{1}|a|r|s
@@ -1149,7 +1150,7 @@ index|mentions|mentions_item|btree|false|false|true|1|0||
 index|mentions|mentions_pkey|btree|true|true|true|1 2 3 4|0 0 0 0||
 index|task_deps|task_deps_pkey|btree|true|true|true|1 2|0 0||
 index|task_deps|task_deps_reverse|btree|false|false|true|2 1|0 0||
-index|wiki_pages|wiki_pages_board_id_path_key|btree|true|false|true|2 3|0 0||
+index|wiki_pages|wiki_pages_path_lookup|btree|false|false|true|2 0|0 2|"left"(path, 256)|
 index|wiki_pages|wiki_pages_pkey|btree|true|true|true|1|0||
 index|wiki_revisions|wiki_revisions_pkey|btree|true|true|true|1 2|0 0||
 index|wiki_vault_usage|wiki_vault_usage_pkey|btree|true|true|true|1|0||
@@ -1359,8 +1360,8 @@ index key|task_deps|task_deps_pkey|1|pg_catalog.C|pg_catalog|text_ops
 index key|task_deps|task_deps_pkey|2|pg_catalog.C|pg_catalog|text_ops
 index key|task_deps|task_deps_reverse|1|pg_catalog.C|pg_catalog|text_ops
 index key|task_deps|task_deps_reverse|2|pg_catalog.C|pg_catalog|text_ops
-index key|wiki_pages|wiki_pages_board_id_path_key|1|pg_catalog.C|pg_catalog|text_ops
-index key|wiki_pages|wiki_pages_board_id_path_key|2|pg_catalog.C|pg_catalog|text_ops
+index key|wiki_pages|wiki_pages_path_lookup|1|pg_catalog.C|pg_catalog|text_ops
+index key|wiki_pages|wiki_pages_path_lookup|2|pg_catalog.C|pg_catalog|text_ops
 index key|wiki_pages|wiki_pages_pkey|1|pg_catalog.C|pg_catalog|text_ops
 index key|wiki_revisions|wiki_revisions_pkey|1|pg_catalog.C|pg_catalog|text_ops
 index key|wiki_revisions|wiki_revisions_pkey|2||pg_catalog|int8_ops
@@ -1397,11 +1398,15 @@ trigger|item_key_aliases|item_key_aliases_live_key_insert|7||O|guard_item_key|tr
 trigger|item_key_aliases|item_key_aliases_live_key_update|19|1 2 3|O|guard_item_key|true|true
 trigger|items|items_key_alias_reserved_insert|7||O|guard_item_key|true|true
 trigger|items|items_key_alias_reserved_update|19|2 6|O|guard_item_key|true|true
-trigger|meta|meta_lock_update_delete|26||O|lock_meta_write|true|true
+trigger|meta|meta_lock_update_delete|26||O|lock_workspace_write|true|true
+trigger|wiki_pages|wiki_pages_guard_path|23|2 3|O|guard_wiki_path|true|true
+trigger|wiki_pages|wiki_pages_lock_path_writes|22|2 3|O|lock_workspace_write|true|true
 acl|item_key_locks|true
+function|acquire_workspace_write_lock|plpgsql|true
 function|clear_comment_resolution|plpgsql|true
 function|guard_item_key|plpgsql|true
-function|lock_meta_write|plpgsql|true
+function|guard_wiki_path|plpgsql|true
+function|lock_workspace_write|plpgsql|true
 "#;
 
 pub(crate) const SCHEMA_FACTS: [&str; 5] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS, V5_FACTS];
@@ -1769,7 +1774,9 @@ pub(crate) fn verify_schema(
                 &schema,
                 &body("$item_key$")?,
                 &body("$comment_resolution$")?,
-                &body("$meta_write$")?,
+                &body("$workspace_write$")?,
+                &body("$write_lock$")?,
+                &body("$wiki_path$")?,
             ],
         )?);
     }

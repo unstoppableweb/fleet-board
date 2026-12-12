@@ -4841,12 +4841,21 @@ a retry rechecks the object generation and valid references before it calls
 conditional delete. A stale erasure record can survive a generation change
 until the retry reconciles it.
 
-Migration `0005` seeds the `settings.postgres_write_lock` row. The
-`meta_lock_update_delete` statement trigger ensures the row exists and
-locks it before an administrative `UPDATE` or `DELETE` on `meta`.
-The store writer takes the same lock before it checks workspace identity.
-Metadata changes wait for in-flight writes, and new writes wait for
-metadata changes to finish. The runtime role has only `SELECT` on `meta`.
+Migration `0005` creates or locks the `settings.postgres_write_lock` row
+before its DDL takes locks on tables used by writers. The store writer
+takes this row lock before it checks workspace identity.
+The `meta_lock_update_delete` statement trigger uses the same atomic
+insert-or-update before an administrative `UPDATE` or `DELETE` on `meta`.
+If the statement acquires no row, the helper raises retryable SQLSTATE
+`40001`. The runtime role has only `SELECT` on `meta`.
+
+Wiki path inserts and changes take the workspace write lock before they
+lock page rows. The `wiki_pages_path_lookup` index uses the board ID and the
+first 256 characters of the path. The row trigger checks equality of the
+full path and reports SQLSTATE `23505` for a duplicate within the board.
+Reads sort the original path under `pg_catalog."C"` for bytewise order.
+Current pages and retained revisions store validated UTF-8 Markdown as
+`bytea`, including any NUL bytes.
 
 ## 7. Agent coordination semantics
 

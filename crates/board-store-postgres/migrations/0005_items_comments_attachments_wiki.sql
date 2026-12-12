@@ -1,6 +1,23 @@
 -- PostgreSQL migration 0005: SQLite 44 item graph, comments, mentions,
 -- attachments and wiki, plus the hosted per-digest state and erasure fence.
 
+-- Take the store writer's lock before DDL locks any of its tables.
+CREATE FUNCTION "__workspace__".acquire_workspace_write_lock() RETURNS pg_catalog.void
+LANGUAGE plpgsql VOLATILE
+SET search_path TO ''
+AS $write_lock$
+BEGIN
+    INSERT INTO "__workspace__".settings AS locked (key, value)
+    VALUES ('postgres_write_lock', '')
+    ON CONFLICT (key) DO UPDATE SET value = locked.value;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'workspace_write_lock_unavailable';
+    END IF;
+END;
+$write_lock$;
+
+SELECT "__workspace__".acquire_workspace_write_lock();
+
 CREATE TABLE "__workspace__".items (
     id pg_catalog.text COLLATE pg_catalog."C" PRIMARY KEY,
     board_id pg_catalog.text COLLATE pg_catalog."C" NOT NULL REFERENCES "__workspace__".boards (id) ON DELETE CASCADE,
@@ -363,15 +380,16 @@ CREATE TABLE "__workspace__".wiki_pages (
     path pg_catalog.text COLLATE pg_catalog."C" NOT NULL,
     revision pg_catalog.int8 NOT NULL
         CHECK (revision OPERATOR(pg_catalog.>=) 1::pg_catalog.int8),
-    markdown pg_catalog.text COLLATE pg_catalog."C" NOT NULL,
-    UNIQUE (board_id, path)
+    markdown pg_catalog.bytea NOT NULL
 );
+CREATE INDEX wiki_pages_path_lookup
+    ON "__workspace__".wiki_pages (board_id, pg_catalog.left(path, 256) NULLS FIRST);
 
 CREATE TABLE "__workspace__".wiki_revisions (
     page_id pg_catalog.text COLLATE pg_catalog."C" NOT NULL REFERENCES "__workspace__".wiki_pages (id) ON DELETE RESTRICT,
     revision pg_catalog.int8 NOT NULL
         CHECK (revision OPERATOR(pg_catalog.>=) 1::pg_catalog.int8),
-    markdown pg_catalog.text COLLATE pg_catalog."C" NOT NULL,
+    markdown pg_catalog.bytea NOT NULL,
     PRIMARY KEY (page_id, revision)
 );
 
@@ -458,31 +476,57 @@ CREATE TRIGGER comments_resolved_by_comment_set_null
 BEFORE UPDATE OF resolved_by_comment ON "__workspace__".comments
 FOR EACH ROW EXECUTE FUNCTION "__workspace__".clear_comment_resolution();
 
--- Store writes and administrative metadata changes take the same row lock.
-INSERT INTO "__workspace__".settings (key, value)
-VALUES ('postgres_write_lock', '') ON CONFLICT (key) DO NOTHING;
-
-CREATE FUNCTION "__workspace__".lock_meta_write() RETURNS pg_catalog.trigger
+CREATE FUNCTION "__workspace__".lock_workspace_write() RETURNS pg_catalog.trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path TO ''
-AS $meta_write$
+AS $workspace_write$
 BEGIN
-    INSERT INTO "__workspace__".settings (key, value)
-    VALUES ('postgres_write_lock', '') ON CONFLICT (key) DO NOTHING;
-    PERFORM 1 FROM "__workspace__".settings
-    WHERE key OPERATOR(pg_catalog.=) 'postgres_write_lock'
-    FOR UPDATE;
+    PERFORM "__workspace__".acquire_workspace_write_lock();
     RETURN NULL;
 END;
-$meta_write$;
+$workspace_write$;
 
 CREATE TRIGGER meta_lock_update_delete
 BEFORE UPDATE OR DELETE ON "__workspace__".meta
-FOR EACH STATEMENT EXECUTE FUNCTION "__workspace__".lock_meta_write();
+FOR EACH STATEMENT EXECUTE FUNCTION "__workspace__".lock_workspace_write();
+
+-- Serialize path writers before they lock any wiki page rows.
+CREATE TRIGGER wiki_pages_lock_path_writes
+BEFORE INSERT OR UPDATE OF board_id, path ON "__workspace__".wiki_pages
+FOR EACH STATEMENT EXECUTE FUNCTION "__workspace__".lock_workspace_write();
+
+CREATE FUNCTION "__workspace__".guard_wiki_path() RETURNS pg_catalog.trigger
+LANGUAGE plpgsql VOLATILE
+SET search_path TO ''
+AS $wiki_path$
+DECLARE
+    previous_id pg_catalog.text;
+BEGIN
+    IF TG_OP OPERATOR(pg_catalog.=) 'UPDATE' THEN
+        previous_id := OLD.id;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM "__workspace__".wiki_pages
+        WHERE board_id OPERATOR(pg_catalog.=) NEW.board_id
+          AND pg_catalog.left(path, 256) OPERATOR(pg_catalog.=) pg_catalog.left(NEW.path, 256)
+          AND path OPERATOR(pg_catalog.=) NEW.path
+          AND id IS DISTINCT FROM previous_id
+    ) THEN
+        RAISE EXCEPTION USING ERRCODE = '23505', MESSAGE = 'wiki_path_exists';
+    END IF;
+    RETURN NEW;
+END;
+$wiki_path$;
+
+CREATE TRIGGER wiki_pages_guard_path
+BEFORE INSERT OR UPDATE OF board_id, path ON "__workspace__".wiki_pages
+FOR EACH ROW EXECUTE FUNCTION "__workspace__".guard_wiki_path();
 
 REVOKE ALL ON TABLE "__workspace__".item_key_locks FROM PUBLIC CASCADE;
 REVOKE EXECUTE ON FUNCTION "__workspace__".guard_item_key(),
-    "__workspace__".clear_comment_resolution(), "__workspace__".lock_meta_write() FROM PUBLIC CASCADE;
+    "__workspace__".clear_comment_resolution(), "__workspace__".lock_workspace_write(),
+    "__workspace__".acquire_workspace_write_lock(), "__workspace__".guard_wiki_path()
+    FROM PUBLIC CASCADE;
 
 DO $$
 DECLARE
@@ -503,7 +547,9 @@ BEGIN
         WHERE p.oid OPERATOR(pg_catalog.=) ANY (ARRAY[
             '"__workspace__".guard_item_key()'::pg_catalog.regprocedure,
             '"__workspace__".clear_comment_resolution()'::pg_catalog.regprocedure,
-            '"__workspace__".lock_meta_write()'::pg_catalog.regprocedure
+            '"__workspace__".lock_workspace_write()'::pg_catalog.regprocedure,
+            '"__workspace__".acquire_workspace_write_lock()'::pg_catalog.regprocedure,
+            '"__workspace__".guard_wiki_path()'::pg_catalog.regprocedure
         ])
           AND acl.grantee OPERATOR(pg_catalog.<>) p.proowner
     LOOP

@@ -61,8 +61,14 @@ log shows each bind value as `<hidden>`.
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a
 generation update after the worker rechecks the state and references.
-The runtime role keeps `SELECT` access on `meta`. Administrative metadata
-updates and deletes lock the same settings row as store writes.
+The runtime role has `SELECT` access on `meta`. Migration, administrative
+metadata edits, and wiki path writes use a shared settings lock. The
+migration takes it before the table DDL.
+
+Wiki path lookups use the board ID and `left(path, 256)` as index keys.
+Check the full path for equality and order results by the full path. The
+path trigger reports SQLSTATE `23505` for a duplicate. Both wiki Markdown
+columns accept validated UTF-8 bytes as `bytea`.
 
 | Privileges | Tables |
 | --- | --- |

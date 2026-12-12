@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId};
+use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId, WikiPath};
 use board_store_postgres::{
     CURRENT_VERSION, MigrateError, RuntimeOpenError, migrate, open_runtime,
 };
@@ -536,6 +536,94 @@ fn metadata_changes_and_runtime_writes_share_the_settings_lock() -> TestResult {
 }
 
 #[test]
+fn metadata_edits_acquire_the_settings_lock_after_concurrent_removal() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut holder = workspace.migrator()?;
+    let mut observer = workspace.admin()?;
+    let mut restored = Vec::new();
+    for statement in [
+        format!("UPDATE {schema}.meta SET value = value WHERE key = 'store_id'"),
+        format!("DELETE FROM {schema}.meta WHERE key = 'lock_probe'"),
+    ] {
+        let mut editor = workspace.migrator()?;
+        editor
+            .batch_execute(&format!(
+                "SET statement_timeout = '8s';
+                 INSERT INTO {schema}.meta VALUES ('lock_probe', '') ON CONFLICT DO NOTHING;
+                 INSERT INTO {schema}.settings VALUES ('postgres_write_lock', '')
+                 ON CONFLICT DO NOTHING"
+            ))
+            .map_err(safe("prepare the lock removal case"))?;
+        let (holder_pid, editor_pid) = (backend_pid(&mut holder)?, backend_pid(&mut editor)?);
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the lock holder"))?;
+        guard
+            .batch_execute(&format!(
+                "SELECT 1 FROM {schema}.settings WHERE key = 'postgres_write_lock' FOR UPDATE"
+            ))
+            .map_err(safe("hold the settings row before its removal"))?;
+        let held_after_removal = thread::scope(|scope| -> Result<bool, String> {
+            let pending = scope.spawn(move || -> Result<bool, String> {
+                let mut edit = editor
+                    .transaction()
+                    .map_err(safe("start the metadata edit"))?;
+                edit.batch_execute(&statement)
+                    .map_err(safe("apply the metadata edit"))?;
+                let has_lock = edit
+                    .query_one(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM {schema}.settings
+                         WHERE key = 'postgres_write_lock')"
+                        ),
+                        &[],
+                    )
+                    .map_err(safe("check the settings row inside the metadata edit"))?
+                    .try_get(0)
+                    .map_err(safe("read the settings row check"))?;
+                edit.commit().map_err(safe("commit the metadata edit"))?;
+                Ok(has_lock)
+            });
+            let waited = waits_on_connection(&mut observer, holder_pid, editor_pid, || {
+                pending.is_finished()
+            })?;
+            guard
+                .batch_execute(&format!(
+                    "DELETE FROM {schema}.settings WHERE key = 'postgres_write_lock'"
+                ))
+                .map_err(safe("remove the row while the metadata edit waits"))?;
+            guard
+                .commit()
+                .map_err(safe("commit the lock row removal"))?;
+            let has_lock = pending
+                .join()
+                .map_err(|_| "the metadata editor stopped")??;
+            assert!(waited, "metadata edit did not wait for the row holder");
+            Ok(has_lock)
+        })?;
+        restored.push(held_after_removal);
+    }
+    assert_eq!(restored, [true, true], "metadata edits require a lock row");
+    holder
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.skip_lock_update() RETURNS trigger
+             LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER skip_lock_update BEFORE UPDATE ON {schema}.settings
+             FOR EACH ROW EXECUTE FUNCTION {schema}.skip_lock_update()"
+        ))
+        .map_err(safe("suppress the settings row update"))?;
+    assert_eq!(
+        sqlstate(holder.batch_execute(&format!(
+            "UPDATE {schema}.meta SET value = value WHERE key = 'store_id'"
+        )))
+        .as_deref(),
+        Some(SERIALIZATION_FAILURE),
+    );
+    Ok(())
+}
+
+#[test]
 fn an_invalid_schema_name_is_refused_before_connecting() {
     assert!(
         migrate(&Config::new(), NoTls, "invalid.schema") == Err(MigrateError::InvalidSchemaName),
@@ -913,6 +1001,253 @@ fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult
             "migration changed version 4 data"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn version_four_board_write_finishes_before_upgrade_takes_ddl_locks() -> TestResult {
+    let workspace = version_four_workspace()?;
+    let schema = &workspace.schema;
+    let mut holder = workspace.migrator()?;
+    seed_slug_owner(&mut holder, schema)?;
+    holder
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.settings VALUES ('postgres_write_lock', '')"
+        ))
+        .map_err(safe("seed the version 4 write lock"))?;
+    let holder_pid = backend_pid(&mut holder)?;
+    let mut writer = holder
+        .transaction()
+        .map_err(safe("start the version 4 writer"))?;
+    writer
+        .batch_execute(&format!(
+            "SET LOCAL lock_timeout = '3s';
+             SELECT 1 FROM {schema}.settings WHERE key = 'postgres_write_lock' FOR UPDATE"
+        ))
+        .map_err(safe("acquire the version 4 writer lock"))?;
+    let mut config = workspace.migrator_config();
+    config.application_name(schema);
+    let mut observer = workspace.admin()?;
+    thread::scope(|scope| -> TestResult {
+        let moving = scope.spawn(move || migrate(&config, NoTls, schema));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let waited = loop {
+            let blocked: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1
+                                    AND $2 = ANY(pg_blocking_pids(pid)))",
+                    &[&schema, &holder_pid],
+                )
+                .map_err(safe("check the migration wait for the version 4 writer"))?
+                .try_get(0)
+                .map_err(safe("read the migration wait"))?;
+            if blocked || moving.is_finished() || Instant::now() >= deadline {
+                break blocked;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let board = insert_board(&mut writer, schema, "during_upgrade", "During-Upgrade")
+            .map_err(safe("insert a board while the migration waits"));
+        if board.is_ok() {
+            writer
+                .commit()
+                .map_err(safe("commit the version 4 board write"))?;
+        } else {
+            writer
+                .rollback()
+                .map_err(safe("release the version 4 writer lock"))?;
+        }
+        let upgrade = moving
+            .join()
+            .map_err(|_| "the upgrade connection stopped")?;
+        assert!(waited, "migration did not wait for the version 4 writer");
+        assert!(
+            board.is_ok() && upgrade.is_ok(),
+            "writer {board:?}, upgrade {upgrade:?}"
+        );
+        Ok(())
+    })?;
+    let board_exists: bool = observer
+        .query_one(
+            &format!("SELECT EXISTS (SELECT 1 FROM {schema}.boards WHERE id = 'during_upgrade')"),
+            &[],
+        )
+        .map_err(safe("find the board after version 5 upgrade"))?
+        .try_get(0)
+        .map_err(safe("read the board check after version 5 upgrade"))?;
+    assert!(
+        board_exists,
+        "migration preserved the version 4 writer's board"
+    );
+    Ok(())
+}
+
+#[test]
+fn wiki_paths_accept_long_values_and_reserve_exact_names() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    seed_slug_owner(&mut workspace.migrator()?, schema)?;
+    let mut runtime = workspace.runtime()?;
+    let raw: String = runtime
+        .query_one(
+            "SELECT string_agg(md5(n::text), '' ORDER BY n) FROM generate_series(1, 188) n",
+            &[],
+        )
+        .map_err(safe("generate the long wiki path"))?
+        .try_get(0)
+        .map_err(safe("read the long wiki path"))?;
+    let prefix = &raw[..5_999];
+    let early = WikiPath::parse(&format!("{prefix}A"))?;
+    let late = WikiPath::parse(&format!("{prefix}a"))?;
+    let insert = format!(
+        "INSERT INTO {schema}.wiki_pages (id, board_id, path, revision, markdown)
+         VALUES ($1, 'board_a', $2, 1, '')"
+    );
+    for (id, path) in [("late", &late), ("early", &early)] {
+        runtime
+            .execute(&insert, &[&id, &path.as_str()])
+            .map_err(safe("insert a 6000-byte wiki path"))?;
+    }
+    assert_eq!(
+        sqlstate(runtime.execute(&insert, &[&"duplicate", &early.as_str()])).as_deref(),
+        Some(UNIQUE_VIOLATION),
+    );
+    assert_eq!(
+        sqlstate(runtime.execute(
+            &format!("UPDATE {schema}.wiki_pages SET path = $1 WHERE id = 'late'"),
+            &[&early.as_str()],
+        ))
+        .as_deref(),
+        Some(UNIQUE_VIOLATION),
+    );
+    let ordered: Vec<String> = runtime
+        .query_one(&format!(
+            "SELECT ARRAY(SELECT path FROM {schema}.wiki_pages WHERE board_id = 'board_a' ORDER BY path)"
+        ), &[])
+        .map_err(safe("check bytewise wiki path order"))?
+        .try_get(0)
+        .map_err(safe("read the ordered wiki paths"))?;
+    assert_eq!(ordered, [early.as_str(), late.as_str()]);
+    Ok(())
+}
+
+#[test]
+fn wiki_path_reservations_serialize_concurrent_inserts() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    seed_slug_owner(&mut workspace.migrator()?, schema)?;
+    let mut holder = workspace.runtime()?;
+    let mut observer = workspace.admin()?;
+    let holder_pid = backend_pid(&mut holder)?;
+    let insert = format!("INSERT INTO {schema}.wiki_pages VALUES ($1, 'board_a', $2, 1, '')");
+    for (path, isolation, conflict) in [
+        (
+            "current.md",
+            IsolationLevel::ReadCommitted,
+            UNIQUE_VIOLATION,
+        ),
+        (
+            "snapshot.md",
+            IsolationLevel::RepeatableRead,
+            SERIALIZATION_FAILURE,
+        ),
+    ] {
+        let mut waiter = workspace.runtime()?;
+        let waiter_pid = backend_pid(&mut waiter)?;
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the wiki path holder"))?;
+        guard
+            .execute(&insert, &[&path, &path])
+            .map_err(safe("reserve the wiki path"))?;
+        thread::scope(|scope| -> TestResult {
+            let pending = scope.spawn(|| -> Result<_, String> {
+                let mut claim = waiter
+                    .build_transaction()
+                    .isolation_level(isolation)
+                    .start()
+                    .map_err(safe("start the wiki path waiter"))?;
+                claim
+                    .batch_execute(&format!(
+                        "SET LOCAL statement_timeout = '8s'; SELECT id FROM {schema}.wiki_pages"
+                    ))
+                    .map_err(safe("establish the wiki path waiter's snapshot"))?;
+                Ok(sqlstate(claim.execute(&insert, &[&"other", &path])))
+            });
+            let waited = waits_on_connection(&mut observer, holder_pid, waiter_pid, || {
+                pending.is_finished()
+            })?;
+            guard
+                .commit()
+                .map_err(safe("commit the wiki path holder"))?;
+            let result = pending
+                .join()
+                .map_err(|_| "the wiki path waiter stopped")??;
+            assert!(
+                waited,
+                "duplicate wiki path did not wait for the first insert"
+            );
+            assert_eq!(result.as_deref(), Some(conflict));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wiki_markdown_bytes_survive_revision_retention() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    seed_slug_owner(&mut workspace.migrator()?, schema)?;
+    let mut runtime = workspace.runtime()?;
+    let retained = "retained \0 café";
+    let current = "current \0 東京";
+    runtime
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.wiki_pages VALUES ('page', 'board_a', 'Guide', 1, 'first')"
+        ))
+        .map_err(safe("insert the first wiki revision"))?;
+    for (revision, text) in [(2_i64, retained), (3, current)] {
+        let mut edit = runtime.transaction().map_err(safe("start the wiki edit"))?;
+        edit.batch_execute(&format!(
+            "INSERT INTO {schema}.wiki_revisions
+             SELECT id, revision, markdown FROM {schema}.wiki_pages WHERE id = 'page'"
+        ))
+        .map_err(safe("retain the old wiki Markdown"))?;
+        edit.execute(&format!(
+            "UPDATE {schema}.wiki_pages SET revision = $1, markdown = $2::bytea WHERE id = 'page'"
+        ), &[&revision, &text.as_bytes()]).map_err(safe("write wiki Markdown bytes"))?;
+        edit.execute(
+            &format!(
+                "DELETE FROM {schema}.wiki_revisions WHERE page_id = 'page' AND revision < $1"
+            ),
+            &[&(revision - 1)],
+        )
+        .map_err(safe("prune earlier wiki revisions"))?;
+        edit.commit()
+            .map_err(safe("commit wiki revision retention"))?;
+    }
+    let row = runtime
+        .query_one(
+            &format!(
+                "SELECT page.markdown, old.markdown, old.revision FROM {schema}.wiki_pages AS page
+         JOIN {schema}.wiki_revisions AS old ON page.id = old.page_id"
+            ),
+            &[],
+        )
+        .map_err(safe("read the current and retained Markdown"))?;
+    let current_bytes: Vec<u8> = row
+        .try_get(0)
+        .map_err(safe("decode current Markdown bytes"))?;
+    let retained_bytes: Vec<u8> = row
+        .try_get(1)
+        .map_err(safe("decode retained Markdown bytes"))?;
+    let retained_revision: i64 = row
+        .try_get(2)
+        .map_err(safe("read the retained revision number"))?;
+    assert_eq!(retained_revision, 2);
+    assert_eq!(String::from_utf8(current_bytes)?, current);
+    assert_eq!(String::from_utf8(retained_bytes)?, retained);
     Ok(())
 }
 
@@ -4033,7 +4368,43 @@ fn the_ported_tables_match_the_live_sqlite_schema() -> TestResult {
         if table == "blob_states" {
             continue;
         }
-        let (mut expected, named) = sqlite_facts(&sqlite, table)?;
+        let (mut expected, mut named) = sqlite_facts(&sqlite, table)?;
+        if matches!(table, "wiki_pages" | "wiki_revisions") {
+            let sqlite_markdown = column_line("markdown", "text", "not null", "", "none", "C", "");
+            if let Some(markdown) = expected
+                .entry("columns")
+                .or_default()
+                .iter_mut()
+                .find(|column| **column == sqlite_markdown)
+            {
+                *markdown = column_line("markdown", "bytea", "not null", "", "none", "", "");
+            }
+        }
+        if table == "wiki_pages" {
+            named.insert("wiki_pages_path_lookup".into());
+            let indexes = expected.entry("indexes").or_default();
+            let board = index_key("board_id", "C", "");
+            let sqlite_unique = index_line(
+                "(constraint)",
+                "btree",
+                true,
+                &[board.clone(), index_key("path", "C", "")],
+                "",
+            );
+            if let Some(lookup) = indexes.iter_mut().find(|index| **index == sqlite_unique) {
+                *lookup = index_line(
+                    "wiki_pages_path_lookup",
+                    "btree",
+                    false,
+                    &[board, index_key("left(path, 256)", "C", "first")],
+                    "",
+                );
+            }
+            expected.entry("triggers").or_default().extend([
+                "create trigger wiki_pages_guard_path before insert or update of board_id path".into(),
+                "create trigger wiki_pages_lock_path_writes before insert or update of board_id path".into(),
+            ]);
+        }
         let actual = postgres_facts(&mut admin, &workspace.schema, table, &named)?;
         match table {
             "attachments" => {
