@@ -78,21 +78,26 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
   };
   return (
     <li data-questions={questions() !== undefined ? "true" : undefined} data-gone={p.gone ? "true" : undefined}>
+      {/* A blank line separates each block in the row text. */}
+      {"\n\n"}
       <a href={itemHash(slug(), p.item.kind, p.item.number)} class="waiting-entry" data-testid="waiting-entry" data-ref={`${slug()}#${p.item.number}`} onClick={() => p.close()}>
         <span class="waiting-head">
           <span class="find-ref">
             {slug()}#{p.item.number}
-          </span>{" "}
+          </span>{" · "}
           <span class="waiting-title">{redactText(p.item.title)}</span>
         </span>
+        {"\n\n"}
         <span class="waiting-meta muted">
           {askedBy(p.item) === null ? "asked" : redactText(`@${askedBy(p.item)} asked`)}
           <Show when={p.item.waiting_since}>{(since) => <> · {ago(since(), p.now())}</>}</Show>
         </span>
+        {"\n\n"}
         <span class="waiting-question" data-testid="waiting-question">
           {questions() !== undefined ? redactText(`${questionCount(questions()?.length ?? 0)}: ${questions()?.map((q) => q.header).join(" · ") ?? ""}`) : redactText(p.item.waiting_question ?? "")}
         </span>
       </a>
+      {"\n\n"}
       <Show when={questions() !== undefined && answering() === undefined}>
         <button type="button" class="tool" data-testid="waiting-answer" onClick={open}>
           Answer {questionCount(questions()?.length ?? 0)}
@@ -130,6 +135,7 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
                   void p.waiting.feed.load();
                 }}
               />
+              {"\n\n"}
               <Show when={why() !== null}>
                 <Show
                   when={questions() !== undefined}
@@ -148,6 +154,7 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
           );
         }}
       </Show>
+      {"\n\n"}
     </li>
   );
 }

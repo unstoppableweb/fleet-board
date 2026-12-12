@@ -1,0 +1,2 @@
+# SQL files are compared byte for byte (the migration 0004 guard body), so keep LF on every platform.
+*.sql text eol=lf

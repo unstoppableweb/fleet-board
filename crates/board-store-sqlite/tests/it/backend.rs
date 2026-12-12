@@ -1,5 +1,5 @@
 use board_core::{
-    ActorRef, AgentKind, AgentName, AgentRef, BoardSlug, CommentBody, CommentKind, Cursor,
+    ActorRef, AgentKind, AgentName, AgentRef, BoardId, BoardSlug, CommentBody, CommentKind, Cursor,
     Description, ItemKey, ItemKind, ItemTitle, NewAgent, PageRequest, Priority, StatusCategory,
     StatusName, Timestamp, TokenDigest,
     input::{
@@ -15,7 +15,7 @@ use board_store_sqlite::{
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Undoes `0014` (item fields) and `0013` (subscription levels); every
 /// downgrade below version 13 runs it after the newer migrations.
@@ -1297,8 +1297,8 @@ fn clear_event_answers_is_idempotent() {
     assert!(plain_map.get("answers").is_none());
 }
 
-#[test]
-fn item_searches_use_their_lookup_indexes() -> TestResult {
+#[tokio::test]
+async fn item_searches_use_their_lookup_indexes() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("search-plan.db");
     let store = SqliteStore::open(&path)?;
@@ -1430,6 +1430,34 @@ fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{name} search did not use {index}: {plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "{name} search sorts: {plan}");
+    }
+    let reader = fixture_actor(&store, "title-reader", 22, 10).await?;
+    let member = reader.id().ok_or("missing reader")?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
+    scoped_fixture_board(&store, &admin, "title-private").await?;
+    for granted in [false, true] {
+        if granted {
+            store
+                .add_member(&admin, board, board_core::AgentLookup::Id(member), None)
+                .await?;
+        }
+        let plan = test_support::hosted_title_plan(&connection, member)?;
+        assert!(plan[0].contains("board_members_agent"), "{plan:?}");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH i ") && step.contains("(board_id=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN i ")),
+            "{plan:?}"
+        );
     }
     drop(store);
     Ok(())
@@ -2648,6 +2676,285 @@ pub(crate) fn board_input(slug: &str) -> Result<NewBoard, Box<dyn std::error::Er
         description: String::new(),
         task_statuses: None,
     })
+}
+
+struct ScopedReadFixture {
+    dir: tempfile::TempDir,
+    store: SqliteStore,
+    admin: WriteCtx,
+}
+
+impl ScopedReadFixture {
+    async fn new() -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteStore::open(&dir.path().join("board.db"))?;
+        let admin = WriteCtx {
+            actor: test_actor(&store).await?,
+            now: Timestamp(10),
+            idempotency: None,
+            surface: None,
+        };
+        Ok(Self { dir, store, admin })
+    }
+}
+
+async fn scoped_fixture_board(
+    store: &SqliteStore,
+    admin: &WriteCtx,
+    slug: &str,
+) -> TestResult<BoardId> {
+    Ok(store
+        .create_board(admin, board_input(slug)?)
+        .await?
+        .value
+        .board
+        .id)
+}
+
+#[tokio::test]
+async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "audited").await?;
+    let other = scoped_fixture_board(&store, &admin, "other").await?;
+    let retained = fixture_actor(&store, "retained", 12, 10).await?;
+    let removed = fixture_actor(&store, "removed", 13, 10).await?;
+    for actor in [&retained, &removed] {
+        store
+            .join_board(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    ..admin.clone()
+                },
+                board,
+            )
+            .await?;
+    }
+    let retained = retained.id().ok_or("missing retained agent")?;
+    let removed = removed.id().ok_or("missing removed agent")?;
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
+    let cursor = store.head().await?;
+    store.close().await?;
+
+    let store = SqliteStore::open(&path)?;
+    store.set_admin_grants_only(true);
+    assert_eq!(store.head().await?, cursor);
+    assert_eq!(
+        store
+            .get_board_for_member(board, retained)
+            .await?
+            .value
+            .board
+            .id,
+        board
+    );
+    assert!(matches!(
+        store.get_board_for_member(board, removed).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let path = fixture.dir.path().join("board.db");
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let visible = scoped_fixture_board(&store, &admin, "visible").await?;
+    let private = scoped_fixture_board(&store, &admin, "private").await?;
+    let reader = fixture_actor(&store, "saved-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    for board in [visible, private] {
+        store
+            .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+            .await?;
+    }
+    let blocker = store
+        .create_item(&admin, task_input(private, "Private blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let mut parent = blocker;
+    for (board, title) in [(visible, "Visible task"), (private, "Private dependent")] {
+        let mut task = task_input(board, title)?;
+        task.dependencies.push(parent.to_string().parse()?);
+        parent = store.create_item(&admin, task, None).await?.value.item.id;
+    }
+    let item = store.resolve_item(&"visible#1".parse()?).await?;
+
+    let legacy = store.get_item(item).await?.value;
+    assert_eq!(legacy.dependencies.len(), 1);
+    assert_eq!(legacy.dependents.len(), 1);
+    assert_eq!(
+        Connection::open(&path)?.execute(
+            "UPDATE items SET data=?1 WHERE id=?2",
+            params![serde_json::to_string(&legacy)?, item.to_string()],
+        )?,
+        1
+    );
+    let reference = board_core::ItemRef::Id(item);
+    let before = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(before.dependencies, legacy.dependencies);
+    assert_eq!(before.dependents, legacy.dependents);
+
+    store
+        .remove_member(&admin, private, board_core::AgentLookup::Id(reader), false)
+        .await?;
+    let after = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(after.card.id, item);
+    assert_eq!(after.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(after.dependents, [] as [board_core::DependencyRef; 0]);
+    assert_eq!((after.card.dep_count, after.card.open_deps), (None, None));
+
+    let patch = ItemPatch {
+        title: Some(ItemTitle::parse("Renamed task")?),
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&admin, item, patch, Precondition::default())
+        .await?;
+    let data: String = Connection::open(&path)?.query_row(
+        "SELECT data FROM items WHERE id=?1",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    let saved: board_core::ItemDetail = serde_json::from_str(&data)?;
+    assert_eq!(saved.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(saved.dependents, [] as [board_core::DependencyRef; 0]);
+    store.close().await?;
+    Ok(())
+}
+
+#[test]
+fn hosted_gate_refuses_unknown_methods_and_malformed_results() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    for method in ["unknown", "create_item", "read_messages"] {
+        assert!(matches!(
+            test_support::hosted_reply(&conn, method, serde_json::Value::Null),
+            Err(StoreError::Internal(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "before-move").await?;
+    let destination = scoped_fixture_board(&store, &admin, "after-move").await?;
+    let reader = fixture_actor(&store, "snapshot-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Before move")?, None)
+        .await?
+        .value
+        .item;
+    let alias = format!("before-move#{}", item.number).parse()?;
+    for body in ["First", "Second"] {
+        store
+            .add_comment(
+                &admin,
+                item.id,
+                CommentBody::parse(body)?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let first = store
+        .list_comments_for_member(&alias, PageRequest::new(Some(1), None)?, false, reader)
+        .await?;
+    let page = PageRequest::new(Some(1), first.next)?;
+    let (item_ready, recv_item) = tokio::sync::oneshot::channel();
+    let (comments_ready, recv_comments) = tokio::sync::oneshot::channel();
+    let (release_item, wait_item) = std::sync::mpsc::channel();
+    let (release_comments, wait_comments) = std::sync::mpsc::channel();
+    let probe = |ready: tokio::sync::oneshot::Sender<()>,
+                 wait: std::sync::mpsc::Receiver<()>|
+     -> Arc<dyn Fn() + Send + Sync> {
+        let gate = std::sync::Mutex::new(Some((ready, wait)));
+        Arc::new(move || {
+            let Ok(mut gate) = gate.lock() else {
+                return;
+            };
+            if let Some((ready, wait)) = gate.take() {
+                let _ = ready.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        })
+    };
+    let statuses = ["Done".parse()?, "Queued".parse()?];
+    let resolve = |status| store.resolve_status(board, ItemKind::Task, status);
+    let expected = [resolve(&statuses[0]).await?, resolve(&statuses[1]).await?];
+    let prepared = test_support::interleave_member_read(
+        probe(item_ready, wait_item),
+        store.get_item_and_statuses_for_member(&alias, statuses.each_ref().map(Some), reader),
+    );
+    let project_page = test_support::interleave_member_read(
+        probe(comments_ready, wait_comments),
+        store.list_comments_for_member(&alias, page.clone(), false, reader),
+    );
+    let revoke_and_move = async {
+        recv_item.await?;
+        recv_comments.await?;
+        store
+            .remove_member(&admin, board, board_core::AgentLookup::Id(reader), false)
+            .await?;
+        store
+            .move_item_board(
+                &admin,
+                item.id,
+                destination,
+                None,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )
+            .await?;
+        for (id, name) in expected.into_iter().zip(["Renamed done", "Renamed queued"]) {
+            let patch = board_core::input::StatusPatch {
+                name: Some(name.parse()?),
+                ..Default::default()
+            };
+            store.update_status(&admin, id, patch).await?;
+        }
+        release_item.send(())?;
+        release_comments.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (prepared, comments, changed) = tokio::join!(prepared, project_page, revoke_and_move);
+    changed?;
+    assert_eq!(comments?.items.len(), 1);
+    let (prepared, resolved) = prepared?;
+    assert_eq!(prepared.value.card.board_id, board);
+    assert_eq!(resolved, expected.map(Some));
+    assert!(matches!(
+        store.get_item_for_member(&alias, reader).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        store
+            .list_comments_for_member(&alias, page, false, reader)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    store.close().await?;
+    Ok(())
 }
 
 /// SQL itself keeps a board's current slug from being another board's alias:
@@ -4524,8 +4831,10 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         .query_items_in_scope(
             board_store::CatalogQuery {
                 boards: None,
+                member: None,
                 statuses: false,
                 labels: false,
+                item_names: std::collections::BTreeSet::new(),
             },
             Box::new(move |scope| {
                 Ok(board_store::FilterQuery {
@@ -5386,8 +5695,10 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     // The catalog read of each scoped read is inside the budget.
     let every_board = board_store::CatalogQuery {
         boards: None,
+        member: None,
         statuses: false,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let (seen, probe) = watch(Step::Catalog, 1, PAUSE);
     test_support::set_query_probe(&store, Some(probe));
@@ -5894,8 +6205,10 @@ async fn query_items_scope_reads_no_board_record() -> TestResult {
 
     let scoped = |boards: Option<Vec<board_core::BoardRef>>| board_store::CatalogQuery {
         boards,
+        member: None,
         statuses: true,
         labels: true,
+        item_names: std::collections::BTreeSet::new(),
     };
     let resolve = || -> board_store::ScopeResolver {
         Box::new(|scope| {
@@ -10115,6 +10428,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
 
     // Back to version 38: the documented 40 → 39 and 39 → 38 downgrades,
     // read from ARCHITECTURE (no `due` column or indexes).
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
@@ -12618,6 +12932,7 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
     };
     // Back to version 39: the documented 40 → 39 downgrade, read from
     // ARCHITECTURE.
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
@@ -12787,6 +13102,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     // The documented 41 → 40 downgrade, read from ARCHITECTURE. The step
     // refuses unless the store is at exactly 41: a store above 41 must run
@@ -12963,6 +13279,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     }
     store.close().await?;
     // One row waits in the digest lane.
+    fixture_at_v43(&path)?;
     Connection::open(&path)?.execute(
         "UPDATE deliveries SET lane='digest',next_at=9000000 WHERE message_id=?",
         [sent[1].to_string()],
@@ -13056,6 +13373,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         .ok_or("no immediate batch to freeze")?;
     assert_eq!(batch.payload.message_ids, [sent[0]]);
     frozen.close().await?;
+    fixture_at_v43(&notices)?;
     let row = |path: &std::path::Path| -> Result<(String, String, String), rusqlite::Error> {
         Connection::open(path)?.query_row(
             "SELECT state,lane,batch_data FROM deliveries WHERE message_id=?",
@@ -13107,6 +13425,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         .await?;
     assert!(marked.value == [sent[0]], "notice_marked_read=false");
     recipient_store.close().await?;
+    fixture_at_v43(&notices)?;
     run_in_sqlite3_shell(&notices, &runbook_43_to_42()?)?;
     assert_eq!(version(&notices)?, 42);
     assert!(!has_lane(&notices)?);
@@ -13139,6 +13458,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 .update_agent(&ctx, agent, prefs(digest_topics))
                 .await?;
             store.close().await?;
+            fixture_at_v43(&path)?;
             Ok::<_, Box<dyn std::error::Error>>(())
         }
     };
@@ -13192,6 +13512,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             .await?;
         store.close().await?;
     }
+    fixture_at_v43(&behind)?;
     let queue =
         |path: &std::path::Path| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
             Connection::open(path)?
@@ -13225,6 +13546,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         let store = SqliteStore::open(&path)?;
         let head = store.head().await?;
         store.close().await?;
+        fixture_at_v43(&path)?;
         head
     };
 
@@ -13527,6 +13849,195 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn fixture_at_v43(path: &std::path::Path) -> TestResult {
+    let connection = Connection::open(path)?;
+    for table in ["wiki_revisions", "wiki_pages", "wiki_vault_usage"] {
+        let count: i64 =
+            connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(count, 0, "historical fixture contains {table} data");
+    }
+    connection.execute_batch(
+        "BEGIN; DROP TABLE wiki_revisions; DROP TABLE wiki_pages;
+         DROP TABLE wiki_vault_usage; PRAGMA user_version=43; COMMIT;",
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-upgrade")?,
+                name: "Wiki upgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let head = store.head().await?;
+    store.close().await?;
+    let downgrade = runbook_44_to_43()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 44", 43)?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, 43);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    assert_eq!(upgraded.get_board(board.id).await?.value.board, board);
+    let created = upgraded
+        .create_wiki_page(
+            &ctx,
+            board.id,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            board_core::WikiLimits::default(),
+        )
+        .await?;
+    assert_eq!(created.value.revision, 1);
+    upgraded.close().await?;
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        44
+    );
+    assert!(
+        directory
+            .path()
+            .join("wiki-upgrade.db.pre-44.bak")
+            .is_file()
+    );
+    Ok(())
+}
+
+fn runbook_44_to_43() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 44 → 43: remove the empty wiki tables.")
+}
+
+fn refused_44_to_43(
+    path: &std::path::Path,
+    step: &str,
+    constraint: &str,
+    version: i64,
+) -> TestResult {
+    for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
+        let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
+            .err()
+            .ok_or_else(|| format!("constraint={constraint}: refused=false"))?;
+        assert!(
+            error.to_string().contains(constraint),
+            "expected {constraint}: {error}"
+        );
+        let connection = Connection::open(path)?;
+        assert_eq!(
+            connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            version
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-downgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let mut ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-downgrade")?,
+                name: "Wiki downgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board
+        .id;
+    let limits = board_core::WikiLimits::default();
+    let page = store
+        .create_wiki_page(
+            &ctx,
+            board,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            limits,
+        )
+        .await?
+        .value;
+    ctx.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("wiki-downgrade-edit")?,
+        method: "wiki.update".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([23; 32]),
+    });
+    store
+        .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
+        .await?;
+    store.close().await?;
+
+    let step = runbook_44_to_43()?;
+    let connection = Connection::open(&path)?;
+    let counts = || {
+        connection.query_row(
+            "SELECT (SELECT count(*) FROM wiki_pages),
+                (SELECT count(*) FROM wiki_revisions),
+                (SELECT count(*) FROM wiki_vault_usage),
+                (SELECT count(*) FROM events WHERE kind GLOB 'wiki_*'),
+                (SELECT count(*) FROM idempotency WHERE method GLOB 'wiki.*')",
+            [],
+            |row| {
+                Ok([
+                    row.get::<_, i64>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+    };
+    refused_44_to_43(&path, &step, "wiki data must be absent", 44)?;
+    assert_eq!(counts()?, [1, 1, 1, 2, 1]);
+    connection.execute_batch(
+        "DELETE FROM wiki_revisions; DELETE FROM wiki_pages; DELETE FROM wiki_vault_usage;",
+    )?;
+    refused_44_to_43(&path, &step, "wiki events must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 2, 1]);
+    connection.execute("DELETE FROM events WHERE kind GLOB 'wiki_*'", [])?;
+    refused_44_to_43(&path, &step, "wiki retry results must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 0, 1]);
+    Ok(())
+}
+
 /// The 43 → 42 step (delivery lanes), which runs before 42 → 41.
 fn runbook_43_to_42() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 43 → 42: release digest rows and remove the delivery lane.")
@@ -13559,6 +14070,95 @@ fn runbook_41_to_40() -> Result<String, Box<dyn std::error::Error>> {
 /// The 42 → 41 step, which runs before 41 → 40.
 fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 42 → 41: only version-41 inbox kinds; set the version back.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_legacy_channels_remain_readable() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy-channel.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let mut ctx = WriteCtx {
+        actor,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let sent = store
+        .send_message(
+            &ctx,
+            board_store::SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: board_core::MessageBody::parse("stored message")?,
+                reference: Some(board_core::MessageRef {
+                    channel: Some("chn_123".into()),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let [id] = sent.value.ids.as_slice() else {
+        return Err("expected one sent message".into());
+    };
+    store.close().await?;
+
+    let channel = "chn_\0\nbad";
+    let json = serde_json::to_string(channel)?;
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(
+            conn.execute(
+                "UPDATE messages SET data=json_set(data,'$.ref.channel',json(?1)) WHERE id=?2",
+                params![json, id.to_string()],
+            )?,
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE inbox_events SET data=json_set(data,'$.data.message.ref.channel',json(?1)) \
+                 WHERE recipient=?2 AND kind='message_received'",
+                params![json, agent.to_string()],
+            )?,
+            1
+        );
+    }
+
+    let store = SqliteStore::open(&path)?;
+    let page = store
+        .list_inbox(
+            agent,
+            board_store::InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?;
+    let [listed] = page.items.as_slice() else {
+        return Err("expected one listed message".into());
+    };
+    let has_legacy_channel = |reference: Option<&board_core::MessageRef>| {
+        reference.and_then(|reference| reference.channel.as_deref()) == Some(channel)
+    };
+    assert!(listed.id == *id && has_legacy_channel(listed.reference.as_ref()));
+
+    ctx.now = Timestamp(11);
+    let read = store.read_messages(&ctx, vec![*id]).await?;
+    let [message] = read.value.as_slice() else {
+        return Err("expected one read message".into());
+    };
+    assert!(message.id == *id && has_legacy_channel(message.reference.as_ref()));
+
+    let replay = store
+        .inbox_after(agent, &Cursor::start(store.store_id()), 10)
+        .await?;
+    assert!(replay.iter().any(|event| matches!(
+        &event.body,
+        board_core::InboxEventBody::MessageReceived { message }
+            if message.id == *id && has_legacy_channel(message.reference.as_ref())
+    )));
+    store.close().await?;
+    Ok(())
 }
 
 /// Version 41 to 42 changes only the version, and keeps the data, the store
@@ -13598,6 +14198,7 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     let kept = store.inbox_after(agent, &start, 10).await?;
     assert_eq!(kept.len(), 1);
     store.close().await?;
+    fixture_at_v43(&path)?;
     let connection = Connection::open(&path)?;
     let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
         Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -13822,6 +14423,7 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         store.close().await?;
         // The runbook steps down newest first: 43 → 42, 42 → 41, 41 → 40,
         // 40 → 39, then 39 → 38 (due dates), before 38 → 37.
+        fixture_at_v43(&path)?;
         run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
         Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
         Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;

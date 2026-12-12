@@ -1946,6 +1946,7 @@ impl Backend for HttpBackend {
         target: TaskWaitTarget,
         missed: MissedFlag,
     ) -> Result<TaskWaitEnd, ApiError> {
+        self.board.require_unscoped_read(&self.auth.actor())?;
         self.while_valid(self.task_match(target, missed)).await
     }
 
@@ -1958,6 +1959,7 @@ impl Backend for HttpBackend {
                 boards,
                 item,
             } => {
+                self.board.require_unscoped_read(&self.auth.actor())?;
                 // A signal only: the wake never reads event payloads outside
                 // the query budget (R2-D02, R3-D04). The store feed is
                 // subscribed at once, before the budgeted read, so an event

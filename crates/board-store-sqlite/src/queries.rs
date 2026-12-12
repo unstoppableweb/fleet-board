@@ -15,7 +15,10 @@ use board_store::{
 };
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 pub(crate) fn resolve_board(conn: &Connection, reference: &BoardRef) -> Result<BoardId> {
     match reference {
@@ -62,15 +65,84 @@ pub(crate) fn status(
         .ok_or(StoreError::NotFound { what: "status" })
 }
 pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
+    item_lookup(conn, reference, None)
+}
+
+pub(crate) fn item_for_member(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    item_lookup(conn, reference, Some(member)).map_err(|error| match error {
+        StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
+        error => hosted_target_error(error, "item"),
+    })
+}
+
+pub(crate) fn hosted_item(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    crate::hosted::HostedGate::new(conn, member).item(reference)
+}
+
+pub(crate) fn hosted_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: AgentId,
+) -> Result<BoardId> {
+    resolve_board(conn, reference)
+        .and_then(|board| {
+            require_hosted_board(conn, board, member)?;
+            Ok(board)
+        })
+        .map_err(|error| hosted_target_error(error, "board"))
+}
+
+pub(crate) fn require_hosted_board(
+    conn: &Connection,
+    board: BoardId,
+    member: AgentId,
+) -> Result<()> {
+    db::require_board_member(conn, board, member)
+        .map_err(|error| hosted_target_error(error, "board"))
+}
+
+pub(crate) fn hosted_target_error(error: StoreError, what: &'static str) -> StoreError {
+    match error {
+        StoreError::NotFound { .. }
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what }
+        }
+        error => error,
+    }
+}
+
+fn item_reference_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: Option<AgentId>,
+) -> Result<BoardId> {
+    let board = resolve_board(conn, reference)?;
+    if let Some(member) = member {
+        db::require_board_member(conn, board, member)?;
+    }
+    Ok(board)
+}
+
+fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
     if let ItemRef::Id(id) = reference {
-        let _: ItemDetail = db::one(conn, "items", id, "item")?;
+        if member.is_none() {
+            let _: ItemDetail = db::one(conn, "items", id, "item")?;
+        }
         return Ok(*id);
     }
     if let ItemRef::Number(board, number) = reference {
         // The board resolves as every ref's does (`resolve_board`); the
         // number then falls back to a moved task's alias in one statement,
         // so a concurrent move can't fall between the two lookups.
-        let board = resolve_board(conn, board)?;
+        let board = item_reference_board(conn, board, member)?;
         let number = i64::try_from(*number).map_err(db::invalid)?;
         let id: Option<String> = conn
             .query_row(
@@ -87,7 +159,7 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
             .map_err(db::invalid);
     }
     if let ItemRef::Key(board, key) = reference {
-        let board = resolve_board(conn, board)?;
+        let board = item_reference_board(conn, board, member)?;
         let id: Option<String> = conn
             .query_row(
                 "SELECT COALESCE(\
@@ -108,17 +180,23 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
 }
 pub(crate) fn board_snapshot(
     conn: &Connection,
-    board: StoreId,
+    store: StoreId,
     id: BoardId,
+    member: Option<AgentId>,
 ) -> Result<Snapshot<BoardWithStatuses>> {
+    let board = db::one(conn, "boards", id, "board")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, id, member)
+            .map_err(|error| hosted_target_error(error, "board"))?;
+    }
     Ok(Snapshot {
         value: BoardWithStatuses {
-            board: db::one(conn, "boards", id, "board")?,
+            board,
             task_statuses: db::statuses(conn, id, ItemKind::Task)?,
             project_statuses: db::statuses(conn, id, ItemKind::Project)?,
             aliases: db::board_aliases(conn, id)?,
         },
-        cursor: db::head(conn, board)?,
+        cursor: db::head(conn, store)?,
     })
 }
 pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>> {
@@ -241,13 +319,14 @@ pub(crate) fn items(
     board: StoreId,
     q: &ItemQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     q.validate().map_err(db::invalid)?;
     if q.sort == ItemSort::Activity {
-        return activity_items(conn, board, q, request);
+        return activity_items(conn, board, q, request, member);
     }
     if q.active_before.is_some() {
-        return stale_rank_items(conn, board, q, request);
+        return stale_rank_items(conn, board, q, request, member);
     }
     let after: Option<(StatusId, String, String)> = token(request)?;
     let statuses = db::statuses(conn, q.board, q.kind)?;
@@ -335,11 +414,7 @@ pub(crate) fn items(
             values.push(parent.to_string().into());
         }
         if let Some(blocked) = q.blocked {
-            sql.push_str(if blocked {
-                " AND open_deps>0"
-            } else {
-                " AND open_deps=0"
-            });
+            append_blocked(&mut sql, &mut values, blocked, member);
         }
         for field in &q.fields {
             sql.push_str(
@@ -374,6 +449,7 @@ fn append_item_query_filters(
     query: &ItemQuery,
     sql: &mut String,
     values: &mut Vec<Value>,
+    member: Option<AgentId>,
 ) -> Result<()> {
     match query.owner {
         OwnerFilter::Any => {}
@@ -431,11 +507,7 @@ fn append_item_query_filters(
         values.push(parent.to_string().into());
     }
     if let Some(blocked) = query.blocked {
-        sql.push_str(if blocked {
-            " AND items.open_deps>0"
-        } else {
-            " AND items.open_deps=0"
-        });
+        append_blocked(sql, values, blocked, member);
     }
     for field in &query.fields {
         sql.push_str(
@@ -449,11 +521,32 @@ fn append_item_query_filters(
     Ok(())
 }
 
+fn append_blocked(
+    sql: &mut String,
+    values: &mut Vec<Value>,
+    blocked: bool,
+    member: Option<AgentId>,
+) {
+    let Some(member) = member else {
+        sql.push_str(if blocked {
+            " AND items.open_deps>0"
+        } else {
+            " AND items.open_deps=0"
+        });
+        return;
+    };
+    sql.push_str(if blocked { " AND (" } else { " AND NOT (" });
+    sql.push_str(crate::query::blocked_expression(Some(member)));
+    sql.push(')');
+    values.push(member.to_string().into());
+}
+
 fn activity_items(
     conn: &Connection,
     timeline: StoreId,
     query: &ItemQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     let after: Option<(bool, i64, String)> = token(request)?;
     let statuses = db::statuses(conn, query.board, query.kind)?;
@@ -476,7 +569,7 @@ fn activity_items(
         sql.push_str(" AND items.status_id=?");
         values.push(status.to_string().into());
     }
-    append_item_query_filters(conn, query, &mut sql, &mut values)?;
+    append_item_query_filters(conn, query, &mut sql, &mut values, member)?;
     if let Some((is_unowned, at, id)) = after {
         sql.push_str(
             " AND ((items.owner_active_at IS NULL),COALESCE(items.owner_active_at,9223372036854775807),items.id)>(?,?,?)",
@@ -507,6 +600,7 @@ fn stale_rank_items(
     timeline: StoreId,
     query: &ItemQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     let after: Option<(StatusId, String, String)> = token(request)?;
     let statuses = db::statuses(conn, query.board, query.kind)?;
@@ -542,7 +636,7 @@ fn stale_rank_items(
         sql.push_str(" AND items.status_id=?");
         values.push(status.to_string().into());
     }
-    append_item_query_filters(conn, query, &mut sql, &mut values)?;
+    append_item_query_filters(conn, query, &mut sql, &mut values, member)?;
     if let (Some((_anchor, rank, id)), Some(position)) = (after, after_position) {
         sql.push_str(" AND (s.position,items.rank,items.id)>(?,?,?)");
         values.extend([
@@ -562,24 +656,69 @@ fn stale_rank_items(
     )
 }
 
-pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
+pub(crate) fn item_snapshot(
+    conn: &Connection,
+    store: StoreId,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<Snapshot<ItemDetail>> {
+    Ok(Snapshot {
+        value: item_detail(conn, id, member)?,
+        cursor: db::head(conn, store)?,
+    })
+}
+
+pub(crate) fn item_detail(
+    conn: &Connection,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<ItemDetail> {
     let mut detail: ItemDetail = db::one(conn, "items", id, "item")?;
+    detail.dependencies.clear();
+    detail.dependents.clear();
+    if let Some(member) = member {
+        db::require_board_member(conn, detail.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
+    }
     db::project_item_detail(conn, &mut detail)?;
     detail.mentions = db::item_mentions(conn, id)?;
     detail.subscribers = db::item_subscribers(conn, id)?;
     detail.relations = item_relations(conn, id)?;
+    if let Some(member) = member {
+        let visible = |item: &RelatedItem| db::is_board_member(conn, item.board_id, member);
+        detail.relations.related = visible_relations(detail.relations.related, visible)?;
+        detail.relations.duplicates = visible_relations(detail.relations.duplicates, visible)?;
+        if let Some(canonical) = &detail.relations.duplicate_of
+            && !visible(canonical)?
+        {
+            detail.relations.duplicate_of = None;
+        }
+        detail.card.duplicate_of =
+            detail
+                .relations
+                .duplicate_of
+                .as_ref()
+                .map(|item| board_core::DuplicateOf {
+                    id: item.id,
+                    board_id: item.board_id,
+                    number: item.number,
+                });
+    }
     if let ItemId::Task(task) = id {
+        let member_id = member.map(|agent| agent.to_string());
         let mut statement = conn
             .prepare(
                 "SELECT i.data,s.category,b.id,b.slug FROM task_deps d
                  JOIN items i ON i.id=d.depends_on
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.task=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.task=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -625,11 +764,13 @@ pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
                  JOIN items i ON i.id=d.task
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.depends_on=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.depends_on=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -669,7 +810,92 @@ pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
             });
         }
     }
+    if member.is_some() {
+        detail.card.dep_count =
+            (!detail.dependencies.is_empty()).then_some(detail.dependencies.len() as u64);
+        detail.card.open_deps = detail.card.dep_count.map(|_| {
+            detail
+                .dependencies
+                .iter()
+                .filter(|dependency| !dependency.done)
+                .count() as u64
+        });
+    }
     Ok(detail)
+}
+
+pub(crate) fn redact_card_links<'a>(
+    conn: &Connection,
+    cards: impl IntoIterator<Item = &'a mut ItemCard>,
+    member: AgentId,
+) -> Result<()> {
+    let cards: Vec<_> = cards.into_iter().collect();
+    let ids: BTreeSet<_> = cards
+        .iter()
+        .filter(|card| card.dep_count.is_some())
+        .map(|card| card.id)
+        .collect();
+    let mut counts = HashMap::new();
+    if !ids.is_empty() {
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT d.task,COUNT(*),SUM(s.category != 'done')
+             FROM json_each(?1) ids CROSS JOIN task_deps d ON d.task=ids.value
+             JOIN items i ON i.id=d.depends_on
+             JOIN statuses s ON s.id=i.status_id
+             JOIN board_members m ON m.board_id=i.board_id AND m.agent_id=?2
+             GROUP BY d.task",
+            )
+            .map_err(db::error)?;
+        let rows = statement
+            .query_map([db::encode(&ids)?, member.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (db::unsigned(row, 1)?, db::unsigned(row, 2)?),
+                ))
+            })
+            .map_err(db::error)?;
+        for row in rows {
+            let (id, count) = row.map_err(db::error)?;
+            counts.insert(id.parse::<ItemId>().map_err(db::invalid)?, count);
+        }
+    }
+    let mut grants = HashMap::new();
+    for card in cards {
+        if let Some(duplicate) = card.duplicate_of
+            && duplicate.board_id != card.board_id
+        {
+            let granted = match grants.entry(duplicate.board_id) {
+                Entry::Occupied(grant) => *grant.get(),
+                Entry::Vacant(grant) => {
+                    *grant.insert(db::is_board_member(conn, duplicate.board_id, member)?)
+                }
+            };
+            if !granted {
+                card.duplicate_of = None;
+            }
+        }
+        let count = counts.get(&card.id);
+        if card.dep_count.is_some() {
+            card.dep_count = count.map(|(total, _)| *total);
+            card.open_deps = count.map(|(_, open)| *open);
+        }
+    }
+    Ok(())
+}
+
+fn visible_relations(
+    items: impl IntoIterator<Item = RelatedItem>,
+    visible: impl Fn(&RelatedItem) -> Result<bool>,
+) -> Result<Vec<RelatedItem>> {
+    items
+        .into_iter()
+        .filter_map(|item| match visible(&item) {
+            Ok(true) => Some(Ok(item)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
 }
 
 pub(crate) fn related_item(conn: &Connection, id: ItemId) -> Result<RelatedItem> {
@@ -785,6 +1011,7 @@ pub(crate) fn board_view(
                 limit: per_status,
                 after: None,
             },
+            None,
         )?;
         let total = conn
             .query_row(
@@ -811,13 +1038,23 @@ pub(crate) fn board_view(
         cursor: db::head(conn, timeline)?,
     })
 }
+fn check_comment_item(conn: &Connection, item: ItemId, member: Option<AgentId>) -> Result<()> {
+    let item: ItemDetail = db::one(conn, "items", item, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, item.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn comments(
     conn: &Connection,
     board: StoreId,
     item: ItemId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    check_comment_item(conn, item, member)?;
     let after: Option<(i64, String)> = token(request)?;
     let (at, id) = after.unwrap_or((i64::MIN, String::new()));
     let mut rows = db::rows(
@@ -831,6 +1068,11 @@ pub(crate) fn comments(
         ],
     )?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         (c.created_at.0, c.id.to_string())
@@ -855,8 +1097,9 @@ pub(crate) fn comments_newest_first(
     board: StoreId,
     item: ItemId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    check_comment_item(conn, item, member)?;
     let before: Option<(i64, String)> = newest_token(request, NewestRead::Comments, item, None)?;
     let sql = comments_newest_first_sql(before.is_some());
     let mut values: Vec<Value> = vec![item.to_string().into()];
@@ -867,6 +1110,11 @@ pub(crate) fn comments_newest_first(
     values.push(i64::from(request.limit + 1).into());
     let mut rows = db::rows(conn, &sql, values)?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         newest(
@@ -878,13 +1126,26 @@ pub(crate) fn comments_newest_first(
     })
 }
 
+pub(crate) fn comment(conn: &Connection, id: CommentId) -> Result<Comment> {
+    let mut comment = db::one(conn, "comments", id, "comment")?;
+    let comments = std::slice::from_mut(&mut comment);
+    crate::attachments::hydrate_comments(conn, comments)?;
+    crate::comment_edits::hydrate_reactions(conn, comments)?;
+    Ok(comment)
+}
+
 pub(crate) fn thread(
     conn: &Connection,
     store_id: StoreId,
     root_id: CommentId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
     let root: Comment = db::one(conn, "comments", root_id, "comment")?;
+    if member.is_some() {
+        check_comment_item(conn, root.item_id, member)
+            .map_err(|error| hosted_target_error(error, "comment"))?;
+    }
     if let Some(root) = root.reply_to {
         return Err(StoreError::Invalid(format!(
             "thread id must name a root comment; root is {root}"
@@ -905,6 +1166,11 @@ pub(crate) fn thread(
         ],
     )?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(
         rows,
@@ -1052,9 +1318,17 @@ pub(crate) const WAIT_BOUND_SQL: &str =
 pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
 
 /// `get_wait`: the latest wait of an item.
-pub(crate) fn wait_read(conn: &Connection, timeline: StoreId, item: ItemId) -> Result<WaitRead> {
+pub(crate) fn wait_read(
+    conn: &Connection,
+    timeline: StoreId,
+    item: ItemId,
+    member: Option<AgentId>,
+) -> Result<WaitRead> {
     let detail: ItemDetail = db::one(conn, "items", item, "item")?;
     let card = detail.card;
+    if let Some(member) = member {
+        db::require_board_member(conn, card.board_id, member)?;
+    }
     let view = |state, wait_id, snapshot: WaitingSnapshot| WaitView {
         state,
         wait_id,
@@ -1637,6 +1911,9 @@ pub(crate) fn lookup_idempotency(
     fingerprint: &board_core::Fingerprint,
     now: Timestamp,
 ) -> Result<Option<board_store::StoredResult>> {
+    if crate::wiki::is_write_method(method) {
+        return Ok(None);
+    }
     let row = conn.query_row(
         "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
         rusqlite::params![agent.to_string(), key.as_str(), now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
@@ -1651,6 +1928,7 @@ pub(crate) fn lookup_idempotency(
         ));
     }
     Ok(Some(board_store::StoredResult {
+        erasure: None,
         value: db::decode_replayed_result(&stored_method, &value)?,
         cursor: cursor.parse().map_err(db::invalid)?,
         inbox_cursor: inbox_cursor
@@ -1778,9 +2056,13 @@ pub(crate) fn find_items(
     timeline: StoreId,
     query: &FindItemsQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate()?;
-    let (base, base_values) = find_source(query)?;
+    let (base, base_values, rank_order) = find_source(query, member)?;
+    if let Some((board, member)) = query.prefer_board.zip(member) {
+        db::require_board_member(conn, board, member)?;
+    }
     let activity_sort = query.sort == ItemSort::Activity;
     let limit = usize::try_from(request.limit).map_err(db::invalid)?;
     let title = query.search.title.as_ref();
@@ -1855,11 +2137,11 @@ pub(crate) fn find_items(
             }
             (None, None) => {}
         }
-        sql.push_str(if activity_sort {
-            " ORDER BY (i.owner_active_at IS NULL),COALESCE(i.owner_active_at,9223372036854775807),i.id LIMIT ?"
+        if activity_sort {
+            sql.push_str(" ORDER BY (i.owner_active_at IS NULL),COALESCE(i.owner_active_at,9223372036854775807),i.id LIMIT ?");
         } else {
-            " ORDER BY i.board_id,i.number LIMIT ?"
-        });
+            sql.push_str(rank_order);
+        }
         // Without a title every row matches, so a pass reads only what the
         // page still needs; a title search reads up to the rest of its budget.
         let wanted = match budget {
@@ -1936,8 +2218,12 @@ pub(crate) fn find_items(
         })
         .transpose()?
         .map(PageToken);
+    let mut items: Vec<_> = cards.into_iter().map(|(card, _)| card).collect();
+    if let Some(member) = member {
+        redact_card_links(conn, &mut items, member)?;
+    }
     Ok(Page {
-        items: cards.into_iter().map(|(card, _)| card).collect(),
+        items,
         next,
         cursor: db::head(conn, timeline)?,
     })
@@ -1950,7 +2236,11 @@ pub(crate) fn find_items(
 /// criterion, then the activity order or the owner-state index, then the
 /// pull-request selector. The ninth column says whether a row passes the
 /// criteria not already in `WHERE`.
-fn find_source(query: &FindItemsQuery) -> Result<(String, Vec<Value>)> {
+pub(crate) fn find_source(
+    query: &FindItemsQuery,
+    member: Option<AgentId>,
+) -> Result<(String, Vec<Value>, &'static str)> {
+    let rank = " ORDER BY i.board_id,i.number LIMIT ?";
     let stale = query.active_before;
     let activity_sort = query.sort == ItemSort::Activity;
     let search = &query.search;
@@ -1986,7 +2276,18 @@ fn find_source(query: &FindItemsQuery) -> Result<(String, Vec<Value>)> {
         if let Some(kind) = query.kind {
             values.push(db::enum_text(&kind)?.into());
         }
-        return Ok((format!("{card},({filter}) FROM items i WHERE 1=1"), values));
+        if let Some(member) = member {
+            values.push(member.to_string().into());
+            let sql = format!(
+                "{card},({filter}) FROM board_members bm INDEXED BY board_members_agent CROSS JOIN items i ON i.board_id=bm.board_id WHERE bm.agent_id=?"
+            );
+            return Ok((sql, values, " ORDER BY bm.board_id,i.number LIMIT ?"));
+        }
+        return Ok((
+            format!("{card},({filter}) FROM items i WHERE 1=1"),
+            values,
+            rank,
+        ));
     }
     let card = format!("{card},1");
     let card = card.as_str();
@@ -2025,7 +2326,11 @@ fn find_source(query: &FindItemsQuery) -> Result<(String, Vec<Value>)> {
         sql.push_str(" AND i.kind=?");
         values.push(db::enum_text(&kind)?.into());
     }
-    Ok((sql, values))
+    if let Some(member) = member {
+        sql.push_str(" AND EXISTS(SELECT 1 FROM board_members m WHERE m.board_id=i.board_id AND m.agent_id=?)");
+        values.push(member.to_string().into());
+    }
+    Ok((sql, values, rank))
 }
 
 /// Lists current mentions by save time, deduplicating repeated occurrences in
@@ -2040,15 +2345,20 @@ pub(crate) fn mentions_of(
     timeline: StoreId,
     agent: board_core::AgentId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<MentionListItem>> {
     let after: Option<(i64, String, i64, String, String)> = token(request)?;
     let mut values: Vec<Value> = vec![agent.to_string().into()];
     let mut sql = String::from(
         "WITH page AS (\
            SELECT item,source_kind,source_id,MIN(start) AS start,MAX(created_at) AS created_at \
-           FROM mentions INDEXED BY mentions_agent_created WHERE agent=? \
-           GROUP BY item,source_kind,source_id",
+           FROM mentions INDEXED BY mentions_agent_created WHERE agent=?",
     );
+    if let Some(member) = member {
+        sql.push_str(" AND EXISTS(SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id WHERE i.id=mentions.item AND m.agent_id=?)");
+        values.push(member.to_string().into());
+    }
+    sql.push_str(" GROUP BY item,source_kind,source_id");
     if let Some((at, item, start, source_kind, source_id)) = after {
         sql.push_str(
             " HAVING (MAX(created_at)<? OR (MAX(created_at)=? AND (item,MIN(start),source_kind,source_id)>(?,?,?,?)))",
@@ -2125,6 +2435,9 @@ pub(crate) fn mentions_of(
             mentioned_by: AgentRef::from(&agent),
             at: Timestamp(at),
         });
+    }
+    if let Some(member) = member {
+        redact_card_links(conn, items.iter_mut().map(|row| &mut row.item), member)?;
     }
     let next = if more {
         last_key

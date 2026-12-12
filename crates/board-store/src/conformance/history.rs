@@ -1317,6 +1317,21 @@ pub async fn description_revisions_contract(store: Arc<dyn Store>) -> CaseResult
         Err(StoreError::NotFound { .. })
     ));
     let current = store.get_description_revision(item.id, 22).await?.value;
+    let reference = board_core::ItemRef::Id(item.id);
+    let outsider = context_as(store.as_ref(), "revision-outsider", 39).await?;
+    assert!(matches!(
+        store
+            .get_description_revision_for_member(&reference, 22, actor_ref(&outsider)?.id)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert_eq!(
+        store
+            .get_description_revision_for_member(&reference, 22, author.id)
+            .await?
+            .value,
+        current
+    );
     assert_eq!(current.item, item.id);
     assert_eq!(current.revision, 22);
     assert_eq!(current.text, "revision-22");

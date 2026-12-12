@@ -14,6 +14,7 @@ mod mcp;
 mod output;
 mod query;
 mod wait;
+mod wiki;
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::PathBuf;
@@ -203,11 +204,21 @@ async fn main() -> ExitCode {
             error.exit()
         }
         Err(error) => {
+            let wiki_args = args::wiki_invocation()
+                || Cli::command()
+                    .ignore_errors(true)
+                    .try_get_matches()
+                    .is_ok_and(|matches| matches.subcommand_name() == Some("wiki"));
+            let message = if wiki_args {
+                "invalid wiki arguments. See `board wiki --help`.".to_owned()
+            } else {
+                error.to_string()
+            };
             // Escape terminal controls in both modes (the same JSON value).
             eprintln!(
                 "{}",
                 output::safe_json(
-                    &json!({"error": ApiError::invalid_request(error.to_string())}).to_string()
+                    &json!({"error": ApiError::invalid_request(message)}).to_string()
                 )
             );
             return ErrorExitCode::Usage.process_code();
@@ -270,12 +281,6 @@ async fn main() -> ExitCode {
                 || error
                     .downcast_ref::<ClientError>()
                     .is_some_and(|e| matches!(e, ClientError::Unauthorized));
-            let membership =
-                api.and_then(ApiError::conflict_reason)
-                    .and_then(|reason| match reason {
-                        ConflictReason::NotAMember { board } => Some(board),
-                        _ => None,
-                    });
             let admin_required = api.is_some_and(|api| {
                 api.code == ErrorCode::Forbidden
                     && api
@@ -354,9 +359,7 @@ async fn main() -> ExitCode {
             }
             let code = error_exit_code(&error, &value, context, daemon_status);
             normalize_owner_conflict(&mut value);
-            if let Some(board) = membership {
-                value.message = format!("{}; run `board board join {board}`", value.message);
-            }
+            add_membership_hint(&mut value);
             let line = json!({"error": value}).to_string();
             if json_mode {
                 eprintln!("{line}");
@@ -498,6 +501,43 @@ fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
         assert_eq!(
             error_exit_code(&failure.into(), &error, "agent", false) as u8,
             exit
+        );
+    }
+}
+
+fn add_membership_hint(error: &mut ApiError) {
+    if let Some(ConflictReason::NotAMember { board }) = error.conflict_reason()
+        && error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("self_join_allowed"))
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
+        error.message = format!("{}; run `board board join {board}`", error.message);
+    }
+}
+
+#[test]
+fn membership_hint_respects_hosted_grants_without_changing_the_exit_code() {
+    let board = board_core::BoardId::new();
+    let mut local = ApiError::conflict(ConflictReason::NotAMember { board });
+    let mut hosted = local.clone();
+    hosted.details = Some(json!({"reason":"not_a_member","board":board,"self_join_allowed":false}));
+    hosted.message = "ask a board administrator for access".into();
+
+    add_membership_hint(&mut local);
+    add_membership_hint(&mut hosted);
+    assert!(
+        local
+            .message
+            .ends_with(&format!("run `board board join {board}`"))
+    );
+    assert_eq!(hosted.message, "ask a board administrator for access");
+    for error in [local, hosted] {
+        assert_eq!(
+            error_exit_code(&error.clone().into(), &error, "comment", false) as u8,
+            8
         );
     }
 }
@@ -673,6 +713,9 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     // Local query checks exit 64 before credentials, the connection or an
     // autostart.
     query::preflight(&app, &mut cli.command).await?;
+    if let Command::Wiki { command } = cli.command {
+        return wiki::run(&app, command).await;
+    }
     let board_membership_command = matches!(
         &cli.command,
         Command::Board {
@@ -712,19 +755,20 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     ) {
         require_comment_threads(&client)?;
     }
-    // An older daemon ignores `if_version` on `add_comment`, so the guard
-    // would not hold: refuse the flag there. The send checks it again on
-    // its own connection ([`comment_if_version`]).
-    if matches!(
-        &cli.command,
-        Command::Comment {
-            command: Comment::Add {
-                if_version: Some(_),
+    if let Command::Comment {
+        command:
+            Comment::Add {
+                if_version,
+                mentions_members_only,
                 ..
-            }
-        }
-    ) {
-        comment_if_version(&client.welcome().manifest)?;
+            },
+    } = &cli.command
+    {
+        check_comment_features(
+            &client.welcome().manifest,
+            if_version.is_some(),
+            *mentions_members_only,
+        )?;
     }
     if let Command::Comment { command } = &cli.command {
         let needs = match command {
@@ -1748,6 +1792,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 body: raw,
                 reply_to,
                 if_version,
+                mentions_members_only,
                 progress,
                 owner_guard,
                 attachments: _,
@@ -1763,21 +1808,45 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     reply_to,
                     if_version,
                     if_owner: owner_precondition(client, owner_guard).await?,
+                    mentions_members_only,
                 };
-                (add_comment(client, params).await?, "commented")
-            }
-            Comment::List { item, page } => (
-                value::<ListCommentsMethod>(
-                    client,
-                    ListCommentsParams {
-                        item: app.item(&item)?,
-                        limit: page.limit,
-                        after: page.after.map(board_core::PageToken),
-                        newest_first: false,
-                    },
+                (
+                    serde_json::to_value(add_comment(client, params).await?)?,
+                    "commented",
                 )
-                .await?,
-                "comments",
+            }
+            Comment::List { item, page, last } => {
+                let params = ListCommentsParams {
+                    item: app.item(&item)?,
+                    limit: last.or(page.limit),
+                    after: page.after.map(board_core::PageToken),
+                    newest_first: last.is_some(),
+                };
+                if params.newest_first {
+                    let mut comments = client
+                        .call_checked::<ListCommentsMethod>(params, |manifest| {
+                            let feature = board_protocol::feature::LIST_NEWEST_FIRST;
+                            if manifest.has_feature(feature) {
+                                Ok(())
+                            } else {
+                                Err(ClientError::Unsupported(format!(
+                                    "daemon does not support {feature}"
+                                )))
+                            }
+                        })
+                        .await?;
+                    comments.items.reverse();
+                    (serde_json::to_value(comments)?, "comments-last")
+                } else {
+                    (
+                        value::<ListCommentsMethod>(client, params).await?,
+                        "comments",
+                    )
+                }
+            }
+            Comment::Show { comment } => (
+                value::<rpc::GetCommentMethod>(client, rpc::GetCommentParams { comment }).await?,
+                "comment-shown",
             ),
             Comment::Resolve { root, answer } => (
                 value::<ResolveThreadMethod>(client, ResolveThreadParams { root, answer }).await?,
@@ -1871,6 +1940,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
         Command::Attach { .. } | Command::Admin { .. } => {
             bail!("attachment command escaped its command handler")
         }
+        Command::Wiki { .. } => bail!("wiki command escaped its command handler"),
         Command::View {
             board_ref,
             projects,
@@ -2095,31 +2165,45 @@ async fn update_agent(
     }
 }
 
-/// The check of the `--if-version` flag of `comment add` on any manifest. A
-/// guarded comment runs it on the welcome of the connection that sends it
-/// (`Client::call_checked`): an older daemon that replaced the one this
-/// client connected to would ignore the field and add the comment unguarded.
-pub(crate) fn comment_if_version(manifest: &board_protocol::Manifest) -> Result<(), ClientError> {
-    if manifest.has_feature(board_protocol::feature::COMMENT_IF_VERSION) {
-        Ok(())
-    } else {
-        Err(ClientError::Unsupported(
-            "daemon does not support comment.if_version".into(),
-        ))
+fn check_comment_features(
+    manifest: &board_protocol::Manifest,
+    if_version: bool,
+    mentions_members_only: bool,
+) -> Result<(), ClientError> {
+    for (required, feature) in [
+        (if_version, board_protocol::feature::COMMENT_IF_VERSION),
+        (
+            mentions_members_only,
+            board_protocol::feature::COMMENT_MENTIONS_MEMBERS_ONLY,
+        ),
+    ] {
+        if required && !manifest.has_feature(feature) {
+            return Err(ClientError::Unsupported(format!(
+                "daemon does not support {feature}"
+            )));
+        }
     }
+    Ok(())
 }
 
-/// Sends `add_comment`. A guarded comment (`if_version`) checks
-/// [`comment_if_version`] on the connection that carries it.
-pub(crate) async fn add_comment(client: &Client, params: AddCommentParams) -> Result<Value> {
-    let added = if params.if_version.is_some() {
+/// Check the manifest on the connection that sends the comment. A daemon
+/// that replaced the startup daemon might ignore the requested guard.
+pub(crate) async fn add_comment(
+    client: &Client,
+    params: AddCommentParams,
+) -> Result<rpc::CommentWritten> {
+    let if_version = params.if_version.is_some();
+    let mentions_members_only = params.mentions_members_only;
+    let added = if if_version || mentions_members_only {
         client
-            .call_checked::<AddCommentMethod>(params, comment_if_version)
+            .call_checked::<AddCommentMethod>(params, |manifest| {
+                check_comment_features(manifest, if_version, mentions_members_only)
+            })
             .await?
     } else {
         client.call::<AddCommentMethod>(params).await?
     };
-    Ok(serde_json::to_value(added)?)
+    Ok(added)
 }
 
 /// The check of `task ask --clear --wait` on any manifest (`wait.identity`).

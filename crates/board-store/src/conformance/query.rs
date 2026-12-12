@@ -1958,8 +1958,10 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
         let read = store
             .filter_catalog(CatalogQuery {
                 boards: Some(refs.clone()),
+                member: None,
                 statuses,
                 labels,
+                item_names: BTreeSet::new(),
             })
             .await?;
         assert_eq!(
@@ -1979,8 +1981,10 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let all = store
         .filter_catalog(CatalogQuery {
             boards: None,
+            member: None,
             statuses: true,
             labels: true,
+            item_names: BTreeSet::new(),
         })
         .await?;
     let mut slugs: Vec<String> = all.boards.iter().map(|board| board.slug.clone()).collect();
@@ -2003,12 +2007,42 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let bare = store
         .filter_catalog(CatalogQuery {
             boards: None,
+            member: None,
             statuses: false,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await?;
     assert_eq!(bare.boards, all.boards);
     assert!(bare.statuses.is_empty() && bare.labels.is_empty());
+
+    let reader = super::context_as(store.as_ref(), "catalog-reader", 2).await?;
+    let member = reader.actor.id();
+    let scoped = CatalogQuery {
+        boards: None,
+        member,
+        statuses: true,
+        labels: true,
+        item_names: BTreeSet::new(),
+    };
+    assert_eq!(
+        store.filter_catalog(scoped.clone()).await?,
+        ScopeCatalog::default()
+    );
+    store.join_board(&reader, boards[1].board.id).await?;
+    assert_eq!(
+        store.filter_catalog(scoped.clone()).await?,
+        expected(&[1], true, true).await?
+    );
+    let refused = store
+        .filter_catalog(CatalogQuery {
+            boards: Some(vec![slug(1)?, slug(0)?]),
+            ..scoped
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict(board_core::ConflictReason::NotAMember { board })) if board == boards[0].board.id)
+    );
 
     // An unknown reference.
     let unknown = store
@@ -2017,8 +2051,10 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
                 slug(0)?,
                 BoardRef::Slug(board_core::BoardSlug::parse("cat-none")?),
             ]),
+            member: None,
             statuses: false,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await;
     assert!(
@@ -2028,8 +2064,10 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let unknown_id = store
         .filter_catalog(CatalogQuery {
             boards: Some(vec![BoardRef::Id(BoardId::new())]),
+            member: None,
             statuses: true,
             labels: true,
+            item_names: BTreeSet::new(),
         })
         .await;
     assert!(
@@ -2040,8 +2078,10 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let many = store
         .filter_catalog(CatalogQuery {
             boards: Some(vec![slug(0)?; board_core::limits::MAX_UNIFIED_BOARDS + 1]),
+            member: None,
             statuses: false,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await;
     assert!(matches!(many, Err(StoreError::Invalid(_))), "{many:?}");
@@ -2061,12 +2101,161 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let former = store
         .filter_catalog(CatalogQuery {
             boards: Some(vec![slug(1)?, BoardRef::Id(boards[1].board.id)]),
+            member: None,
             statuses: true,
             labels: false,
+            item_names: BTreeSet::new(),
         })
         .await?;
     let renamed = expected(&[1], true, false).await?;
     assert_eq!(renamed.boards[0].slug, "cat-bravo");
     assert_eq!(former, renamed, "a former slug and the id are one board");
+
+    member_scoped_queries(store.as_ref(), &ctx, zulu, boards[2].board.id).await
+}
+
+async fn member_scoped_queries(
+    store: &dyn Store,
+    admin: &crate::WriteCtx,
+    visible_board: BoardId,
+    hidden_board: BoardId,
+) -> CaseResult {
+    use crate::{CatalogQuery, FacetQuery, FindItemsQuery, GroupQuery, ItemSearch, ScopeCatalog};
+    use board_core::filter::Grouping;
+
+    let reader = context_as(store, "query-scope-reader", 3).await?;
+    let member = reader
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing member"))?;
+    let input = |board, title| item_input(board, None, title, Position::Bottom, None, None);
+    let hidden = input(hidden_board, "Hidden task")?;
+    let hidden = store.create_item(admin, hidden, None).await?.value.item;
+    let mut visible = input(visible_board, "Visible task")?;
+    visible.dependencies.push(task_id(hidden.id)?);
+    let visible = store.create_item(admin, visible, None).await?.value.item;
+    let duplicate = board_core::input::MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: Precondition::default(),
+    };
+    store
+        .mark_duplicate(admin, visible.id, hidden.id, duplicate)
+        .await?;
+    let full = store.get_item(visible.id).await?.value.card;
+    assert!(full.duplicate_of.is_some());
+    assert_eq!(full.dep_count, Some(1));
+    assert_eq!(full.open_deps, Some(1));
+
+    let names = [
+        visible.id.to_string(),
+        hidden.id.to_string(),
+        "cat-mike#1".into(),
+    ];
+    let scope = CatalogQuery {
+        boards: None,
+        member: Some(member),
+        statuses: false,
+        labels: false,
+        item_names: names.into_iter().collect(),
+    };
+    let first = PageRequest::first;
+    let assert_card = |card: &ItemCard| {
+        let links = (card.duplicate_of, card.dep_count, card.open_deps);
+        assert_eq!(card.id, visible.id);
+        assert_eq!(links, (None, None, None));
+    };
+    let search = ItemSearch {
+        title: Some(board_core::TitleQuery::parse("task")?),
+        ..ItemSearch::default()
+    };
+    for granted in [false, true] {
+        if granted {
+            store.join_board(&reader, visible_board).await?;
+        }
+        let find = FindItemsQuery::from_search(search.clone());
+        let found = store.find_items_for_member(find, first(), member).await?;
+        assert_eq!(found.items.len(), usize::from(granted));
+        found.items.iter().for_each(assert_card);
+        let visible_id = visible.id;
+        let resolve_scope = move |catalog: ScopeCatalog, filter| {
+            assert_eq!(catalog.boards.len(), usize::from(granted));
+            assert_eq!(catalog.items.len(), usize::from(granted));
+            if granted {
+                assert_eq!(catalog.boards[0].id, visible_board);
+                assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
+            }
+            FilterQuery {
+                boards: vec![],
+                kind: ItemKind::Task,
+                filter,
+                order: QueryOrder::Unified,
+                now: Timestamp(0),
+            }
+        };
+        for (text, matches) in [
+            ("", granted),
+            ("is:blocked", false),
+            ("-is:blocked", granted),
+        ] {
+            let filter = resolve(&Catalog::new(None, Timestamp(0)), text)?;
+            let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
+            let query = resolver(filter.clone());
+            let group_query = resolver(filter.clone());
+            let facet_query = resolver(filter);
+            let flat = move |catalog| Ok(query(catalog));
+            let flat = store
+                .query_items_in_scope(scope.clone(), Box::new(flat), first())
+                .await
+                .map_err(internal)?;
+            let group = move |catalog| {
+                Ok(GroupQuery {
+                    query: group_query(catalog),
+                    group_by: Grouping::Board,
+                    sub_group_by: None,
+                })
+            };
+            let grouped = store
+                .query_groups_in_scope(scope.clone(), Box::new(group), first())
+                .await
+                .map_err(internal)?;
+            let facet = move |catalog| {
+                Ok(FacetQuery {
+                    query: facet_query(catalog),
+                    property: Grouping::Board,
+                })
+            };
+            let facets = store
+                .facet_counts_in_scope(scope.clone(), Box::new(facet))
+                .await
+                .map_err(internal)?;
+            assert_eq!(flat.items.len(), usize::from(matches), "{text}");
+            assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
+            assert_eq!(facets.values.len(), usize::from(granted), "{text}");
+            assert_eq!(facets.total, u64::from(matches), "{text}");
+            let hidden = u64::from(granted && !matches);
+            assert_eq!(facets.hidden_by_filters, hidden, "{text}");
+            if granted {
+                assert_eq!(grouped.groups[0].total, u64::from(matches));
+                assert_eq!(grouped.groups[0].items, flat.items);
+                assert_eq!(facets.values[0].key, visible_board.to_string());
+                assert_eq!(facets.values[0].count, u64::from(matches));
+            }
+            flat.items.iter().for_each(assert_card);
+        }
+        if granted {
+            let mut list = super::boards_items::scoped_item_list(visible_board);
+            for blocked in [true, false] {
+                list.blocked = Some(blocked);
+                let local = store.list_items(list.clone(), first()).await?;
+                let refs = crate::ItemListRefs::default();
+                let scoped = store
+                    .list_items_for_member(list.clone(), refs, first(), member)
+                    .await?;
+                assert_eq!(local.items.len(), usize::from(blocked));
+                assert_eq!(scoped.items.len(), usize::from(!blocked));
+            }
+        }
+    }
     Ok(())
 }

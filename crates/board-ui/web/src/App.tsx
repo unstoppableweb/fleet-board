@@ -17,6 +17,8 @@ import { pushAddress, replaceAddress } from "./egress";
 const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.InboxPanel), "the inbox");
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
 const UnifiedView = lazyPanel(() => import("./views/UnifiedView").then((m) => m.default), "the unified view");
+/** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
+const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");
 
 /**
  * The switch question and the unsaved-changes question (`views/prompts.ts`):
@@ -36,7 +38,9 @@ const TokenSwitch = lazyPanel(() => loadPrompts().then((m) => m.TokenSwitch), "t
 const UnsavedPrompt = lazyPanel(() => loadPrompts().then((m) => m.UnsavedPrompt), "the unsaved-changes question");
 
 /** The view key `"unified"` is never a board view's (theirs are `"<kind> <slug>"`). */
-const UNIFIED = "unified";
+const UNIFIED = "unified" as const;
+/** The "Waiting on you" view's key; its selected item rides in `unifiedItem`. */
+const WAITING = "waiting" as const;
 
 type Route = ReturnType<typeof route>;
 
@@ -51,8 +55,9 @@ function route(hash: string): {
   settings: string | null;
   unifiedItem: { slug: string; number: number } | null;
 } {
-  const unified = parseUnifiedRoute(hash);
-  if (unified !== null) return { view: UNIFIED, item: null, settings: null, unifiedItem: unified.item ?? null };
+  const view = hash.startsWith("#/waiting") ? WAITING : UNIFIED;
+  const listed = parseUnifiedRoute(hash, view);
+  if (listed !== null) return { view, item: null, settings: null, unifiedItem: listed.item ?? null };
   const parsed = parseRoute(hash);
   return { view: routeKey(parsed), item: parsed?.item ?? null, settings: parsed?.settings ?? null, unifiedItem: null };
 }
@@ -678,18 +683,19 @@ export function App(): JSX.Element {
           const waiting = createWaiting(c, inbox, unauthorized);
           return (
             <>
-              <Switch>
+              {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
+              <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />}>
                 <Match when={current().view === UNIFIED}>
                   <UnifiedView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
                 </Match>
-                <Match when={current().view} keyed>
+                <Match when={current().view === WAITING && waiting?.ordered && waiting}>
+                  {(w) => <WaitingView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={w()} onUnauthorized={unauthorized} />}
+                </Match>
+                <Match when={current().view !== WAITING && current().view} keyed>
                   {(view) => {
                     const { kind, slug } = parseRouteKey(view);
                     return <BoardView slug={slug} kind={kind} item={item} settings={settings} onSlug={(next) => onRenamed(view, kind, next)} client={c} identity={identity} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />;
                   }}
-                </Match>
-                <Match when={!current().view}>
-                  <BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />
                 </Match>
               </Switch>
               <Show when={inbox}>{(i) => <Show when={i().open()}><InboxPanel inbox={i()} presence={presence} /></Show>}</Show>

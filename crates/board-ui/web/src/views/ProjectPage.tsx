@@ -18,9 +18,9 @@ import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
 import { hashQuery, panelItemHash, parseRoute, parseUnifiedRoute, withQuery } from "../route";
 import { redactText } from "../safeLinks";
-import { ActivityFeed, actorLabel, eventItemId, itemLink } from "../store/activity";
+import { ActivityFeed, actorLabel, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
-import { projectTasksDirty } from "../store/projectTasks";
+import { inProjectScope, projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
@@ -64,20 +64,27 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     return props.label(id);
   };
 
-  // ---- The tab, in the address -----------------------------------------
-  const route = parseRoute(location.hash);
-  const unified = route === null ? parseUnifiedRoute(location.hash)?.item : undefined;
+  // ---- The tab, local to the waiting pane or in the page address -------
+  const inPane = props.layout === "pane";
+  const route = inPane ? null : parseRoute(location.hash);
+  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash)?.item : undefined;
   if (route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => relocate(withQuery(panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment), hashQuery(location.hash))));
     return null;
   }
   const tabOf = (): string => parseRoute(location.hash)?.tab ?? "overview";
-  const [tab, setTab] = createSignal(tabOf());
+  const [tab, setTab] = createSignal(inPane ? "overview" : tabOf());
   const onHash = (): void => void setTab(tabOf());
-  window.addEventListener("hashchange", onHash);
-  onCleanup(() => window.removeEventListener("hashchange", onHash));
+  if (!inPane) {
+    window.addEventListener("hashchange", onHash);
+    onCleanup(() => window.removeEventListener("hashchange", onHash));
+  }
   const choose = (id: string, replace = false): void => {
     const next = id === "activity" || id === "tasks" ? id : undefined;
+    if (inPane) {
+      setTab(next ?? "overview");
+      return;
+    }
     const path = panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
     const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);
@@ -135,7 +142,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   void read();
   const taskIds = createMemo(() => new Set(tasks().map((task) => task.id)));
 
-  const tasksFeed = new ActivityFeed(props.rpc, props.boardId, { project: projectId() });
+  const tasksFeed = new ActivityFeed(props.rpc, props.boardId, { project: projectId() }, PROJECT_ACTIVITY_PAGE);
   const [tick, setTick] = createSignal(0, { equals: false });
   const track = (): void => void tick();
   onCleanup(tasksFeed.subscribe(() => setTick(0)));
@@ -165,6 +172,11 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         if (event.kind === "comment_deleted" || event.kind === "comment_revisions_purged") p.refreshComments();
         return;
       }
+      // Task Activity grows live: only this project's tasks (the feed itself ignores older seqs).
+      // By the event's own project scope too (the daemon's rule), not only the loaded list: a task
+      // added or moved in after the list was read, or past its cap, still shows.
+      const itemId = eventItemId(event);
+      if (activityOpened && itemId !== undefined && (taskIds().has(itemId) || inProjectScope(event, projectId()))) tasksFeed.applyEvent(event);
       if (!projectTasksDirty(event, props.boardId, projectId(), taskIds())) return;
       if (!dirty) soon = setTimeout(() => void read(), 250);
       dirty = true;
@@ -260,17 +272,72 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   // ---- The Activity tab ---------------------------------------------------
   const activityItems = createMemo(() => {
     track();
-    return withoutSubscriberPairs(tasksFeed.items);
+    return withoutSubscriberPairs(tasksFeed.items, true);
   });
   const loadingActivity = (): boolean => (track(), tasksFeed.loading);
+  let actSection: HTMLElement | undefined;
+  let actHead: HTMLHeadingElement | undefined;
+  let actList: HTMLOListElement | undefined;
+  let actMore: HTMLButtonElement | undefined;
+  const loadOlderActivity = async (from?: HTMLButtonElement): Promise<void> => {
+    const beforeFirst = activityItems()[0]?.seq;
+    const anchor = actList?.firstElementChild ?? null;
+    let anchorTop = anchor?.getBoundingClientRect().top;
+    const scroller = actList?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
+    // The viewer may scroll while the request runs: measure again, so that scroll is kept.
+    const scrollTarget: EventTarget | null = scroller === document.scrollingElement ? document : scroller;
+    const onScroll = (): void => {
+      anchorTop = anchor?.getBoundingClientRect().top;
+    };
+    scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
+    const trigger = from ?? actMore;
+    let keepFocus = trigger !== undefined && document.activeElement === trigger;
+    const onFocusIn = (e: FocusEvent): void => {
+      if (e.target !== trigger) keepFocus = false;
+    };
+    if (keepFocus) document.addEventListener("focusin", onFocusIn, true);
+    try {
+      await (tasksFeed.error !== null ? tasksFeed.retry() : tasksFeed.loadMore());
+    } finally {
+      scrollTarget?.removeEventListener("scroll", onScroll);
+      document.removeEventListener("focusin", onFocusIn, true);
+    }
+    if (abort.signal.aborted || tab() !== "activity" || !actSection?.isConnected) return;
+    if (scroller && anchor?.isConnected && anchorTop !== undefined) {
+      const delta = anchor.getBoundingClientRect().top - anchorTop;
+      if (delta !== 0) scroller.scrollTop += delta;
+    }
+    if (!keepFocus) return;
+    if (tasksFeed.error !== null) actSection.querySelector<HTMLElement>('[data-testid="project-activity-error"] button')?.focus({ preventScroll: true });
+    else if (tasksFeed.more) actMore?.focus({ preventScroll: true });
+    else if (activityItems()[0]?.seq !== beforeFirst && actList?.isConnected && actList.firstElementChild instanceof HTMLElement) {
+      const row = actList.firstElementChild;
+      if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+    } else actHead?.focus({ preventScroll: true });
+  };
   const feedView = (
-    <section class="item-section" aria-labelledby="project-task-activity-head" aria-busy={loadingActivity()} data-testid="project-activity" data-loaded={(track(), tasksFeed.loaded) ? "true" : "false"}>
+    <section class="item-section" aria-labelledby="project-task-activity-head" aria-busy={loadingActivity()} data-testid="project-activity" data-loaded={(track(), tasksFeed.loaded) ? "true" : "false"} ref={actSection}>
       <div class="section-head">
-        <h3 id="project-task-activity-head">Tasks' activity</h3>
-        <Button size="sm" disabled={loadingActivity()} onClick={() => void tasksFeed.reload()}>
+        <h3 id="project-task-activity-head" tabindex="-1" ref={actHead}>
+          Task Activity
+        </h3>
+        <Button size="sm" busy={loadingActivity()} onClick={() => void tasksFeed.reload()}>
           Refresh
         </Button>
       </div>
+      <Show
+        when={(track(), tasksFeed.error !== null)}
+        fallback={
+          <Show when={(track(), tasksFeed.more)}>
+            <Button variant="secondary" size="sm" class="more" testid="project-activity-more" busy={loadingActivity()} ref={(el) => (actMore = el)} onClick={() => void loadOlderActivity()}>
+              {loadingActivity() ? "Loading…" : "Load older"}
+            </Button>
+          </Show>
+        }
+      >
+        <LoadError activity busy={loadingActivity()} retry={(el) => void loadOlderActivity(el)} />
+      </Show>
       <Show
         when={activityItems().length > 0}
         fallback={
@@ -279,21 +346,9 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           </Show>
         }
       >
-        <ol class="history activity-list">
+        <ol class="history activity-list" ref={actList}>
           <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} addressBoard={props.addressBoard} />}</For>
         </ol>
-      </Show>
-      <Show
-        when={(track(), tasksFeed.error !== null)}
-        fallback={
-          <Show when={(track(), tasksFeed.more)}>
-            <Button variant="secondary" size="sm" class="more" testid="project-activity-more" disabled={loadingActivity()} onClick={() => void tasksFeed.loadMore()}>
-              {loadingActivity() ? "Loading…" : "Older"}
-            </Button>
-          </Show>
-        }
-      >
-        <LoadError activity retry={() => void tasksFeed.retry()} />
       </Show>
     </section>
   );
@@ -423,12 +478,13 @@ function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: (
 }
 
 /** A failed read, with a Retry. */
-function LoadError(props: { retry: () => void; activity?: boolean }): JSX.Element {
+function LoadError(props: { retry: (button?: HTMLButtonElement) => void; activity?: boolean; busy?: boolean }): JSX.Element {
+  let button: HTMLButtonElement | undefined;
   return (
     <p class="notice error page-error" role="alert" data-testid={props.activity ? "project-activity-error" : "project-load-error"}>
-      <span>{props.activity ? "Could not load the tasks' activity." : "Could not load the project's tasks."}</span>
-      <Button variant="secondary" size="sm" onClick={() => props.retry()}>
-        Retry
+      <span>{props.activity ? "Could not load the task activity." : "Could not load the project's tasks."}</span>
+      <Button variant="secondary" size="sm" ref={(el) => (button = el)} busy={props.busy} onClick={() => props.retry(button)}>
+        {props.busy ? "Loading…" : "Retry"}
       </Button>
     </p>
   );

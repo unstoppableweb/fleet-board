@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use board_blob::{BlobStore, LocalBlobStore};
+use board_blob::{BlobError, BlobKey, BlobStore, Generation, LocalBlobStore};
 use tokio::io::AsyncRead;
 
 board_blob::conformance_tests!(|| async {
@@ -14,6 +14,34 @@ board_blob::conformance_tests!(|| async {
     let store: Arc<dyn BlobStore> = Arc::new(store);
     (store, directory)
 });
+
+#[tokio::test]
+async fn local_store_refuses_generation_operations() -> Result<(), BlobError> {
+    let directory = tempfile::tempdir().map_err(|error| BlobError::Internal(error.to_string()))?;
+    let store = LocalBlobStore::open(directory.path()).await?;
+    let mut body = b"local blob contents".as_slice();
+    let staged = store.stage(&mut body, 1024).await?;
+    let key: BlobKey = format!("sha256/{}", staged.sha256()).parse()?;
+    assert!(matches!(
+        store.publish_new(staged).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(store.stat(&key).await, Err(BlobError::NotFound));
+
+    let mut body = b"local blob contents".as_slice();
+    let reference = store.publish(store.stage(&mut body, 1024).await?).await?;
+    assert_eq!(reference.key, key);
+    assert!(matches!(
+        store.stat_generation(&key).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert!(matches!(
+        store.delete_if_generation(&key, Generation::new(1)).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(store.stat(&key).await?.size, reference.size);
+    Ok(())
+}
 
 #[derive(Debug)]
 struct DefaultCopyStore(LocalBlobStore);

@@ -53,6 +53,7 @@ import type { PropertyTarget } from "./properties/target";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
 import { countEdits, registerDraft } from "../navGuard";
+import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance } from "../features";
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
@@ -150,9 +151,13 @@ export interface ItemPanelProps {
   /**
    * How the item shows: `page`, the full task page over the view (a
    * central lane and a sticky properties gutter), or `peek`, the side panel
-   * (`Space`). The two share every section; only the layout differs.
+   * (`Space`). The two share every section; only the layout differs. `pane`:
+   * the page's layout inside a view's main panel (the "Waiting on you" view),
+   * which places it and keeps the focus where it is on mount.
    */
-  layout?: "page" | "peek";
+  layout?: "page" | "peek" | "pane";
+  /** Gets the panel's count of writes and uploads in flight (a view that waits for them to end before it moves on). */
+  busy?: (count: () => number) => void;
   /** The view the page came from, walked by previous and next ("3 / 89"). */
   walk?: PageWalk;
   /** Opens this item as the full page (the peek's expand button). */
@@ -278,10 +283,19 @@ function itemNotice(item: string, text: string): void {
 }
 
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
+  const [joinRefused, setJoinRefused] = createSignal(false);
+  const selfJoinAllowed = (): boolean => !joinRefused() && allowsBoardSelfJoin(props.features);
   const ref = `${props.boardId}#${props.number}`;
   const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
+  /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
+  const [writing, setWriting] = createSignal(0);
+  props.busy?.(() => writing() + controller.uploadCount);
+  const beginWrite = (): (() => void) => {
+    setWriting((n) => n + 1);
+    return () => void setWriting((n) => n - 1);
+  };
   const [now, setNow] = createSignal(Date.now());
   const [notice, setNotice] = createSignal<string | null>(null);
   const [retrying, setRetrying] = createSignal(false);
@@ -433,8 +447,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (shown !== null && notice() === shown) itemNotice(id, shown);
     });
   });
-  /** The full task page rather than the side panel (the peek). */
-  const page = (): boolean => props.layout === "page";
+  /** The full task page rather than the side panel (the peek); `pane` is the page's layout inside a view. */
+  const page = (): boolean => props.layout === "page" || props.layout === "pane";
   /** Previous and next in the view the page came from (only while it is the page). */
   const siblings = props.walk === undefined ? undefined : pageSiblings({ ...props.walk, key: () => (page() ? (props.walk?.key() ?? null) : null) });
   /** The page's last copy, said for a moment ("Copied plat#12"). */
@@ -510,7 +524,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
     if (isNotMember(error)) {
       props.refusedNotMember(mark);
-      setNotice(`Join this board to ${what}.`);
+      setJoinRefused(!allowsBoardSelfJoinAfterRefusal(selfJoinAllowed(), error));
+      setNotice(boardMembershipGuidance(`Join this board to ${what}.`, selfJoinAllowed()));
       return;
     }
     if (errorReason(error) === "admin_required" || errorReason(error) === "owner_only") props.refusedNotAdmin?.(mark);
@@ -522,17 +537,19 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     const mark = props.membershipMark();
     setNotice(null);
     busy(true);
-    return run().then(
-      () => {
+    const done = beginWrite();
+    return run()
+      .then(
+        () => true,
+        (error: unknown) => {
+          fail(what, mark)(error);
+          return false;
+        },
+      )
+      .finally(() => {
         busy(false);
-        return true;
-      },
-      (error: unknown) => {
-        busy(false);
-        fail(what, mark)(error);
-        return false;
-      },
-    );
+        done();
+      });
   };
 
   /**
@@ -622,7 +639,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       }
       if (isNotMember(error)) {
         props.refusedNotMember(props.membershipMark());
-        setNotice("Join this board to attach files.");
+        setJoinRefused(!allowsBoardSelfJoinAfterRefusal(selfJoinAllowed(), error));
+        setNotice(boardMembershipGuidance("Join this board to attach files.", selfJoinAllowed()));
         return true;
       }
       // The app shows its "Not allowed" toast for a 403.
@@ -645,7 +663,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   // Focus moves into the panel, so Escape and Tab work from there.
   onMount(() => {
     props.shown?.(true);
-    panel?.focus();
+    if (props.layout !== "pane") panel?.focus();
   });
   onCleanup(() => props.shown?.(false));
   // A change of layout (the peek's Open) replaces the header that held the focus: it goes back to
@@ -698,7 +716,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       class="panel item-panel"
       classList={{ "item-page": page() }}
       id="item-panel"
-      data-layout={page() ? "page" : "peek"}
+      data-layout={props.layout ?? "peek"}
       ref={panel}
       tabindex="-1"
       data-testid="item-panel"
@@ -771,10 +789,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         </Show>
         <Show when={props.member() === false}>
           <div class="notice join item-join" data-testid="item-join">
-            <span>Join this board to edit, comment on or subscribe to this item.</span>
-            <Button variant="primary" size="sm" disabled={props.joining()} onClick={() => props.join()}>
-              {props.joining() ? "Joining…" : "Join board"}
-            </Button>
+            <span>{boardMembershipGuidance("Join this board to edit, comment on or subscribe to this item.", selfJoinAllowed())}</span>
+            <Show when={selfJoinAllowed()}>
+              <Button variant="primary" size="sm" disabled={props.joining()} onClick={() => props.join()}>
+                {props.joining() ? "Joining…" : "Join board"}
+              </Button>
+            </Show>
           </div>
         </Show>
         <Switch>
@@ -803,6 +823,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     controller={controller}
                     track={track}
                     write={write}
+                    beginWrite={beginWrite}
                     agents={props.agents}
                     self={props.self}
                     account={props.account ?? "signed-in"}
@@ -1940,8 +1961,8 @@ function Links(p: { controller: ItemController; track: () => void; write: Write 
  * The activity feed: the item's history with its comments interleaved by
  * time (`mergeFeed`), each entry with its values (status, label, agent and
  * PR chips, "renamed from X to Y", "description edited" with its diff on
- * demand), and the comment form. Both lists page forward; "Later activity"
- * pages the history (the canonical feed).
+ * demand), and the comment form at the bottom. Both lists read newest first
+ * and render oldest to newest; "Load older" sits above the feed.
  */
 function Activity(p: { controller: ItemController; track: () => void; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
   const store = p.controller.store;
@@ -2001,8 +2022,13 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
     const all = entries();
     if (!threaded()) return all;
     const rows: FeedEntry[] = [];
+    const roots = new Set<string>();
+    for (const entry of all) if (entry.type === "comment" && replyRoot(entry.comment, entry.event) === undefined) roots.add(entry.comment.id);
     for (const entry of all) {
       if (entry.type !== "comment") rows.push(entry);
+      // A reply whose root is not loaded yet (an older page) stays a row of its own, marked as a reply.
+      // Never cached in `rootRows`: a deleted reply must show its current (redacted) text.
+      else if (replyRoot(entry.comment, entry.event) !== undefined && !roots.has(replyRoot(entry.comment, entry.event) as string)) rows.push(entry);
       else if (replyRoot(entry.comment, entry.event) === undefined) {
         let held = rootRows.get(entry.comment.id);
         if (held === undefined) {
@@ -2100,6 +2126,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   // A row the viewer is using stays a row (`groupFeed`'s `pinned`): a row shown on its own with its
   // revision diff open keeps its place, and the diff its state, when a later event would fold it.
   let shownAlone = new Set<string>();
+  /** The row that was first when the last older page was asked for (`pageWithFocus`). */
+  let anchorKey: string | undefined;
   /** The entries whose revision diff is open (one revision at most). */
   const usingRevision = (): Set<string> => {
     const revision = openRevision();
@@ -2112,7 +2140,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const rows = stableRows(
     (): FeedRow[] => {
-      const pinned = new Set([...usingRevision()].filter((key) => shownAlone.has(key)));
+      // Also the row that was first before an older page came: a new edit above it must not fold it away.
+      const pinned = new Set([...usingRevision(), ...(anchorKey === undefined ? [] : [anchorKey])].filter((key) => shownAlone.has(key)));
       const list = groupFeed(shownEntries(), groups, pinned);
       shownAlone = new Set(list.flatMap((row) => (row.type === "group" ? [] : [row.key])));
       return list;
@@ -2129,7 +2158,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const more = (): boolean => {
     p.track();
-    return store.history.loaded && !store.history.complete;
+    // Either list has an older page: history and comments page on their own cursors and sizes.
+    return (store.history.loaded && !store.history.complete) || (store.comments.loaded && !store.comments.complete);
   };
   const paging = (): boolean => {
     p.track();
@@ -2232,19 +2262,105 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       return store.description;
     }} frozen={frozen} viewKind={p.props.kind} agent={p.agent} presence={p.props.presence ?? null} />
   );
+  const [loadingOlder, setLoadingOlder] = createSignal(false);
+  let headEl: HTMLHeadingElement | undefined;
+  let listEl: HTMLOListElement | undefined;
+  let moreBtn: HTMLButtonElement | undefined;
+  const pageWithFocus = async (run: () => Promise<void>, trigger: HTMLButtonElement | undefined, onError: () => string | undefined): Promise<void> => {
+    const beforeFirst = shownEntries()[0]?.key;
+    anchorKey = beforeFirst;
+    // The first rows, not only the first: an older page can fold the former first row into a
+    // collapsed edit group (its element goes), and the next row still anchors the view.
+    const anchors = Array.from(listEl?.children ?? []).slice(0, 8);
+    let tops = anchors.map((el) => el.getBoundingClientRect().top);
+    const scroller = listEl?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
+    const beforeHeight = scroller?.scrollHeight;
+    const timeline = p.controller.timeline;
+    let keepFocus = trigger !== undefined && document.activeElement === trigger;
+    const onFocusIn = (e: FocusEvent): void => {
+      if (e.target !== trigger) keepFocus = false;
+    };
+    // The viewer may scroll while the request runs: measure again, so that scroll is kept.
+    const scrollTarget: EventTarget | null = scroller === document.scrollingElement ? document : scroller;
+    const onScroll = (): void => {
+      tops = anchors.map((el) => el.getBoundingClientRect().top);
+    };
+    scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
+    if (keepFocus) document.addEventListener("focusin", onFocusIn, true);
+    try {
+      await run();
+    } finally {
+      scrollTarget?.removeEventListener("scroll", onScroll);
+      document.removeEventListener("focusin", onFocusIn, true);
+    }
+    if (frozen() || p.controller.timeline !== timeline || !section?.isConnected) return;
+    if (scroller && anchors.length > 0) {
+      const at = anchors.findIndex((el) => el.isConnected);
+      const delta = at >= 0 ? (anchors[at] as Element).getBoundingClientRect().top - (tops[at] as number) : beforeHeight !== undefined ? scroller.scrollHeight - beforeHeight : 0;
+      if (delta !== 0) scroller.scrollTop += delta;
+    }
+    if (!keepFocus) return;
+    const retryId = onError();
+    if (retryId !== undefined) section.querySelector<HTMLElement>(`[data-testid="${retryId}"]`)?.focus({ preventScroll: true });
+    else if (more()) moreBtn?.focus({ preventScroll: true });
+    else if (shownEntries()[0]?.key !== beforeFirst && listEl?.isConnected && listEl.firstElementChild instanceof HTMLElement) {
+      const row = listEl.firstElementChild;
+      if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+    } else headEl?.focus({ preventScroll: true });
+  };
+  const loadOlder = (): void => {
+    if (loadingOlder() || paging()) return;
+    setLoadingOlder(true);
+    void pageWithFocus(
+      () => p.controller.loadOlder().finally(() => setLoadingOlder(false)),
+      moreBtn,
+      () => (historyFailed() ? "history-error-retry" : commentsFailed() ? "comments-error-retry" : undefined),
+    );
+  };
   const feed = (
     <>
+      <Show
+        when={historyFailed()}
+        fallback={
+          <Show when={more()}>
+            <Button variant="secondary" size="sm" class="more" testid="feed-more" disabled={frozen()} busy={paging() || loadingOlder()} ref={(el) => (moreBtn = el)} onClick={loadOlder}>
+              {paging() || loadingOlder() ? "Loading…" : "Load older"}
+            </Button>
+          </Show>
+        }
+      >
+        <PageError
+          what="history"
+          testid="history-error"
+          retry={(el) => void pageWithFocus(() => p.controller.loadMoreHistory(), el, () => (historyFailed() ? "history-error-retry" : undefined))}
+          busy={paging()}
+          disabled={frozen()}
+        />
+      </Show>
+      <Show when={commentsFailed()}>
+        <PageError
+          what="comments"
+          testid="comments-error"
+          retry={(el) => void pageWithFocus(() => p.controller.loadMoreComments(), el, () => (commentsFailed() ? "comments-error-retry" : historyFailed() ? "history-error-retry" : undefined))}
+          busy={commentsPaging()}
+          disabled={frozen()}
+        />
+      </Show>
       <Show when={entries().length > 0} fallback={<Show when={!historyFailed()}><p class="muted">{loaded() ? "No activity yet." : "Loading…"}</p></Show>}>
-        <ol class="history feed" data-testid="feed">
+        <ol class="history feed" data-testid="feed" ref={listEl}>
           <For each={rows()}>
             {(entry) =>
               entry.type === "slot" ? (
                 <FeedGroup slot={entry} item={store.card?.id ?? ""} render={(member) => (member.type === "event" ? eventRow(member.event) : null)} />
               ) : entry.type === "comment" ? (
-                threaded() ? (
+                threaded() && replyRoot(entry.comment, entry.event) === undefined ? (
                   <ThreadEntry env={threadEnv} root={entry.comment} seq={() => commentSeqs().get(entry.comment.id)} />
                 ) : (
                   <li class="comment" data-testid="comment" data-id={entry.comment.id} data-seq={entry.event?.seq}>
+                    <Show when={replyRoot(entry.comment, entry.event) !== undefined}>
+                      <p class="muted" data-testid="orphan-reply">Reply to an earlier comment</p>
+                    </Show>
                     {/* The same meta row as a thread's root, with no actions. */}
                     <Meta env={threadEnv} author={entry.comment.author} at={entry.at} surface={entry.comment.surface} />
                     {commentBody(entry.comment)}
@@ -2256,21 +2372,6 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
             }
           </For>
         </ol>
-      </Show>
-      <Show
-        when={historyFailed()}
-        fallback={
-          <Show when={more()}>
-            <Button variant="secondary" size="sm" class="more" testid="feed-more" disabled={paging() || frozen()} onClick={() => void p.controller.loadMoreHistory()}>
-              {paging() ? "Loading…" : "Later activity"}
-            </Button>
-          </Show>
-        }
-      >
-        <PageError what="history" testid="history-error" retry={() => void p.controller.loadMoreHistory()} busy={paging() || frozen()} />
-      </Show>
-      <Show when={commentsFailed()}>
-        <PageError what="comments" testid="comments-error" retry={() => void p.controller.loadMoreComments()} busy={commentsPaging() || frozen()} />
       </Show>
     </>
   );
@@ -2315,14 +2416,15 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   return (
     <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
       <div class="section-head">
-        <h3 id="item-activity-head">
+        <h3 id="item-activity-head" tabindex="-1" ref={headEl}>
           {projectPage() ? "Project activity" : "Activity"}{" "}
           <span class="muted">
             <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
           </span>
         </h3>
       </div>
-      {projectPage() ? [composer, feed] : [feed, composer]}
+      {feed}
+      {composer}
     </section>
   );
 }
@@ -2394,11 +2496,12 @@ function HistoryEntry(p: {
 }
 
 /** A failed page request, with a Retry. */
-function PageError(props: { what: string; testid: string; retry: () => void; busy: boolean }): JSX.Element {
+function PageError(props: { what: string; testid: string; retry: (button?: HTMLButtonElement) => void; busy: boolean; disabled?: boolean }): JSX.Element {
+  let button: HTMLButtonElement | undefined;
   return (
     <p class="notice error page-error" role="alert" data-testid={props.testid}>
       <span>Could not load the {props.what}.</span>
-      <Button variant="secondary" size="sm" testid={`${props.testid}-retry`} disabled={props.busy} onClick={() => props.retry()}>
+      <Button variant="secondary" size="sm" testid={`${props.testid}-retry`} ref={(el) => (button = el)} disabled={props.disabled} busy={props.busy} onClick={() => props.retry(button)}>
         {props.busy ? "Loading…" : "Retry"}
       </Button>
     </p>
