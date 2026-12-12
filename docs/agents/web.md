@@ -156,14 +156,19 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total ≤ 304,060 B** (about 296.9 KB; `UI_TOTAL_BUDGET_KB` overrides it in whole KB): all JS and CSS in
-  `dist/`, lazy chunks included. Lazy chunks are also listed on their own.
+- **Total at most 304,362 B** (about 297.2 KB) covers all JS and CSS in
+  `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
+  KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is the main measurement with the "Waiting on you" view
-  (302,762 B), plus 1,198 B for the wait marks and 100 B of room. Before it, the UI
+  current cap is main's CI-measured total after the hosted stream change
+  (303,177 B), plus 1,085 B for the wait marks and 100 B of room. The cap
+  before it (303,277 B) allowed 315 B above the cap before that (302,862 B),
+  plus 100 B of room. That one used the 2026-12-11 main measurement
+  (294,429 B), plus the measured increase of the "Waiting on you" view
+  (8,333 B), plus 100 B of room. Before it, the UI
   budget plan (agreed by the orchestrator 2026-11-15) set it to 288 KB in
   one step for Linear Visual Parity's phases 2 and 3, with
   main at 231,132 B (first load 69,487 B, a typical task open 154,751 B).
@@ -172,14 +177,23 @@ user-facing guards. Two growth guards follow:
   kit, mentions, the mention field) made the inbox, the create form, board
   settings or the palette load 19 to 36 KB more, since no two of them have
   the same importers; so `vite.config.ts` merges none. It
-  is measured again before phase 4, and each raise goes to the orchestrator
-  first. Earlier: the owner set 144 KB on 2026-11-13 (from 120 KB); the
+  is measured again before phase 4, and each raise follows the cap rule
+  below. Earlier: the owner set 144 KB on 2026-11-13 (from 120 KB); the
   lead then raised it to 160, 168, 184, 192, 208 and 240 KB as features
   landed. The first load is the limit to watch: the
   entry trim took it from 77,218 B to 69,564 B on main at
   a3815df (see "Entry trim" below), and lazy-loading the Markdown renderer
   (PR #90) took it down to 63,877 B on main at 9b42151. The
   design lint and its ratchet are never traded for budget.
+
+**Setting the total cap** (orchestrator, 2026-12-12). A PR sets the total cap to
+main's CI-measured total when the PR is queued, plus the PR's own
+CI-measured increase, plus 100 B of room. It does so in its own small
+commit after it merges main, in the three places that carry the number:
+`scripts/check-ui-budget.sh`, `docs/ARCHITECTURE.md` and this guide. Post the
+three numbers on the task. Use the CI numbers, not a local build. Ask the
+orchestrator first only when the PR's own increase is over 1,500 B or when
+the PR changes the first-load or the largest-lazy-chunk cap.
 
 **Icons** (`web/public/`, linked from `index.html`) are separate requests
 that the browser makes after the page, so the budget, which counts JS and

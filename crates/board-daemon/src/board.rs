@@ -16,8 +16,8 @@ tokio::task_local! {
 use board_core::{
     ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
     AgentState, Attachment, AttachmentId, BoardRef, BoardWatchLevel, CommentKind, Cursor,
-    DeliveryChannelRegistration, DeliveryReach, Description, Fingerprint, ItemRef, Link, LinkKind,
-    NewAgent, PageRequest, Presence, PresenceState, Priority, StatusCategory, Timestamp,
+    DeliveryChannelRegistration, DeliveryReach, Description, Event, Fingerprint, ItemRef, Link,
+    LinkKind, NewAgent, PageRequest, Presence, PresenceState, Priority, StatusCategory, Timestamp,
     TokenDigest, WikiLimits,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MarkDuplicate, MoveTo, NewBoard,
@@ -551,9 +551,8 @@ impl Board {
 
     /// Restricts hosted reads of board and item data to the agent's boards.
     /// The global agent directory, service metadata and recipient-private
-    /// inbox retain their existing access rules. Hosted statistics and board
-    /// event reads (`item_history`, `activity`, `events_after`, board event
-    /// streams and MCP task waits) are unavailable until separately scoped.
+    /// inbox retain their existing access rules. Hosted statistics and HTTP MCP
+    /// task waits remain unavailable. Hosted event reads require board grants.
     /// Requires administrator grants for hosted board membership.
     /// Disabled by default. Local administrator access rules do not change.
     /// Configure once before serving requests. All users of this store share
@@ -596,6 +595,134 @@ impl Board {
             return Err(ApiError::not_found("read not available"));
         }
         Ok(())
+    }
+
+    /// Resolves event board selectors, then checks their grants together.
+    pub async fn event_filter_refs(
+        &self,
+        boards: &[BoardRef],
+        actor: &ActorRef,
+    ) -> Result<EventFilter, ApiError> {
+        let selectors = event_board_selectors(boards)?;
+        let member = self.hosted_read_member(actor);
+        let mut ids = Vec::with_capacity(boards.len());
+        for board in selectors {
+            ids.push(match board {
+                BoardRef::Id(id) => *id,
+                BoardRef::Slug(_) => self.resolve_read_board(board, member).await?,
+            });
+        }
+        self.event_filter(ids, actor).await
+    }
+
+    /// Builds an event filter and checks all explicitly requested boards.
+    pub async fn event_filter(
+        &self,
+        mut boards: Vec<BoardId>,
+        actor: &ActorRef,
+    ) -> Result<EventFilter, ApiError> {
+        boards.sort_unstable();
+        boards.dedup();
+        let member = self.hosted_read_member(actor);
+        if let Some(member) = member
+            && !boards.is_empty()
+            && self
+                .store
+                .board_memberships(member, &boards)
+                .await
+                .map_err(|error| map_hosted_read_error(error, "board"))?
+                .len()
+                != boards.len()
+        {
+            return Err(ApiError::not_found("board not found"));
+        }
+        Ok(EventFilter {
+            boards,
+            item: None,
+            member,
+        })
+    }
+
+    /// Resolves an event item selector without looking up a board-local
+    /// reference on an ungranted board.
+    pub async fn resolve_event_item(
+        &self,
+        item: &ItemRef,
+        actor: &ActorRef,
+    ) -> Result<ItemId, ApiError> {
+        if let Some(member) = self.hosted_read_member(actor) {
+            return self
+                .store
+                .resolve_item_for_member(item, member)
+                .await
+                .map_err(|error| map_hosted_read_error(error, "item"));
+        }
+        self.store.resolve_item(item).await.map_err(map_store_error)
+    }
+
+    async fn event_envelopes<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Event>,
+        filter: &EventFilter,
+    ) -> Result<(Vec<EventEnvelope>, Option<bool>), ApiError> {
+        let store_id = self.store.store_id();
+        let envelope = |event| EventEnvelope::from_event(store_id, event);
+        let Some(member) = filter.member else {
+            return Ok((events.into_iter().map(envelope).collect(), None));
+        };
+        let scoped: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| {
+                let scope = event.board_scope();
+                (!scope.is_empty()).then_some((event, scope))
+            })
+            .collect();
+        let mut boards: Vec<_> = scoped
+            .iter()
+            .flat_map(|(_, scope)| scope.iter().copied())
+            .chain(filter.boards.iter().copied())
+            .collect();
+        boards.sort_unstable();
+        boards.dedup();
+        if boards.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let granted = self
+            .store
+            .board_memberships(member, &boards)
+            .await
+            .map_err(map_store_error)?;
+        if !filter.boards.iter().all(|board| granted.contains(board)) {
+            return Err(ApiError::not_found("board not found"));
+        }
+        let mut snapshot_required = false;
+        let mut envelopes = Vec::new();
+        for (event, scope) in scoped {
+            if scope.iter().all(|board| granted.contains(board)) {
+                envelopes.push(EventEnvelope::from_hosted_event(store_id, event));
+            } else if event.board.is_some_and(|board| granted.contains(&board)) {
+                snapshot_required = true;
+            }
+        }
+        Ok((envelopes, snapshot_required.then_some(true)))
+    }
+
+    fn event_page(&self, page: board_core::Page<Event>, hosted: bool) -> Result<Value, ApiError> {
+        let envelope = if hosted {
+            EventEnvelope::from_hosted_event
+        } else {
+            EventEnvelope::from_event
+        };
+        let store = self.store.store_id();
+        value(&EventPage {
+            items: page
+                .items
+                .iter()
+                .map(|event| envelope(store, event))
+                .collect(),
+            next: page.next,
+            cursor: page.cursor,
+        })
     }
 
     /// Reads attachment metadata for an RPC or the final HTTP download check.
@@ -3893,14 +4020,21 @@ impl Board {
                 })
             }
             RequestBody::ItemHistory(params) => {
-                self.require_unscoped_read(&ctx.actor)?;
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
+                let member = self.hosted_read_member(&ctx.actor);
+                let item = self.resolve_event_item(&params.item, &ctx.actor).await?;
                 let page = page_request(params.limit, params.after)?;
-                let events = if params.newest_first {
+                let events = if let Some(member) = member {
+                    self.store
+                        .item_history_for_member(
+                            item,
+                            params.since,
+                            page,
+                            params.newest_first,
+                            member,
+                        )
+                        .await
+                        .map_err(|error| map_hosted_read_error(error, "item"))?
+                } else if params.newest_first {
                     self.store
                         .item_history_newest_first(item, params.since, page)
                         .await
@@ -3919,19 +4053,10 @@ impl Board {
                             .map_err(map_store_error)?,
                     }
                 };
-                let board = self.store.store_id();
-                value(&EventPage {
-                    items: events
-                        .items
-                        .iter()
-                        .map(|event| EventEnvelope::from_event(board, event))
-                        .collect(),
-                    next: events.next,
-                    cursor: events.cursor,
-                })
+                self.event_page(events, member.is_some())
             }
             RequestBody::Activity(params) => {
-                self.require_unscoped_read(&ctx.actor)?;
+                let member = self.hosted_read_member(&ctx.actor);
                 let scope_count = usize::from(params.board.is_some())
                     + usize::from(params.project.is_some())
                     + usize::from(params.item.is_some());
@@ -3941,21 +4066,25 @@ impl Board {
                     ));
                 }
                 let scope = match (params.board, params.project, params.item) {
-                    (Some(board), None, None) => ActivityScope::Board(
-                        self.store
-                            .resolve_board(&board)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
+                    (Some(board), None, None) => {
+                        ActivityScope::Board(self.resolve_read_board(&board, member).await?)
+                    }
+                    (None, Some(project), None) if member.is_some() => {
+                        let ItemId::Project(project) =
+                            self.resolve_event_item(&project, &ctx.actor).await?
+                        else {
+                            return Err(ApiError::invalid_request(
+                                "expected a project item reference",
+                            ));
+                        };
+                        ActivityScope::Project(project)
+                    }
                     (None, Some(project), None) => {
                         ActivityScope::Project(self.project_ref(&project).await?)
                     }
-                    (None, None, Some(item)) => ActivityScope::Item(
-                        self.store
-                            .resolve_item(&item)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
+                    (None, None, Some(item)) => {
+                        ActivityScope::Item(self.resolve_event_item(&item, &ctx.actor).await?)
+                    }
                     _ => {
                         return Err(ApiError::invalid_request(
                             "exactly one of board, project or item is required",
@@ -3963,28 +4092,18 @@ impl Board {
                     }
                 };
                 let page = page_request(params.limit, params.after)?;
-                let events = self
-                    .store
-                    .activity(
-                        ActivityQuery {
-                            scope,
-                            kinds: params.kinds.unwrap_or_default(),
-                            since: params.since,
-                        },
-                        page,
-                    )
-                    .await
-                    .map_err(map_store_error)?;
-                let board = self.store.store_id();
-                value(&EventPage {
-                    items: events
-                        .items
-                        .iter()
-                        .map(|event| EventEnvelope::from_event(board, event))
-                        .collect(),
-                    next: events.next,
-                    cursor: events.cursor,
-                })
+                let query = ActivityQuery {
+                    scope,
+                    kinds: params.kinds.unwrap_or_default(),
+                    since: params.since,
+                };
+                let events = if let Some(member) = member {
+                    self.store.activity_for_member(query, page, member).await
+                } else {
+                    self.store.activity(query, page).await
+                }
+                .map_err(map_store_error)?;
+                self.event_page(events, member.is_some())
             }
             RequestBody::GetDescriptionRevision(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
@@ -4237,31 +4356,12 @@ impl Board {
                 })
             }
             RequestBody::EventsAfter(params) => {
-                self.require_unscoped_read(&ctx.actor)?;
-                let mut boards = Vec::with_capacity(params.boards.len());
-                for board in &params.boards {
-                    boards.push(match board {
-                        BoardRef::Id(id) => *id,
-                        BoardRef::Slug(_) => self
-                            .store
-                            .resolve_board(board)
-                            .await
-                            .map_err(map_store_error)?,
-                    });
-                }
-                boards.sort_unstable();
-                boards.dedup();
-                let item = match params.item.as_ref() {
+                let mut filter = self.event_filter_refs(&params.boards, &ctx.actor).await?;
+                filter.item = match params.item.as_ref() {
                     Some(ItemRef::Id(id)) => Some(*id),
-                    Some(item) => Some(
-                        self.store
-                            .resolve_item(item)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
+                    Some(item) => Some(self.resolve_event_item(item, &ctx.actor).await?),
                     None => None,
                 };
-                let filter = EventFilter { boards, item };
                 let limit = page_request(params.limit, None)?.limit;
                 #[cfg(feature = "test-support")]
                 let injected = self.hooks().take_events_after_error();
@@ -4300,12 +4400,17 @@ impl Board {
                     seq: event.seq,
                     tag: event.tag,
                 });
+                let has_more = filter
+                    .member
+                    .map(|_| events.len() >= usize::try_from(limit).unwrap_or(usize::MAX));
+                let (events, snapshot_required) = self
+                    .event_envelopes(events.iter().map(Arc::as_ref), &filter)
+                    .await?;
                 value(&EventBatch {
-                    events: events
-                        .iter()
-                        .map(|event| EventEnvelope::from_event(board, event))
-                        .collect(),
+                    has_more,
+                    events,
                     cursor,
+                    snapshot_required,
                 })
             }
             RequestBody::ListAttachments(params) => {
@@ -6351,6 +6456,17 @@ fn refuse_scrubbed_env(
     )))
 }
 
+fn event_board_selectors(boards: &[BoardRef]) -> Result<impl Iterator<Item = &BoardRef>, ApiError> {
+    if boards.len() > limits::MAX_UNIFIED_BOARDS {
+        return Err(ApiError::invalid_request(format!(
+            "at most {} event board selectors are allowed",
+            limits::MAX_UNIFIED_BOARDS,
+        )));
+    }
+    let mut seen = HashSet::with_capacity(boards.len());
+    Ok(boards.iter().filter(move |board| seen.insert(*board)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -6477,6 +6593,12 @@ mod tests {
             http_url: None,
             fleet_bin: None,
         }
+    }
+
+    #[test]
+    fn event_selectors_resolve_each_normalized_slug_once() {
+        let boards = ["Team", "team"].map(|slug| slug.parse().unwrap());
+        assert_eq!(super::event_board_selectors(&boards).unwrap().count(), 1);
     }
 
     /// #174 Table S, S3: a store `Unavailable` in `events_after` (the read

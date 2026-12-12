@@ -4250,8 +4250,10 @@ impl Store for SqliteStore {
         agent: AgentId,
         attachment: &board_core::Attachment,
     ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
-        let mut watches = self.attachment_watches.lock().await;
-        watches.retain(|(_, watch)| watch.strong_count() > 0);
+        let mut watches = self.read_watches.lock().await;
+        watches
+            .attachments
+            .retain(|(_, watch)| watch.strong_count() > 0);
         let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let scope = crate::AttachmentScope(
             agent,
@@ -4259,7 +4261,23 @@ impl Store for SqliteStore {
             attachment.item_id,
             attachment.id,
         );
-        watches.push((scope, Arc::downgrade(&watch)));
+        watches.attachments.push((scope, Arc::downgrade(&watch)));
+        Ok(watch)
+    }
+
+    async fn watch_event_grants(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
+        let mut watches = self.read_watches.lock().await;
+        watches
+            .events
+            .retain(|(_, _, watch)| watch.strong_count() > 0);
+        let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        watches
+            .events
+            .push((agent, boards.to_vec(), Arc::downgrade(&watch)));
         Ok(watch)
     }
     async fn delivery_batch(&self, key: &str) -> Result<Option<board_store::DeliveryBatch>> {
@@ -4790,6 +4808,16 @@ impl Store for SqliteStore {
             let dependents = removed_by_dependent.keys().copied().collect();
             refresh_dependent_items(m, dependents, removed_by_dependent)?;
             emit_dependents_changes(m, removed_by_dependency)?;
+            // A board delete cascades grants without emitting member events.
+            m.deleted_board_grants.extend(
+                db::rows::<AgentId>(
+                    m.conn,
+                    "SELECT json_quote(agent_id) FROM board_members WHERE board_id=?",
+                    vec![id.to_string().into()],
+                )?
+                .into_iter()
+                .map(|agent| (agent, id)),
+            );
             m.conn
                 .execute("DELETE FROM boards WHERE id=?", [id.to_string()])
                 .map_err(db::error)?;
@@ -5100,6 +5128,34 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn board_memberships(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<HashSet<BoardId>> {
+        let sql = if boards.is_empty() {
+            "SELECT board_id FROM board_members WHERE agent_id=?"
+        } else {
+            "SELECT board_id FROM board_members WHERE agent_id=?
+             AND board_id IN (SELECT value FROM json_each(?))"
+        };
+        let mut values = vec![agent.to_string()];
+        if !boards.is_empty() {
+            values.push(serde_json::to_string(boards).map_err(db::invalid)?);
+        }
+        self.read(move |conn, _| {
+            let mut statement = conn.prepare_cached(sql).map_err(db::error)?;
+            let rows = statement
+                .query_map(rusqlite::params_from_iter(values), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(db::error)?;
+            rows.map(|row| row.map_err(db::error)?.parse().map_err(db::invalid))
+                .collect()
+        })
+        .await
+    }
+
     async fn list_members(
         &self,
         board: BoardId,
@@ -6809,13 +6865,45 @@ impl Store for SqliteStore {
         self.read(move |c, b| queries::history_newest_first(c, b, id, since, &page))
             .await
     }
+    async fn item_history_for_member(
+        &self,
+        item: ItemId,
+        since: Option<board_core::ActivitySince>,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Event>> {
+        self.read(move |conn, timeline| {
+            queries::history_page(
+                conn,
+                timeline,
+                item,
+                since,
+                &page,
+                newest_first,
+                Some(member),
+            )
+        })
+        .await
+    }
     async fn activity(
         &self,
         query: board_core::ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>> {
-        self.read(move |c, b| queries::activity(c, b, &query, &page))
+        self.read(move |conn, timeline| queries::activity(conn, timeline, &query, &page, None))
             .await
+    }
+    async fn activity_for_member(
+        &self,
+        query: board_core::ActivityQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Event>> {
+        self.read(move |conn, timeline| {
+            queries::activity(conn, timeline, &query, &page, Some(member))
+        })
+        .await
     }
     async fn get_description_revision(
         &self,

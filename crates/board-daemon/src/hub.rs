@@ -1,14 +1,14 @@
 //! A pull-based fan-out over the store's durable event log and bounded feed.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use board_core::{Cursor, Event, Seq, StoreId};
+use board_core::{BoardId, Cursor, Event, EventBody, Seq, StoreId};
 use board_store::{EventFeed, EventFilter, FeedError, Store, StoreError};
 use futures::{Stream, StreamExt, stream};
 
@@ -78,6 +78,7 @@ impl EventHub {
             store_id,
             feed,
             filter,
+            grants: None,
             resume,
             cursor: Cursor::start(store_id),
             replay_until: None,
@@ -117,6 +118,7 @@ struct Subscription {
     store_id: StoreId,
     feed: EventFeed,
     filter: EventFilter,
+    grants: Option<HashSet<BoardId>>,
     resume: Option<Cursor>,
     cursor: Cursor,
     replay_until: Option<Cursor>,
@@ -255,6 +257,28 @@ impl Subscription {
                         seq: event.seq,
                         tag: event.tag,
                     };
+                    if self.filter.matches_access_loss(&event) {
+                        self.done = true;
+                        return Some(HubItem::Reset(self.cursor));
+                    }
+                    if let Some(grants) = &mut self.grants {
+                        match &event.body {
+                            EventBody::MemberJoined {
+                                board_id, agent, ..
+                            } if Some(agent.id) == self.filter.member => {
+                                grants.insert(*board_id);
+                            }
+                            EventBody::MemberLeft {
+                                board_id, agent, ..
+                            } if Some(agent.id) == self.filter.member => {
+                                grants.remove(board_id);
+                            }
+                            _ => {}
+                        }
+                        if event.board.is_none_or(|board| !grants.contains(&board)) {
+                            continue;
+                        }
+                    }
                     if matches_filter(&self.filter, &event) {
                         return Some(HubItem::Event(event));
                     }
@@ -276,16 +300,13 @@ impl Subscription {
                             return None;
                         }
                     }
-                    match self.store.head().await {
+                    match self.scoped_head("head_after_lag").await {
                         Ok(head) => {
                             if head.seq > self.cursor.seq {
                                 self.replay_until = Some(head);
                             }
                         }
-                        Err(error) => {
-                            self.fail("head_after_lag", &error);
-                            return None;
-                        }
+                        Err(reset) => return reset,
                     }
                 }
                 Err(FeedError::Closed) => {
@@ -309,15 +330,12 @@ impl Subscription {
         self.generation = settled_generation(self.store.as_ref()).await;
         self.replay.clear();
         self.replay_page_start = None;
-        match self.store.head().await {
+        match self.scoped_head("head_after_redaction").await {
             Ok(head) => {
                 self.replay_until = (head.seq > self.cursor.seq).then_some(head);
                 None
             }
-            Err(error) => {
-                self.fail("head_after_redaction", &error);
-                None
-            }
+            Err(reset) => reset,
         }
     }
 
@@ -335,7 +353,7 @@ impl Subscription {
             }
         }
 
-        match self.store.head().await {
+        match self.scoped_head("head").await {
             Ok(head) => {
                 if self.resume.is_some() {
                     if head.seq > self.cursor.seq {
@@ -349,9 +367,39 @@ impl Subscription {
                 }
                 None
             }
+            Err(reset) => reset,
+        }
+    }
+
+    async fn scoped_head(&mut self, operation: &'static str) -> Result<Cursor, Option<HubItem>> {
+        let read = async {
+            let head = self.store.head().await?;
+            let allowed = if let Some(member) = self.filter.member {
+                let grants = self
+                    .store
+                    .board_memberships(member, &self.filter.boards)
+                    .await?;
+                if self.filter.boards.is_empty() {
+                    self.grants = Some(grants);
+                    true
+                } else {
+                    grants.len() == self.filter.boards.len()
+                }
+            } else {
+                true
+            };
+            Ok((head, allowed))
+        }
+        .await;
+        match read {
+            Ok((head, true)) => Ok(head),
+            Ok((head, false)) => {
+                self.done = true;
+                Err(Some(HubItem::Reset(head)))
+            }
             Err(error) => {
-                self.fail("head", &error);
-                None
+                self.fail(operation, &error);
+                Err(None)
             }
         }
     }
@@ -1738,6 +1786,7 @@ mod tests {
             EventFilter {
                 boards: vec![board_b, board_a, board_b],
                 item: Some(item_a),
+                member: None,
             },
             Some(Cursor::start(store.store_id)),
         ));

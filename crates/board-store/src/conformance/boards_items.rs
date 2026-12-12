@@ -279,7 +279,89 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
             .await,
         Err(StoreError::Invalid(_))
     ));
-    Box::pin(member_scoped_reads(&store)).await
+    Box::pin(member_scoped_reads(&store)).await?;
+    Box::pin(membership_snapshot(&store, &admin)).await
+}
+
+async fn membership_snapshot(store: &Arc<dyn Store>, admin: &WriteCtx) -> CaseResult {
+    let member = id(&context_as(store.as_ref(), "snapshot-reader", 27).await?)?;
+    let lookup = AgentLookup::Id(member);
+    let left = make_board(store, "snapshot-left", 1).await?.board.id;
+    let right = make_board(store, "snapshot-right", 1).await?.board.id;
+    let boards = [left, right].repeat(128);
+    store.add_member(admin, left, lookup.clone(), None).await?;
+    assert_eq!(
+        store
+            .board_memberships(member, &[left, right, left, BoardId::new()])
+            .await?,
+        [left].into_iter().collect()
+    );
+    let switch = async {
+        for _ in 0..64 {
+            for (before, after) in [(left, right), (right, left)] {
+                store
+                    .remove_member(admin, before, lookup.clone(), false)
+                    .await?;
+                store.add_member(admin, after, lookup.clone(), None).await?;
+            }
+        }
+        Ok::<_, StoreError>(())
+    };
+    let read = async {
+        for _ in 0..16 {
+            let granted = store.board_memberships(member, &boards).await?;
+            if granted.len() > 1 {
+                return Ok::<_, StoreError>(false);
+            }
+        }
+        Ok(true)
+    };
+    let ((), consistent) = tokio::try_join!(switch, read)?;
+    assert!(consistent, "the agent never had both grants at once");
+    store.add_member(admin, right, lookup, None).await?;
+    assert_eq!(
+        store.board_memberships(member, &[]).await?,
+        [left, right].into_iter().collect()
+    );
+    assert_eq!(
+        store.board_memberships(member, &boards).await?,
+        [left, right].into_iter().collect()
+    );
+    Box::pin(event_grant_watches(store, admin, member, left, right)).await
+}
+
+async fn event_grant_watches(
+    store: &Arc<dyn Store>,
+    admin: &WriteCtx,
+    agent: AgentId,
+    left: BoardId,
+    right: BoardId,
+) -> CaseResult {
+    let left_watch = store.watch_event_grants(agent, &[left]).await?;
+    let all_watch = store.watch_event_grants(agent, &[]).await?;
+    let private = make_board(store, "snapshot-private", 1).await?.board.id;
+    store.delete_board(admin, private).await?;
+    assert!(!all_watch.load(Ordering::Acquire));
+
+    let other = id(&context_as(store.as_ref(), "snapshot-other", 28).await?)?;
+    let other_lookup = AgentLookup::Id(other);
+    store
+        .add_member(admin, left, other_lookup.clone(), None)
+        .await?;
+    store
+        .remove_member(admin, left, other_lookup, false)
+        .await?;
+    assert!(!left_watch.load(Ordering::Acquire));
+    assert!(!all_watch.load(Ordering::Acquire));
+
+    let right_watch = store.watch_event_grants(agent, &[right]).await?;
+    store.delete_board(admin, right).await?;
+    assert!(right_watch.load(Ordering::Acquire));
+    assert!(all_watch.load(Ordering::Acquire));
+    assert!(!left_watch.load(Ordering::Acquire));
+    store.disable_agent(admin, agent).await?;
+    assert!(left_watch.load(Ordering::Acquire));
+    Ok(())
 }
 
 fn assert_opaque<T>(result: &CaseResult<T>, what: &'static str) {
@@ -760,7 +842,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     .await?;
     store.remove_member(&local, target, lookup, false).await?;
     store.set_admin_grants_only(false);
-    store
+    let destination_edit = store
         .update_item(
             &admin,
             item.id,
@@ -770,7 +852,9 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
             },
             Precondition::default(),
         )
-        .await?;
+        .await?
+        .cursor
+        .seq;
     store.set_admin_grants_only(true);
     for name in ["Queued", "Absent"] {
         let status = name.parse()?;
@@ -825,6 +909,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     for alias in &aliases {
         assert_scoped_reads_denied(store.as_ref(), source, alias, member).await;
     }
+    Box::pin(scoped_event_pages(store, item.id, member, destination_edit)).await?;
     Box::pin(scoped_item_relations(store, source, target, &admin, member)).await
 }
 
@@ -923,6 +1008,58 @@ async fn scoped_item_relations(
     let duplicate = get(&duplicate_ref).await?.value;
     assert!(duplicate.card.duplicate_of.is_none());
     assert!(duplicate.relations.duplicate_of.is_none());
+    Ok(())
+}
+
+async fn scoped_event_pages(
+    store: &Arc<dyn Store>,
+    item: ItemId,
+    member: AgentId,
+    destination_edit: board_core::Seq,
+) -> CaseResult {
+    // The current grant covers the edit made before the regrant.
+    for newest_first in [false, true] {
+        let page = store
+            .item_history_for_member(
+                item,
+                None,
+                PageRequest {
+                    limit: 1,
+                    after: None,
+                },
+                newest_first,
+                member,
+            )
+            .await?;
+        assert_eq!(
+            page.items.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![destination_edit]
+        );
+        assert!(page.next.is_none());
+    }
+    let activity = store
+        .activity_for_member(
+            board_core::ActivityQuery {
+                scope: board_core::ActivityScope::Item(item),
+                kinds: Vec::new(),
+                since: None,
+            },
+            PageRequest {
+                limit: 1,
+                after: None,
+            },
+            member,
+        )
+        .await?;
+    assert_eq!(
+        activity
+            .items
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        vec![destination_edit]
+    );
+    assert!(activity.next.is_none());
     Ok(())
 }
 

@@ -1805,6 +1805,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         replayed: true,
         checkpoint: false,
         revoked_agents: Vec::new(),
+        deleted_board_grants: Vec::new(),
         generation: 0,
     }))
 }
@@ -1837,6 +1838,7 @@ pub(crate) struct Mutation<'a> {
     /// compacts the store later.
     pub(crate) checkpoint: bool,
     pub(crate) revoked_agents: Vec<AgentId>,
+    pub(crate) deleted_board_grants: Vec<(AgentId, BoardId)>,
 }
 
 #[derive(Clone, Copy)]

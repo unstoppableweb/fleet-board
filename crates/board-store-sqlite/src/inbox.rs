@@ -536,13 +536,24 @@ fn has_notice_board_access(m: &Mutation<'_>, board: BoardId, recipient: AgentId)
     Ok(!m.admin_grants_only || db::is_board_member(m.conn, board, recipient)?)
 }
 
-pub(crate) fn admit_notification(m: &mut Mutation<'_>, mut message: Message) -> Result<()> {
+pub(crate) fn admit_notification(
+    m: &mut Mutation<'_>,
+    mut message: Message,
+    quoted_board: Option<BoardId>,
+) -> Result<()> {
     let agent = message.recipient;
+    let reference_board = message
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.board);
     if message.topic != Some(Topic::MemberRemoved)
-        && let Some(board) = message
-            .reference
-            .as_ref()
-            .and_then(|reference| reference.board)
+        && let Some(board) = reference_board
+        && !has_notice_board_access(m, board, agent)?
+    {
+        return Ok(());
+    }
+    if let Some(board) = quoted_board
+        && Some(board) != reference_board
         && !has_notice_board_access(m, board, agent)?
     {
         return Ok(());
@@ -701,6 +712,7 @@ pub(crate) fn prune(
         replayed: false,
         checkpoint: false,
         revoked_agents: Vec::new(),
+        deleted_board_grants: Vec::new(),
     };
     loop {
         let mut statement = conn
@@ -818,12 +830,12 @@ pub(crate) fn notify_event(
         })
         .transpose()?
         .flatten();
-    let related_board_slug = relation_board_id(&event.body)
-        .or_else(|| {
-            duplicate_canonical
-                .as_ref()
-                .map(|canonical| canonical.board_id)
-        })
+    let related_board_id = relation_board_id(&event.body).or_else(|| {
+        duplicate_canonical
+            .as_ref()
+            .map(|canonical| canonical.board_id)
+    });
+    let related_board_slug = related_board_id
         .map(|related_board| {
             if related_board == board_id {
                 Ok(board.slug.clone())
@@ -1054,19 +1066,30 @@ pub(crate) fn notify_event(
             m, event, &board, agent.id, *released,
         )?);
     }
-    // Preserve the existing item-specific notification set. A board-wide
-    // watch adds a notice only for recipients not already covered; an
-    // addressed mention below takes precedence over every ordinary notice.
+    let move_source = match &event.body {
+        EventBody::ItemBoardChanged { from, .. } => Some(from.board_id),
+        _ => None,
+    };
+    // A board watch covers recipients without an admissible item notice.
+    // An addressed mention below takes precedence over either notice.
     let mut notified = notifications
         .iter()
         .map(|notification| notification.recipient)
         .collect::<std::collections::BTreeSet<_>>();
     for notification in board_watch_notifications {
-        if (notify_self || Some(notification.recipient) != event.actor)
-            && notified.insert(notification.recipient)
-        {
-            notifications.push(notification);
+        let recipient = notification.recipient;
+        if !notify_self && Some(recipient) == event.actor {
+            continue;
         }
+        if !notified.insert(recipient) {
+            let Some(source) = move_source else {
+                continue;
+            };
+            if has_notice_board_access(m, source, recipient)? {
+                continue;
+            }
+        }
+        notifications.push(notification);
     }
     notifications.retain(|notification| !suppression.recipients.contains(&notification.recipient));
     // Decide every mention notice first: a recipient whose `mentioned` notice
@@ -1096,7 +1119,13 @@ pub(crate) fn notify_event(
         })
     });
     for notification in notifications {
-        admit_notification(m, notification_message(m, notification))?;
+        let quoted_board = match notification.topic {
+            Topic::Duplicate if notification.reference.board != Some(board_id) => Some(board_id),
+            Topic::Duplicate => related_board_id,
+            Topic::Board => move_source,
+            _ => None,
+        };
+        admit_notification(m, notification_message(m, notification), quoted_board)?;
     }
     if let Some(item) = mention_item {
         let mut notice_agents = Vec::new();
@@ -1159,6 +1188,7 @@ pub(crate) fn notify_event(
                         urgency: None,
                         urgent: false,
                     },
+                    None,
                 )?;
                 notice_agents.push(recipient.to_string());
             }
@@ -1289,7 +1319,7 @@ fn notify_expiry_marker(
         seq: event.seq,
     });
     for notification in notifications {
-        admit_notification(m, notification_message(m, notification))?;
+        admit_notification(m, notification_message(m, notification), None)?;
     }
     Ok(())
 }

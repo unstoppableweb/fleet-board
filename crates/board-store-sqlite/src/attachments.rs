@@ -98,6 +98,7 @@ fn row_by_id(conn: &Connection, id: AttachmentId) -> Result<(Attachment, String)
 fn by_comments(
     conn: &Connection,
     comments: &[CommentId],
+    member: Option<AgentId>,
 ) -> Result<HashMap<CommentId, Vec<Attachment>>> {
     let mut attachments = HashMap::new();
     for batch in comments.chunks(500) {
@@ -105,10 +106,15 @@ fn by_comments(
             continue;
         }
         let placeholders = vec!["?"; batch.len()].join(",");
-        let sql = format!(
-            "SELECT id,board_id,item_id,comment_id,name,size,content_type,sha256,uploader,uploader_name,created_at FROM attachments WHERE comment_id IN ({placeholders}) ORDER BY comment_id,id"
+        let mut sql = format!(
+            "SELECT id,board_id,item_id,comment_id,name,size,content_type,sha256,uploader,uploader_name,created_at FROM attachments WHERE comment_id IN ({placeholders})"
         );
-        let values = batch.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let mut values = batch.iter().map(ToString::to_string).collect::<Vec<_>>();
+        if let Some(member) = member {
+            sql.push_str(" AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)");
+            values.push(member.to_string());
+        }
+        sql.push_str(" ORDER BY comment_id,id");
         let mut statement = conn.prepare(&sql).map_err(db::error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(values), raw_attachment)
@@ -131,14 +137,18 @@ pub(crate) fn hydrate_comments(conn: &Connection, comments: &mut [Comment]) -> R
         .iter()
         .map(|comment| comment.id)
         .collect::<Vec<_>>();
-    let mut attachments = by_comments(conn, &ids)?;
+    let mut attachments = by_comments(conn, &ids, None)?;
     for comment in comments {
         comment.attachments = attachments.remove(&comment.id).unwrap_or_default();
     }
     Ok(())
 }
 
-pub(crate) fn hydrate_comment_events(conn: &Connection, events: &mut [Event]) -> Result<()> {
+pub(crate) fn hydrate_comment_events(
+    conn: &Connection,
+    events: &mut [Event],
+    member: Option<AgentId>,
+) -> Result<()> {
     let ids = events
         .iter()
         .filter_map(|event| match &event.body {
@@ -153,7 +163,7 @@ pub(crate) fn hydrate_comment_events(conn: &Connection, events: &mut [Event]) ->
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let attachments = by_comments(conn, &ids)?;
+    let attachments = by_comments(conn, &ids, member)?;
     for event in events {
         if let EventBody::CommentAdded { comment, .. }
         | EventBody::CommentEdited { comment, .. }
@@ -556,7 +566,7 @@ pub(crate) fn remove_comment_attachments(
     item: &mut ItemDetail,
     comment: CommentId,
 ) -> Result<Vec<Attachment>> {
-    let removed = by_comments(mutation.conn, &[comment])?
+    let removed = by_comments(mutation.conn, &[comment], None)?
         .remove(&comment)
         .unwrap_or_default();
     let keys = {

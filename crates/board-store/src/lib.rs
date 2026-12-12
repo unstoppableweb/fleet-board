@@ -577,6 +577,26 @@ pub struct EventFilter {
     /// If set, include only events for this item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<ItemId>,
+    /// If set, include only events on boards this agent currently belongs to.
+    #[serde(skip)]
+    pub member: Option<AgentId>,
+}
+
+impl EventFilter {
+    /// Whether this event invalidates a hosted subscription's selected boards.
+    #[must_use]
+    pub fn matches_access_loss(&self, event: &Event) -> bool {
+        let Some(member) = self.member else {
+            return false;
+        };
+        match &event.body {
+            board_core::EventBody::BoardDeleted { board_id } => self.boards.contains(board_id),
+            board_core::EventBody::MemberLeft {
+                board_id, agent, ..
+            } => agent.id == member && self.boards.contains(board_id),
+            _ => false,
+        }
+    }
 }
 
 /// A subscriber to the store's bounded event feed.
@@ -928,6 +948,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
+    /// Watches board grants for a hosted event read. An empty board list
+    /// watches every grant of this agent. Register before reading access or
+    /// payloads and check the flag before handoff.
+    async fn watch_event_grants(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+        let _ = (agent, boards);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads a claimed delivery batch again by its key, with the payload as
     /// stored now (a delete rewrites a frozen excerpt); none when no row
     /// holds the batch any more.
@@ -1127,6 +1159,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         agent: AgentId,
         page: PageRequest,
     ) -> Result<Page<board_core::BoardWatch>, StoreError>;
+    /// Returns which of the requested boards the agent belongs to in one read
+    /// snapshot. An empty selection returns all board grants for the agent.
+    async fn board_memberships(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<HashSet<BoardId>, StoreError> {
+        let _ = (agent, boards);
+        Err(hosted_read_unavailable())
+    }
     /// Lists board members by agent id. It has no reader, so no member
     /// carries a `delivery` summary.
     async fn list_members(
@@ -1770,12 +1812,36 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
 
+    /// Reads a current member's item history, filtering before pagination.
+    async fn item_history_for_member(
+        &self,
+        item: ItemId,
+        since: Option<ActivitySince>,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Event>, StoreError> {
+        let _ = (item, since, page, newest_first, member);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads item-scoped events newest first for one validated activity scope.
     async fn activity(
         &self,
         query: ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
+
+    /// Reads activity for a member, filtering before pagination.
+    async fn activity_for_member(
+        &self,
+        query: ActivityQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Event>, StoreError> {
+        let _ = (query, page, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Reads one retained description revision and its predecessor's text.
     async fn get_description_revision(

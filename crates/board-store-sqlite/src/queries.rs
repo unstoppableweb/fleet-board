@@ -1203,6 +1203,11 @@ pub(crate) fn events(
         sql.push_str(" AND item_id=?");
         values.push(item.to_string().into());
     }
+    if let Some(member) = filter.member {
+        sql.push_str(" AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)");
+        sql.push_str(" AND (kind<>'item_updated' OR json_array_length(board_event_scope(board_id,kind,data))>0)");
+        values.push(member.to_string().into());
+    }
     sql.push_str(" ORDER BY seq LIMIT ?");
     values.push(i64::from(limit).into());
     let mut statement = conn.prepare(&sql).map_err(db::error)?;
@@ -1228,7 +1233,7 @@ pub(crate) fn events(
     let mut events = rows
         .map(|row| event(row.map_err(db::error)?))
         .collect::<Result<Vec<_>>>()?;
-    attachments::hydrate_comment_events(conn, &mut events)?;
+    attachments::hydrate_comment_events(conn, &mut events, None)?;
     Ok(events.into_iter().map(Arc::new).collect())
 }
 
@@ -1443,6 +1448,45 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     ))
 }
 
+const EVENT_SCOPE_PREDICATE: &str =
+    " AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)
+    AND (SELECT COALESCE(MIN(value IN (SELECT board_id FROM board_members WHERE agent_id=?)),0)
+         FROM json_each(board_event_scope(board_id,kind,data)))";
+
+pub(crate) fn register_event_scope(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    fn scope(
+        board: &str,
+        kind: &str,
+        data: &str,
+    ) -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let body =
+            EventBody::decode(kind, serde_json::from_str(data)?)?.ok_or("unknown stored event")?;
+        Ok(serde_json::to_string(
+            &body.board_scope(Some(board.parse()?)),
+        )?)
+    }
+    conn.create_scalar_function(
+        "board_event_scope",
+        3,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            scope(
+                ctx.get::<String>(0)?.as_str(),
+                ctx.get::<String>(1)?.as_str(),
+                ctx.get::<String>(2)?.as_str(),
+            )
+            .map_err(rusqlite::Error::UserFunctionError)
+        },
+    )
+    .map_err(db::error)
+}
+
+fn scope_params(values: &mut Vec<Value>, member: AgentId) {
+    let member = member.to_string();
+    values.extend([member.clone().into(), member.into()]);
+}
+
 pub(crate) fn history(
     conn: &Connection,
     board: StoreId,
@@ -1459,7 +1503,7 @@ pub(crate) fn history_since(
     since: Option<ActivitySince>,
     request: &PageRequest,
 ) -> Result<Page<Event>> {
-    history_page(conn, timeline, item, since, request, false)
+    history_page(conn, timeline, item, since, request, false, None)
 }
 
 /// [`history_since`], newest first: `seq` descending on the same index,
@@ -1471,13 +1515,18 @@ pub(crate) fn history_newest_first(
     since: Option<ActivitySince>,
     request: &PageRequest,
 ) -> Result<Page<Event>> {
-    history_page(conn, timeline, item, since, request, true)
+    history_page(conn, timeline, item, since, request, true, None)
 }
 
 /// The statement of [`history_page`]. Newest first orders by `seq`
 /// descending; a continuation (newest first only) also bounds `seq`; a time
 /// `since` also bounds `at`.
-pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
+pub(crate) fn history_sql(
+    newest_first: bool,
+    continuation: bool,
+    since_at: bool,
+    member: Option<AgentId>,
+) -> String {
     let mut sql = String::from(
         "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
     );
@@ -1487,6 +1536,9 @@ pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool
     if since_at {
         sql.push_str(" AND at>=?");
     }
+    if member.is_some() {
+        sql.push_str(EVENT_SCOPE_PREDICATE);
+    }
     sql.push_str(if newest_first {
         " ORDER BY seq DESC LIMIT ?"
     } else {
@@ -1495,14 +1547,18 @@ pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool
     sql
 }
 
-fn history_page(
+pub(crate) fn history_page(
     conn: &Connection,
     timeline: StoreId,
     item: ItemId,
     since: Option<ActivitySince>,
     request: &PageRequest,
     newest_first: bool,
+    member: Option<AgentId>,
 ) -> Result<Page<Event>> {
+    if let Some(member) = member {
+        item_for_member(conn, &ItemRef::Id(item), member)?;
+    }
     let bound = since.as_ref().map(|since| match since {
         ActivitySince::Cursor(cursor) => NewestSince::Cursor(*cursor),
         ActivitySince::Timestamp(at) => NewestSince::At(at.0),
@@ -1531,6 +1587,7 @@ fn history_page(
         newest_first,
         newest_first && token_seq.is_some(),
         since_at.is_some(),
+        member,
     );
     let mut values: Vec<Value> = vec![
         item.to_string().into(),
@@ -1542,6 +1599,9 @@ fn history_page(
     if let Some(at) = since_at {
         values.push(at.into());
     }
+    if let Some(member) = member {
+        scope_params(&mut values, member);
+    }
     values.push(i64::from(request.limit + 1).into());
     let mut statement = conn.prepare(&sql).map_err(db::error)?;
     let rows = statement
@@ -1550,7 +1610,7 @@ fn history_page(
     let mut items = rows
         .map(|row| event(row.map_err(db::error)?))
         .collect::<Result<Vec<_>>>()?;
-    attachments::hydrate_comment_events(conn, &mut items)?;
+    attachments::hydrate_comment_events(conn, &mut items, member)?;
     let more = items.len() > usize::try_from(request.limit).map_err(db::invalid)?;
     items.truncate(usize::try_from(request.limit).map_err(db::invalid)?);
     let next = if more {
@@ -1580,7 +1640,23 @@ pub(crate) fn activity(
     timeline: StoreId,
     query: &ActivityQuery,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Event>> {
+    if let Some(member) = member {
+        match query.scope {
+            ActivityScope::Board(board) => {
+                if !db::is_board_member(conn, board, member)? {
+                    return Err(StoreError::NotFound { what: "board" });
+                }
+            }
+            ActivityScope::Item(item) => {
+                item_for_member(conn, &ItemRef::Id(item), member)?;
+            }
+            ActivityScope::Project(project) => {
+                item_for_member(conn, &ItemRef::Id(ItemId::Project(project)), member)?;
+            }
+        }
+    }
     let after: Option<u64> = token(request)?;
     let mut since_seq = 0;
     let mut since_at = None;
@@ -1650,6 +1726,7 @@ pub(crate) fn activity(
         mentions: include_mentions,
         waiting: include_waiting,
         relations: include_relations,
+        member,
     };
     let (sql, values) = activity_sql(
         query,
@@ -1667,7 +1744,7 @@ pub(crate) fn activity(
     let mut items = rows
         .map(|row| event(row.map_err(db::error)?))
         .collect::<Result<Vec<_>>>()?;
-    attachments::hydrate_comment_events(conn, &mut items)?;
+    attachments::hydrate_comment_events(conn, &mut items, member)?;
     let more = items.len() > usize::try_from(request.limit).map_err(db::invalid)?;
     items.truncate(usize::try_from(request.limit).map_err(db::invalid)?);
     let next = if more {
@@ -1696,6 +1773,7 @@ struct ActivityExtraFilters {
     mentions: bool,
     waiting: bool,
     relations: bool,
+    member: Option<AgentId>,
 }
 
 fn activity_sql(
@@ -1711,6 +1789,14 @@ fn activity_sql(
         "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
     let mut sql;
     let mut values;
+    let limit = |sql: &mut String, values: &mut Vec<Value>| {
+        if let Some(member) = extra_filters.member {
+            sql.push_str(EVENT_SCOPE_PREDICATE);
+            scope_params(values, member);
+        }
+        sql.push_str(" ORDER BY seq DESC LIMIT ?");
+        values.push(i64::from(fetch_limit).into());
+    };
     match &query.scope {
         ActivityScope::Board(board) => {
             // Item events, plus the board events that record who may do
@@ -1728,8 +1814,7 @@ fn activity_sql(
                 kinds,
                 extra_filters,
             )?;
-            sql.push_str(" ORDER BY seq DESC LIMIT ?");
-            values.push(i64::from(fetch_limit).into());
+            limit(&mut sql, &mut values);
         }
         ActivityScope::Item(item) => {
             sql = format!(
@@ -1745,8 +1830,7 @@ fn activity_sql(
                 kinds,
                 extra_filters,
             )?;
-            sql.push_str(" ORDER BY seq DESC LIMIT ?");
-            values.push(i64::from(fetch_limit).into());
+            limit(&mut sql, &mut values);
         }
         ActivityScope::Project(project) => {
             let arm = |column: &str, index: &str| -> Result<(String, Vec<Value>)> {
@@ -1763,8 +1847,7 @@ fn activity_sql(
                     kinds,
                     extra_filters,
                 )?;
-                arm.push_str(" ORDER BY seq DESC LIMIT ?");
-                values.push(i64::from(fetch_limit).into());
+                limit(&mut arm, &mut values);
                 Ok((arm, values))
             };
             let (project_arm, mut project_values) = arm("project_id", "events_project")?;
