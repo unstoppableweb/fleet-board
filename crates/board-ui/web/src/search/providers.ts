@@ -97,7 +97,7 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
     const results: PaletteResult[] = [];
     const unified = matchBoard(prepared, "Unified");
     if (unified !== null) {
-      results.push({ id: "board:unified", label: "Unified", spans: unified.spans, detail: "All boards", score: unified.score, run: () => setHash(UNIFIED_HASH) });
+      results.push({ id: "board:unified", label: "Unified", spans: unified.spans, detail: "View · All boards", score: unified.score, run: () => setHash(UNIFIED_HASH) });
     }
     if (list !== null) {
       for (const board of list) {
@@ -108,7 +108,7 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
           id: `board:${board.id}`,
           label: name,
           spans: found.spans,
-          detail: name === board.slug ? undefined : board.slug,
+          detail: name === board.slug ? "Board" : `Board · ${board.slug}`,
           score: found.score,
           run: () => setHash(boardHash(board.slug, "task")),
         });
@@ -117,10 +117,16 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
     results.sort((a, b) => b.score - a.score);
     return results.slice(0, PROVIDER_LIMIT);
   };
+  let latest = 0;
   return {
     id,
     label: "Boards",
-    search: (query) => (cached !== undefined ? match(query, cached) : ready.then((list) => match(query, list))),
+    search: (query, querySignal) => {
+      latest += 1;
+      const mine = latest;
+      if (cached !== undefined) return match(query, cached);
+      return ready.then((list) => (mine !== latest || querySignal?.aborted === true ? [] : match(query, list)));
+    },
   };
 }
 

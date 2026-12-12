@@ -74,7 +74,6 @@ export function Palette(props: PaletteProps): JSX.Element {
 
   let navigated = false;
   let pendingEnter = false;
-  let immediatePending = 0;
   let firstId: string | undefined;
   const publish = (groups: ReadonlyArray<readonly PaletteResult[]>): void => {
     const next: MenuItem[] = [];
@@ -109,13 +108,15 @@ export function Palette(props: PaletteProps): JSX.Element {
       const mine = generation;
       navigated = false;
       pendingEnter = false;
-      immediatePending = 0;
       firstId = undefined;
       if (prepare(q) === null) {
         setPending(0);
         setRows([]);
         return;
       }
+      // A newer query (or closing) aborts this one's requests.
+      const abort = new AbortController();
+      onCleanup(() => abort.abort());
       const groups: PaletteResult[][] = providers.map(() => []);
       const immediate: Array<{ index: number; answer: Promise<readonly PaletteResult[]> }> = [];
       const debounced: Array<{ index: number; provider: PaletteProvider }> = [];
@@ -125,7 +126,7 @@ export function Palette(props: PaletteProps): JSX.Element {
           return;
         }
         try {
-          const answer = provider.search(q);
+          const answer = provider.search(q, abort.signal);
           if (answer instanceof Promise) immediate.push({ index, answer });
           else groups[index] = [...answer];
         } catch {
@@ -133,42 +134,33 @@ export function Palette(props: PaletteProps): JSX.Element {
         }
       });
       publish(groups);
-      immediatePending = immediate.length;
       setPending(immediate.length + debounced.length);
       if (immediate.length === 0 && debounced.length === 0) return;
-      // A newer query (or closing) aborts this one's requests.
-      const abort = new AbortController();
-      onCleanup(() => abort.abort());
-      const settle = (index: number, promise: Promise<readonly PaletteResult[]>, waitEnter: boolean): void => {
+      const settle = (index: number, promise: Promise<readonly PaletteResult[]>): void => {
         promise
           .then(
             (answer) => {
               if (mine !== generation) return;
               groups[index] = [...answer];
               publish(groups);
+              if (pendingEnter && api()?.pick() === true) pendingEnter = false;
             },
             () => undefined,
           )
           .finally(() => {
             if (mine !== generation) return;
-            setPending((n) => Math.max(0, n - 1));
-            if (waitEnter) {
-              immediatePending = Math.max(0, immediatePending - 1);
-              if (immediatePending === 0 && pendingEnter) {
-                pendingEnter = false;
-                api()?.pick();
-              }
-            }
+            const left = Math.max(0, pending() - 1);
+            setPending(left);
+            if (left === 0) pendingEnter = false;
           });
       };
-      for (const { index, answer } of immediate) settle(index, answer, true);
+      for (const { index, answer } of immediate) settle(index, answer);
       if (debounced.length > 0) {
         const timer = setTimeout(() => {
           for (const { index, provider } of debounced) {
             settle(
               index,
               Promise.resolve().then(() => provider.search(q, abort.signal)),
-              false,
             );
           }
         }, Math.max(0, ...debounced.map(({ provider }) => provider.debounceMs ?? 0)));
@@ -201,8 +193,8 @@ export function Palette(props: PaletteProps): JSX.Element {
         api()?.last();
         break;
       case "Enter":
-        if (immediatePending > 0 && !navigated) pendingEnter = true;
-        else api()?.pick();
+        // Enter picks the highlighted row now; with no row it waits for the providers once.
+        if (api()?.pick() !== true && pending() > 0) pendingEnter = true;
         break;
       case "Escape":
         props.onClose();
