@@ -62,6 +62,9 @@ tempfile = "3.27"
 # shape as the SQLite writer thread and readers. Only board-store-postgres's
 # tests use it so far.
 postgres = "0.19"
+# Its async client (the same crate `postgres` wraps), for a connect that
+# ends at its deadline.
+tokio-postgres = "0.7"
 
 # HTTP.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }

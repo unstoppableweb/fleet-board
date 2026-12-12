@@ -3,7 +3,7 @@
 use std::fmt;
 
 use board_core::StoreId;
-use postgres::{Client, IsolationLevel, Transaction, error::SqlState};
+use postgres::{Client, IsolationLevel, Row, Transaction, error::SqlState, types::ToSql};
 
 use crate::migrate::{
     CURRENT_VERSION, MigrateError, SCHEMA_FACTS, check_server_settings, lock_runtime_tables,
@@ -136,12 +136,79 @@ pub fn open_runtime(
         return Err(RuntimeOpenError::InvalidSchemaName);
     }
 
-    let mut transaction = client
+    let transaction = client
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
         .read_only(true)
         .start()
         .map_err(redact)?;
+    validate(transaction, schema, expected)
+}
+
+/// The statements that the workspace checks run: on a `postgres`
+/// transaction, or on a store session's own.
+pub(crate) trait Sql {
+    fn batch_execute(&mut self, sql: &str) -> Result<(), postgres::Error>;
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, postgres::Error>;
+    fn query_one(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, postgres::Error>;
+    fn query_opt(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, postgres::Error>;
+    fn commit(self) -> Result<(), postgres::Error>
+    where
+        Self: Sized;
+}
+
+impl Sql for Transaction<'_> {
+    fn batch_execute(&mut self, sql: &str) -> Result<(), postgres::Error> {
+        Transaction::batch_execute(self, sql)
+    }
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, postgres::Error> {
+        Transaction::query(self, sql, params)
+    }
+    fn query_one(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, postgres::Error> {
+        Transaction::query_one(self, sql, params)
+    }
+    fn query_opt(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, postgres::Error> {
+        Transaction::query_opt(self, sql, params)
+    }
+    fn commit(self) -> Result<(), postgres::Error> {
+        Transaction::commit(self)
+    }
+}
+
+/// [`open_runtime`] in a started read-only `READ COMMITTED` transaction,
+/// which it commits.
+pub(crate) fn validate(
+    mut transaction: impl Sql,
+    schema: &str,
+    expected: Option<StoreId>,
+) -> Result<StoreId, RuntimeOpenError> {
+    if !valid_schema_name(schema) {
+        return Err(RuntimeOpenError::InvalidSchemaName);
+    }
     check_server_settings(&mut transaction).map_err(redact)?;
     transaction
         .batch_execute("SET LOCAL lock_timeout = '5s'")
@@ -194,7 +261,7 @@ pub fn open_runtime(
 /// The OID of the `meta` relation that `schema` names, if this transaction
 /// holds a lock on it, and whether it has text `key` and `value` columns.
 fn locked_meta(
-    transaction: &mut Transaction<'_>,
+    transaction: &mut impl Sql,
     schema: &str,
 ) -> Result<Option<(u32, bool)>, RuntimeOpenError> {
     let Some(row) = transaction
