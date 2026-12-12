@@ -315,6 +315,34 @@ fn reply_to_needs_the_comment_threads_feature() {
         .unwrap();
 }
 
+/// The list is built from what the startup manifest and the manifest of the
+/// current connection both announce: a downgrade drops a method and a
+/// feature, and an upgrade adds neither.
+#[test]
+fn the_listed_manifest_keeps_what_both_manifests_announce() {
+    let without = |method: &str, feature: &str| {
+        let mut manifest = Manifest::current();
+        manifest.methods.retain(|name| name != method);
+        manifest.features.retain(|name| name != feature);
+        manifest
+    };
+    let feature = board_protocol::feature::COMMENT_IF_VERSION;
+    // Downgrade: the current connection lacks a method and a feature.
+    let listed = tools::listed_manifest(&Manifest::current(), &without("get_item", feature));
+    assert!(!listed.has_method("get_item"));
+    assert!(!listed.has_feature(feature));
+    assert!(!tools::tool_names(Toolsets::ALL, &listed).contains(&"board_item_get"));
+    assert!(listed.has_method("list_boards"));
+    // Upgrade: the startup manifest lacks them, the current connection has them.
+    let listed = tools::listed_manifest(&without("get_item", feature), &Manifest::current());
+    assert!(!listed.has_method("get_item"));
+    assert!(!listed.has_feature(feature));
+    assert!(!tools::tool_names(Toolsets::ALL, &listed).contains(&"board_item_get"));
+    // Same manifests: the list is as before.
+    let same = tools::listed_manifest(&Manifest::current(), &Manifest::current());
+    assert_eq!(same, Manifest::current());
+}
+
 /// `tools/list` offers `if_version` on `board_comment_add` only when the
 /// daemon announces `comment.if_version`: an older daemon would ignore it,
 /// and the call refuses it there. The call check stays for a client that

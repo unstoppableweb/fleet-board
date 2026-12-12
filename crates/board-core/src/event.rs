@@ -7,7 +7,7 @@ use crate::attachment::Attachment;
 use crate::board::{BoardChange, BoardRole, BoardSlug, BoardSummary};
 use crate::comment::{Comment, ReactionName};
 use crate::cursor::{Cursor, EventTag, Seq};
-use crate::id::{AgentId, BoardId, CommentId, LabelId, ProjectId, StatusId, TaskId};
+use crate::id::{AgentId, BoardId, CommentId, LabelId, ProjectId, StatusId, TaskId, WikiPageId};
 use crate::input::StatusMessage;
 use crate::item::{ItemBoard, ItemCard, ItemId, ItemTitle, Priority, RelatedItem, Relation};
 use crate::label::{Label, LabelName};
@@ -656,6 +656,20 @@ pub enum RelationChangeReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum EventBody {
+    /// A wiki page was created, without recording its path or text.
+    WikiPageCreated {
+        /// Stable page identity.
+        page_id: WikiPageId,
+        /// Initial revision.
+        revision: u64,
+    },
+    /// A wiki page's content changed, without recording its path or text.
+    WikiPageUpdated {
+        /// Stable page identity.
+        page_id: WikiPageId,
+        /// New current revision.
+        revision: u64,
+    },
     /// A board was created.
     BoardCreated {
         /// Event-safe board metadata, excluding instructions text.
@@ -1114,6 +1128,10 @@ pub enum EventBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
+    /// A wiki page was created.
+    WikiPageCreated,
+    /// A wiki page's content changed.
+    WikiPageUpdated,
     /// `board_created`
     BoardCreated,
     /// `board_updated`
@@ -1203,7 +1221,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// Every event kind understood by this build.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::BoardCreated,
         Self::BoardUpdated,
         Self::BoardDeleted,
@@ -1245,6 +1263,8 @@ impl EventKind {
         Self::CommentRevisionsPurged,
         Self::ReactionAdded,
         Self::ReactionRemoved,
+        Self::WikiPageCreated,
+        Self::WikiPageUpdated,
     ];
 
     /// Wire spelling.
@@ -1284,6 +1304,8 @@ impl EventKind {
             Self::ReactionAdded => "reaction_added",
             Self::ReactionRemoved => "reaction_removed",
             Self::AttachmentAdded => "attachment_added",
+            Self::WikiPageCreated => "wiki_page_created",
+            Self::WikiPageUpdated => "wiki_page_updated",
             Self::AttachmentRemoved => "attachment_removed",
             Self::LabelCreated => "label_created",
             Self::LabelUpdated => "label_updated",
@@ -1342,6 +1364,8 @@ impl EventBody {
             Self::ReactionAdded { .. } => EventKind::ReactionAdded,
             Self::ReactionRemoved { .. } => EventKind::ReactionRemoved,
             Self::AttachmentAdded { .. } => EventKind::AttachmentAdded,
+            Self::WikiPageCreated { .. } => EventKind::WikiPageCreated,
+            Self::WikiPageUpdated { .. } => EventKind::WikiPageUpdated,
             Self::AttachmentRemoved { .. } => EventKind::AttachmentRemoved,
             Self::LabelCreated { .. } => EventKind::LabelCreated,
             Self::LabelUpdated { .. } => EventKind::LabelUpdated,

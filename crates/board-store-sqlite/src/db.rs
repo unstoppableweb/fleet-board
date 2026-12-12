@@ -53,8 +53,11 @@ const INBOX_EVENT_KINDS_SCHEMA_VERSION: u32 = 42;
 /// live head index.
 const DELIVERY_LANES_SCHEMA_VERSION: u32 = 43;
 
+/// Migration 0044 adds local wiki pages, retained revisions and vault usage.
+pub(crate) const WIKI_SCHEMA_VERSION: u32 = 44;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = DELIVERY_LANES_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = WIKI_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1003,6 +1006,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", DELIVERY_LANES_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < WIKI_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0044_wiki.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", WIKI_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1300,6 +1309,9 @@ pub(crate) fn save_item(
     stored_detail.card.status_category = None;
     // Occurrences live in `mentions`; every read fills them from there.
     stored_detail.mentions.clear();
+    stored_detail.dependencies.clear();
+    stored_detail.dependents.clear();
+    stored_detail.relations = board_core::ItemRelations::default();
     let detail_data = encode(&stored_detail)?;
     let prior_subscribers = item_subscribers(conn, c.id)?;
     let prior_levels = prior_subscribers
@@ -1649,22 +1661,27 @@ pub(crate) fn require_admin(conn: &Connection, ctx: &WriteCtx, board: BoardId) -
     if ctx.actor.is_local_admin() {
         return Ok(());
     }
-    member(conn, ctx, board)?;
     let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-    let is_admin: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-            params![board.to_string(), agent.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(error)?;
-    if is_admin {
+    require_board_admin(conn, board, agent)
+}
+
+pub(crate) fn require_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<()> {
+    require_board_member(conn, board, agent)?;
+    if is_board_admin(conn, board, agent)? {
         Ok(())
     } else {
         Err(StoreError::Forbidden(
             board_store::ForbiddenReason::AdminRequired { board },
         ))
     }
+}
+fn is_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
+        params![board.to_string(), agent.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(error)
 }
 pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
     conn.execute("INSERT INTO labels(id,board_id,name,name_fold,color,description,group_id,applies_to,version,created_by,created_at,updated_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,name_fold=excluded.name_fold,color=excluded.color,description=excluded.description,group_id=excluded.group_id,applies_to=excluded.applies_to,version=excluded.version,updated_at=excluded.updated_at,data=excluded.data",params![l.id.to_string(),l.board_id.to_string(),l.name.as_str(),l.name.fold(),l.color.as_ref().map(Color::as_str),l.description,l.group.map(|g|g.to_string()),enum_text(&l.applies_to)?,integer(l.version)?,l.created_by.id.to_string(),l.created_at.0,l.updated_at.0,encode(l)?]).map_err(|e|if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation){StoreError::Conflict(ConflictReason::NameTaken)}else{error(e)})?;
@@ -1673,11 +1690,29 @@ pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
 /// Runs on the writer connection under the job savepoint. The same transaction
 /// observes credential revocation and applies the mutation, so a request cannot
 /// outlive the authority of the token it originally authenticated with.
-pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
+pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx, now: Timestamp) -> Result<()> {
+    authorize_actor(conn, &ctx.actor, now)?;
+    if ctx
+        .idempotency
+        .as_ref()
+        .is_some_and(|key| crate::wiki::is_write_method(&key.method))
+    {
+        return Err(StoreError::Invalid(
+            "wiki idempotency requires a wiki write".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_actor(
+    conn: &Connection,
+    actor: &board_core::ActorRef,
+    now: Timestamp,
+) -> Result<()> {
     let board_core::ActorRef::Agent {
         agent,
         token_digest,
-    } = &ctx.actor
+    } = actor
     else {
         return Ok(());
     };
@@ -1685,7 +1720,7 @@ pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
     let valid: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state='active' AND token_sha256=? AND (expires_at IS NULL OR expires_at>?))",
-            params![agent.id.to_string(), token_digest.as_bytes().as_slice(), ctx.now.0],
+            params![agent.id.to_string(), token_digest.as_bytes().as_slice(), now.0],
             |row| row.get(0),
         )
         .map_err(error)?;
@@ -1699,15 +1734,24 @@ pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
 /// Decodes a stored replay result and refuses an `answer_wait` result whose stored text a new wait
 /// would refuse.
 pub(crate) fn decode_replayed_result(method: &str, raw: &str) -> Result<serde_json::Value> {
+    let mut value = decode(raw)?;
+    check_replayed_result(method, std::mem::take(crate::hosted::payload(&mut value)))
+}
+
+pub(crate) fn check_replayed_result(
+    method: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value> {
     if method == "answer_wait" {
-        let answered: board_store::WaitAnswered = decode(raw)?;
+        let answered: board_store::WaitAnswered =
+            serde_json::from_value(value.clone()).map_err(json_error)?;
         if crate::operations::replayed_answer_is_refused(&answered) {
             return Err(StoreError::Invalid(
                 crate::operations::WAIT_TEXT_REFUSED.into(),
             ));
         }
     }
-    decode(raw)
+    Ok(value)
 }
 
 pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome>> {
@@ -1750,6 +1794,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
+        erasure: None,
         value: decode_replayed_result(&method, &result)?,
         events: vec![],
         inbox_events: vec![],
@@ -1759,12 +1804,18 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
             .transpose()?,
         replayed: true,
         checkpoint: false,
+        revoked_agents: Vec::new(),
         generation: 0,
     }))
 }
-pub(crate) fn remember(conn: &Connection, ctx: &WriteCtx, result: &Outcome) -> Result<()> {
+pub(crate) fn remember(
+    conn: &Connection,
+    ctx: &WriteCtx,
+    result: &Outcome,
+    ledger: &serde_json::Value,
+) -> Result<()> {
     if let Some(idem) = &ctx.idempotency {
-        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string(),idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(&result.value)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
+        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string(),idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(ledger)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
     }
     Ok(())
 }
@@ -1773,6 +1824,7 @@ pub(crate) struct Mutation<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) ctx: &'a WriteCtx,
     pub(crate) admin_grants_only: bool,
+    pub(crate) replay_admin_boards: Vec<BoardId>,
     /// Writer-side timestamp computed when the job starts (`max(ctx.now, clock)`).
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
@@ -1784,6 +1836,7 @@ pub(crate) struct Mutation<'a> {
     /// transaction, and the writer truncates the WAL after the commit and
     /// compacts the store later.
     pub(crate) checkpoint: bool,
+    pub(crate) revoked_agents: Vec<AgentId>,
 }
 
 #[derive(Clone, Copy)]
@@ -1792,14 +1845,48 @@ enum EventProject {
     Explicit(Option<ProjectId>),
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NotificationSuppression<'a> {
+    pub(crate) recipients: &'a [AgentId],
+    pub(crate) mentions: &'a [AgentId],
+}
+
 impl Mutation<'_> {
+    fn record_admin_board(&mut self, board: BoardId) {
+        if self.admin_grants_only && !self.replay_admin_boards.contains(&board) {
+            self.replay_admin_boards.push(board);
+        }
+    }
+    pub(crate) fn require_admin(&mut self, board: BoardId) -> Result<()> {
+        require_admin(self.conn, self.ctx, board)?;
+        self.record_admin_board(board);
+        Ok(())
+    }
+    pub(crate) fn uses_board_admin(&mut self, board: BoardId) -> Result<bool> {
+        let Some(agent) = self.ctx.actor.id() else {
+            return Ok(false);
+        };
+        let admin = is_board_admin(self.conn, board, agent)?;
+        if admin {
+            self.record_admin_board(board);
+        }
+        Ok(admin)
+    }
     pub(crate) fn emit(
         &mut self,
         board: impl Into<Option<BoardId>>,
         item: Option<ItemId>,
         body: EventBody,
     ) -> Result<()> {
-        self.emit_inner(board, item, body, EventProject::FromItem, None, &[], true)
+        self.emit_inner(
+            board,
+            item,
+            body,
+            EventProject::FromItem,
+            None,
+            NotificationSuppression::default(),
+            true,
+        )
     }
 
     /// Emits an expiry marker: the card as stored, so no status lookup and no
@@ -1816,7 +1903,7 @@ impl Mutation<'_> {
             body,
             EventProject::FromItem,
             None,
-            &[],
+            NotificationSuppression::default(),
             false,
         )
     }
@@ -1834,7 +1921,31 @@ impl Mutation<'_> {
             body,
             EventProject::FromItem,
             None,
-            suppressed_recipients,
+            NotificationSuppression {
+                recipients: suppressed_recipients,
+                ..NotificationSuppression::default()
+            },
+            true,
+        )
+    }
+
+    pub(crate) fn emit_suppressing_mentions(
+        &mut self,
+        board: BoardId,
+        item: Option<ItemId>,
+        body: EventBody,
+        suppressed_mentions: &[AgentId],
+    ) -> Result<()> {
+        self.emit_inner(
+            board,
+            item,
+            body,
+            EventProject::FromItem,
+            None,
+            NotificationSuppression {
+                mentions: suppressed_mentions,
+                ..NotificationSuppression::default()
+            },
             true,
         )
     }
@@ -1855,7 +1966,7 @@ impl Mutation<'_> {
             body,
             EventProject::FromItem,
             Some(&before),
-            &[],
+            NotificationSuppression::default(),
             true,
         )
     }
@@ -1873,14 +1984,14 @@ impl Mutation<'_> {
             body,
             EventProject::Explicit(project),
             None,
-            &[],
+            NotificationSuppression::default(),
             true,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "The four wrappers above pass their own parts; a struct would only rename them."
+        reason = "The wrappers pass only the options they use."
     )]
     fn emit_inner(
         &mut self,
@@ -1889,7 +2000,7 @@ impl Mutation<'_> {
         mut body: EventBody,
         project_override: EventProject,
         before: Option<&ItemDetail>,
-        suppressed_recipients: &[AgentId],
+        suppression: NotificationSuppression<'_>,
         project_status: bool,
     ) -> Result<()> {
         let board = board.into();
@@ -2035,7 +2146,7 @@ impl Mutation<'_> {
                 )
                 .map_err(error)?;
         }
-        crate::inbox::notify_event(self, &event, before, suppressed_recipients)?;
+        crate::inbox::notify_event(self, &event, before, suppression)?;
         self.events.push(Arc::new(event));
         Ok(())
     }

@@ -10,6 +10,7 @@ compile_error!(
 
 mod assets;
 mod deadline;
+mod wiki;
 // Some `mcp` items are `pub` only so `test_support` can re-export them; a
 // build without `test-support` does not reach them.
 #[cfg_attr(
@@ -24,7 +25,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -398,6 +402,9 @@ fn router_with(
     router
         .route(PATH_HELLO, get(hello))
         .route(PATH_RPC, post(rpc))
+        .route(board_protocol::wiki::PATH_WIKI_WRITE, post(wiki::write))
+        .route(board_protocol::wiki::PATH_WIKI_READ, post(wiki::read))
+        .route(board_protocol::wiki::PATH_WIKI_PAGES, get(wiki::list))
         .route(PATH_ATTACHMENTS, put(upload_attachment))
         .route(PATH_ATTACHMENT_CONTENT, get(download_attachment))
         .route(PATH_EVENTS, get(events))
@@ -589,7 +596,7 @@ async fn guard(
                 // credential and redaction checks, with no await before the
                 // hand-off. A failed check replaces the response, which then
                 // gets the headers below.
-                if let Some(check) = response.extensions().get::<LastCheck>().copied()
+                if let Some(check) = response.extensions().get::<LastCheck>().cloned()
                     && let Err(error) = last_check(&state, request_identity.as_ref(), check).await
                 {
                     // `/mcp` sends its challenge only with a 401.
@@ -869,7 +876,7 @@ async fn hello(
 /// handler puts it on the response, and the request guard runs it after its
 /// own awaits, right before the response goes to hyper (ARCHITECTURE §5
 /// "Buffered copies").
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum LastCheck {
     /// A read's reply, read after `generation`.
     Reply(u64),
@@ -883,7 +890,7 @@ enum LastCheck {
     Download {
         generation: u64,
         attachment: AttachmentId,
-        membership: Option<u64>,
+        membership: Option<Arc<DownloadGrant>>,
     },
     /// A hosted event page, before its membership snapshot and serialization.
     HostedEvents { generation: u64, membership: u64 },
@@ -941,25 +948,19 @@ async fn last_check(
         LastCheck::Download {
             generation,
             attachment,
-            membership,
+            ref membership,
         } => {
-            let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
             if membership.is_none() {
+                let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
                 state.board.read_attachment(attachment, &actor).await?;
                 if let Some(gate) = &state.egress {
                     gate.row_held().await;
                 }
-            }
-            if let Some(authentication) = identity {
-                state.board.still_valid(authentication).await?;
-            }
-            if membership.is_some() {
-                state.board.read_attachment(attachment, &actor).await?;
-                if let Some(gate) = &state.egress {
-                    gate.row_held().await;
+                if let Some(authentication) = identity {
+                    state.board.still_valid(authentication).await?;
                 }
             }
-            Some(generation)
+            membership.is_none().then_some(generation)
         }
         LastCheck::Reply(generation)
         | LastCheck::Replay(generation)
@@ -989,6 +990,17 @@ async fn last_check(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
+    if let LastCheck::Download {
+        membership: Some(ref grant),
+        ..
+    } = check
+    {
+        let auth = identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
+        check_download_grant(state, auth, grant).await?;
+        if !grant.valid() {
+            return Err(download_grant_busy());
+        }
+    }
     let (refused, pending) = credential_answers(&check, identity);
     if let Some(refusal) = refused {
         return Err(refusal);
@@ -1005,14 +1017,6 @@ async fn last_check(
     }
     if let Some(pending) = pending {
         return Err(pending);
-    }
-    if let LastCheck::Download {
-        membership: Some(expected),
-        ..
-    } = check
-        && store.membership_revocation_generation().started != expected
-    {
-        return Err(ApiError::not_found("attachment not found"));
     }
     let event_membership = match check {
         LastCheck::HostedEvents { membership, .. } => Some(membership),
@@ -1276,12 +1280,12 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
-    let (uploaded, note) = board_store::commit_note::scope(attachments.upload(
+    let (uploaded, note) = Box::pin(board_store::commit_note::scope(attachments.upload(
         request,
         &actor,
         Some(client_surface(&headers)),
         &mut reader,
-    ))
+    )))
     .await;
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;
@@ -1334,9 +1338,8 @@ async fn download_attachment(
     let store = state.board.store();
     let hosted = state.board.hosted_read_member(&actor).is_some();
     let mut runs = 0;
-    let (attachment, object, generation, membership) = loop {
+    let (attachment, object, generation) = loop {
         let generation = store.redaction_generation().finished;
-        let membership = hosted.then(|| store.membership_revocation_generation().finished);
         let (attachment, object) = match state.board.download_attachment(id, &actor).await {
             Ok(download) => download,
             Err(error) => return api_error(error),
@@ -1349,15 +1352,8 @@ async fn download_attachment(
         {
             return api_error(error);
         }
-        if membership
-            .is_some_and(|expected| store.membership_revocation_generation().started != expected)
-        {
-            return api_error(ApiError::not_found("attachment not found"));
-        }
-        // A delete or purge since the open opens the download again. The
-        // guard checks the row and the generation last, after its awaits.
-        if store.redaction_generation().started == generation {
-            break (attachment, object, generation, membership);
+        if hosted || store.redaction_generation().started == generation {
+            break (attachment, object, generation);
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {
@@ -1373,33 +1369,32 @@ async fn download_attachment(
         "attachment; filename*=UTF-8''{}",
         encode_rfc5987_filename(attachment.name.as_str())
     );
-    // A lost grant, delete or purge ends the body before the next chunk.
+    let membership = hosted.then(|| {
+        Arc::new(DownloadGrant {
+            initial: attachment.clone(),
+            watch: OnceLock::new(),
+        })
+    });
     let chunks = {
         let store = Arc::clone(store);
         let gate = state.egress.clone();
         let authentication = identity.0.filter(|_| hosted).map(Arc::new);
+        let membership = membership.clone();
         ReaderStream::new(object.reader).take_while(move |_| {
             let store = Arc::clone(&store);
             let gate = gate.clone();
             let authentication = authentication.clone();
+            let membership = membership.clone();
             async move {
-                if let Some(authentication) = authentication {
+                if let Some((authentication, grant)) = authentication.zip(membership) {
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    if authentication.refusal().is_some()
-                        || authentication
-                            .agent
-                            .expires_at
-                            .is_some_and(|at| at <= board_core::Timestamp::now())
-                    {
-                        return false;
-                    }
+                    return authentication.refusal().is_none()
+                        && !mcp::expired(authentication.agent.expires_at)
+                        && grant.valid();
                 }
                 store.redaction_generation().started == generation
-                    && membership.is_none_or(|expected| {
-                        store.membership_revocation_generation().started == expected
-                    })
             }
         })
     };
@@ -1440,6 +1435,59 @@ async fn download_attachment(
         membership,
     });
     response
+}
+
+#[derive(Debug)]
+struct DownloadGrant {
+    initial: board_core::Attachment,
+    watch: OnceLock<Arc<AtomicBool>>,
+}
+
+impl DownloadGrant {
+    fn valid(&self) -> bool {
+        self.watch
+            .get()
+            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    }
+}
+
+async fn check_download_grant(
+    state: &HttpState,
+    auth: &Authenticated,
+    grant: &DownloadGrant,
+) -> Result<(), ApiError> {
+    let mut attachment = grant.initial.clone();
+    let store = state.board.store();
+    for _ in 0..RPC_REDACTION_RUNS {
+        let flag = store
+            .watch_attachment_grant(auth.agent.id, &attachment)
+            .await
+            .map_err(map_store_error)?;
+        state.board.still_valid(auth).await?;
+        let live = state
+            .board
+            .read_attachment(attachment.id, &auth.actor())
+            .await;
+        if let Some(gate) = &state.egress {
+            gate.row_held().await;
+        }
+        if flag.load(Ordering::Acquire) {
+            continue;
+        }
+        let live = live?.value;
+        if live.board_id == attachment.board_id {
+            return grant
+                .watch
+                .set(flag)
+                .map_err(|_| ApiError::internal("download already checked"));
+        }
+        attachment = live;
+    }
+    Err(download_grant_busy())
+}
+
+fn download_grant_busy() -> ApiError {
+    ApiError::unavailable("attachment access changed; request it again", true)
 }
 
 fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, ApiError> {

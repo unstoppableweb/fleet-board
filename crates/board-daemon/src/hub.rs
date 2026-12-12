@@ -444,9 +444,9 @@ mod tests {
 
     use async_trait::async_trait;
     use board_core::{
-        Board, BoardId, BoardRef, Comment, CommentBody, CommentId, CommentKind, Cursor, Event,
-        EventBody, EventTag, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef,
-        Page, PageRequest, Seq, Status, StatusId, StatusRef, StoreId, Timestamp,
+        Board, BoardId, BoardRef, Comment, CommentBody, CommentId, Cursor, Event, EventBody,
+        EventTag, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef, Page,
+        PageRequest, Seq, Status, StatusId, StatusRef, StoreId, Timestamp,
         input::{
             BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, NewBoard, NewItem,
             NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -1457,15 +1457,24 @@ mod tests {
             unimplemented!("not used by EventHub tests")
         }
 
-        async fn add_comment(
+        async fn add_comment_with_options(
             &self,
             _ctx: &WriteCtx,
             _item: ItemId,
             _body: CommentBody,
-            _kind: CommentKind,
-            _reply_to: Option<CommentId>,
-            _precondition: Precondition,
+            _options: board_store::CommentOptions,
         ) -> StoreResult<Written<CommentAdded>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
+        async fn get_comment(&self, _comment: CommentId) -> StoreResult<Comment> {
+            unimplemented!("not used by EventHub tests")
+        }
+
+        async fn get_live_comment_body(
+            &self,
+            _comment: CommentId,
+        ) -> StoreResult<Option<CommentBody>> {
             unimplemented!("not used by EventHub tests")
         }
 

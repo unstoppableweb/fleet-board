@@ -2322,7 +2322,7 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
             else {
                 continue;
             };
-            match crate::queries::item_for_member(conn, &reference, member) {
+            match crate::queries::hosted_item(conn, &reference, member) {
                 Ok(item) => {
                     catalog.items.insert(name.clone(), item);
                 }

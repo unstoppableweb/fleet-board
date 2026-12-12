@@ -24,8 +24,9 @@ use board_core::{
     ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, NewAgent, NotRepointed,
     NotSubscribedRelation, Page, PageRequest, PageToken, PresenceState, ProjectId, PullRequestRef,
     ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, Sha256Hex, Status,
-    StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest,
+    StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest, WikiLimits, WikiPath,
     filter::{QueryOrder, ResolvedFilter},
+    id::WikiPageId,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
         NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -34,10 +35,14 @@ use board_core::{
 
 mod inbox;
 pub use inbox::*;
+mod wiki;
+pub use board_core::wiki::{WikiPage, WikiPageHead};
+pub use wiki::WikiRevision;
 
 pub mod commit_note;
 #[cfg(feature = "conformance")]
 pub mod conformance;
+pub mod write_scope;
 
 /// Capacity of the bounded store event feed.
 pub const EVENT_FEED_CAPACITY: usize = 4_096;
@@ -155,6 +160,8 @@ pub fn attachment_add_fingerprint(
 /// A persisted mutation value and the exact cursor stored with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredResult {
+    /// Trusted source for finishing a hosted delete's pending blob erasure.
+    pub erasure: Option<ErasureSource>,
     /// Serialized store result, decoded by the caller for the original method.
     pub value: serde_json::Value,
     /// Cursor of the original mutation, never the current log head.
@@ -166,6 +173,8 @@ pub struct StoredResult {
 /// A mutation result, its committed events, and the cursor after the write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written<T> {
+    /// Trusted erasure source for a hosted delete replay.
+    pub erasure: Option<ErasureSource>,
     /// The command's result value.
     pub value: T,
     /// Events committed by this operation; empty for a no-op or replay.
@@ -414,6 +423,19 @@ impl<'de> Deserialize<'de> for ItemUpdated {
             },
         })
     }
+}
+
+/// Options for one comment write.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommentOptions {
+    /// Comment or progress note.
+    pub kind: CommentKind,
+    /// Root comment for a reply.
+    pub reply_to: Option<CommentId>,
+    /// Checks on the target item before writing.
+    pub precondition: Precondition,
+    /// Allow mention notices and automatic subscriptions only for board members.
+    pub mentions_members_only: bool,
 }
 
 /// The result of adding a comment and the item's new comment count.
@@ -914,9 +936,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         RedactionGeneration::default()
     }
 
-    /// Fences buffered hosted reads when a write can revoke read access.
-    fn membership_revocation_generation(&self) -> RedactionGeneration {
-        RedactionGeneration::default()
+    /// Watches for changes that can revoke a hosted attachment read.
+    /// Register before checking access. A relevant write sets the flag
+    /// before commit. Dropping the last reference ends the watch.
+    async fn watch_attachment_grant(
+        &self,
+        agent: AgentId,
+        attachment: &Attachment,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+        let _ = (agent, attachment);
+        Err(hosted_read_unavailable())
     }
 
     /// Reads a claimed delivery batch again by its key, with the payload as
@@ -938,6 +967,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Unknown or expired keys return `None`. A live key with another method
     /// or fingerprint returns `Conflict(IdempotencyKeyReused)`. Mutations must
     /// still perform their own transactional replay check to close races.
+    /// Wiki results must not be returned through this lookup: replay them
+    /// only through the wiki mutation that rechecks current access.
     async fn lookup_idempotency(
         &self,
         agent: AgentId,
@@ -946,6 +977,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         fingerprint: &Fingerprint,
         now: Timestamp,
     ) -> Result<Option<StoredResult>, StoreError>;
+
+    /// Looks up a replay under the hosted write scope, including credential and target checks.
+    async fn lookup_scoped_idempotency(
+        &self,
+        ctx: &WriteCtx,
+    ) -> Result<Option<StoredResult>, StoreError> {
+        let _ = ctx;
+        Err(StoreError::Unavailable(
+            "hosted replays are not supported by this store".into(),
+        ))
+    }
 
     /// Returns the method of a live idempotency row without decoding its result.
     async fn idempotency_method(
@@ -975,6 +1017,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         kind: ItemKind,
         status: &StatusRef,
     ) -> Result<StatusId, StoreError>;
+
+    /// Reads an item and resolves its requested statuses in one scoped snapshot.
+    async fn get_item_and_statuses_for_member(
+        &self,
+        item: &ItemRef,
+        statuses: [Option<&StatusRef>; 2],
+        member: AgentId,
+    ) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2]), StoreError> {
+        let _ = (item, statuses, member);
+        Err(StoreError::Unavailable(
+            "scoped item preparation is not supported".into(),
+        ))
+    }
 
     /// Resolves a item id, board number, or board key to its stable id.
     async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId, StoreError>;
@@ -1034,7 +1089,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         alias: BoardSlug,
     ) -> Result<Written<BoardWithStatuses>, StoreError>;
 
-    /// Deletes a board and returns the number of deleted items.
+    /// Deletes a board and returns the number of deleted items. An authorized
+    /// delete refuses a nonempty paired wiki vault without purging any pages.
+    /// Check credential expiry at transaction time before returning a wiki page count.
     async fn delete_board(
         &self,
         ctx: &WriteCtx,
@@ -1090,14 +1147,6 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         agent: AgentId,
         page: PageRequest,
     ) -> Result<Page<board_core::BoardWatch>, StoreError>;
-    /// Looks up one board membership by key, without listing members.
-    /// Returns false if there is no membership row for the board and agent.
-    async fn is_board_member(&self, board: BoardId, agent: AgentId) -> Result<bool, StoreError> {
-        let _ = (board, agent);
-        Err(StoreError::Unavailable(
-            "board membership lookup is not supported by this store".into(),
-        ))
-    }
     /// Returns which of the requested boards the agent belongs to in one read
     /// snapshot. Missing boards do not grant access.
     async fn board_memberships(
@@ -1377,7 +1426,6 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Resolves and reads an item in one snapshot. Requires membership of
     /// its current board and, for a board-qualified reference, the named board.
-    /// Omits links to items on boards where the reader is not a member.
     async fn get_item_for_member(
         &self,
         item: &ItemRef,
@@ -1785,7 +1833,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         item: ItemId,
     ) -> Result<Written<()>, StoreError>;
 
-    /// Adds an immutable comment or progress note to a item.
+    /// Adds a comment or progress note with the default mention behavior.
     async fn add_comment(
         &self,
         ctx: &WriteCtx,
@@ -1794,9 +1842,52 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         kind: CommentKind,
         reply_to: Option<CommentId>,
         pre: Precondition,
+    ) -> Result<Written<CommentAdded>, StoreError> {
+        self.add_comment_with_options(
+            ctx,
+            item,
+            body,
+            CommentOptions {
+                kind,
+                reply_to,
+                precondition: pre,
+                ..CommentOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Adds a comment or progress note. If requested, checks membership for
+    /// mention side effects in the same transaction as the comment write.
+    async fn add_comment_with_options(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        body: CommentBody,
+        options: CommentOptions,
     ) -> Result<Written<CommentAdded>, StoreError>;
 
-    /// Lists a item's comments in creation order.
+    /// Gets one comment by id. A deleted comment returns its tombstone.
+    async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError>;
+
+    /// Reads a comment and checks membership of its item's board in one snapshot.
+    async fn get_comment_for_member(
+        &self,
+        comment: CommentId,
+        member: AgentId,
+    ) -> Result<Comment, StoreError> {
+        let _ = (comment, member);
+        Err(hosted_read_unavailable())
+    }
+
+    /// Reads the current body by exact id without loading attachments or reactions.
+    /// A deleted or redacted comment has no body for delivery.
+    async fn get_live_comment_body(
+        &self,
+        comment: CommentId,
+    ) -> Result<Option<CommentBody>, StoreError>;
+
+    /// Lists an item's comments in creation order.
     async fn list_comments(
         &self,
         item: ItemId,
@@ -2156,6 +2247,120 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Returns attachment bytes counted across all boards.
     async fn attachment_bytes_total(&self) -> Result<u64, StoreError>;
+
+    /// Creates revision 1 in the board's paired vault; refuses an existing exact path.
+    /// The authorization, size and keyed replay rules of [`Store::update_wiki_page`]
+    /// apply. A create has no prior revision and appends one metadata-only
+    /// creation event in the insert transaction.
+    async fn create_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        path: WikiPath,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>, StoreError> {
+        let _ = (ctx, board, path, markdown, limits);
+        Err(wiki::unavailable())
+    }
+
+    /// Replaces Markdown at the required revision, retaining the page's id and path.
+    /// Revalidate the credential and board write access in the transaction,
+    /// before resolving or disclosing a current revision or a cached result.
+    /// Check expiry against trusted time sampled after acquiring the writer.
+    /// Agent writes require membership; local administration uses explicit authority.
+    /// A page id addressed through another board is not found.
+    ///
+    /// An authorized keyed replay returns the original value and cursor, even when
+    /// the original expected revision is now stale. It writes and publishes nothing.
+    /// Bind the fingerprint to the actual operation, board, target, expected
+    /// revision and exact Markdown in the existing caller/key namespace.
+    /// Reject a mismatch, even if the caller supplies the original fingerprint.
+    /// Only a fresh write checks `expected_revision`; a mismatch returns
+    /// `Conflict(WikiRevisionMismatch)` without changing anything.
+    ///
+    /// Check the page's Markdown byte cap and projected vault total (current and
+    /// retained Markdown after pruning the edited page's oldest prior revisions).
+    /// Refuse an over-limit edit without changing existing content. For an accepted
+    /// edit, save the previous revision, advance the current revision, prune,
+    /// update indexes, append one `wiki_page_updated` event, and save any keyed
+    /// result and its cursor in one transaction. The event identifies the board,
+    /// page and new revision without carrying Markdown. A failure at any step
+    /// leaves none of those effects committed.
+    async fn update_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: WikiPageId,
+        expected_revision: u64,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>, StoreError> {
+        let _ = (ctx, board, page, expected_revision, markdown, limits);
+        Err(wiki::unavailable())
+    }
+
+    /// Appends exact UTF-8 bytes, with no separator, at the required revision.
+    /// The update authorization, retention, size and event rules apply to the
+    /// resulting page. Check the revision and join the text inside the write
+    /// transaction. A retry is bound to the append operation and its suffix,
+    /// not the resulting page text.
+    async fn append_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: board_core::id::WikiPageId,
+        expected_revision: u64,
+        suffix: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>, StoreError> {
+        let _ = (ctx, board, page, expected_revision, suffix, limits);
+        Err(wiki::unavailable())
+    }
+
+    /// Reads current Markdown by exact path in one board vault. Check the
+    /// credential and current board read access in the same snapshot before
+    /// returning the page. Local task reads do not require membership. When
+    /// administrator grants are required, check membership in that same
+    /// snapshot and return not found for a hidden board. Check expiry against
+    /// trusted time sampled after acquiring the reader, no earlier than `now`.
+    async fn read_wiki_page(
+        &self,
+        actor: &ActorRef,
+        board: BoardId,
+        path: &WikiPath,
+        now: Timestamp,
+    ) -> Result<Snapshot<WikiPage>, StoreError> {
+        let _ = (actor, board, path, now);
+        Err(wiki::unavailable())
+    }
+
+    /// Lists page metadata in exact path order with the same access check as
+    /// [`Store::read_wiki_page`]. The page token is scoped to the board.
+    async fn list_wiki_pages(
+        &self,
+        actor: &ActorRef,
+        board: BoardId,
+        page: PageRequest,
+        now: Timestamp,
+    ) -> Result<Page<WikiPageHead>, StoreError> {
+        let _ = (actor, board, page, now);
+        Err(wiki::unavailable())
+    }
+
+    /// Reads the retained prior revisions, newest first, excluding current text.
+    /// Check the credential and board access in the same snapshot before
+    /// returning text or counts. The page id must belong to the selected board.
+    async fn list_wiki_revisions(
+        &self,
+        actor: &ActorRef,
+        board: BoardId,
+        page: WikiPageId,
+        now: Timestamp,
+    ) -> Result<Snapshot<Vec<WikiRevision>>, StoreError> {
+        let _ = (actor, board, page, now);
+        Err(wiki::unavailable())
+    }
 
     /// Writes a consistent database snapshot to a path that must not exist,
     /// returning the distinct blobs referenced by that snapshot.
@@ -2628,6 +2833,9 @@ impl ItemSearch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ForbiddenReason {
+    /// An administrator must make hosted membership changes.
+    #[error("an administrator must change board membership")]
+    MembershipGrantRequired,
     /// The caller is a board member but lacks administrator privileges.
     #[error("board {board} requires an admin")]
     AdminRequired {
@@ -2704,6 +2912,12 @@ pub enum StoreError {
     /// The request or its cross-entity references are invalid.
     #[error("invalid request: {0}")]
     Invalid(String),
+    /// A stored text field would contain an agent token.
+    #[error("remove the agent token from {field}")]
+    TokenInText {
+        /// Fixed schema field name, never caller text.
+        field: &'static str,
+    },
     /// The requested event cursor cannot be served; take a new snapshot.
     #[error("snapshot required")]
     SnapshotRequired,

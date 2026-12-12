@@ -680,12 +680,14 @@ pub(crate) fn prune(
         conn,
         ctx: &ctx,
         admin_grants_only,
+        replay_admin_boards: Vec::new(),
         now_at_write: now,
         events: Vec::new(),
         inbox_events: Vec::new(),
         mention_notices: Vec::new(),
         replayed: false,
         checkpoint: false,
+        revoked_agents: Vec::new(),
     };
     loop {
         let mut statement = conn
@@ -734,7 +736,7 @@ pub(crate) fn notify_event(
     m: &mut Mutation<'_>,
     event: &board_core::Event,
     explicit_before: Option<&board_core::ItemDetail>,
-    suppressed_recipients: &[board_core::AgentId],
+    suppression: db::NotificationSuppression<'_>,
 ) -> Result<()> {
     use board_core::{EventBody, HandOffReason, MoveReason, NotificationItemState};
     if matches!(
@@ -932,6 +934,9 @@ pub(crate) fn notify_event(
     if let Some(actor) = event.actor {
         mention_recipients.remove(&actor);
     }
+    if !suppression.mentions.is_empty() {
+        mention_recipients.retain(|recipient, _| !suppression.mentions.contains(recipient));
+    }
     let members = if matches!(&event.body,EventBody::BoardUpdated{fields,..} if fields.iter().any(|f|f=="instructions"))
     {
         let mut statement = m
@@ -1050,7 +1055,7 @@ pub(crate) fn notify_event(
             notifications.push(notification);
         }
     }
-    notifications.retain(|notification| !suppressed_recipients.contains(&notification.recipient));
+    notifications.retain(|notification| !suppression.recipients.contains(&notification.recipient));
     // Decide every mention notice first: a recipient whose `mentioned` notice
     // is sent gets only that one, while one whose notice is coalesced or
     // rate-limited keeps its ordinary subscriber or owner notice. Notices
@@ -1081,10 +1086,15 @@ pub(crate) fn notify_event(
         let mut notice_agents = Vec::new();
         for (recipient, agent, notice) in mention_decisions {
             if notice == board_core::MentionNoticeStatus::Sent {
-                let subject = if mention_comment.is_some() {
+                let subject = if let Some(comment) = mention_comment {
+                    let author = if board_core::holds_token(comment.author.name.as_str()) {
+                        "comment author".to_owned()
+                    } else {
+                        format!("@{}", comment.author.name)
+                    };
                     format!(
-                        "@{} mentioned you in a comment on {}#{} {}",
-                        event.actor_name, board.slug, item.number, item.title
+                        "{author} mentioned you in a comment on {}#{} {}",
+                        board.slug, item.number, item.title
                     )
                 } else if item.kind == board_core::ItemKind::Project {
                     format!(
@@ -1109,7 +1119,7 @@ pub(crate) fn notify_event(
                 let reference = board_core::MessageRef {
                     board: Some(board_id),
                     item: Some(item.id),
-                    comment: mention_comment,
+                    comment: mention_comment.map(|comment| comment.id),
                     seq: Some(event.seq),
                     ..board_core::MessageRef::default()
                 };
@@ -1560,13 +1570,16 @@ fn clear_wait_from_event(event: &board_core::EventBody) -> Option<&board_core::A
     })
 }
 
-struct MentionContext {
+struct MentionContext<'a> {
     item: Option<board_core::ItemCard>,
-    comment: Option<board_core::CommentId>,
+    comment: Option<&'a board_core::Comment>,
     recipients: BTreeMap<AgentId, board_core::AgentRef>,
 }
 
-fn mention_context(conn: &Connection, body: &board_core::EventBody) -> Result<MentionContext> {
+fn mention_context<'a>(
+    conn: &Connection,
+    body: &'a board_core::EventBody,
+) -> Result<MentionContext<'a>> {
     let (item, comment, changes) = match body {
         board_core::EventBody::ItemCreated { item, changes, .. }
         | board_core::EventBody::ItemUpdated { item, changes, .. } => {
@@ -1579,7 +1592,7 @@ fn mention_context(conn: &Connection, body: &board_core::EventBody) -> Result<Me
             comment, changes, ..
         } => (
             Some(db::one::<board_core::ItemDetail>(conn, "items", comment.item_id, "item")?.card),
-            Some(comment.id),
+            Some(comment),
             changes.as_deref(),
         ),
         _ => (None, None, None),

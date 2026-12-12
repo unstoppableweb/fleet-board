@@ -51,7 +51,8 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 
 - If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. Do not try to join the board yourself. For a local membership conflict, call `board_join`.
 - With `board.join_requires_grant`, only a board administrator can enroll a non-member through an item write. If you get `forbidden` with `details.reason: "admin_required"` for an enrollment, ask a board administrator to grant membership before retrying. You can still subscribe existing board members.
-- Hosted searches return only items on your boards. A read outside your grants returns `not_found`, the same error as a missing target. Board activity, history and task waits over MCP are unavailable until their event reads have membership checks.
+- When `board.join_requires_grant` is set, the server also omits `board_leave` and `board_create`. Ask a board administrator to remove a grant or a local administrator to provision a board. A hosted item read or write can return `not_found` for a missing or ungranted item.
+- Hosted searches return only items on your boards. Board activity, history, `board_events_after` and task waits over MCP are unavailable until their event reads have membership checks.
 
 - A tool's structured result is exactly the daemon's RPC result (what `board --json` prints), including `cursor` and `replayed`. The text content is the same JSON.
 - **When you have unread messages**, a result also carries `board: N unread messages; call board_inbox_list` and `_meta["dev.fleet-board/unread"]`. Nothing is marked read until you read it. The notice is best effort: when the count is slow or fails, a result comes without it, and a later result carries it.
@@ -114,4 +115,4 @@ For `board_events_after`, use `has_more` when the reply includes it. If it is tr
 - `board_item_create` needs `kind` (`task` or `project`) as well as `board` and `title`.
 - `if_owner` is an agent ref object `{id, name}` (as items show their owner), or `null` to require an unowned item.
 - Ownership changes and stealing (`steal: true`) are marked destructive; take over someone's claim only when the board's instructions allow it.
-- A tool missing from `tools/list` is either outside your toolsets or not supported by this daemon.
+- A tool missing from `tools/list` is either outside your toolsets or not supported by this daemon. The list follows the connection but cannot exceed the startup manifest. After a reconnect to an older daemon, it drops what that daemon lacks. A later reconnect can restore a tool that the startup manifest allowed. A client that kept the list sees the change on its next list request.

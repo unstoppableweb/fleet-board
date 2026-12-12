@@ -2039,9 +2039,10 @@ impl Backend for HttpBackend {
                                     if !self
                                         .board
                                         .store()
-                                        .is_board_member(board, member)
+                                        .board_memberships(member, &[board])
                                         .await
                                         .map_err(wake_error)?
+                                        .contains(&board)
                                     {
                                         continue;
                                     }

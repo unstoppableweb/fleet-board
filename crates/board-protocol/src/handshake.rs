@@ -53,6 +53,8 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "wait_cleared",
     "comment_deleted",
     "revision_mismatch",
+    "wiki_revision_mismatch",
+    "wiki_vault_not_empty",
 ];
 
 /// Board notification topics understood by this protocol version.
@@ -109,6 +111,8 @@ pub mod feature {
     /// comment only when the item is still at that version.
     /// A daemon without this feature ignores the field.
     pub const COMMENT_IF_VERSION: &str = "comment.if_version";
+    /// `add_comment` can restrict mention side effects to current board members.
+    pub const COMMENT_MENTIONS_MEMBERS_ONLY: &str = "comment.mentions_members_only";
     /// Durable opt-in exec, webhook and fleet notifications.
     pub const INBOX_DELIVERY: &str = "inbox.delivery";
     /// Per-harness-session two-step hook cursors.
@@ -201,6 +205,10 @@ pub mod feature {
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
+    /// The raw Markdown wiki write route is available.
+    pub const WIKI_WRITE: &str = "wiki.write";
+    /// The wiki read and list routes are available.
+    pub const WIKI_READ: &str = "wiki.read";
     /// `get_unified_column` lists one status category's tasks across boards
     /// in priority, board, status and rank order, keyset-paged.
     pub const BOARD_UNIFIED_COLUMN: &str = "board.unified_column";
@@ -285,6 +293,9 @@ pub mod feature {
 /// Configured daemon limits, when supplied by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestLimits {
+    /// Maximum UTF-8 Markdown bytes in one wiki page or write body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_max_page_bytes: Option<u64>,
     /// Maximum permitted size of one attachment, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_max_bytes: Option<u64>,
@@ -408,6 +419,8 @@ impl Manifest {
                 feature::ACTIVITY,
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
+                feature::WIKI_WRITE,
+                feature::WIKI_READ,
                 feature::DELIVERY_RECOVERY,
                 feature::DELIVERY_SUMMARY,
                 feature::ITEM_OWNER_ACTIVITY,
@@ -438,6 +451,7 @@ impl Manifest {
                 feature::COMMENT_DELETE,
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
+                feature::COMMENT_MENTIONS_MEMBERS_ONLY,
                 feature::DELIVERY_URGENCY,
                 feature::DELIVERY_MAYBE_STARTED,
                 feature::DELIVERY_STATUS,
@@ -460,6 +474,7 @@ impl Manifest {
             .collect(),
             events,
             limits: Some(ManifestLimits {
+                wiki_max_page_bytes: Some(board_core::limits::DEFAULT_WIKI_PAGE_BYTES),
                 attachment_max_bytes: None,
                 attachment_board_quota_bytes: None,
                 attachment_total_bytes: None,

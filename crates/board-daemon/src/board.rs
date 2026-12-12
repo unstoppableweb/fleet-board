@@ -18,7 +18,7 @@ use board_core::{
     AgentState, Attachment, AttachmentId, BoardRef, BoardWatchLevel, CommentKind, Cursor,
     DeliveryChannelRegistration, DeliveryReach, Description, Event, Fingerprint, ItemRef, Link,
     LinkKind, NewAgent, PageRequest, Presence, PresenceState, Priority, StatusCategory, Timestamp,
-    TokenDigest,
+    TokenDigest, WikiLimits,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MarkDuplicate, MoveTo, NewBoard,
         NewItem, NewStatus, Position, Precondition, ReleaseItem, SetOwner, SetSubscriptionLevel,
@@ -26,7 +26,7 @@ use board_core::{
     },
     limits,
 };
-use board_core::{BoardId, ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
+use board_core::{BoardId, ItemId, ItemKind, OwnerFilter, ProjectId, StatusId, StatusRef, TaskId};
 use board_protocol::{
     ApiError, Manifest, ManifestLimits,
     event::EventEnvelope,
@@ -85,6 +85,7 @@ pub struct Board {
     pub(crate) delivery_counts: Arc<crate::delivery::DeliveryCounts>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
+    wiki_limits: WikiLimits,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
@@ -424,6 +425,7 @@ impl Board {
             delivery_counts: Arc::default(),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
+            wiki_limits: WikiLimits::default(),
             mcp_http: false,
             mcp_events: false,
             #[cfg(feature = "test-support")]
@@ -549,15 +551,15 @@ impl Board {
 
     /// Restricts hosted reads of board and item data to the agent's boards.
     /// The global agent directory, service metadata and recipient-private
-    /// inbox retain their existing access rules. Hosted statistics and MCP
-    /// task waits remain unavailable.
-    /// Disallows hosted agent self-joins.
+    /// inbox retain their existing access rules. Hosted statistics and HTTP MCP
+    /// task waits remain unavailable. Hosted event reads require board grants.
+    /// Requires administrator grants for hosted board membership.
     /// Disabled by default. Local administrator access rules do not change.
     /// Configure once before serving requests. All users of this store share
     /// the same policy.
     ///
     /// # Panics
-    /// Panics if enabled on a store that does not support hosted membership grants.
+    /// Panics if the store does not support hosted membership grants.
     #[must_use]
     pub fn with_hosted_read_scope(self, enabled: bool) -> Self {
         self.store.set_admin_grants_only(enabled);
@@ -782,12 +784,25 @@ impl Board {
         self.attachments.as_ref()
     }
 
+    /// Sets the validated limits for the paired wiki vaults.
+    #[must_use]
+    pub fn with_wiki_limits(mut self, limits: WikiLimits) -> Self {
+        self.wiki_limits = limits;
+        self
+    }
+
+    /// Limits shared by the raw write route and the Store transaction.
+    pub fn wiki_limits(&self) -> WikiLimits {
+        self.wiki_limits
+    }
+
     /// Builds the manifest for this daemon's configured features.
     pub fn manifest(&self) -> Manifest {
         let mut manifest = Manifest::current_with_presence_window(self.presence_window_secs());
         if let Some(attachments) = &self.attachments {
             let limits = attachments.limits();
             manifest.limits = Some(ManifestLimits {
+                wiki_max_page_bytes: None,
                 attachment_max_bytes: Some(limits.max_bytes),
                 attachment_board_quota_bytes: Some(limits.quota_bytes),
                 attachment_total_bytes: Some(limits.total_quota_bytes),
@@ -834,6 +849,9 @@ impl Board {
                     "list_attachments" | "get_attachment" | "delete_attachment" | "backup"
                 )
             });
+        }
+        if let Some(limits) = &mut manifest.limits {
+            limits.wiki_max_page_bytes = Some(self.wiki_limits.max_page_bytes());
         }
         if self.mcp_http {
             manifest.features.push(feature::MCP_HTTP.to_owned());
@@ -1044,7 +1062,8 @@ impl Board {
                 .map_err(|_| ApiError::internal("identity lock poisoned"))?;
             Arc::clone(&identities.entry(agent).or_default().credential)
         };
-        tokio::spawn(async move {
+        let scope = board_store::write_scope::capture();
+        tokio::spawn(board_store::write_scope::resume(scope, async move {
             // The shared side, from before the commit until the signal; an
             // error after the commit or a panic marks the state unknown
             // (#174 Table E).
@@ -1120,7 +1139,7 @@ impl Board {
             drop(pending);
             guard.signalled();
             Ok(written)
-        })
+        }))
         .await
         .map_err(|_| ApiError::internal("credential operation interrupted"))?
     }
@@ -1325,6 +1344,26 @@ impl Board {
         surface: Option<board_core::Surface>,
         again: Option<&Value>,
     ) -> Result<Value, ApiError> {
+        let member = self
+            .hosted_read_member(actor)
+            .filter(|_| request.body.mutates());
+        let method = request.body.name();
+        let target = member.map(|_| hosted_write_target(&request.body));
+        let dispatch = Box::pin(self.dispatch_checked(request, actor, surface, again));
+        if let Some((member, target)) = member.zip(target) {
+            board_store::write_scope::run(member, method, target, dispatch).await
+        } else {
+            dispatch.await
+        }
+    }
+
+    async fn dispatch_checked(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        again: Option<&Value>,
+    ) -> Result<Value, ApiError> {
         // The write-time token guard on the request's meta:
         // the idempotency key is stored with the result, so it is checked
         // before any lookup. (`on_behalf_of` is an agent id, no caller text.)
@@ -1432,8 +1471,12 @@ impl Board {
             if let Some(deleted) = deleted
                 && again.is_none()
             {
-                self.erase_after_replayed_delete(deleted, &stored.cursor, true)
-                    .await?;
+                self.erase_after_replayed_delete(
+                    stored.erasure.map_or(deleted, ReplayedDelete::Named),
+                    &stored.cursor,
+                    true,
+                )
+                .await?;
             }
             return replay_result(&method, stored);
         }
@@ -1467,6 +1510,7 @@ impl Board {
                     | "query_items"
                     | "get_board_view"
                     | "list_comments"
+                    | "get_comment"
                     | "list_thread"
                     | "list_inbox"
                     | "read_messages"
@@ -1489,8 +1533,12 @@ impl Board {
                 match self.lookup(&ctx, false).await? {
                     Some(stored) => {
                         if let Some(deleted) = deleted {
-                            self.erase_after_replayed_delete(deleted, &stored.cursor, true)
-                                .await?;
+                            self.erase_after_replayed_delete(
+                                stored.erasure.map_or(deleted, ReplayedDelete::Named),
+                                &stored.cursor,
+                                true,
+                            )
+                            .await?;
                         }
                         replay_result(&method, stored)
                     }
@@ -1626,23 +1674,27 @@ impl Board {
         let Some(identity) = &ctx.idempotency else {
             return Ok(None);
         };
-        self.store
-            .lookup_idempotency(
-                ctx.actor.id().ok_or_else(|| {
-                    ApiError::invalid_request("an agent is required for idempotency")
-                })?,
-                &identity.key,
-                &identity.method,
-                &identity.fingerprint,
-                ctx.now,
-            )
-            .await
-            .map_err(|error| match error {
-                StoreError::Conflict(board_core::ConflictReason::IdempotencyKeyReused) if again => {
-                    stored_result_gone()
-                }
-                error => map_store_error(error),
-            })
+        let result = if self.hosted_read_member(&ctx.actor).is_some() {
+            self.store.lookup_scoped_idempotency(ctx).await
+        } else {
+            self.store
+                .lookup_idempotency(
+                    ctx.actor.id().ok_or_else(|| {
+                        ApiError::invalid_request("an agent is required for idempotency")
+                    })?,
+                    &identity.key,
+                    &identity.method,
+                    &identity.fingerprint,
+                    ctx.now,
+                )
+                .await
+        };
+        result.map_err(|error| match error {
+            StoreError::Conflict(board_core::ConflictReason::IdempotencyKeyReused) if again => {
+                stored_result_gone()
+            }
+            error => self.membership_error(&ctx.actor, map_store_error(error)),
+        })
     }
 
     /// [`Self::replay_stored`] for a request with no live ledger row: only a
@@ -1676,6 +1728,13 @@ impl Board {
             .await
         {
             Ok(written) => written,
+            Err(
+                error @ StoreError::NotFound {
+                    what: "item" | "board",
+                },
+            ) if self.hosted_read_member(&ctx.actor).is_some() => {
+                return Err(map_store_error(error));
+            }
             Err(StoreError::NotFound { .. } | StoreError::Conflict(_)) => {
                 return Err(stored_result_gone());
             }
@@ -1825,6 +1884,18 @@ impl Board {
             if matches!(body.name(), "get_settings" | "set_settings") {
                 return Ok(());
             }
+            if self.store.admin_grants_only()
+                && matches!(
+                    body,
+                    RequestBody::CreateBoard(_)
+                        | RequestBody::ListBoards(_)
+                        | RequestBody::GetBoard(_)
+                        | RequestBody::GetItem(_)
+                        | RequestBody::ListComments(_)
+                )
+            {
+                return Ok(());
+            }
             return if matches!(
                 body,
                 RequestBody::DaemonStatus(_)
@@ -1867,6 +1938,12 @@ impl Board {
             RequestBody::JoinBoard(_) if self.hosted_read_member(actor).is_some() => Err(
                 ApiError::forbidden("an administrator must grant board membership"),
             ),
+            RequestBody::LeaveBoard(_) if self.hosted_read_member(actor).is_some() => Err(
+                ApiError::forbidden("an administrator must remove board membership"),
+            ),
+            RequestBody::CreateBoard(_) if self.hosted_read_member(actor).is_some() => {
+                Err(admin_required())
+            }
             RequestBody::Backup(_) => Err(ApiError::forbidden(
                 "backup requires the local administrator",
             )),
@@ -2104,7 +2181,10 @@ impl Board {
                         member,
                     )
                     .await
-                    .map_err(|error| map_read_error(member, error, "board"))?;
+                    .map_err(|error| match error {
+                        StoreError::NotFound { what: "agent" } => map_store_error(error),
+                        error => map_read_error(member, error, "board"),
+                    })?;
                 let ids: Vec<AgentId> = page.items.iter().map(|agent| agent.id).collect();
                 let readable = self.delivery_readable(&ctx.actor, &ids).await?;
                 for agent in &mut page.items {
@@ -2888,12 +2968,8 @@ impl Board {
                 )
             }
             RequestBody::ListStatuses(params) => {
-                let board = self
-                    .store
-                    .resolve_board(&params.board)
-                    .await
-                    .map_err(map_store_error)?;
                 let member = self.hosted_read_member(&ctx.actor);
+                let board = self.resolve_read_board(&params.board, member).await?;
                 let snapshot = if let Some(member) = member {
                     self.store
                         .list_statuses_for_member(board, params.kind, member)
@@ -3207,6 +3283,13 @@ impl Board {
                                     mentions: written.value.mentions,
                                     cleared_relation: None,
                                 }),
+                                Err(
+                                    denied @ StoreError::NotFound {
+                                        what: "item" | "board",
+                                    },
+                                ) if self.hosted_read_member(&ctx.actor).is_some() => {
+                                    Err(map_store_error(denied))
+                                }
                                 Err(StoreError::NotFound { .. }) => Err(error),
                                 Err(other) => Err(map_store_error(other)),
                             }
@@ -3322,9 +3405,7 @@ impl Board {
                     self.store.list_items(query, page).await
                 }
                 .map_err(|error| match error {
-                    StoreError::NotFound {
-                        what: "item" | "status",
-                    } => map_store_error(error),
+                    StoreError::NotFound { .. } => map_store_error(error),
                     error => map_read_error(member, error, "board"),
                 })?;
                 value(&page)
@@ -3646,27 +3727,14 @@ impl Board {
                 item_updated_written(written)
             }
             RequestBody::MoveItem(params) => {
-                let item = self.item_of_kind(&params.item, params.kind).await?;
-                let detail = self
-                    .store
-                    .get_item(item)
-                    .await
-                    .map_err(map_store_error)?
-                    .value;
-                let status = self
-                    .store
-                    .resolve_status(detail.card.board_id, detail.card.kind, &params.to.status)
-                    .await
-                    .map_err(map_store_error)?;
-                let if_status = match params.if_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
+                let (item, [status, if_status]) = self
+                    .prepare_transition(
+                        &params.item,
+                        params.kind,
+                        [Some(&params.to.status), params.if_status.as_ref()],
+                    )
+                    .await?;
+                let status = status.ok_or_else(|| ApiError::internal("move status is missing"))?;
                 let position = self.position(params.to.position).await?;
                 let written = self
                     .store
@@ -3725,31 +3793,14 @@ impl Board {
                 item_board_written(written)
             }
             RequestBody::MarkDuplicate(params) => {
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
                 let canonical = self
                     .store
                     .resolve_item(&params.of)
                     .await
                     .map_err(map_store_error)?;
-                let detail = self
-                    .store
-                    .get_item(item)
-                    .await
-                    .map_err(map_store_error)?
-                    .value;
-                let if_status = match params.if_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
+                let (item, [_, if_status]) = self
+                    .prepare_transition(&params.item, None, [None, params.if_status.as_ref()])
+                    .await?;
                 let written = self
                     .store
                     .mark_duplicate(
@@ -3825,31 +3876,13 @@ impl Board {
                 })
             }
             RequestBody::ClaimItem(params) => {
-                let item = self.item_of_kind(&params.item, params.kind).await?;
-                let detail = self
-                    .store
-                    .get_item(item)
-                    .await
-                    .map_err(map_store_error)?
-                    .value;
-                let to_status = match params.to_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
-                let if_status = match params.if_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
+                let (item, [to_status, if_status]) = self
+                    .prepare_transition(
+                        &params.item,
+                        params.kind,
+                        [params.to_status.as_ref(), params.if_status.as_ref()],
+                    )
+                    .await?;
                 let owner = self
                     .target_agent(params.owner.as_ref(), &ctx.actor)
                     .await?
@@ -3882,37 +3915,13 @@ impl Board {
                 self.claim_next(ctx, params.into(), true).await
             }
             RequestBody::ReleaseItem(params) => {
-                let item = self.item_of_kind(&params.item, params.kind).await?;
-                let card = if params.to_status.is_some() || params.if_status.is_some() {
-                    Some(
-                        self.store
-                            .get_item(item)
-                            .await
-                            .map_err(map_store_error)?
-                            .value
-                            .card,
+                let (item, [to_status, if_status]) = self
+                    .prepare_transition(
+                        &params.item,
+                        params.kind,
+                        [params.to_status.as_ref(), params.if_status.as_ref()],
                     )
-                } else {
-                    None
-                };
-                let to_status = match (card.as_ref(), params.to_status.as_ref()) {
-                    (Some(card), Some(status)) => Some(
-                        self.store
-                            .resolve_status(card.board_id, card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    _ => None,
-                };
-                let if_status = match (card.as_ref(), params.if_status.as_ref()) {
-                    (Some(card), Some(status)) => Some(
-                        self.store
-                            .resolve_status(card.board_id, card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    _ => None,
-                };
+                    .await?;
                 item_transition_written(
                     self.store
                         .release_item(
@@ -3966,7 +3975,10 @@ impl Board {
                 // descendants go before the answer (#112). A writer-level
                 // replay finds its item from the delete's own event (R3-D05).
                 let deleted = if written.replayed {
-                    ReplayedDelete::FromEvent(board_store::DeletedKind::Item)
+                    written.erasure.map_or(
+                        ReplayedDelete::FromEvent(board_store::DeletedKind::Item),
+                        ReplayedDelete::Named,
+                    )
                 } else {
                     ReplayedDelete::Named(board_store::ErasureSource::Item(item))
                 };
@@ -4103,7 +4115,12 @@ impl Board {
                         .get_description_revision(item, params.revision)
                         .await
                 }
-                .map_err(|error| map_read_error(member, error, "item"))?;
+                .map_err(|error| match error {
+                    StoreError::NotFound {
+                        what: "description revision",
+                    } => map_store_error(error),
+                    error => map_read_error(member, error, "item"),
+                })?;
                 value(&revision.value)
             }
             RequestBody::PurgeDescriptionRevisions(params) => {
@@ -4131,16 +4148,19 @@ impl Board {
                     .map_err(map_store_error)?;
                 let written = self
                     .store
-                    .add_comment(
+                    .add_comment_with_options(
                         ctx,
                         item,
                         params.body,
-                        known_comment_kind(params.kind.unwrap_or(CommentKind::Comment))?,
-                        params.reply_to,
-                        Precondition {
-                            if_version: params.if_version,
-                            if_status: None,
-                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        board_store::CommentOptions {
+                            kind: known_comment_kind(params.kind.unwrap_or(CommentKind::Comment))?,
+                            reply_to: params.reply_to,
+                            precondition: Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                            mentions_members_only: params.mentions_members_only,
                         },
                     )
                     .await
@@ -4183,6 +4203,18 @@ impl Board {
                     .map_err(map_store_error)?
                 };
                 value(&comments)
+            }
+            RequestBody::GetComment(params) => {
+                let member = self.hosted_read_member(&ctx.actor);
+                let comment = if let Some(member) = member {
+                    self.store
+                        .get_comment_for_member(params.comment, member)
+                        .await
+                } else {
+                    self.store.get_comment(params.comment).await
+                }
+                .map_err(|error| map_read_error(member, error, "comment"))?;
+                value(&comment)
             }
             RequestBody::ListThread(params) => {
                 let page = page_request(params.limit, params.after)?;
@@ -4971,25 +5003,65 @@ impl Board {
         check_item_kind(item, expected)
     }
 
+    async fn prepare_transition(
+        &self,
+        item: &ItemRef,
+        kind: Option<ItemKind>,
+        statuses: [Option<&StatusRef>; 2],
+    ) -> Result<(ItemId, [Option<StatusId>; 2]), ApiError> {
+        if let Some(member) = board_store::write_scope::agent() {
+            let (detail, resolved) = self
+                .store
+                .get_item_and_statuses_for_member(item, statuses, member)
+                .await
+                .map_err(map_store_error)?;
+            let id = detail.value.card.id;
+            board_store::write_scope::record_item(item.clone(), id);
+            return Ok((check_item_kind(id, kind)?, resolved));
+        }
+        let id = self.item_of_kind(item, kind).await?;
+        let mut resolved = [None, None];
+        if statuses.iter().any(Option::is_some) {
+            let card = self
+                .store
+                .get_item(id)
+                .await
+                .map_err(map_store_error)?
+                .value
+                .card;
+            for (output, status) in resolved.iter_mut().zip(statuses) {
+                if let Some(status) = status {
+                    *output = Some(
+                        self.store
+                            .resolve_status(card.board_id, card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    );
+                }
+            }
+        }
+        Ok((id, resolved))
+    }
+
     async fn task_ref(&self, reference: &board_core::ItemRef) -> Result<TaskId, ApiError> {
-        let item = self
+        match self
             .store
             .resolve_item(reference)
             .await
-            .map_err(map_store_error)?;
-        match item {
+            .map_err(map_store_error)?
+        {
             ItemId::Task(id) => Ok(id),
             ItemId::Project(_) => Err(ApiError::invalid_request("expected a task reference")),
         }
     }
 
     async fn project_ref(&self, reference: &board_core::ItemRef) -> Result<ProjectId, ApiError> {
-        let item = self
+        match self
             .store
             .resolve_item(reference)
             .await
-            .map_err(map_store_error)?;
-        match item {
+            .map_err(map_store_error)?
+        {
             ItemId::Project(id) => Ok(id),
             ItemId::Task(_) => Err(ApiError::invalid_request(
                 "expected a project item reference",
@@ -5408,13 +5480,142 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Conflict(_) => "conflict",
         StoreError::Forbidden(_) => "forbidden",
         StoreError::LocalAdminRequired => "local_admin_required",
-        StoreError::Invalid(_) => "invalid",
+        StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
         StoreError::Internal(_) => "internal",
     }
+}
+
+fn check_item_kind(item: ItemId, expected: Option<ItemKind>) -> Result<ItemId, ApiError> {
+    if let Some(kind) = expected
+        && item.kind() != kind
+    {
+        return Err(ApiError::invalid_request(format!(
+            "expected a {} item",
+            kind.as_str()
+        )));
+    }
+    Ok(item)
+}
+
+fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
+    use board_store::write_scope::Target;
+    let item = match body {
+        RequestBody::AddMember(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::RemoveMember(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::SetMemberRole(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::UpdateBoard(params) => return Target::Board(params.board.clone()),
+        RequestBody::ReleaseBoardAlias(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::DeleteBoard(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::CreateStatus(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::UpdateStatus(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::ReorderStatuses(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::DeleteStatus(params) => return Target::AdminBoard(params.board.clone()),
+        RequestBody::CreateLabel(params) => return Target::Board(params.board.clone()),
+        RequestBody::UpdateLabel(params) => return Target::Board(params.board.clone()),
+        RequestBody::DeleteLabel(params) => return Target::Board(params.board.clone()),
+        RequestBody::WatchBoard(params) => return Target::Board(params.board.clone()),
+        RequestBody::UnwatchBoard(params) => return Target::Board(params.board.clone()),
+        RequestBody::CreateItem(params) => return Target::Board(params.board.clone()),
+        RequestBody::ClaimNextTask(params) => return Target::Board(params.board.clone()),
+        RequestBody::ClaimNextOwnedTask(params) => return Target::Board(params.board.clone()),
+        RequestBody::EditComment(params) => return Target::Comment(params.comment, None),
+        RequestBody::DeleteComment(params) | RequestBody::PurgeCommentRevisions(params) => {
+            return Target::Comment(params.comment, None);
+        }
+        RequestBody::ResolveThread(params) => return Target::Comment(params.root, params.answer),
+        RequestBody::ReopenThread(params) => return Target::Comment(params.root, None),
+        RequestBody::DeleteAttachment(params) => return Target::Attachment(params.attachment),
+        RequestBody::UpdateItem(params) => &params.item,
+        RequestBody::MoveItem(params) => &params.item,
+        RequestBody::MoveItemBoard(params) => {
+            return Target::Move(params.item.clone(), params.to_board.clone());
+        }
+        RequestBody::MarkDuplicate(params) => {
+            return Target::Relation(params.item.clone(), params.of.clone());
+        }
+        RequestBody::RelateItems(params) | RequestBody::UnrelateItems(params) => {
+            return Target::Relation(params.a.clone(), params.b.clone());
+        }
+        RequestBody::SetOwner(params) => &params.item,
+        RequestBody::SetWaiting(params) => &params.item,
+        RequestBody::ClearWaiting(params) => &params.item,
+        RequestBody::AnswerWait(params) => &params.item,
+        RequestBody::ReactivateWait(params) => &params.item,
+        RequestBody::AddSubscribers(params) => &params.item,
+        RequestBody::RemoveSubscribers(params) => &params.item,
+        RequestBody::SetSubscriptionLevel(params) => &params.item,
+        RequestBody::ClaimItem(params) => &params.item,
+        RequestBody::ReleaseItem(params) => &params.item,
+        RequestBody::HeartbeatItem(params) => &params.item,
+        RequestBody::DeleteItem(params) => &params.item,
+        RequestBody::PurgeDescriptionRevisions(params) => &params.item,
+        RequestBody::AddComment(params) => {
+            return Target::Item(params.item.clone(), params.reply_to);
+        }
+        RequestBody::React(params) | RequestBody::Unreact(params) => {
+            return Target::Item(params.item.clone(), params.comment);
+        }
+        RequestBody::DaemonStatus(_)
+        | RequestBody::Shutdown(_)
+        | RequestBody::RegisterAgent(_)
+        | RequestBody::Whoami(_)
+        | RequestBody::GetAgent(_)
+        | RequestBody::GetPresence(_)
+        | RequestBody::ListAgents(_)
+        | RequestBody::UpdateAgent(_)
+        | RequestBody::RepointFleetChannel(_)
+        | RequestBody::RotateAgentToken(_)
+        | RequestBody::DisableAgent(_)
+        | RequestBody::CreateBoard(_)
+        | RequestBody::JoinBoard(_)
+        | RequestBody::LeaveBoard(_)
+        | RequestBody::ListBoards(_)
+        | RequestBody::GetBoard(_)
+        | RequestBody::GetItem(_)
+        | RequestBody::ListComments(_)
+        | RequestBody::GetComment(_)
+        | RequestBody::ListBoardWatches(_)
+        | RequestBody::ListMembers(_)
+        | RequestBody::ListStatuses(_)
+        | RequestBody::ListLabels(_)
+        | RequestBody::ListItems(_)
+        | RequestBody::FindItems(_)
+        | RequestBody::MentionsOf(_)
+        | RequestBody::GetUnifiedColumn(_)
+        | RequestBody::ParseFilter(_)
+        | RequestBody::QueryItems(_)
+        | RequestBody::FacetCounts(_)
+        | RequestBody::Stats(_)
+        | RequestBody::GetBoardView(_)
+        | RequestBody::GetWait(_)
+        | RequestBody::ItemHistory(_)
+        | RequestBody::Activity(_)
+        | RequestBody::GetDescriptionRevision(_)
+        | RequestBody::ListThread(_)
+        | RequestBody::ListCommentRevisions(_)
+        | RequestBody::ListReactions(_)
+        | RequestBody::ListAttachments(_)
+        | RequestBody::GetAttachment(_)
+        | RequestBody::Backup(_)
+        | RequestBody::EventsAfter(_)
+        | RequestBody::SendMessage(_)
+        | RequestBody::ListInbox(_)
+        | RequestBody::ReadMessages(_)
+        | RequestBody::MarkRead(_)
+        | RequestBody::InboxCounts(_)
+        | RequestBody::InboxAfter(_)
+        | RequestBody::GetSettings(_)
+        | RequestBody::SetSettings(_)
+        | RequestBody::TestDelivery(_)
+        | RequestBody::DeliveryReport(_)
+        | RequestBody::InboxHook(_)
+        | RequestBody::AckInboxHook(_) => return Target::Global,
+    };
+    Target::Item(item.clone(), None)
 }
 
 fn map_hosted_read_error(error: StoreError, what: &'static str) -> ApiError {
@@ -5435,16 +5636,6 @@ fn map_read_error(member: Option<AgentId>, error: StoreError, what: &'static str
     }
 }
 
-fn check_item_kind(item: ItemId, expected: Option<ItemKind>) -> Result<ItemId, ApiError> {
-    match expected {
-        Some(kind) if item.kind() != kind => Err(ApiError::invalid_request(format!(
-            "expected a {} item",
-            kind.as_str()
-        ))),
-        _ => Ok(item),
-    }
-}
-
 /// Maps a storage failure to the stable protocol error taxonomy.
 pub fn map_store_error(error: StoreError) -> ApiError {
     match error {
@@ -5459,6 +5650,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         ),
         StoreError::LocalAdminRequired => admin_required(),
         StoreError::Invalid(message) => ApiError::invalid_request(message),
+        StoreError::TokenInText { field } => ApiError::token_in_text(field),
         StoreError::SnapshotRequired => {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }
@@ -5854,6 +6046,7 @@ fn restored<T: serde::de::DeserializeOwned>(stored: StoredResult) -> Result<Writ
         ApiError::internal("stored result could not be decoded")
     })?;
     Ok(Written {
+        erasure: stored.erasure,
         value: decoded,
         events: Vec::new(),
         cursor: stored.cursor,

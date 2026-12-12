@@ -646,6 +646,7 @@ pub async fn comment_delete_contract(store: Arc<dyn Store>) -> CaseResult {
         .ok_or(StoreError::NotFound { what: "tombstone" })?;
     assert!(listed.is_deleted());
     assert_eq!(listed.reactions, Vec::new());
+    assert_eq!(&store.get_comment(secret.id).await?, listed);
     assert!(!text_of(&page)?.contains(SECRET));
 
     // An edit or a reaction on a tombstone conflicts; a second delete is a no-op.
@@ -688,6 +689,11 @@ pub async fn comment_delete_contract(store: Arc<dyn Store>) -> CaseResult {
         Some(root.id),
     )
     .await?;
+    assert_eq!(store.get_comment(first.id).await?, first);
+    assert!(matches!(
+        store.get_comment(board_core::CommentId::new()).await,
+        Err(StoreError::NotFound { what: "comment" })
+    ));
     store
         .delete_comment(&at(admin.clone(), 133), root.id)
         .await?;
@@ -924,6 +930,15 @@ pub async fn comment_reactions_contract(store: Arc<dyn Store>) -> CaseResult {
     // Reads: the summary per name, oldest reactor first.
     let summary = store.list_reactions(target).await?.value;
     let reference = board_core::ItemRef::Id(item.id);
+    let wrong_reference = board_core::ItemRef::Id(other.id);
+    for id in [comment.id, board_core::CommentId::new()] {
+        assert!(matches!(
+            store
+                .list_reactions_for_member(&wrong_reference, Some(id), author_id)
+                .await,
+            Err(StoreError::NotFound { what: "item" })
+        ));
+    }
     assert_eq!(
         store
             .list_reactions_for_member(&reference, Some(comment.id), author_id)

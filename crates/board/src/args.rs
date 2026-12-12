@@ -1261,6 +1261,9 @@ pub(crate) enum Comment {
         /// Add the comment only if the item is still at this version.
         #[arg(long)]
         if_version: Option<u64>,
+        /// Allow mention notices and automatic subscriptions only for board members.
+        #[arg(long)]
+        mentions_members_only: bool,
         /// Accepted for compatibility with existing scripts and hidden from
         /// help: it still sends `kind: progress`, which nothing shows.
         #[arg(long, hide = true)]
@@ -1277,6 +1280,8 @@ pub(crate) enum Comment {
         #[command(flatten)]
         page: Page,
     },
+    /// Show one comment by its exact ID.
+    Show { comment: CommentId },
     /// Resolve one comment thread.
     Resolve {
         root: CommentId,
