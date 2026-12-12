@@ -126,26 +126,27 @@ export interface PendingDrop {
   to: string;
 }
 
-export function DropMessage(props: { drop: PendingDrop; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
+export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
   const [message, setMessage] = createSignal("");
   // A move message typed and not sent asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a move message", () => message().trim() !== ""));
   let text: HTMLTextAreaElement | undefined;
-  onMount(() => text?.focus());
+  createEffect(() => { if (!props.hidden) text?.focus(); });
   return (
-    <div class="dialog-backdrop">
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
       <form
         ref={countEdits}
         class="dialog"
         role="dialog"
-        aria-modal="true"
+        aria-modal={props.hidden ? undefined : "true"}
         aria-labelledby="drop-message-title"
         data-testid="drop-message"
         onSubmit={(e) => {
           e.preventDefault();
-          props.confirm(message());
+          if (!props.hidden) props.confirm(message());
         }}
         onKeyDown={(e) => {
+          if (props.hidden) return;
           if (e.key === "Escape") {
             e.preventDefault();
             props.cancel();
@@ -306,6 +307,7 @@ export function BoardView(props: {
     kind,
     presence,
     get selfJoinAllowed() { return selfJoinAllowed(); },
+    unavailable,
     create: (status) => openCreate(status),
     pickPriority: (id, anchor) => picker.pick("priority", ctx, id, anchor),
     rpc: props.client.rpc,
@@ -331,8 +333,8 @@ export function BoardView(props: {
     },
   };
 
-  const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status));
-  onCleanup(propertyShortcuts(picker, (id) => (store.card(id) ? ctx : undefined)));
+  const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
+  onCleanup(propertyShortcuts(picker, (id) => (!unavailable() && store.card(id) ? ctx : undefined)));
 
   const fail = (e: unknown): void => {
     if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
@@ -692,6 +694,7 @@ export function BoardView(props: {
   };
 
   const drop = (task: string, status: string, index: number): void => {
+    if (unavailable()) return;
     const card = store.card(task);
     const label = card ? `${ctx.slug()}#${card.number}` : kind === "project" ? "Project" : "Task";
     let position: Position;
@@ -748,7 +751,7 @@ export function BoardView(props: {
       ids: (status) => ctx.ids(status),
       statuses: () => shownStatuses().map((s) => s.id),
       // Moves need membership: a known non-member joins first.
-      canDrag: (task) => !listKey() && !store.isPending(task) && store.member !== false,
+      canDrag: (task) => !unavailable() && !listKey() && !store.isPending(task) && store.member !== false,
       drop,
       label: (task) => {
         const card = store.card(task);
@@ -1299,9 +1302,10 @@ export function BoardView(props: {
           />
         )}
       </Show>
-      <Show when={!unavailable() && creating()}>
+      <Show when={creating()}>
         {(open) => (
           <CreateItemForm
+            hidden={unavailable()}
             kind={kind}
             statuses={createStatuses()}
             preset={open().preset}
@@ -1331,9 +1335,10 @@ export function BoardView(props: {
           />
         )}
       </Show>
-      <Show when={!unavailable() && pendingDrop()}>
+      <Show when={pendingDrop()}>
         {(drop) => (
           <DropMessage
+            hidden={unavailable()}
             drop={drop()}
             cancel={() => setPendingDrop(null)}
             confirm={(message) => {

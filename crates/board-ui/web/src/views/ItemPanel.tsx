@@ -289,7 +289,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const requiresGrant = !allowsBoardSelfJoin(props.features);
   const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
   const ref = `${props.boardId}#${props.number}`;
-  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant });
+  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: () => !!props.hidden });
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
   /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
@@ -401,6 +401,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     track();
     return requiresGrant && errorCode(controller.loadError) === "not_found";
   };
+  const blocked = (): boolean => !!props.hidden || unavailable();
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
@@ -534,6 +535,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
   /** Runs a write with the busy flag and error reporting. */
   const write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>): Promise<boolean> => {
+    if (blocked()) return Promise.resolve(false);
     const mark = props.membershipMark();
     setNotice(null);
     busy(true);
@@ -817,7 +819,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const title = <Title card={c()} controller={controller} track={track} write={write} directory={directory} namer={namer} />;
               /** A project's page: its own chunk adds tabs and gutter sections around this body. */
               const projectPage = (): boolean => page() && c().kind === "project";
-              const fields = <Fields lead={projectPage} card={c()} props={props} controller={controller} track={track} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
+              const fields = <Fields lead={projectPage} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
                   <WaitingShell
@@ -967,11 +969,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Match>
         </Switch>
       </div>
-      <Show when={moving() && !props.hidden && !unavailable() ? card() : null}>
+      <Show when={moving() ? card() : null}>
         {(c) => (
           // On the body, above the panel (its own stacking context), like the other dialogs.
           <Portal>
             <LazyMoveBoardDialog
+              hidden={blocked()}
               rpc={props.rpc}
               features={props.features}
               card={c}
@@ -1006,7 +1009,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Portal>
         )}
       </Show>
-      <Show when={!props.hidden && !unavailable() && previewShown()}>
+      <Show when={!blocked() && previewShown()}>
         {(shown) => (
           <AttachmentPreview
             env={attachEnv}
@@ -1146,13 +1149,13 @@ const PANEL_WHAT: Record<PropertyKind, string> = {
   parent: "set the parent",
 };
 
-function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
   const [busy, setBusy] = createSignal(false);
   /** A reload's read is in flight: nothing may start a page or a write. */
   const frozen = (): boolean => {
     p.track();
-    return p.controller.reloading;
+    return p.blocked() || p.controller.reloading;
   };
   const card = (): ItemCard => {
     p.track();
@@ -1197,6 +1200,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   const confirmSteal =
     (to: string | null) =>
     (ask: StealAsk): Promise<boolean> => {
+      if (p.blocked()) return Promise.resolve(false);
       if (picker) picker.value = card().owner?.id ?? "";
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
@@ -1384,6 +1388,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   });
   /** A queued write, with the busy flag (the selects wait while it is in flight). */
   const busyWhile = async <T,>(run: () => Promise<T>): Promise<T> => {
+    if (p.blocked()) throw new Error("This item is unavailable.");
     setBusy(true);
     try {
       return await run();
@@ -1397,9 +1402,11 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     busyWhile(() => props.rpc("update_item", { item: card().id, ...params, if_version: version }, undefined, { idempotency_key: newIdempotencyKey() })).then((result) => result.item);
   /** A select's or `I`'s pick, through the pickers' queue (its chunk loads on first use). */
   const queuePick = (prop: "priority" | "owner", value: string | null): void => {
+    if (p.blocked()) return;
     const sync = prop === "priority" ? syncPriority : syncOwner;
     void loadPropertyMenu().then(
       (mod) => {
+        if (p.blocked()) return;
         if (value === mod.shown(target, prop)) return sync();
         const send = target.write[prop] as (value: string | null, version: number, fresh?: ItemCard) => Promise<ItemCard | void>;
         void mod.pick(target, prop, (version, fresh) => send(value, version, fresh), value);
@@ -1431,6 +1438,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     slugOf: (board) => (board === props.boardId ? props.slug() : props.boardSlug?.(board)),
     rpc: props.rpc,
     self: props.self,
+    unavailable: p.blocked,
     // Through the item's notice (`itemNotice`): a "moved to another board" one shows in the panel that follows the task.
     notify: (text) => itemNotice(card().id, redactText(text)),
     report: (error, prop) => p.report(PANEL_WHAT[prop], error),
@@ -1449,15 +1457,22 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  onCleanup(
-    setPanelSurface({
+  createEffect(on(p.blocked, (blocked) => {
+    if (blocked) {
+      opening += 1;
+      setMenu(null);
+      setDueOpen(false);
+      answerSteal(false);
+      return;
+    }
+    onCleanup(setPanelSurface({
       open: openMenu,
       assignMe: () => {
         if (props.self !== null && !frozen()) setOwner(props.self);
       },
       contains: (node) => fields?.closest("aside")?.contains(node) === true,
-    }),
-  );
+    }));
+  }));
   const statusInfo = (): { category: StatusCategory } | undefined => {
     p.track();
     return controller.status(card().status_id);

@@ -10,7 +10,7 @@
 // closes the innermost layer only. A layer tells its contents its id
 // (`LayerContext`), so any popover opened inside one (a Select or Combobox
 // in a small form) is its child without the caller wiring it.
-import { createEffect, createSignal, onCleanup, Show, useContext, type JSX } from "solid-js";
+import { createContext, createEffect, createSignal, onCleanup, Show, useContext, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { uid } from "./ids";
 import { LayerContext, parents, within } from "./layers";
@@ -74,9 +74,18 @@ export function wrapTab(e: KeyboardEvent, dialog: HTMLElement, selector = FOCUSA
   }
 }
 
+/** Dismiss portaled popovers when the dialog that owns them is hidden. */
+export const HiddenDialog = createContext<() => boolean>();
+
 export function Popover(props: PopoverProps): JSX.Element {
+  const hidden = useContext(HiddenDialog);
+  if (hidden !== undefined) {
+    createEffect(() => {
+      if (hidden() && props.open) props.onClose("outside");
+    });
+  }
   return (
-    <Show when={props.open}>
+    <Show when={props.open && !hidden?.()}>
       <Layer {...props} />
     </Show>
   );

@@ -55,6 +55,8 @@ export interface ItemControllerOptions {
   attachments?: AttachmentTransport;
   /** Hosted item reads use the same not_found for a missing item and a missing board grant. */
   requiresGrant?: boolean;
+  /** The containing board is unavailable, even if the item has not been read again. */
+  writesBlocked?: () => boolean;
   /** Override page sizes (default: 50/100 for tasks, 100/200 for projects). */
   commentPage?: number;
   historyPage?: number;
@@ -364,6 +366,7 @@ export class ItemController {
   private uploading = 0;
   private failedLoad: unknown = null;
   private readonly requiresGrant: boolean;
+  private readonly writesBlocked: (() => boolean) | undefined;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
   private depsRefresh: "idle" | "running" | "again" = "idle";
   /**
@@ -399,6 +402,7 @@ export class ItemController {
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.transport = options.attachments;
     this.requiresGrant = options.requiresGrant ?? false;
+    this.writesBlocked = options.writesBlocked;
     this.commentPage = options.commentPage;
     this.historyPage = options.historyPage;
   }
@@ -941,12 +945,13 @@ export class ItemController {
       // Never sent from a pending reload: wait for it to settle; if it adopted
       // a new timeline, the user reviews the current text first.
       if (this.reloadPending) await this.reloadSettled;
+      if (this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad };
       if (base.timeline !== this.timelineCount) {
         if (this.store.textStale) await this.repull();
         return { ok: false, conflict: true, reason: "reloaded" };
       }
       const id = this.store.id;
-      if (this.disposed || id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
+      if (this.disposed || id === null || this.writesBlocked?.()) return { ok: false, conflict: false, error: new Error("the item is closed") };
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, description: draft, if_version: version });
@@ -961,7 +966,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.disposed) return { ok: false, conflict: false, error };
+        if (this.disposed || this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         if (this.store.description !== base.text || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
         version = this.store.descriptionVersion;
@@ -988,9 +993,10 @@ export class ItemController {
     let version = base.version;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (this.reloadPending) await this.reloadSettled;
+      if (this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad };
       if (base.timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
       const id = this.store.id;
-      if (this.disposed || id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
+      if (this.disposed || id === null || this.writesBlocked?.()) return { ok: false, conflict: false, error: new Error("the item is closed") };
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, title: draft, if_version: version });
@@ -1005,7 +1011,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.disposed) return { ok: false, conflict: false, error };
+        if (this.disposed || this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         const card = this.store.card;
         if (card === null || card.title !== base.title || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
@@ -1609,7 +1615,7 @@ export class ItemController {
   /** The item to write to; refuses while the panel is closed or a reload is pending. */
   private requireId(): string {
     const id = this.store.id;
-    if (this.disposed || this.failedLoad !== null || id === null) throw new Error("the item is closed");
+    if (this.disposed || this.failedLoad !== null || id === null || this.writesBlocked?.()) throw new Error("the item is closed");
     if (this.reloadPending) throw new ReloadPendingError();
     return id;
   }

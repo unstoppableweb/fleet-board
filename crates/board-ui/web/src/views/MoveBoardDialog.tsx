@@ -14,8 +14,8 @@
 // Select, TextArea, Notice and Button. Focus stays inside (Tab wraps; a
 // Select's menu is its own layer), Escape closes it (not while the move is in
 // flight; an open menu closes first), and focus goes back to what opened it.
-import { wrapTab } from "../ui/Popover";
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
+import { HiddenDialog, wrapTab } from "../ui/Popover";
+import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, BoardSummary, ItemCard, Label, LabelId, MoveItemBoardResult, Rpc, Status, StatusCategory } from "../api/types";
 import { allMembers, allProjects, hasMemberBoards, isMember, memberBoards, mapLabels, mapStatus, pickableStatuses, pool, previewJoins, previewQuota, sourceLabels, statusParam, type Person } from "../moveBoard";
@@ -32,6 +32,7 @@ import "../ui/dialog.css";
 import "../styles/move-board.css";
 
 export interface MoveBoardDialogProps {
+  hidden?: boolean;
   rpc: Rpc;
   /** The daemon's manifest features: with `MEMBER_BOARDS_FEATURE` the boards come from one member-filtered read. */
   features?: readonly string[] | undefined;
@@ -98,7 +99,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   let dialog: HTMLFormElement | undefined;
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // Focus starts on the board picker (the kit Select's trigger).
-  onMount(() => dialog?.querySelector<HTMLButtonElement>('[data-testid="move-board-target"]')?.focus());
+  createEffect(() => { if (!props.hidden) dialog?.querySelector<HTMLButtonElement>('[data-testid="move-board-target"]')?.focus(); });
   onCleanup(() => opener?.focus());
 
   /**
@@ -235,7 +236,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   /** Whether the preview shows a refusal (the move cannot be sent as chosen). */
   const refused = (): boolean => children() > 0 || statusRefused() !== undefined || keyTaken() !== undefined || joins()?.overLimit === true || quota()?.over === true;
   const slug = (): string => target()?.board.slug ?? boards()?.find((b) => b.id === choice())?.slug ?? "";
-  const canMove = (): boolean => target() !== null && !refused() && !busy();
+  const canMove = (): boolean => !props.hidden && target() !== null && !refused() && !busy();
 
   const submit = (): void => {
     const t = target();
@@ -272,6 +273,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   };
 
   const onKeyDown = (e: KeyboardEvent): void => {
+    if (props.hidden) return;
     if (e.key === "Escape") {
       // The panel closes on Escape; here it only closes the dialog (not while the move runs).
       e.preventDefault();
@@ -294,15 +296,17 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   const projectOptions = (): SelectOption[] => [{ value: "", label: "No project" }, ...(target()?.projects ?? []).map((option) => ({ value: option.id, label: redactText(`#${option.number} ${option.title}`) }))];
 
   return (
-    <>
+    <HiddenDialog.Provider value={() => !!props.hidden}>
       {/* The kit's scrim and dialog surface (ConfirmDialog's); a press on the scrim keeps focus and the input. */}
-      <div class="ui-scrim" onPointerDown={(e) => e.preventDefault()} />
+      <div class="ui-scrim" hidden={props.hidden} onPointerDown={(e) => e.preventDefault()} />
       <form
         ref={dialog}
         class="ui-dialog move-board-dialog"
+        hidden={props.hidden}
+        inert={props.hidden}
         tabindex={-1}
         role="dialog"
-        aria-modal="true"
+        aria-modal={props.hidden ? undefined : "true"}
         aria-labelledby="move-board-title"
         data-testid="move-board"
         data-target={slug()}
@@ -456,7 +460,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
           </Button>
         </div>
       </form>
-    </>
+    </HiddenDialog.Provider>
   );
 }
 
