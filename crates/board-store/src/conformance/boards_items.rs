@@ -8,8 +8,8 @@ use super::{
 use crate::InboxFilter;
 use board_core::input::{LabelPatch, MarkDuplicate, NewLabel, NewStatus};
 use board_core::{
-    BoardRole, BoardWatchLevel, Instructions, ItemKind, LabelAppliesTo, LabelName, LabelRef,
-    StatusMessage, Topic,
+    AgentLookup, BoardId, BoardRole, BoardWatchLevel, Instructions, ItemId, ItemKind, ItemRef,
+    LabelAppliesTo, LabelName, LabelRef, StatusMessage, TaskId, Topic,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -46,6 +46,14 @@ async fn active_admin_count(
         }
     }
     Ok(active_admins)
+}
+
+async fn has_member(store: &dyn Store, board: BoardId, agent: AgentId) -> CaseResult<bool> {
+    match store.get_board_for_member(board, agent).await {
+        Ok(_) => Ok(true),
+        Err(StoreError::NotFound { what: "board" }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 fn project_id(item: board_core::ItemId) -> CaseResult<board_core::ProjectId> {
     match item {
@@ -204,6 +212,14 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
         .await?;
     assert_eq!((switched.value.subscriber_ids).len(), 0);
     store.leave_board(&ctx, board).await?;
+    assert!(
+        !store
+            .list_members(board, PageRequest::first())
+            .await?
+            .items
+            .iter()
+            .any(|member| Some(member.agent.id) == ctx.actor.id())
+    );
     assert_eq!(
         store
             .get_item(item.id)
@@ -262,6 +278,453 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
             .await,
         Err(StoreError::Invalid(_))
     ));
+    Box::pin(member_scoped_reads(&store)).await
+}
+
+fn assert_opaque<T>(result: &CaseResult<T>, what: &'static str) {
+    assert_eq!(result.as_ref().err(), Some(&StoreError::NotFound { what }));
+}
+
+async fn assert_scoped_reads_denied(
+    store: &dyn Store,
+    board: BoardId,
+    item: &ItemRef,
+    member: AgentId,
+) {
+    assert_opaque(&store.get_board_for_member(board, member).await, "board");
+    assert_opaque(&store.get_item_for_member(item, member).await, "item");
+    for newest_first in [false, true] {
+        assert_opaque(
+            &store
+                .list_comments_for_member(item, PageRequest::first(), newest_first, member)
+                .await,
+            "item",
+        );
+    }
+}
+
+async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    let source = make_board(store, "scoped-source", 10).await?.board.id;
+    let target = make_board(store, "scoped-target", 11).await?.board.id;
+    let admin = context(store.as_ref(), 12).await?;
+    let input = item_input(
+        source,
+        None,
+        "Scoped task",
+        Position::Bottom,
+        None,
+        Some("scoped-key"),
+    )?;
+    let fingerprint = |byte| Some(Fingerprint::from_bytes([byte; 32]));
+    let item = store
+        .create_item(&admin, input.clone(), fingerprint(1))
+        .await?
+        .value
+        .item;
+    let item_ref = ItemRef::Id(item.id);
+    let reader = context_as(store.as_ref(), "scoped-reader", 13).await?;
+    let member = id(&reader)?;
+    assert_scoped_reads_denied(store.as_ref(), source, &item_ref, member).await;
+    for reference in ["scoped-source#999", "scoped-source/missing"] {
+        let missing = reference.parse()?;
+        assert_scoped_reads_denied(store.as_ref(), source, &missing, member).await;
+    }
+    store
+        .add_member(&admin, source, AgentLookup::Id(member), None)
+        .await?;
+    let subscriber = id(&context_as(store.as_ref(), "scoped-subscriber", 13).await?)?;
+    assert!(!store.admin_grants_only());
+    store.set_admin_grants_only(true);
+    assert!(store.admin_grants_only());
+    let no_change = store.head().await?;
+    let join = store.join_board(&reader, target);
+    let leave = store.leave_board(&reader, source);
+    for result in [
+        run(member, "join_board", Target::Global, join)
+            .await
+            .map(drop),
+        run(member, "leave_board", Target::Global, leave)
+            .await
+            .map(drop),
+    ] {
+        assert!(matches!(
+            result,
+            Err(StoreError::Forbidden(
+                crate::ForbiddenReason::MembershipGrantRequired
+            ))
+        ));
+    }
+    assert!(matches!(
+        run(
+            member,
+            "create_board",
+            Target::Global,
+            store.create_board(&reader, super::board_input("refused-board", None)?)
+        )
+        .await,
+        Err(StoreError::LocalAdminRequired)
+    ));
+    assert!(matches!(
+        store.resolve_board(&"refused-board".parse()?).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert_eq!(store.head().await?, no_change);
+    assert!(!has_member(store.as_ref(), target, member).await?);
+    assert!(has_member(store.as_ref(), source, member).await?);
+    let subscribe = |ctx| {
+        store.add_subscribers(
+            ctx,
+            item.id,
+            vec![subscriber],
+            None,
+            Precondition::default(),
+        )
+    };
+    let item_target = || Target::Item(item_ref.clone(), None);
+    let denied = run(member, "add_subscribers", item_target(), subscribe(&reader)).await;
+    assert_admin_required(&denied, source);
+    assert!(!has_member(store.as_ref(), source, subscriber).await?);
+    run(
+        id(&admin)?,
+        "add_subscribers",
+        item_target(),
+        subscribe(&admin),
+    )
+    .await?;
+    assert!(has_member(store.as_ref(), source, subscriber).await?);
+    store.set_admin_grants_only(false);
+    assert!(
+        store
+            .join_board(&reader, target)
+            .await?
+            .events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::MemberJoined { .. }))
+    );
+    store.leave_board(&reader, target).await?;
+    assert!(!has_member(store.as_ref(), target, member).await?);
+
+    let board = store.get_board_for_member(source, member).await?;
+    assert_eq!(board.value.board.id, source);
+    let detail = store.get_item_for_member(&item_ref, member).await?;
+    assert_eq!(detail.value.card.id, item.id);
+    assert_eq!(detail.value.card.board_id, source);
+
+    let mut comments = Vec::new();
+    for (text, time) in [("First comment", 14), ("Second comment", 15)] {
+        let ctx = context(store.as_ref(), time).await?;
+        let comment = store
+            .add_comment(
+                &ctx,
+                item.id,
+                CommentBody::parse(text)?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        comments.push(comment.value.comment.id);
+    }
+    let missing_item = ItemRef::Id(ItemId::from(TaskId::new()));
+    assert!(matches!(
+        store.get_item_for_member(&missing_item, member).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.get_board_for_member(BoardId::new(), member).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    let page_for =
+        |reference, page, newest| store.list_comments_for_member(reference, page, newest, member);
+    let mut continuations = Vec::new();
+    for (newest_first, order) in [(false, [0, 1]), (true, [1, 0])] {
+        let first = page_for(&item_ref, PageRequest::new(Some(1), None)?, newest_first).await?;
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].id, comments[order[0]]);
+        assert!(first.next.is_some());
+        let continuation = PageRequest::new(Some(1), first.next)?;
+        let second = page_for(&item_ref, continuation.clone(), newest_first).await?;
+        continuations.push((newest_first, continuation));
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].id, comments[order[1]]);
+        assert!(second.next.is_none());
+        assert!(matches!(
+            page_for(&missing_item, PageRequest::first(), newest_first).await,
+            Err(StoreError::NotFound { .. })
+        ));
+    }
+
+    let mut keyed = reader.clone();
+    keyed.idempotency = Some(crate::Idempotency {
+        key: "scoped-update".parse()?,
+        method: "update_item".into(),
+        fingerprint: Fingerprint::from_bytes([3; 32]),
+    });
+    let update = || {
+        store.update_item(
+            &keyed,
+            item.id,
+            ItemPatch::default(),
+            Precondition::default(),
+        )
+    };
+    update().await?;
+    let admin = context(store.as_ref(), 16).await?;
+    store
+        .remove_member(&admin, source, AgentLookup::Id(member), false)
+        .await?;
+    store.set_admin_grants_only(true);
+    assert!(matches!(update().await, Err(StoreError::Internal(_))));
+    assert!(matches!(
+        store.lookup_scoped_idempotency(&keyed).await,
+        Err(StoreError::Internal(_))
+    ));
+    assert!(matches!(
+        store
+            .lookup_idempotency(
+                member,
+                &"scoped-update".parse()?,
+                "update_item",
+                &Fingerprint::from_bytes([3; 32]),
+                keyed.now
+            )
+            .await,
+        Err(StoreError::Internal(_))
+    ));
+    store.set_admin_grants_only(false);
+    assert_scoped_reads_denied(store.as_ref(), source, &item_ref, member).await;
+    for (newest_first, page) in &continuations {
+        assert_opaque(
+            &page_for(&item_ref, page.clone(), *newest_first).await,
+            "item",
+        );
+    }
+
+    let admin = context(store.as_ref(), 17).await?;
+    store
+        .add_member(&admin, source, AgentLookup::Id(member), None)
+        .await?;
+    let before_move = store.get_item_for_member(&item_ref, member).await?;
+    let admin = context(store.as_ref(), 18).await?;
+    let lookup = AgentLookup::Id(member);
+    let local = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..admin.clone()
+    };
+    store
+        .set_member_role(&local, source, lookup.clone(), BoardRole::Admin)
+        .await?;
+    store
+        .add_member(&local, target, lookup.clone(), Some(BoardRole::Admin))
+        .await?;
+    let mut retry = reader.clone();
+    retry.idempotency = Some(crate::Idempotency {
+        key: "cross-board-replay".parse()?,
+        method: "move_item_board".into(),
+        fingerprint: Fingerprint::from_bytes([4; 32]),
+    });
+    let move_item = || {
+        store.move_item_board(
+            &retry,
+            item.id,
+            target,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+    };
+    store.set_admin_grants_only(true);
+    run(
+        member,
+        "move_item_board",
+        Target::Move(item_ref.clone(), board_core::BoardRef::Id(target)),
+        async {
+            assert!(store.lookup_scoped_idempotency(&retry).await?.is_none());
+            assert!(!has_member(store.as_ref(), target, subscriber).await?);
+            assert!(!move_item().await?.replayed);
+            assert!(has_member(store.as_ref(), target, subscriber).await?);
+            assert!(move_item().await?.replayed);
+            for board in [source, target] {
+                store
+                    .set_member_role(&local, board, lookup.clone(), BoardRole::Member)
+                    .await?;
+                assert_admin_required(&store.lookup_scoped_idempotency(&retry).await, board);
+                assert_admin_required(&move_item().await, board);
+                store
+                    .set_member_role(&local, board, lookup.clone(), BoardRole::Admin)
+                    .await?;
+            }
+            Ok::<_, StoreError>(())
+        },
+    )
+    .await?;
+    store.remove_member(&local, target, lookup, false).await?;
+    store.set_admin_grants_only(false);
+    store
+        .update_item(
+            &admin,
+            item.id,
+            ItemPatch {
+                title: Some("Private after move".parse()?),
+                ..ItemPatch::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store.set_admin_grants_only(true);
+    for name in ["Queued", "Absent"] {
+        let status = name.parse()?;
+        let lookup = store.resolve_status(before_move.value.card.board_id, ItemKind::Task, &status);
+        assert_opaque(
+            &run(
+                member,
+                "move_item",
+                Target::Item(item_ref.clone(), None),
+                lookup,
+            )
+            .await,
+            "item",
+        );
+    }
+    for byte in [1, 2] {
+        let retry = store.create_item(&reader, input.clone(), fingerprint(byte));
+        let scope = Target::Board(board_core::BoardRef::Id(source));
+        assert_opaque(&run(member, "create_item", scope, retry).await, "item");
+    }
+    store.set_admin_grants_only(false);
+    assert_scoped_reads_denied(store.as_ref(), target, &item_ref, member).await;
+    for (newest_first, page) in continuations {
+        assert_opaque(&page_for(&item_ref, page, newest_first).await, "item");
+    }
+    let aliases = [
+        format!("scoped-source#{}", item.number).parse()?,
+        "scoped-source/scoped-key".parse()?,
+    ];
+    for alias in &aliases {
+        assert_scoped_reads_denied(store.as_ref(), target, alias, member).await;
+    }
+
+    let admin = context(store.as_ref(), 19).await?;
+    store
+        .add_member(&admin, target, AgentLookup::Id(member), None)
+        .await?;
+    for alias in &aliases {
+        let detail = store.get_item_for_member(alias, member).await?;
+        assert_eq!(detail.value.card.id, item.id);
+        for newest_first in [false, true] {
+            let page = page_for(alias, PageRequest::first(), newest_first).await?;
+            assert_eq!(page.items.len(), comments.len());
+        }
+    }
+    store
+        .remove_member(&admin, source, AgentLookup::Id(member), false)
+        .await?;
+    let detail = store.get_item_for_member(&item_ref, member).await?;
+    assert_eq!(detail.value.card.board_id, target);
+    for alias in &aliases {
+        assert_scoped_reads_denied(store.as_ref(), source, alias, member).await;
+    }
+    Box::pin(scoped_item_relations(store, source, target, &admin, member)).await
+}
+
+async fn scoped_item_relations(
+    store: &Arc<dyn Store>,
+    source: BoardId,
+    target: BoardId,
+    admin: &WriteCtx,
+    member: AgentId,
+) -> CaseResult {
+    let create = |board, title, time| make_item(store, board, None, title, time);
+    let visible = create(target, "Visible endpoint", 20).await?.item.id;
+    let another_visible = create(target, "Visible duplicate", 21).await?.item.id;
+    let private = create(source, "Private endpoint", 22).await?.item.id;
+    let reverse_private = create(source, "Private dependent", 23).await?.item.id;
+    let update_dep = |dependency| ItemPatch {
+        add_dependencies: vec![dependency],
+        ..ItemPatch::default()
+    };
+    let task = |item| match item {
+        ItemId::Task(task) => Ok(task),
+        ItemId::Project(_) => Err(StoreError::Internal("expected a task".into())),
+    };
+    for (item, dependency) in [(visible, private), (reverse_private, visible)] {
+        store
+            .update_item(
+                admin,
+                item,
+                update_dep(task(dependency)?),
+                Precondition::default(),
+            )
+            .await?;
+    }
+    store.relate_items(admin, visible, private).await?;
+    let duplicate = MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: Precondition::default(),
+    };
+    for (item, canonical) in [(reverse_private, visible), (another_visible, private)] {
+        store
+            .mark_duplicate(admin, item, canonical, duplicate.clone())
+            .await?;
+    }
+
+    store
+        .add_member(admin, source, AgentLookup::Id(member), None)
+        .await?;
+    let visible_ref = ItemRef::Id(visible);
+    let duplicate_ref = ItemRef::Id(another_visible);
+    let get = |item| store.get_item_for_member(item, member);
+    let snapshot = get(&visible_ref).await?.value;
+    assert_eq!(
+        (
+            snapshot.dependencies[0].id,
+            snapshot.dependents[0].id,
+            snapshot.relations.related[0].id,
+            snapshot.relations.duplicates[0].id,
+            snapshot.card.dep_count,
+            snapshot.card.open_deps,
+        ),
+        (
+            task(private)?,
+            task(reverse_private)?,
+            private,
+            reverse_private,
+            Some(1),
+            Some(1)
+        ),
+    );
+    let duplicate = get(&duplicate_ref).await?.value;
+    assert_eq!(
+        duplicate.card.duplicate_of.map(|item| item.id),
+        Some(private)
+    );
+    assert_eq!(
+        duplicate.relations.duplicate_of.map(|item| item.id),
+        Some(private)
+    );
+
+    store
+        .remove_member(admin, source, AgentLookup::Id(member), false)
+        .await?;
+    let snapshot = get(&visible_ref).await?.value;
+    assert_eq!(snapshot.card.id, visible);
+    assert!(
+        snapshot.dependencies.is_empty()
+            && snapshot.dependents.is_empty()
+            && snapshot.relations.related.is_empty()
+            && snapshot.relations.duplicates.is_empty()
+    );
+    assert_eq!(
+        (snapshot.card.dep_count, snapshot.card.open_deps),
+        (None, None)
+    );
+    let duplicate = get(&duplicate_ref).await?.value;
+    assert!(duplicate.card.duplicate_of.is_none());
+    assert!(duplicate.relations.duplicate_of.is_none());
     Ok(())
 }
 

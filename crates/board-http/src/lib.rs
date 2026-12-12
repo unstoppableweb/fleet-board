@@ -10,6 +10,7 @@ compile_error!(
 
 mod assets;
 mod deadline;
+mod wiki;
 // Some `mcp` items are `pub` only so `test_support` can re-export them; a
 // build without `test-support` does not reach them.
 #[cfg_attr(
@@ -399,6 +400,7 @@ fn router_with(
     router
         .route(PATH_HELLO, get(hello))
         .route(PATH_RPC, post(rpc))
+        .route(board_protocol::wiki::PATH_WIKI_WRITE, post(wiki::write))
         .route(PATH_ATTACHMENTS, put(upload_attachment))
         .route(PATH_ATTACHMENT_CONTENT, get(download_attachment))
         .route(PATH_EVENTS, get(events))
@@ -1229,12 +1231,12 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
-    let (uploaded, note) = board_store::commit_note::scope(attachments.upload(
+    let (uploaded, note) = Box::pin(board_store::commit_note::scope(attachments.upload(
         request,
         &actor,
         Some(client_surface(&headers)),
         &mut reader,
-    ))
+    )))
     .await;
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;
@@ -1268,7 +1270,7 @@ async fn upload_attachment(
             }
             response
         }
-        Err(error) => attachment_upload_error(error),
+        Err(error) => attachment_upload_error(state.board.membership_error(&actor, error)),
     }
 }
 

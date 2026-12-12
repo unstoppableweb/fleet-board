@@ -1309,6 +1309,9 @@ pub(crate) fn save_item(
     stored_detail.card.status_category = None;
     // Occurrences live in `mentions`; every read fills them from there.
     stored_detail.mentions.clear();
+    stored_detail.dependencies.clear();
+    stored_detail.dependents.clear();
+    stored_detail.relations = board_core::ItemRelations::default();
     let detail_data = encode(&stored_detail)?;
     let prior_subscribers = item_subscribers(conn, c.id)?;
     let prior_levels = prior_subscribers
@@ -1583,18 +1586,28 @@ pub(crate) fn active_agent_at(conn: &Connection, id: AgentId, now: Timestamp) ->
 pub(crate) fn member(conn: &Connection, ctx: &WriteCtx, board: BoardId) -> Result<()> {
     let _: Board = one(conn, "boards", board, "board")?;
     let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=?)",
-            params![board.to_string(), agent.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(error)?;
-    if exists {
+    require_board_member(conn, board, agent)
+}
+
+pub(crate) fn require_board_member(
+    conn: &Connection,
+    board: BoardId,
+    agent: AgentId,
+) -> Result<()> {
+    if is_board_member(conn, board, agent)? {
         Ok(())
     } else {
         Err(StoreError::Conflict(ConflictReason::NotAMember { board }))
     }
+}
+
+pub(crate) fn is_board_member(conn: &Connection, board: BoardId, agent: AgentId) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=?)",
+        params![board.to_string(), agent.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(error)
 }
 
 /// A board's estimate scale, read in the caller's transaction. The
@@ -1648,22 +1661,27 @@ pub(crate) fn require_admin(conn: &Connection, ctx: &WriteCtx, board: BoardId) -
     if ctx.actor.is_local_admin() {
         return Ok(());
     }
-    member(conn, ctx, board)?;
     let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-    let is_admin: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-            params![board.to_string(), agent.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(error)?;
-    if is_admin {
+    require_board_admin(conn, board, agent)
+}
+
+pub(crate) fn require_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<()> {
+    require_board_member(conn, board, agent)?;
+    if is_board_admin(conn, board, agent)? {
         Ok(())
     } else {
         Err(StoreError::Forbidden(
             board_store::ForbiddenReason::AdminRequired { board },
         ))
     }
+}
+fn is_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
+        params![board.to_string(), agent.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(error)
 }
 pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
     conn.execute("INSERT INTO labels(id,board_id,name,name_fold,color,description,group_id,applies_to,version,created_by,created_at,updated_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,name_fold=excluded.name_fold,color=excluded.color,description=excluded.description,group_id=excluded.group_id,applies_to=excluded.applies_to,version=excluded.version,updated_at=excluded.updated_at,data=excluded.data",params![l.id.to_string(),l.board_id.to_string(),l.name.as_str(),l.name.fold(),l.color.as_ref().map(Color::as_str),l.description,l.group.map(|g|g.to_string()),enum_text(&l.applies_to)?,integer(l.version)?,l.created_by.id.to_string(),l.created_at.0,l.updated_at.0,encode(l)?]).map_err(|e|if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation){StoreError::Conflict(ConflictReason::NameTaken)}else{error(e)})?;
@@ -1716,15 +1734,24 @@ pub(crate) fn authorize_actor(
 /// Decodes a stored replay result and refuses an `answer_wait` result whose stored text a new wait
 /// would refuse.
 pub(crate) fn decode_replayed_result(method: &str, raw: &str) -> Result<serde_json::Value> {
+    let mut value = decode(raw)?;
+    check_replayed_result(method, std::mem::take(crate::hosted::payload(&mut value)))
+}
+
+pub(crate) fn check_replayed_result(
+    method: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value> {
     if method == "answer_wait" {
-        let answered: board_store::WaitAnswered = decode(raw)?;
+        let answered: board_store::WaitAnswered =
+            serde_json::from_value(value.clone()).map_err(json_error)?;
         if crate::operations::replayed_answer_is_refused(&answered) {
             return Err(StoreError::Invalid(
                 crate::operations::WAIT_TEXT_REFUSED.into(),
             ));
         }
     }
-    decode(raw)
+    Ok(value)
 }
 
 pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome>> {
@@ -1767,6 +1794,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
+        erasure: None,
         value: decode_replayed_result(&method, &result)?,
         events: vec![],
         inbox_events: vec![],
@@ -1779,9 +1807,14 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         generation: 0,
     }))
 }
-pub(crate) fn remember(conn: &Connection, ctx: &WriteCtx, result: &Outcome) -> Result<()> {
+pub(crate) fn remember(
+    conn: &Connection,
+    ctx: &WriteCtx,
+    result: &Outcome,
+    ledger: &serde_json::Value,
+) -> Result<()> {
     if let Some(idem) = &ctx.idempotency {
-        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string(),idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(&result.value)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
+        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string(),idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(ledger)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
     }
     Ok(())
 }
@@ -1789,6 +1822,8 @@ pub(crate) fn remember(conn: &Connection, ctx: &WriteCtx, result: &Outcome) -> R
 pub(crate) struct Mutation<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) ctx: &'a WriteCtx,
+    pub(crate) admin_grants_only: bool,
+    pub(crate) replay_admin_boards: Vec<BoardId>,
     /// Writer-side timestamp computed when the job starts (`max(ctx.now, clock)`).
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
@@ -1809,6 +1844,26 @@ enum EventProject {
 }
 
 impl Mutation<'_> {
+    fn record_admin_board(&mut self, board: BoardId) {
+        if self.admin_grants_only && !self.replay_admin_boards.contains(&board) {
+            self.replay_admin_boards.push(board);
+        }
+    }
+    pub(crate) fn require_admin(&mut self, board: BoardId) -> Result<()> {
+        require_admin(self.conn, self.ctx, board)?;
+        self.record_admin_board(board);
+        Ok(())
+    }
+    pub(crate) fn uses_board_admin(&mut self, board: BoardId) -> Result<bool> {
+        let Some(agent) = self.ctx.actor.id() else {
+            return Ok(false);
+        };
+        let admin = is_board_admin(self.conn, board, agent)?;
+        if admin {
+            self.record_admin_board(board);
+        }
+        Ok(admin)
+    }
     pub(crate) fn emit(
         &mut self,
         board: impl Into<Option<BoardId>>,
