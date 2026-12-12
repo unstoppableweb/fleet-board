@@ -257,8 +257,9 @@ elsewhere or that is deleted stays open with its note, while the viewer's
 own answer, reply, comment or Clear advances to the next visible row only
 on proof from the item's history that it ended that exact wait, once its
 writes and uploads settle and a list read that started after them lands.
-For rows that leave the list, the view checks up to eight item histories per
-refresh, including boards whose panels never opened. A newer clear event
+For rows that leave the list, the view runs up to eight item history reads at
+a time, shared with the proof of the viewer's own write, and queues the rest,
+including boards whose panels never opened. A newer clear event
 with the row's wait ID supplies its mark. The viewer's event shows
 "Answered" and another actor's event shows "Cleared". A failed history read
 drops the row. Refresh or a stream reset drops marks on the next successful

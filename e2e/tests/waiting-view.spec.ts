@@ -244,9 +244,11 @@ test("the feed cancels a stale mark without opening the board", async ({ page })
   releaseHistory.resolve();
   await (await delivered).finished();
   await frames(page);
+  await expect(row).toBeVisible();
   const marks = await page.locator('[data-testid="waiting-row"][data-mark]').count();
-  releasePages.resolve();
   expect(marks).toBe(0);
+  releasePages.resolve();
+  await expect(row).toBeVisible();
   await expect(row).not.toHaveAttribute("data-mark");
 });
 
