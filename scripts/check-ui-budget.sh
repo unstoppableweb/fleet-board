@@ -23,7 +23,7 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 303,277 B, about 296.2 KB). This is only a growth alarm: it
+#   unset: 304,879 B, about 297.7 KB). This is only a growth alarm: it
 #   counts code no user loads at once, and the overhead of splitting (each
 #   chunk compresses alone and carries import glue: the same code as one
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
@@ -136,8 +136,9 @@ else
 fi
 
 limit=$((budget_kb * 1024))
-# Allow 315 B above the earlier cap for hosted streams plus 100 B of room.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 303277))
+# Allow 1,602 B above the measured main total (303,177 B) for hosted
+# unavailable states plus 100 B of room.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 304879))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"
