@@ -393,7 +393,6 @@ impl SqliteStore {
             read.execute_batch("PRAGMA foreign_keys=ON;")
                 .map_err(db::error)?;
             query::register_functions(&read)?;
-            queries::register_event_scope(&read)?;
             readers.push(read);
         }
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);

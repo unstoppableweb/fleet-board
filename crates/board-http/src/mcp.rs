@@ -2074,6 +2074,18 @@ impl Backend for HttpBackend {
                 let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
                 filter.item = item;
                 let mut feed = self.board.store().feed();
+                let mut grants =
+                    if let Some(member) = filter.member.filter(|_| filter.boards.is_empty()) {
+                        Some(
+                            self.board
+                                .store()
+                                .board_memberships(member, &[])
+                                .await
+                                .map_err(wake_error)?,
+                        )
+                    } else {
+                        None
+                    };
                 match self
                     .board
                     .store()
@@ -2083,25 +2095,17 @@ impl Backend for HttpBackend {
                     Ok(events) if events.is_empty() => loop {
                         match feed.recv().await {
                             Ok(event) if filter.matches_access_loss(&event) => break true,
-                            Ok(event) if wakes(&filter, &event) => {
-                                if let Some(member) = filter.member {
-                                    let Some(board) = event.board else {
-                                        continue;
-                                    };
-                                    if !self
-                                        .board
-                                        .store()
-                                        .board_memberships(member, &[board])
-                                        .await
-                                        .map_err(wake_error)?
-                                        .contains(&board)
-                                    {
+                            Ok(event) => {
+                                if let Some(grants) = &mut grants {
+                                    filter.update_grants(grants, &event);
+                                    if event.board.is_none_or(|board| !grants.contains(&board)) {
                                         continue;
                                     }
                                 }
-                                break true;
+                                if wakes(&filter, &event) {
+                                    break true;
+                                }
                             }
-                            Ok(_) => {}
                             Err(board_store::FeedError::Lagged(_)) => break true,
                             Err(board_store::FeedError::Closed) => break false,
                         }

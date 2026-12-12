@@ -1886,7 +1886,8 @@ async fn events(
                             let boards = event.board_scope();
                             if boards.is_empty() { continue; }
                             let envelope = EventEnvelope::from_hosted_event(store_id, &event);
-                            let reconcile = event.board.map(|board| (board, envelope.cursor));
+                            let reconcile = event.board.filter(|_| !event.body.is_dependency_recount())
+                                .map(|board| (board, envelope.cursor));
                             (envelope, Some(HostedEvent { boards, reconcile }))
                         } else {
                             (EventEnvelope::from_event(store_id, &event), None)

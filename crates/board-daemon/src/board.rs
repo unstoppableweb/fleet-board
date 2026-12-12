@@ -700,7 +700,9 @@ impl Board {
         for (event, scope) in scoped {
             if scope.iter().all(|board| granted.contains(board)) {
                 envelopes.push(EventEnvelope::from_hosted_event(store_id, event));
-            } else if event.board.is_some_and(|board| granted.contains(&board)) {
+            } else if !event.body.is_dependency_recount()
+                && event.board.is_some_and(|board| granted.contains(&board))
+            {
                 snapshot_required = true;
             }
         }
@@ -4369,7 +4371,7 @@ impl Board {
                 let injected: Option<StoreError> = None;
                 let events = if let Some(error) = injected {
                     Err(error)
-                } else if params.budgeted {
+                } else if params.budgeted || filter.member.is_some() {
                     let read = self
                         .store
                         .events_after_budgeted(&params.after, &filter, limit)

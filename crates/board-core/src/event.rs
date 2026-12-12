@@ -78,14 +78,17 @@ impl EventBody {
         let Some(board) = board else {
             return Vec::new();
         };
-        if matches!(self, Self::ItemUpdated { fields, changes, .. }
-            if !fields.is_empty()
-                && fields.iter().all(|field| matches!(field.as_str(), "dep_count" | "open_deps"))
-                && changes.as_ref().is_none_or(Vec::is_empty))
-        {
-            return Vec::new();
-        }
         let mut boards = vec![board];
+        if self.is_dependency_recount() {
+            let Self::ItemUpdated {
+                dependency_recount_from: Some(source),
+                ..
+            } = self
+            else {
+                return Vec::new();
+            };
+            boards.push(*source);
+        }
         let changes = match self {
             EventBody::ItemBoardChanged {
                 from, to, changes, ..
@@ -192,6 +195,16 @@ impl EventBody {
         boards.sort_unstable();
         boards.dedup();
         boards
+    }
+
+    /// Whether only the derived dependency counts changed.
+    #[must_use]
+    pub fn is_dependency_recount(&self) -> bool {
+        matches!(self, Self::ItemUpdated { fields, changes, dependency_recount_from, .. }
+            if dependency_recount_from.is_some()
+                || (!fields.is_empty()
+                    && fields.iter().all(|field| matches!(field.as_str(), "dep_count" | "open_deps"))
+                    && changes.as_ref().is_none_or(Vec::is_empty)))
     }
 
     fn card(&self) -> Option<&ItemCard> {
@@ -837,6 +850,9 @@ pub enum EventBody {
         /// activity details were introduced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changes: Option<Vec<ItemChange>>,
+        /// Board whose status change caused this dependency recount.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dependency_recount_from: Option<BoardId>,
     },
     /// An item changed status or position.
     ItemMoved {
@@ -1610,6 +1626,7 @@ mod tests {
                 item: item.clone(),
                 fields: vec!["title".to_owned()],
                 changes: None,
+                dependency_recount_from: None,
             },
             EventBody::ItemClaimed {
                 item: item.clone(),

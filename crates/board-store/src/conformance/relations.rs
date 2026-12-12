@@ -1684,7 +1684,7 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
     );
     assert!(marked.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dependent.id
                 && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
@@ -1802,7 +1802,7 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
     assert_eq!(store.get_item(dedupe.id).await?.value.dependencies.len(), 1);
     assert!(dedupe_result.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dedupe.id && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
                     ItemChange::Dependencies { added, removed }

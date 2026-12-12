@@ -65,8 +65,8 @@ export interface ProjectOption {
 }
 
 /** Counters carry absolute values and never bump `version` (ARCHITECTURE §5). */
-export type CounterName = "comment_count" | "child_count" | "open_child_count" | "task_count" | "open_task_count" | "attachment_count";
-const COUNTERS: readonly CounterName[] = ["comment_count", "child_count", "open_child_count", "task_count", "open_task_count", "attachment_count"];
+export type CounterName = "comment_count" | "child_count" | "open_child_count" | "task_count" | "open_task_count" | "attachment_count" | "dep_count" | "open_deps";
+const COUNTERS: readonly CounterName[] = ["comment_count", "child_count", "open_child_count", "task_count", "open_task_count", "attachment_count", "dep_count", "open_deps"];
 
 export interface MoveTicket {
   readonly token: symbol;
@@ -134,7 +134,7 @@ type CounterEntry = Partial<Record<CounterName, { value: number; seq: number }>>
 type CardCounterSeq = Record<CounterName, number>;
 
 function counterSeqs(seq: number): CardCounterSeq {
-  return { comment_count: seq, child_count: seq, open_child_count: seq, task_count: seq, open_task_count: seq, attachment_count: seq };
+  return { comment_count: seq, child_count: seq, open_child_count: seq, task_count: seq, open_task_count: seq, attachment_count: seq, dep_count: seq, open_deps: seq };
 }
 
 /** An `owner_activity` event for an item whose card is not held yet. */
@@ -778,6 +778,17 @@ export class BoardStore {
         const held = this.cards.get(item.id);
         return { ...item, dep_count: item.dep_count ?? held?.dep_count, open_deps: item.open_deps ?? held?.open_deps };
       };
+      const needsCounts = (item: ItemCard) => partialCounts && item.kind === "task" && !this.cards.has(item.id);
+      const readCard = (item: ItemCard) => {
+        if (!this.mayHold(item)) return;
+        this.incomplete.add(item.id);
+        this.floor.set(item.id, Math.max(this.floor.get(item.id) ?? 0, item.version));
+        if (this.floor.size > this.mapLimit) this.overflow = true;
+      };
+      const mergeReady = (item: ItemCard) => {
+        if (needsCounts(item)) readCard(item);
+        else this.mergeCard(item, event.seq);
+      };
       /** Whether an item of `kind` belongs to this view; the other kind's items only feed the project list. */
       const ours = (kind: unknown): boolean => kind === undefined || kind === this.kind;
 
@@ -849,11 +860,11 @@ export class BoardStore {
           break;
         }
         case "item_created": {
-          const item = readItem(data.item);
+          const item = eventCard();
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined) {
             this.adjustTotal(item.status_id, 1);
-            this.mergeCard(item, event.seq);
+            mergeReady(item);
           }
           break;
         }
@@ -863,18 +874,18 @@ export class BoardStore {
         // Carries the card when its `duplicate_of` changed (re-pointed, its canonical deleted): by version.
         case "relations_changed": {
           const item = eventCard();
+          if (partialCounts && item !== undefined && ours(item.kind) && typeof data.dependency_recount_from === "string") {
+            if (this.cards.has(item.id) || this.floor.has(item.id)) readCard(item);
+            break;
+          }
           if (partialCounts && (event.kind === "relations_changed" || (Array.isArray(data.fields) && data.fields.includes("dependencies")))) reload = true;
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
-          else if (item !== undefined && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
+          else if (item !== undefined && !needsCounts(item) && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
             this.applyCategory(item, event.seq);
           } else if (item !== undefined && event.kind === "item_updated" && item.status_category === undefined && !this.cards.has(item.id)) {
             // A card without a status category is incomplete: a card that is not held is read, not stored from this event.
-            if (this.mayHold(item)) {
-              this.incomplete.add(item.id);
-              this.floor.set(item.id, Math.max(this.floor.get(item.id) ?? 0, item.version));
-              if (this.floor.size > this.mapLimit) this.overflow = true;
-            }
-          } else if (item !== undefined) this.mergeCard(item, event.seq);
+            readCard(item);
+          } else if (item !== undefined) mergeReady(item);
           break;
         }
         case "item_moved":
@@ -890,7 +901,7 @@ export class BoardStore {
               this.adjustTotal(fromStatus, -1);
               this.adjustTotal(item.status_id, 1);
             }
-            this.mergeCard(item, event.seq);
+            mergeReady(item);
             if (fromStatus !== undefined) this.resolveMoveFromEvent(item.id, item.status_id, fromStatus, event.seq);
           }
           break;
@@ -924,7 +935,7 @@ export class BoardStore {
             // holds it already; a total read after it comes with a cursor
             // past this row, which the seq rule above then skips.
             if (this.mayHold(item)) this.adjustTotal(item.status_id, 1);
-            this.mergeCard(item, event.seq);
+            mergeReady(item);
           }
           break;
         }
@@ -1690,6 +1701,8 @@ export class BoardStore {
       task_count: freshest("task_count"),
       open_task_count: freshest("open_task_count"),
       attachment_count: freshest("attachment_count"),
+      dep_count: freshest("dep_count"),
+      open_deps: freshest("open_deps"),
     };
   }
 

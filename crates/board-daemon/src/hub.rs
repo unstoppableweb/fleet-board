@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use board_core::{BoardId, Cursor, Event, EventBody, Seq, StoreId};
+use board_core::{BoardId, Cursor, Event, Seq, StoreId};
 use board_store::{EventFeed, EventFilter, FeedError, Store, StoreError};
 use futures::{Stream, StreamExt, stream};
 
@@ -227,7 +227,7 @@ impl Subscription {
                         let page_size = usize::try_from(REPLAY_PAGE_SIZE).unwrap_or(usize::MAX);
                         self.replay.extend(events.into_iter().take(page_size));
                     }
-                    Err(StoreError::SnapshotRequired) => {
+                    Err(StoreError::SnapshotRequired | StoreError::QueryBudget(_)) => {
                         return self.reset_to_head("head_after_replay_reset").await;
                     }
                     Err(error) => {
@@ -262,19 +262,7 @@ impl Subscription {
                         return Some(HubItem::Reset(self.cursor));
                     }
                     if let Some(grants) = &mut self.grants {
-                        match &event.body {
-                            EventBody::MemberJoined {
-                                board_id, agent, ..
-                            } if Some(agent.id) == self.filter.member => {
-                                grants.insert(*board_id);
-                            }
-                            EventBody::MemberLeft {
-                                board_id, agent, ..
-                            } if Some(agent.id) == self.filter.member => {
-                                grants.remove(board_id);
-                            }
-                            _ => {}
-                        }
+                        self.filter.update_grants(grants, &event);
                         if event.board.is_none_or(|board| !grants.contains(&board)) {
                             continue;
                         }

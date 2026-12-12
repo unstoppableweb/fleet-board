@@ -116,7 +116,7 @@ pub async fn dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(added.value.item.dep_count, Some(2));
     assert!(added.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dependent.id
                 && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
@@ -496,7 +496,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     )));
     assert!(created.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && item.version == blocker.version + 1
                 && event.board == Some(blocker_board.board.id)
@@ -572,7 +572,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     )));
     assert!(removed.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && item.version == blocker_detail.card.version + 1
                 && fields == &["dependents"]
@@ -599,7 +599,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert!(added.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && fields == &["dependents"]
                 && changes.iter().any(|change| matches!(change,
@@ -708,7 +708,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert!(dependent_delete.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && fields == &["dependents"]
                 && changes.iter().any(|change| matches!(change,
@@ -797,7 +797,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert!(deleted.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == deleted_dependency_user.id
                 && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
@@ -871,7 +871,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     let board_deleted = store.delete_board(&ctx, doomed_board.board.id).await?;
     assert!(board_deleted.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == outside_dependent.id
                 && fields.contains(&"dependencies".to_owned())
                 && fields.contains(&"open_deps".to_owned())
@@ -885,7 +885,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     )));
     assert!(board_deleted.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == outside_blocker.id
                 && item.version == outside_blocker_before.card.version + 1
                 && fields == &["dependents"]
@@ -1477,7 +1477,7 @@ pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> C
     assert_eq!(deleted_dependent.card.dep_count, None);
     assert!(deletion.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == deletion_dependent.id
                 && fields.contains(&"open_deps".to_owned())
                 && fields.contains(&"dep_count".to_owned())

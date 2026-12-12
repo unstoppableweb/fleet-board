@@ -20,6 +20,7 @@ import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLe
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
+import { allBoards } from "./BoardPicker";
 import type { View } from "./bridge";
 import type { PageWalk } from "./itemOpener";
 import type { PresenceUi } from "./Presence";
@@ -62,6 +63,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   private readonly awaiting = new Set<E>();
   private readonly taps = new Set<(event: EventEnvelope) => void>();
   private readonly reloads = new Map<E, Set<() => void>>();
+  private grantCheck?: ReturnType<typeof setTimeout>;
   private restartQueued = false;
   private disposed = false;
 
@@ -125,6 +127,7 @@ export class MultiBoardStream<E extends BoardEntry> {
 
   dispose(): void {
     this.disposed = true;
+    this.cancelGrantChecks();
     this.stream?.close();
     this.stream = null;
   }
@@ -145,19 +148,28 @@ export class MultiBoardStream<E extends BoardEntry> {
       if (cursor !== null && (after === null || (this.fresh.has(entry) && cursorSeq(cursor) < cursorSeq(after)))) after = cursor;
     }
     this.fresh.clear();
-    if (ready.length === 0 || after === null) return;
+    if (ready.length === 0 || after === null) {
+      this.cancelGrantChecks();
+      return;
+    }
     this.position = after;
-    const boards = ready.map((entry) => entry.id);
-    // The daemon accepts at most 200 selectors. Local views can filter the all-board stream.
-    const localFilter = boards.length > 200 && allowsBoardSelfJoin(this.opts.client.manifest?.features) ? new Set(boards) : null;
-    const query = localFilter === null ? boards.map((id) => `board=${encodeURIComponent(id)}`).join("&") : "";
+    const ids = ready.map((entry) => entry.id);
+    // The daemon scopes an unfiltered hosted stream to current grants.
+    const boards = ids.length > 200 ? [] : ids;
+    const localFilter = boards.length === 0 ? new Set(ids) : null;
+    if (localFilter !== null && !allowsBoardSelfJoin(this.opts.client.manifest?.features)) {
+      this.scheduleGrantCheck();
+    } else {
+      this.cancelGrantChecks();
+    }
+    const query = boards.map((id) => `board=${encodeURIComponent(id)}`).join("&");
     const presenceStream = this.opts.presence !== null && !this.opts.hasInbox;
     this.stream = new EventStream({
       token: this.opts.client.token,
       resetOnSelectorNotFound: true,
       path: query === "" ? "/api/v1/events" : `/api/v1/events?${query}`,
       after,
-      ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards: localFilter === null ? boards : [], limit, budgeted: true }, signal) } : {}),
+      ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards, limit, budgeted: true }, signal) } : {}),
       presence: presenceStream,
       handlers: {
         ...(presenceStream && this.opts.presence !== null ? this.opts.presence.handlers : {}),
@@ -179,6 +191,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           }
         },
         reset: () => {
+          this.cancelGrantChecks();
           this.stream?.close();
           this.stream = null;
           this.position = null;
@@ -194,6 +207,29 @@ export class MultiBoardStream<E extends BoardEntry> {
       },
     });
   }
+  private cancelGrantChecks(): void {
+    clearTimeout(this.grantCheck);
+    this.grantCheck = undefined;
+  }
+
+  // All-board subscriptions cannot report loss of a specific selector.
+  private scheduleGrantCheck(): void {
+    this.grantCheck ??= setTimeout(async () => {
+      const check = this.grantCheck;
+      const boards = await allBoards(this.opts.client).catch(() => undefined);
+      if (this.grantCheck !== check) return;
+      this.grantCheck = undefined;
+      this.scheduleGrantCheck();
+      if (boards === undefined) return;
+      const granted = new Set(boards.map((board) => board.id));
+      for (const entry of this.opts.entries.values()) {
+        if (entry.controller.store.cursor !== null && !entry.controller.isDisposed && !granted.has(entry.id)) {
+          void entry.controller.reset().then(() => this.queueRestart()).catch(() => undefined);
+        }
+      }
+    }, 15_000);
+  }
+
 }
 
 export function createMultiBoardPanelState(client: ApiClient) {

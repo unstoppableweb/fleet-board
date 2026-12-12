@@ -57,6 +57,7 @@ impl Store for PgStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
+        db::check_event_filter(filter)?;
         let (cursor, filter) = (*cursor, filter.clone());
         self.read(move |c, store| {
             db::check_cursor(c, store, &cursor)?;
@@ -70,6 +71,7 @@ impl Store for PgStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
+        db::check_event_filter(filter)?;
         let (cursor, filter) = (*cursor, filter.clone());
         let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
         self.lease(Some(budget), move |c, store| {

@@ -181,6 +181,37 @@ describe("BoardController reconciliation", () => {
     expect(controller.store.card(task.id)?.open_deps).toBe(0);
   });
 
+  it.each(["item_created", "item_board_changed", "item_moved", "item_updated"])(
+    "reads a partial %s card before displaying it",
+    async (kind) => {
+      const fake = deferredRpc();
+      const task = card("tsk_partial", todo, "a0", 1, { status_category: "active" });
+      const controller = await loadedController(fake, snapshot(boardA, 1, [
+        { status: status(todo, 0), items: [], total: 0 },
+      ]));
+      controller.applyEvent(event(boardA, 2, kind, { item: task, dependency_counts_omitted: true }));
+      expect(controller.store.card(task.id)).toBeUndefined();
+      fake.resolve("get_item", { item: { ...task, dep_count: 1, open_deps: 1 }, cursor: cursor(boardA, 2) });
+      await Promise.resolve();
+      expect(controller.store.card(task.id)?.open_deps).toBe(1);
+    },
+  );
+
+  it("refreshes scoped dependency counts at an unchanged item version", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_recount", todo, "a0", 1, { dep_count: 1, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    controller.applyEvent(event(boardA, 2, "item_updated", {
+      item: card(task.id, todo, "a0"), fields: [], dependency_counts_omitted: true,
+      dependency_recount_from: "brd_other",
+    }));
+    fake.resolve("get_item", { item: { ...task, open_deps: 0 }, cursor: cursor(boardA, 2) });
+    await Promise.resolve();
+    expect(controller.store.card(task.id)).toMatchObject({ version: 1, open_deps: 0 });
+  });
+
   it("does not resurrect a task from a page delayed past task_deleted or change totals from that page", async () => {
     const fake = deferredRpc();
     const doomed = card("tsk_2", todo, "a1");

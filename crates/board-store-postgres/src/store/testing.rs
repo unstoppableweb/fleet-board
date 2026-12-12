@@ -384,6 +384,23 @@ pub fn lost_sessions_reconnect_and_revalidate(new: NewFixture<'_>) -> TestResult
     })
 }
 
+/// Both event readers refuse a membership predicate until PostgreSQL can apply it.
+pub fn member_event_filter_fails_closed(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let start = board_core::Cursor::start(store.store_id());
+    let filter = EventFilter {
+        member: Some(board_core::AgentId::new()),
+        ..EventFilter::default()
+    };
+    run(async {
+        let plain = store.events_after(&start, &filter, 10).await;
+        expect!(plain, Err(StoreError::Unavailable(_)));
+        let budgeted = store.events_after_budgeted(&start, &filter, 10).await;
+        expect!(budgeted, Err(StoreError::Unavailable(_)));
+        Ok(())
+    })
+}
+
 /// A budgeted event read never waits past its budget: `QueryBudget` when
 /// a reconnect or a statement waits for a lock, `QueryBusy` before a start.
 pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResult {
