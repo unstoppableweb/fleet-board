@@ -473,7 +473,12 @@ If the daemon refuses uploads with `attachment storage has files but no owner re
 
 ## Wiki limits
 
-Set these flags when the operator starts `boardd`. There is no wiki CLI command yet.
+Use `board wiki list`, `board wiki read`, `board wiki create`,
+`board wiki update` and `board wiki append` for local wiki pages.
+Text reads escape controls on a terminal and preserve exact bytes when redirected.
+Writes refuse input above the advertised page limit with exit 64.
+
+Set these flags when the operator starts `boardd`.
 
 - <code>&#45;&#45;wiki&#45;max&#45;page&#45;bytes</code>: UTF-8 Markdown bytes per page or write body (default 1 MiB).
 - <code>&#45;&#45;wiki&#45;max&#45;prior&#45;revisions</code>: retained prior revisions per page (default 20).

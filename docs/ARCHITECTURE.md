@@ -1691,8 +1691,8 @@ body and page cap. Set the daemon's limits at startup:
 | `BOARD_WIKI_MAX_IMPORT_PAGES` (`--wiki-max-import-pages`, reserved for import) | 1,000 | 1 to 5,000 |
 
 Byte counts accept `K`, `M`, or `G` suffixes for binary multiples. An invalid
-limit prevents startup. Lower limits do not change existing pages. This route
-does not supply a CLI command, UI, or import or export surface.
+limit prevents startup. Lower limits do not change existing pages. The local
+CLI sends `wiki create`, `wiki update` and `wiki append` through this route.
 
 ### Wiki read transport
 

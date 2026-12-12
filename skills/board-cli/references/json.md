@@ -24,6 +24,19 @@ Without a marker, a `FLEET_SESSION_*` variable causes one warning before start.
 This warning appears on stderr even with `--json`. Set `BOARD_NOTICE=0` to suppress it.
 It never contains variable values.
 
+## Wiki results
+
+Wiki JSON escapes direction controls on a terminal and preserves the serialized bytes when redirected.
+
+- `board wiki list --json` returns `{items, cursor, next?}`. Each item contains
+  `id`, `path` and `revision`. Pass `next` as `--after` if the result includes it.
+- `board wiki read --json` returns `{id, path, revision, markdown}`.
+- `board wiki create --json`, `board wiki update --json` and `board wiki append --json`
+  return `{id, revision, cursor, replayed}`. A keyed replay sets `replayed` to `true`.
+
+A stale write returns exit 4 with `error.details.reason` set to
+`wiki_revision_mismatch` and `error.details.current_revision` set to the current revision.
+
 ## Item results
 
 Create, update, move, claim, release, own, heartbeat and subscriber changes return:

@@ -4588,6 +4588,176 @@ fn assert_golden(name: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn wiki_cli_json_golden_and_exit_codes() -> Result<()> {
+    const PATH: &str = "Notes/café 100%.md";
+    let board = Board::new()?;
+    let cli = board.cli();
+    cli.with_identity_env(
+        &["agent", "register", "test"],
+        None,
+        None,
+        0,
+        &[("BOARD_WIKI_MAX_PAGE_BYTES", "64")],
+    )?;
+    board.json(&["board", "create", "web"])?;
+    board.json(&["agent", "register", "outsider"])?;
+    let create = ["-b", "web", "wiki", "create", PATH, "--file", "-"];
+    let created = board.json_with_stdin(&create, b"# Draft\n")?;
+    let id = created["id"].as_str().context("wiki page id")?;
+    board.output(&create, 4)?;
+    board.json_with_stdin(
+        &["-b", "web", "wiki", "create", "Second.md", "--file", "-"],
+        "before\u{202e}after".as_bytes(),
+    )?;
+    let redirected = board.output(&["--json", "-b", "web", "wiki", "read", "Second.md"], 0)?;
+    assert!(String::from_utf8(redirected.stdout)?.contains("before\u{202e}after"));
+
+    let source = board.home.path().join("input.md");
+    fs::write(&source, b"# Release\r\n")?;
+    let source = source.to_str().context("wiki input path")?;
+    let updated = board.json(&[
+        "-b",
+        "web",
+        "wiki",
+        "update",
+        id,
+        "--expected-revision",
+        "1",
+        "--file",
+        source,
+    ])?;
+    let append = [
+        "-b",
+        "web",
+        "wiki",
+        "append",
+        PATH,
+        "--expected-revision",
+        "2",
+        "--file",
+        "-",
+        "--idempotency-key",
+        "release-append",
+    ];
+    let appended = board.json_with_stdin(&append, b"Done\ttext")?;
+    let replay = board.json_with_stdin(&append, b"Done\ttext")?;
+    assert_eq!(appended["cursor"], replay["cursor"]);
+
+    let list_args = ["-b", "web", "wiki", "list", "--limit", "1"];
+    let list = board.json_as("outsider", &list_args)?;
+    let next = list["next"].as_str().context("next wiki page")?;
+    let second = board.json_as(
+        "outsider",
+        &["-b", "web", "wiki", "list", "--limit", "1", "--after", next],
+    )?;
+    assert_eq!(second["items"][0]["path"], "Second.md");
+    assert!(second.get("next").is_none());
+    let read = board.json_as("outsider", &["-b", "web", "wiki", "read", PATH])?;
+    let raw = board.output_as_with_env(
+        "outsider",
+        &["wiki", "read", PATH],
+        0,
+        &[("BOARD_SLUG", "web")],
+    )?;
+    assert_eq!(raw.stdout, b"# Release\r\nDone\ttext");
+
+    let stale = [
+        "--json",
+        "-b",
+        "web",
+        "wiki",
+        "append",
+        PATH,
+        "--expected-revision",
+        "2",
+        "--file",
+        "-",
+    ];
+    let conflict = board.output(&stale, 4)?;
+    let error: Value = serde_json::from_slice(&conflict.stderr)?;
+    assert_eq!(
+        error["error"]["details"]["reason"],
+        "wiki_revision_mismatch"
+    );
+    assert_eq!(error["error"]["details"]["current_revision"], 3);
+    let refused = board.output_as("outsider", &stale, 8)?;
+    let error: Value = serde_json::from_slice(&refused.stderr)?;
+    assert_eq!(error["error"]["details"]["reason"], "not_a_member");
+    assert!(error["error"]["details"].get("current_revision").is_none());
+
+    let long_board = format!("--board={PATH}");
+    let short_board = format!("-b{PATH}");
+    for (args, code) in [
+        (vec!["--board", PATH, "wiki", "list"], 64),
+        (vec![&long_board, "wiki", "list"], 64),
+        (vec![&short_board, "wiki", "list"], 64),
+        (vec!["help", "wiki", PATH], 64),
+        (vec!["-b", "web", "wiki", "read", "private-missing.md"], 5),
+        (
+            vec!["-b", "web", "wiki", "read", "../private-missing.md"],
+            64,
+        ),
+        (
+            vec!["-b", "web", "wiki", "read", PATH, "private-missing.md"],
+            64,
+        ),
+        (
+            vec![
+                "-b",
+                "web",
+                "wiki",
+                "update",
+                PATH,
+                "--expected-revision",
+                "2",
+                "--file",
+                "-",
+            ],
+            64,
+        ),
+        (
+            vec![
+                "-b",
+                "web",
+                "wiki",
+                "create",
+                PATH,
+                "--file",
+                "private-missing.md",
+            ],
+            64,
+        ),
+        (vec!["wiki", "list"], 64),
+    ] {
+        let failed = board.output(&args, code)?;
+        let error = String::from_utf8(failed.stderr)?;
+        assert!(!error.contains(PATH));
+        assert!(!error.contains("private-missing.md"));
+        assert_eq!(failed.stdout.len(), 0);
+    }
+    let other_command = board.output(&[&long_board, "task", "show", "wiki"], 64)?;
+    assert!(String::from_utf8(other_command.stderr)?.contains(PATH));
+    let mut unknown_board_create = create;
+    unknown_board_create[1] = "absent";
+    let too_large =
+        cli.with_identity_stdin(&unknown_board_create, Some("test"), &[b'a'; 65], 64)?;
+    let error: Value = serde_json::from_slice(&too_large.stderr)?;
+    assert_eq!(error["error"]["message"], "wiki input exceeds 64 bytes");
+    fs::write(source, [b'a'; 65])?;
+    let too_large = board.output(&["-b", "web", "wiki", "create", PATH, "--file", source], 64)?;
+    let error: Value = serde_json::from_slice(&too_large.stderr)?;
+    assert_eq!(error["error"]["message"], "wiki input exceeds 64 bytes");
+    let invalid = cli.with_identity_stdin(&create, Some("test"), &[0xff], 64)?;
+    let error: Value = serde_json::from_slice(&invalid.stderr)?;
+    assert_eq!(error["error"]["message"], "wiki input must be UTF-8");
+    assert_golden(
+        "wiki-cli.json",
+        &json!({"list":list,"read":read,"created":created,"updated":updated,
+               "appended":appended,"replayed":replay}),
+    )
+}
+
 /// `comment edit`, `revisions`, `react`, `unreact`, `reactions`,
 /// `purge-revisions` and `delete`, their `--json` output and exit codes.
 #[test]

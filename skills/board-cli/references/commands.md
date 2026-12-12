@@ -297,6 +297,29 @@ There is one kind of comment. The `comment.threads` feature enables `--reply-to`
 
 Activity requires exactly one board or project scope; `-b` accepts one board here. Repeat `--kind` to combine filters. `handoff` includes claims, releases and owner changes; `status`, `edits`, `comments`, `subscribers` and `deps` filter their corresponding event groups; `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`. Board `edits` includes `board_updated` policy values; `subscribers` includes board membership and role changes, and subscription level changes in `item_updated`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change). `fields` remains reserved. Activity is newest-first and uses `--after TOKEN` for keyset paging. `--since` accepts a cursor or Unix timestamp in milliseconds. `--json` returns `items`, `next` and `cursor`; the registered agent can read activity without joining the board. A subscriber add or remove is written twice (a `subscribers_changed` event and an `item_updated` with `subscribers` and `subscription_level` changes); text output shows it once, keeping an existing subscriber's level change made by the same request, while `--json` returns both, so a JSON reader of `--kind edits` should skip an `item_updated` whose only changes are `subscribers` and `subscription_level` entries that add or remove an agent (`from` or `to` null). A comment mention's auto-subscription (at `status`) is written once, as `subscribers_changed`; the `comment_added` event carries only its `mentions` change. `BOARD_SLUG` supplies the board scope unless `--project` is used.
 
+## Wiki pages
+
+```sh
+board wiki list --board web --limit 50
+board wiki list --board web --after '<next token>'
+board wiki read 'Notes/Release.md' --board web
+board wiki create 'Notes/Release.md' --board web --file release.md
+board wiki update '<page id>' --board web --expected-revision 1 --file release.md
+board wiki append 'Notes/Release.md' --board web --expected-revision 2 --file -
+```
+
+Select a board with `--board` or `BOARD_SLUG`. Use vault-relative paths.
+Locally, any registered agent can list and read pages. A board member can write pages.
+Join with `board board join` if a write returns `not_a_member` (exit 8).
+Use `--file -` to read UTF-8 Markdown from stdin. The daemon advertises the input limit.
+Text output from `board wiki read` escapes controls on a terminal and preserves exact bytes when redirected.
+Append adds the input bytes without a separator.
+
+Use the current revision for `update` and `append`. A stale revision returns
+`wiki_revision_mismatch` (exit 4). Read the page before you retry the edit with a new revision.
+After an unknown write outcome, retry the same command with its original `--idempotency-key`.
+For text output from `list`, use the token after `Next page:` as `--after`.
+
 ## Attachments and backups
 
 ```bash
