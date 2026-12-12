@@ -94,7 +94,8 @@ async fn raw_limit_with_and_without_content_length() -> TestResult {
         defaults.max_import_pages(),
     )?;
     let harness =
-        Harness::start_configured(None, None, "127.0.0.1:0", McpMode::Off, None, limits).await?;
+        Harness::start_configured(None, None, "127.0.0.1:0", McpMode::Off, None, limits, false)
+            .await?;
     let welcome = harness.uds(get("/api/v1/hello")?).await?;
     assert_eq!(welcome.status(), StatusCode::OK);
     let welcome: Welcome =
@@ -151,6 +152,61 @@ async fn raw_limit_with_and_without_content_length() -> TestResult {
                 assert_eq!(harness.board.store().head().await?, head);
             }
         }
+    }
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn hosted_wiki_writes_require_board_membership() -> TestResult {
+    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let board = fixture_id(&harness.create_fixture_board("hosted-wiki").await?, "board")?;
+    let (agent, token) = harness.fixture_agent("wiki-editor").await?;
+    let bearer = format!("Bearer {token}");
+    let new_page = |board: &str| create(board, "page.md").header("Authorization", &bearer);
+    let missing_board = board_core::BoardId::new().to_string();
+    let missing = refuse(
+        &harness,
+        new_page(&missing_board),
+        b"one",
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    assert_eq!(
+        missing["error"],
+        json!({"code":"not_found","message":"board not found","retryable":false})
+    );
+    assert_eq!(
+        refuse(&harness, new_page(&board), b"one", StatusCode::NOT_FOUND).await?,
+        missing
+    );
+
+    harness
+        .fixture_membership("add_member", &board, &agent)
+        .await?;
+    let created = send_write(&harness, new_page(&board), b"one").await?;
+    assert_eq!(created["result"]["revision"], 1);
+    let page = created["result"]["id"].as_str().ok_or("missing page id")?;
+    let change = |operation, revision| {
+        edit(&board, operation, page, revision).header("Authorization", &bearer)
+    };
+    let replaced = send_write(&harness, change("replace", 1), b"two").await?;
+    assert_eq!(replaced["result"]["revision"], 2);
+    let append = || change("append", 2).header(KEY, "hosted-append");
+    let appended = send_write(&harness, append(), b" three").await?;
+    assert_eq!(appended["result"]["revision"], 3);
+    let replay = send_write(&harness, append(), b" three").await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    for field in ["id", "revision", "cursor"] {
+        assert_eq!(replay["result"][field], appended["result"][field]);
+    }
+    harness
+        .fixture_membership("remove_member", &board, &agent)
+        .await?;
+    for suffix in [b" three".as_slice(), b" changed"] {
+        assert_eq!(
+            refuse(&harness, append(), suffix, StatusCode::NOT_FOUND).await?,
+            missing
+        );
     }
     harness.finish().await
 }

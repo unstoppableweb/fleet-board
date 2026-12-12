@@ -562,7 +562,7 @@ impl Board {
         self
     }
 
-    fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
+    pub(crate) fn hosted_read_member(&self, actor: &ActorRef) -> Option<AgentId> {
         match actor {
             ActorRef::Agent { agent, .. } if self.store.admin_grants_only() => Some(agent.id),
             ActorRef::Agent { .. }

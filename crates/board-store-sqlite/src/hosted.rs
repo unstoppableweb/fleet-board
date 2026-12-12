@@ -391,7 +391,9 @@ impl<'a> HostedGate<'a> {
             "read_messages" => checked::<Vec<board_core::Message>>(value),
             "mark_read" => checked::<Vec<board_core::MessageId>>(value),
             "set_settings" => checked::<board_core::Settings>(value),
-            "wiki.create" | "wiki.update" => checked::<board_store::WikiPageHead>(value),
+            "wiki.create" | "wiki.update" | "wiki.append" => {
+                checked::<board_store::WikiPageHead>(value)
+            }
             "ack_inbox_hook" => checked::<board_core::Seq>(value),
             _ => Err(invalid_reply()),
         }

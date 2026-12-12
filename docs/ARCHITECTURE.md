@@ -1657,7 +1657,8 @@ length, it stops as soon as the bytes exceed the cap. Both cases return HTTP
 Daemon shutdown cancels the read with HTTP 503. No Store transaction stays
 open during the read.
 The Store checks credentials and membership before it checks the revision or
-returns a keyed result. A non-member gets the existing `not_a_member` conflict.
+returns a keyed result. In local mode, a non-member gets `409 not_a_member`.
+In hosted mode, a missing or ungranted board returns the same `404 not_found`.
 The Store checks the resulting page and vault byte caps, and
 saves the revision and metadata-only event in one transaction. `replace` uses
 the body as the full page. `append` adds the body exactly, with no separator.

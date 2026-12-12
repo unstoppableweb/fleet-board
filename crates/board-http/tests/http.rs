@@ -243,6 +243,7 @@ impl Harness {
             mcp,
             egress,
             board_core::WikiLimits::default(),
+            hosted_read_scope,
         )
         .await
     }
@@ -254,6 +255,7 @@ impl Harness {
         mcp: McpMode,
         egress: Option<Arc<board_http::test_support::EgressGate>>,
         wiki_limits: board_core::WikiLimits,
+        hosted_read_scope: bool,
     ) -> TestResult<Self> {
         let temp = tempfile::Builder::new()
             .prefix("fb-http-")
