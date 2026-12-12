@@ -15,7 +15,7 @@ import {
   type EventEnvelope,
   type ItemKind,
 } from "../api/types";
-import { hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
+import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
@@ -143,14 +143,16 @@ export class MultiBoardStream<E extends BoardEntry> {
     if (ready.length === 0 || after === null) return;
     this.position = after;
     const boards = ready.map((entry) => entry.id);
-    const query = boards.map((id) => `board=${encodeURIComponent(id)}`).join("&");
+    // The daemon accepts at most 64 selectors. Local views can filter the all-board stream.
+    const localFilter = boards.length > 64 && allowsBoardSelfJoin(this.opts.client.manifest?.features) ? new Set(boards) : null;
+    const query = localFilter === null ? boards.map((id) => `board=${encodeURIComponent(id)}`).join("&") : "";
     const presenceStream = this.opts.presence !== null && !this.opts.hasInbox;
     this.stream = new EventStream({
       token: this.opts.client.token,
       resetOnSelectorNotFound: true,
-      path: `/api/v1/events?${query}`,
+      path: query === "" ? "/api/v1/events" : `/api/v1/events?${query}`,
       after,
-      ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards, limit, budgeted: true }, signal) } : {}),
+      ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards: localFilter === null ? boards : [], limit, budgeted: true }, signal) } : {}),
       presence: presenceStream,
       handlers: {
         ...(presenceStream && this.opts.presence !== null ? this.opts.presence.handlers : {}),
@@ -159,6 +161,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.opts.client.onStreamConnected?.();
         },
         event: (envelope) => {
+          if (localFilter !== null && (envelope.board === undefined || !localFilter.has(envelope.board))) return;
           const entry = envelope.board === undefined ? undefined : this.opts.entries.get(envelope.board);
           if (entry !== undefined) entry.controller.applyEvent(envelope);
           this.opts.onEvent(envelope, entry);

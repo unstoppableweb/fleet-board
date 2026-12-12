@@ -3423,11 +3423,13 @@ async fn event_id_filters_replay_deletions_after_the_entities_are_gone() -> Test
         1
     );
     assert_eq!(events["result"]["events"][0]["kind"], "item_deleted");
-    let board_path = format!("/api/v1/events?board={board_id}&after={deletion_cursor}");
-    let response = h.uds(get(&board_path)?).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let message = next_message(&mut response.into_body(), &mut SseParser::new()).await?;
-    assert_eq!(message.event.as_deref(), Some("board_deleted"));
+    for selector in [format!("&board={board_id}"), String::new()] {
+        let path = format!("/api/v1/events?after={deletion_cursor}{selector}");
+        let response = h.uds(get(&path)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let message = next_message(&mut response.into_body(), &mut SseParser::new()).await?;
+        assert_eq!(message.event.as_deref(), Some("board_deleted"));
+    }
     let (status, events) = h
         .rpc(
             json!({"method":"events_after","params":{"after":deletion_cursor,"boards":[board_id]}}),
