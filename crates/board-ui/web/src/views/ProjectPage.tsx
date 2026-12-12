@@ -64,20 +64,27 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     return props.label(id);
   };
 
-  // ---- The tab, in the address -----------------------------------------
-  const route = parseRoute(location.hash);
-  const unified = route === null ? parseUnifiedRoute(location.hash)?.item : undefined;
+  // ---- The tab, local to the waiting pane or in the page address -------
+  const inPane = props.layout === "pane";
+  const route = inPane ? null : parseRoute(location.hash);
+  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash)?.item : undefined;
   if (route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => relocate(withQuery(panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment), hashQuery(location.hash))));
     return null;
   }
   const tabOf = (): string => parseRoute(location.hash)?.tab ?? "overview";
-  const [tab, setTab] = createSignal(tabOf());
+  const [tab, setTab] = createSignal(inPane ? "overview" : tabOf());
   const onHash = (): void => void setTab(tabOf());
-  window.addEventListener("hashchange", onHash);
-  onCleanup(() => window.removeEventListener("hashchange", onHash));
+  if (!inPane) {
+    window.addEventListener("hashchange", onHash);
+    onCleanup(() => window.removeEventListener("hashchange", onHash));
+  }
   const choose = (id: string, replace = false): void => {
     const next = id === "activity" || id === "tasks" ? id : undefined;
+    if (inPane) {
+      setTab(next ?? "overview");
+      return;
+    }
     const path = panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
     const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);

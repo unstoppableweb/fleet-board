@@ -13,7 +13,7 @@ import { connectInbox, countText, WaitingFeed } from "../store/waiting";
 import { ago, type InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import { dismissOutside } from "../ui/dismiss";
-import { WaitingIcon } from "../ui/icons";
+import { ChevronDownIcon, WaitingIcon } from "../ui/icons";
 
 export function hasWaiting(manifest: Manifest | null): boolean {
   return manifest?.features.includes(WAITING_FEATURE) ?? false;
@@ -21,6 +21,8 @@ export function hasWaiting(manifest: Manifest | null): boolean {
 
 export interface WaitingUi {
   feed: WaitingFeed;
+  /** Whether the daemon can page the full view in wait order. */
+  ordered: boolean;
   /** Read to track any change of the list. */
   tick(): void;
   /** An open board's stream event. */
@@ -45,7 +47,8 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
     offInbox?.();
     feed.dispose();
   });
-  return { feed, tick: () => void tick(), applyBoardEvent: (event) => feed.applyBoardEvent(event) };
+  const ordered = waitingEntry("signed-in", client.manifest?.features ?? null, true) === "live";
+  return { feed, ordered, tick: () => void tick(), applyBoardEvent: (event) => feed.applyBoardEvent(event) };
 }
 
 /** The dropdown's list (`WaitingList.tsx`), loaded the first time it opens; the count stays here. */
@@ -76,7 +79,11 @@ export function WaitingEntry(props: { waiting: WaitingUi | null | undefined; ide
   );
 }
 
-/** The header entry "Waiting on you N" and its panel. */
+/**
+ * The header entry, a split control: "Waiting on you N" opens the view
+ * (`#/waiting`), and the chevron beside it (`waiting-toggle`) the quick view,
+ * a dropdown with the list.
+ */
 export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
   const [open, setOpen] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
@@ -86,29 +93,9 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
     return props.waiting.feed;
   };
   const count = (): string => countText(feed());
-  createEffect(() => {
-    if (!open()) return;
-    setNow(Date.now());
-    dismissOutside(root, () => setOpen(false));
-  });
-  return (
-    <div class="settings waiting" ref={root}>
-      <button
-        type="button"
-        class="tool waiting-toggle"
-        data-testid="waiting-toggle"
-        data-count={count()}
-        aria-expanded={open()}
-        aria-controls="waiting-panel"
-        aria-label={count() === "" ? "Waiting on you" : `Waiting on you, ${count()}`}
-        title={count() === "" ? "Waiting on you" : `Waiting on you, ${count()}`}
-        onClick={() => {
-          const next = !open();
-          // Opening reads the list again, in case a notice never arrived.
-          if (next) props.waiting.feed.panelOpened();
-          setOpen(next);
-        }}
-      >
+  const name = (): string => (count() === "" ? "Waiting on you" : `Waiting on you, ${count()}`);
+  const label = () => (
+    <>
         <span class="topbar-icon" aria-hidden="true">
           <WaitingIcon />
         </span>
@@ -118,6 +105,38 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
             {count()}
           </span>
         </Show>
+    </>
+  );
+  createEffect(() => {
+    if (!open()) return;
+    setNow(Date.now());
+    dismissOutside(root, () => setOpen(false));
+  });
+  return (
+    <div class="settings waiting" ref={root}>
+      <Show when={props.waiting.ordered}>
+        <a class="tool waiting-link" href="#/waiting" data-testid="waiting-link" aria-label={name()} title={name()}>
+          {label()}
+        </a>
+      </Show>
+      <button
+        type="button"
+        class="tool waiting-toggle"
+        data-testid="waiting-toggle"
+        data-count={count()}
+        aria-expanded={open()}
+        aria-controls="waiting-panel"
+        aria-label={`Quick view: ${name()}`}
+        title={`Quick view: ${name()}`}
+        onClick={() => {
+          const next = !open();
+          // Opening reads the list again, in case a notice never arrived.
+          if (next) props.waiting.feed.panelOpened();
+          setOpen(next);
+        }}
+      >
+        <Show when={!props.waiting.ordered}>{label()}</Show>
+        <ChevronDownIcon />
       </button>
       <Show when={open()}>
         <div

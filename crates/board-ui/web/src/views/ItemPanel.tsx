@@ -151,9 +151,13 @@ export interface ItemPanelProps {
   /**
    * How the item shows: `page`, the full task page over the view (a
    * central lane and a sticky properties gutter), or `peek`, the side panel
-   * (`Space`). The two share every section; only the layout differs.
+   * (`Space`). The two share every section; only the layout differs. `pane`:
+   * the page's layout inside a view's main panel (the "Waiting on you" view),
+   * which places it and keeps the focus where it is on mount.
    */
-  layout?: "page" | "peek";
+  layout?: "page" | "peek" | "pane";
+  /** Gets the panel's count of writes and uploads in flight (a view that waits for them to end before it moves on). */
+  busy?: (count: () => number) => void;
   /** The view the page came from, walked by previous and next ("3 / 89"). */
   walk?: PageWalk;
   /** Opens this item as the full page (the peek's expand button). */
@@ -285,6 +289,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
+  /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
+  const [writing, setWriting] = createSignal(0);
+  props.busy?.(() => writing() + controller.uploadCount);
+  const beginWrite = (): (() => void) => {
+    setWriting((n) => n + 1);
+    return () => void setWriting((n) => n - 1);
+  };
   const [now, setNow] = createSignal(Date.now());
   const [notice, setNotice] = createSignal<string | null>(null);
   const [retrying, setRetrying] = createSignal(false);
@@ -436,8 +447,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (shown !== null && notice() === shown) itemNotice(id, shown);
     });
   });
-  /** The full task page rather than the side panel (the peek). */
-  const page = (): boolean => props.layout === "page";
+  /** The full task page rather than the side panel (the peek); `pane` is the page's layout inside a view. */
+  const page = (): boolean => props.layout === "page" || props.layout === "pane";
   /** Previous and next in the view the page came from (only while it is the page). */
   const siblings = props.walk === undefined ? undefined : pageSiblings({ ...props.walk, key: () => (page() ? (props.walk?.key() ?? null) : null) });
   /** The page's last copy, said for a moment ("Copied plat#12"). */
@@ -520,17 +531,19 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     const mark = props.membershipMark();
     setNotice(null);
     busy(true);
-    return run().then(
-      () => {
+    const done = beginWrite();
+    return run()
+      .then(
+        () => true,
+        (error: unknown) => {
+          fail(what, mark)(error);
+          return false;
+        },
+      )
+      .finally(() => {
         busy(false);
-        return true;
-      },
-      (error: unknown) => {
-        busy(false);
-        fail(what, mark)(error);
-        return false;
-      },
-    );
+        done();
+      });
   };
 
   /**
@@ -644,7 +657,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   // Focus moves into the panel, so Escape and Tab work from there.
   onMount(() => {
     props.shown?.(true);
-    panel?.focus();
+    if (props.layout !== "pane") panel?.focus();
   });
   onCleanup(() => props.shown?.(false));
   // A change of layout (the peek's Open) replaces the header that held the focus: it goes back to
@@ -697,7 +710,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       class="panel item-panel"
       classList={{ "item-page": page() }}
       id="item-panel"
-      data-layout={page() ? "page" : "peek"}
+      data-layout={props.layout ?? "peek"}
       ref={panel}
       tabindex="-1"
       data-testid="item-panel"
@@ -804,6 +817,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     controller={controller}
                     track={track}
                     write={write}
+                    beginWrite={beginWrite}
                     agents={props.agents}
                     self={props.self}
                     account={props.account ?? "signed-in"}

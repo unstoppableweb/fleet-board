@@ -913,7 +913,8 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
       await fits("board view with the members panel", width);
     }
     // Compact markers keep their names (D5).
-    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAccessibleName("Waiting on you, 8");
+    await expect(page.locator('[data-testid="waiting-link"]')).toHaveAccessibleName("Waiting on you, 8");
+    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAccessibleName("Quick view: Waiting on you, 8");
     await expect(page.locator('[data-testid="inbox-toggle"]')).toHaveAccessibleName(/^Inbox, \d+ unread$/);
     await expect(page.locator('[data-testid="connection"]')).toContainText("Live");
     await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${viewer.agent.name}`));
