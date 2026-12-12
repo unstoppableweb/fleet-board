@@ -1065,19 +1065,30 @@ pub(crate) fn notify_event(
             m, event, &board, agent.id, *released,
         )?);
     }
-    // Preserve the existing item-specific notification set. A board-wide
-    // watch adds a notice only for recipients not already covered; an
-    // addressed mention below takes precedence over every ordinary notice.
+    let move_source = match &event.body {
+        EventBody::ItemBoardChanged { from, .. } => Some(from.board_id),
+        _ => None,
+    };
+    // A board watch covers recipients without an admissible item notice.
+    // An addressed mention below takes precedence over either notice.
     let mut notified = notifications
         .iter()
         .map(|notification| notification.recipient)
         .collect::<std::collections::BTreeSet<_>>();
     for notification in board_watch_notifications {
-        if (notify_self || Some(notification.recipient) != event.actor)
-            && notified.insert(notification.recipient)
-        {
-            notifications.push(notification);
+        let recipient = notification.recipient;
+        if !notify_self && Some(recipient) == event.actor {
+            continue;
         }
+        if !notified.insert(recipient) {
+            let Some(source) = move_source else {
+                continue;
+            };
+            if has_notice_board_access(m, source, recipient)? {
+                continue;
+            }
+        }
+        notifications.push(notification);
     }
     notifications.retain(|notification| !suppression.recipients.contains(&notification.recipient));
     // Decide every mention notice first: a recipient whose `mentioned` notice
@@ -1107,12 +1118,10 @@ pub(crate) fn notify_event(
         })
     });
     for notification in notifications {
-        let quoted_board = match (&event.body, notification.topic) {
-            (_, Topic::Duplicate) if notification.reference.board != Some(board_id) => {
-                Some(board_id)
-            }
-            (_, Topic::Duplicate) => related_board_id,
-            (EventBody::ItemBoardChanged { from, .. }, Topic::Board) => Some(from.board_id),
+        let quoted_board = match notification.topic {
+            Topic::Duplicate if notification.reference.board != Some(board_id) => Some(board_id),
+            Topic::Duplicate => related_board_id,
+            Topic::Board => move_source,
             _ => None,
         };
         admit_notification(m, notification_message(m, notification), quoted_board)?;

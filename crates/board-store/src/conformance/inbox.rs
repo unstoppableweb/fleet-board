@@ -7,9 +7,10 @@ use super::{
 use crate::{ActivityQuery, InboxFilter, SendMessage};
 use board_core::{
     ActivityKind, ActivityScope, ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, BoardId,
-    BoardRef, Event, InboxEventBody, Instructions, ItemChange, ItemId, ItemKind, ItemPatch,
-    ItemRef, MessageBody, MessageRef, MessageSubject, NewAgent, SubscriptionLevel, TokenDigest,
-    Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion, input::MarkDuplicate,
+    BoardRef, BoardWatchLevel, Event, InboxEventBody, Instructions, ItemChange, ItemId, ItemPatch,
+    ItemRef, Message, MessageBody, MessageRef, MessageSubject, NewAgent, SubscriptionLevel,
+    TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
+    input::MarkDuplicate,
 };
 
 fn actor_id(ctx: &WriteCtx) -> CaseResult<AgentId> {
@@ -205,10 +206,16 @@ async fn quoted_board_notices(
 
     let actor = actor_id(admin)?;
     let precondition = Precondition::default();
-    let done = store
-        .list_statuses(source, ItemKind::Task)
-        .await?
-        .value
+    let watcher = WriteCtx {
+        actor: ActorRef::LocalAdminOnBehalfOf {
+            agent: AgentRef::from(&store.get_agent(&AgentLookup::Id(recipient)).await?),
+        },
+        ..admin.clone()
+    };
+    let source_board = store.get_board(source).await?.value;
+    let source_slug = source_board.board.slug;
+    let done = source_board
+        .task_statuses
         .into_iter()
         .find(|status| status.category == StatusCategory::Done && status.role.is_none())
         .ok_or_else(|| StoreError::Internal("fixture needs an ordinary done status".into()))?
@@ -293,6 +300,9 @@ async fn quoted_board_notices(
         let repeat = mark().await?;
         assert_ne!(repeat.events.len(), 0);
         let moved = if destination_grant {
+            store
+                .watch_board(&watcher, destination, BoardWatchLevel::New)
+                .await?;
             Some(
                 run(
                     actor,
@@ -317,14 +327,17 @@ async fn quoted_board_notices(
         let inbox = store
             .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
             .await?;
-        let has_notice = |topic, id, events: &[Arc<Event>]| {
-            inbox.items.iter().any(|message| {
-                message.topic == Some(topic)
-                    && message.reference.as_ref().is_some_and(|reference| {
-                        reference.item == Some(id)
-                            && events.iter().any(|event| reference.seq == Some(event.seq))
-                    })
+        let refers_to_event = |message: &Message, id, events: &[Arc<Event>]| {
+            message.reference.as_ref().is_some_and(|reference| {
+                reference.item == Some(id)
+                    && events.iter().any(|event| reference.seq == Some(event.seq))
             })
+        };
+        let has_notice = |topic, id, events: &[Arc<Event>]| {
+            inbox
+                .items
+                .iter()
+                .any(|message| message.topic == Some(topic) && refers_to_event(message, id, events))
         };
         let expected = !store.admin_grants_only() || (source_grant && destination_grant);
         for (events, mark) in [(&first.events, "first"), (&repeat.events, "repeat")] {
@@ -340,11 +353,31 @@ async fn quoted_board_notices(
             );
         }
         if let Some(moved) = moved {
+            let notices: Vec<_> = inbox
+                .items
+                .iter()
+                .filter(|message| refers_to_event(message, to_move, &moved.events))
+                .collect();
             assert_eq!(
-                has_notice(Topic::Board, to_move, &moved.events),
-                expected,
-                "move notice on the destination board"
+                notices.len(),
+                1,
+                "recipient must get one notice for the move"
             );
+            let notice = notices[0];
+            let expected_topic = if expected {
+                Topic::Board
+            } else {
+                Topic::ItemCreated
+            };
+            assert_eq!(notice.topic, Some(expected_topic));
+            if !expected {
+                assert!(!notice.body.as_str().contains(source_slug.as_str()));
+                assert!(
+                    notice.subject.as_ref().is_some_and(|subject| {
+                        !subject.as_str().contains(source_slug.as_str())
+                    })
+                );
+            }
         }
     }
     Ok(())
