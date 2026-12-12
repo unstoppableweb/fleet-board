@@ -1801,19 +1801,35 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     "commented",
                 )
             }
-            Comment::List { item, page } => (
-                value::<ListCommentsMethod>(
-                    client,
-                    ListCommentsParams {
-                        item: app.item(&item)?,
-                        limit: page.limit,
-                        after: page.after.map(board_core::PageToken),
-                        newest_first: false,
-                    },
-                )
-                .await?,
-                "comments",
-            ),
+            Comment::List { item, page, last } => {
+                let params = ListCommentsParams {
+                    item: app.item(&item)?,
+                    limit: last.or(page.limit),
+                    after: page.after.map(board_core::PageToken),
+                    newest_first: last.is_some(),
+                };
+                if params.newest_first {
+                    let mut comments = client
+                        .call_checked::<ListCommentsMethod>(params, |manifest| {
+                            let feature = board_protocol::feature::LIST_NEWEST_FIRST;
+                            if manifest.has_feature(feature) {
+                                Ok(())
+                            } else {
+                                Err(ClientError::Unsupported(format!(
+                                    "daemon does not support {feature}"
+                                )))
+                            }
+                        })
+                        .await?;
+                    comments.items.reverse();
+                    (serde_json::to_value(comments)?, "comments-last")
+                } else {
+                    (
+                        value::<ListCommentsMethod>(client, params).await?,
+                        "comments",
+                    )
+                }
+            }
             Comment::Show { comment } => (
                 value::<rpc::GetCommentMethod>(client, rpc::GetCommentParams { comment }).await?,
                 "comment-shown",

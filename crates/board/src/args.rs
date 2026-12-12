@@ -1279,6 +1279,14 @@ pub(crate) enum Comment {
         item: String,
         #[command(flatten)]
         page: Page,
+        /// Read the newest N comments (1 to 500), in creation order. Keep this flag to page to older comments.
+        #[arg(
+            long,
+            value_name = "N",
+            conflicts_with = "limit",
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(board_core::limits::MAX_PAGE_LIMIT))
+        )]
+        last: Option<u32>,
     },
     /// Show one comment by its exact ID.
     Show { comment: CommentId },
