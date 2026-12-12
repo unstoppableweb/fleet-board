@@ -671,6 +671,7 @@ fn admit_escalation(
             urgency: None,
             urgent: false,
         },
+        None,
     )
 }
 
