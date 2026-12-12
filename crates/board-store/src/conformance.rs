@@ -75,7 +75,7 @@ pub use item_redaction::{
 };
 mod inbox;
 pub use inbox::{
-    comment_threads_contract, inbox_direct_contract,
+    comment_threads_contract, inbox_board_access_contract, inbox_direct_contract,
     inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
     inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
     structured_wait_answer_race_contract, structured_wait_contract,

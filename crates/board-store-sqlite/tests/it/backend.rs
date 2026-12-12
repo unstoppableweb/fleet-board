@@ -2731,9 +2731,7 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
     }
     let retained = retained.id().ok_or("missing retained agent")?;
     let removed = removed.id().ok_or("missing removed agent")?;
-    store
-        .remove_member(&admin, board, board_core::AgentLookup::Id(removed), false)
-        .await?;
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, removed).await?;
     let cursor = store.head().await?;
     store.close().await?;
 
@@ -2753,6 +2751,7 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
         store.get_board_for_member(board, removed).await,
         Err(StoreError::NotFound { what: "board" })
     ));
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, removed).await?;
     store.close().await?;
     Ok(())
 }
