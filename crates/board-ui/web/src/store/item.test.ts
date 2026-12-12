@@ -702,6 +702,46 @@ describe("ItemController: replies and resolutions", () => {
     expect(later.calls.filter((x) => x.method === "get_attachment").map((x) => x.params)).toEqual([{ attachment: "att_one" }]);
     expect(next.store.attachments.forComment("cmt_mine")).toEqual([]);
   });
+
+  it.each(["item", "board"])("leaves queued files unsent when the hosted %s becomes unavailable during an upload", async (scope) => {
+    const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
+    let blocked = false;
+    const fake = fakeRpc({
+      get_item: () => {
+        if (blocked && scope === "item") throw missing;
+        return { item: detail(1, ""), cursor: cursor(5) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      list_attachments: () => page([], 5),
+    });
+    const attachment: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
+    const written = { attachment, cursor: cursor(9), replayed: false };
+    let complete = (): void => undefined;
+    const upload = vi.fn<AttachmentTransport["upload"]>(async () => written).mockImplementationOnce(
+      () => new Promise((resolve) => { complete = () => resolve(written); }),
+    );
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, {
+      attachments: { upload, download: () => Promise.reject(new Error("unused")) },
+      requiresGrant: true,
+      writesBlocked: () => scope === "board" && blocked,
+    });
+    await c.load();
+    const files = ["one.txt", "two.txt", "three.txt"].map((name) => ({ name, blob: new Blob(["one"]), key: name }));
+    const uploading = c.uploadAttachments(files);
+    expect(c.uploadCount).toBe(3);
+    blocked = true;
+    if (scope === "item") await expect(c.load()).rejects.toBe(missing);
+    complete();
+
+    const outcome = await uploading;
+    expect(upload.mock.calls.map(([meta]) => meta.name)).toEqual(["one.txt"]);
+    expect(outcome.attached).toEqual([attachment]);
+    expect(outcome.failed.map(({ name }) => name)).toEqual(["two.txt", "three.txt"]);
+    expect(c.uploadCount).toBe(0);
+    c.dispose();
+  });
 });
 
 // ---- The controller ----------------------------------------------------------

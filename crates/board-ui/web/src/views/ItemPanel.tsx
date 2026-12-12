@@ -58,6 +58,7 @@ import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { HiddenDialog } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
@@ -810,7 +811,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </div>
           )}
         </Show>
-        <Switch>
+        <HiddenDialog.Provider value={blocked}>{<Switch>
           <Match when={!card() && !loadFailed()}>
             <p class="muted">Loading…</p>
           </Match>
@@ -968,7 +969,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               );
             }}
           </Match>
-        </Switch>
+        </Switch>}</HiddenDialog.Provider>
       </div>
       <Show when={moving() ? card() : null}>
         {(c) => (

@@ -859,9 +859,9 @@ export class ItemController {
 
   /**
    * Uploads files one after another to the item, or to one of its comments.
-   * A failure does not stop the rest: the outcome names what attached and
-   * what failed (with its error). Each answer is applied on the timeline the
-   * upload was sent in; its event dedups by id. A file with its own `key`
+   * The outcome names what attached and what failed, including files left
+   * unsent when access changes. Each answer applies on its upload's timeline.
+   * Its event dedups by id. A file with its own `key`
    * sends it, so a send again of the same file replays the first upload; a
    * replayed answer is read again by id (`fetchAttachment`), since the
    * attachment may be removed since then.
@@ -875,7 +875,7 @@ export class ItemController {
     for (const file of files) {
       const timeline = this.timelineCount;
       try {
-        if (this.disposed) throw new Error("the item is closed");
+        this.requireId();
         const result = await transport.upload({ item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) }, file.blob, this.abort.signal);
         if (result.replayed) void this.fetchAttachment(result.attachment.id);
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);

@@ -919,7 +919,7 @@ export function BoardView(props: {
         inbox={props.inbox}
         connection={unavailable() ? undefined : outOfSync() ? "offline" : conn()}
       />
-      <div class="toolbar" hidden={settingsOpen()} inert={pageOpen() || unavailable()}>
+      <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
         <Show when={board() && !deleted()}>
           <button
             type="button"
