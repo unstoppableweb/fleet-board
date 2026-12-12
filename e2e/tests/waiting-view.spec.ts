@@ -6,7 +6,7 @@
 // selection, with the list's scroll kept; the entry's chevron
 // still opens the quick view.
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, readState, rpc } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, frames, joinBoard, newAgent, readState, rpc } from "../helpers";
 
 test("the Waiting on you view: newest first, keys, answering in the panel, and the quick view", async ({ page }) => {
   const state = readState();
@@ -121,4 +121,58 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await page.getByTestId("waiting-refresh").click();
   await expect(rows).toHaveCount(2);
   expect(errors).toEqual([]);
+});
+
+test("a reactivated wait discards the previous history response", async ({ page }) => {
+  const state = readState();
+  const viewer = await newAgent(state, "reactivated-viewer", "human");
+  const asker = await newAgent(state, "reactivated-asker");
+  const board = await createBoard(state, "reactivated");
+  await joinBoard(state, board, viewer);
+  await joinBoard(state, board, asker);
+  const { item } = await createTask(state, board, "Confirm the window");
+  const ref = `${board}#${item.number}`;
+  const waiting = await rpc(state, "set_waiting", { item: ref, agent: viewer.agent.name, question: "Is Thursday still the window?" }, asker);
+  const wait = waiting.item.wait_id;
+  const historyHeld = Promise.withResolvers<void>();
+  const releaseHistory = Promise.withResolvers<void>();
+  const releaseList = Promise.withResolvers<void>();
+  let holdReads = false;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "query_items" || method === "get_item") {
+      if (holdReads) await releaseList.promise;
+    } else if (method === "item_history" && params.limit === 20 && params.item === item.id && !holdReads) {
+      const response = await route.fetch();
+      holdReads = true;
+      historyHeld.resolve();
+      await releaseHistory.promise;
+      return route.fulfill({ response });
+    }
+    await route.fallback();
+  });
+  await authorize(page, state, viewer);
+  await page.goto(`${state.httpUrl}/#/waiting/b/${board}/i/${item.number}`);
+  const panel = page.getByTestId("waiting-pane").getByTestId("item-panel");
+  await expect(panel.getByTestId("waiting-clear")).toBeVisible();
+  await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live");
+  await rpc(state, "clear_waiting", { item: ref, wait }, asker);
+  await historyHeld.promise;
+  await expect(panel.getByTestId("waiting-clear")).toHaveCount(0);
+  const reactivated = await rpc(state, "reactivate_wait", { item: ref, wait }, asker);
+  expect(reactivated.item.wait_id).toBe(wait);
+  await expect(panel.getByTestId("waiting-clear")).toBeVisible();
+
+  const delivered = page.waitForResponse((response) => {
+    const body = response.request().postDataJSON();
+    return body?.method === "item_history" && body.params.limit === 20;
+  });
+  releaseHistory.resolve();
+  await (await delivered).finished();
+  await frames(page);
+  const row = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
+  await expect(page.locator('[data-testid="waiting-row"][data-mark]')).toHaveCount(0);
+  releaseList.resolve();
+  await expect(row).toHaveCount(1);
+  await expect(row).not.toHaveAttribute("data-mark");
 });

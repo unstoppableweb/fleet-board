@@ -71,8 +71,9 @@
   background: var(--overlay-selected);
 }
 
-.waiting-row-ended {
-  opacity: 0.6;
+.waiting-row-ended,
+.waiting-row-ended .waiting-row-age {
+  color: var(--fg-secondary);
 }
 
 .waiting-row-line {
