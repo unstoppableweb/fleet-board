@@ -7395,12 +7395,41 @@ impl Store for SqliteStore {
     ) -> Result<Snapshot<board_store::WikiPage>> {
         let (actor, path) = (actor.clone(), path.clone());
         let clock = self.writer_clock.clone();
+        let require_member = self.admin_grants_only();
         self.read(move |conn, store| {
-            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
+            crate::wiki::authorize_page_read(
+                conn,
+                &actor,
+                board,
+                now.max(clock.now()),
+                require_member,
+            )?;
             Ok(Snapshot {
                 value: crate::wiki::read(conn, board, path)?,
                 cursor: db::head(conn, store)?,
             })
+        })
+        .await
+    }
+    async fn list_wiki_pages(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        page: PageRequest,
+        now: Timestamp,
+    ) -> Result<Page<board_store::WikiPageHead>> {
+        let actor = actor.clone();
+        let clock = self.writer_clock.clone();
+        let require_member = self.admin_grants_only();
+        self.read(move |conn, store| {
+            crate::wiki::authorize_page_read(
+                conn,
+                &actor,
+                board,
+                now.max(clock.now()),
+                require_member,
+            )?;
+            crate::wiki::list(conn, board, &page, db::head(conn, store)?)
         })
         .await
     }

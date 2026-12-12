@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, limits, text::validated_string};
+use crate::{CoreError, id::WikiPageId, limits, text::validated_string};
 
 validated_string!(
     /// An exact UTF-8 vault-relative path with slash separators.
@@ -35,6 +35,27 @@ impl WikiPath {
         }
         Ok(Self(raw.to_owned()))
     }
+}
+
+/// Current page metadata, also used for keyed write replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WikiPageHead {
+    /// Stable page ID.
+    pub id: WikiPageId,
+    /// Exact path within the page's board vault.
+    pub path: WikiPath,
+    /// Current revision, starting at one.
+    pub revision: u64,
+}
+
+/// Current content returned by an authorized read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WikiPage {
+    /// Page metadata at the read snapshot.
+    #[serde(flatten)]
+    pub head: WikiPageHead,
+    /// Exact Markdown at the current revision.
+    pub markdown: String,
 }
 
 /// Validated caps for wiki page content, revision retention, vault size and import size.

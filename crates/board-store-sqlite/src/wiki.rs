@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use board_core::{
-    ActorRef, Board, BoardId, ConflictReason, EventBody, Fingerprint, Timestamp, WikiLimits,
-    WikiPath, id::WikiPageId,
+    ActorRef, Board, BoardId, ConflictReason, Cursor, EventBody, Fingerprint, Page, PageRequest,
+    Timestamp, WikiLimits, WikiPath, id::WikiPageId,
 };
 use board_store::{StoreError, WikiPage, WikiPageHead, WikiRevision, WriteCtx};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     Result,
     db::{self, Mutation},
+    queries,
 };
 
 const PAGE_NOT_FOUND: StoreError = StoreError::NotFound { what: "wiki page" };
@@ -94,6 +95,21 @@ pub(crate) fn authorize_read(
 ) -> Result<()> {
     db::authorize_actor(conn, actor, now)?;
     db::one::<Board>(conn, "boards", board, "board")?;
+    Ok(())
+}
+
+pub(crate) fn authorize_page_read(
+    conn: &Connection,
+    actor: &ActorRef,
+    board: BoardId,
+    now: Timestamp,
+    require_member: bool,
+) -> Result<()> {
+    authorize_read(conn, actor, board, now)?;
+    if require_member && let ActorRef::Agent { agent, .. } = actor {
+        db::require_board_member(conn, board, agent.id)
+            .map_err(|error| queries::hosted_target_error(error, "board"))?;
+    }
     Ok(())
 }
 
@@ -250,6 +266,53 @@ pub(crate) fn read(conn: &Connection, board: BoardId, path: WikiPath) -> Result<
         head: WikiPageHead { id, path, revision },
         markdown,
     })
+}
+
+pub(crate) fn list(
+    conn: &Connection,
+    board: BoardId,
+    request: &PageRequest,
+    cursor: Cursor,
+) -> Result<Page<WikiPageHead>> {
+    let invalid_token = || StoreError::Invalid("invalid wiki page token".into());
+    let after = match queries::token::<WikiPageId>(request).map_err(|_| invalid_token())? {
+        None => String::new(),
+        Some(id) => conn
+            .query_row(
+                "SELECT path FROM wiki_pages WHERE board_id=? AND id=?",
+                params![board.to_string(), id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db::error)?
+            .ok_or_else(invalid_token)?,
+    };
+    let mut statement = conn
+        .prepare("SELECT id,path,revision FROM wiki_pages WHERE board_id=? AND path>? ORDER BY path LIMIT ?")
+        .map_err(db::error)?;
+    let rows = statement
+        .query_map(
+            params![board.to_string(), after, i64::from(request.limit + 1)],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    db::unsigned(row, 2)?,
+                ))
+            },
+        )
+        .map_err(db::error)?;
+    let pages = rows
+        .map(|row| {
+            let (id, path, revision) = row.map_err(db::error)?;
+            Ok(WikiPageHead {
+                id: id.parse().map_err(db::invalid)?,
+                path: WikiPath::parse(&path).map_err(db::invalid)?,
+                revision,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    queries::page(pages, request, cursor, |page| page.id)
 }
 
 pub(crate) fn history(
