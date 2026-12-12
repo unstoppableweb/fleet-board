@@ -25,8 +25,8 @@ use board_core::{
 };
 use board_store::{
     AgentListQuery, AttachmentAdmission, BoardView, BoardWithStatuses, CatalogQuery,
-    ChannelExclusion, ChannelProbe, CommentAdded, DeliveryBatch, DeliveryOutcome, EventFeed,
-    EventFilter, FacetResolver, FilterQuery, FindItemsQuery, GroupQuery, GroupResolver,
+    ChannelExclusion, ChannelProbe, CommentAdded, CommentOptions, DeliveryBatch, DeliveryOutcome,
+    EventFeed, EventFilter, FacetResolver, FilterQuery, FindItemsQuery, GroupQuery, GroupResolver,
     HookMessages, InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition,
     ItemUpdated, MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ScopeCatalog,
     ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
@@ -306,6 +306,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachment_keys_referenced")) }
     #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission> { Err(deferred("attachment_admission")) }
     #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64> { Err(deferred("attachment_bytes_total")) }
+    #[rustfmt::skip]    async fn add_comment_with_options(&self, _ctx: &WriteCtx, _item: ItemId, _body: CommentBody, _options: CommentOptions) -> Result<Written<CommentAdded>> { Err(deferred("add_comment_with_options")) }
     #[rustfmt::skip]    async fn get_comment(&self, _comment: CommentId) -> Result<Comment> { Err(deferred("get_comment")) }
     #[rustfmt::skip]    async fn get_live_comment_body(&self, _comment: CommentId) -> Result<Option<CommentBody>> { Err(deferred("get_live_comment_body")) }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backup")) }
