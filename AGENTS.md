@@ -88,6 +88,7 @@ that says why, with no `Co-Authored-By` or other attribution lines.
   channel change still needs the local administrator. Blob I/O through the
   `BlobStore` trait is the other documented exception (ARCHITECTURE §4),
   including the hosted backend's calls to the operator's object storage.
+  The store writer never performs blob I/O.
 - **CI runs on GitHub-hosted Linux runners only.** Never add a self-hosted
   runner: this is a public repository, and pull requests from forks run in
   CI.

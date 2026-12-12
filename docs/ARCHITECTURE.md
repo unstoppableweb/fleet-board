@@ -1684,71 +1684,86 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     a path into another workspace. Each path segment is percent-encoded.
     Listing reads only the workspace prefix and skips names that are not in
     the key form. Deduplication stays inside one workspace.
+  - **Replies.** Each JSON request names its `fields`, and the reply must
+    match a strict type for exactly those fields: an unknown field (also
+    `error` in a 200 reply), a `null`, a missing required field, an invalid
+    generation (0 or not a decimal string) or any other status is
+    `Unavailable`. The bucket request selects nested fields
+    (`uniformBucketLevelAccess/enabled`,
+    `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
+    `lockedTime` stay out. Times are RFC 3339 in UTC, checked against the
+    calendar and compared to the nanosecond.
   - **Create-only publish.** Staged bytes are bound to one endpoint, bucket
     and workspace; another handle refuses them as `Corrupt` before any
     request. `publish_new` checks the staged size and digest and the bucket
     settings, then uploads with `ifGenerationMatch=0`. The service creates the
     object with a new generation, or refuses with 412 when an object exists.
-    Only 200 is a create, and its `size` and `crc32c` must match the staged
-    bytes. On 412 the backend reads the existing object and compares its size
-    and SHA-256 with the staged bytes: a match is `Existed` with that object's
-    generation, a mismatch is `Corrupt`. It never overwrites existing bytes. A
-    timeout or a 5xx is `Unavailable`, and the write may have occurred. The
-    caller then stages the same bytes again and retries, and gets `Existed`
-    with the same generation.
-  - **Fenced delete.** `delete_if_generation` sends
-    `ifGenerationMatch=<generation>` with the delete, so the service compares
-    and deletes in one step. 204 is `Deleted`, 404 is `Gone` and 412 is
-    `GenerationChanged`; the replacement object stays. Any other status, also
-    403 from a hold or a retention lock, is `Unavailable`, so the caller keeps
-    its erasure record.
-  - **Bucket settings.** `open` refuses a bucket root that is not an object.
-    An absent `retentionPolicy`, `versioning` or `defaultEventBasedHold` is
-    off. An absent `softDeletePolicy` is off at `open` and at upload, but
-    after a fenced delete it cannot prove that no earlier soft-deleted copy
-    remains: a 400 on the `softDeleted=true` listing is then `Unavailable`,
-    unless that listing runs to its last page with no copy. A present one must
-    be an object whose `retentionDurationSeconds` or `retentionPeriod` is
-    absent, `0` or `"0"`, an object whose `enabled` is absent or `false`, or
-    the boolean `false`. Any other form or value is refused.
-    `iamConfiguration` must be present, with `publicAccessPrevention`
-    `enforced` and uniform bucket-level access enabled, so no object ACL
-    applies and no object can be made public. Cloud Storage turns soft delete
-    on by default for a new bucket, so the operator turns it off.
-  - **Settings can change.** The backend reads the settings again before and
-    after each upload and after each fenced delete. An upload has no
-    bucket-settings precondition, so this is a named limit: deployment
+    Only 200 is a create, and the reply must name the object and give a
+    generation, the staged `size` and the staged `crc32c`. On 412 the backend
+    reads the existing object and compares its size and SHA-256 with the
+    staged bytes: a match is `Existed` with that object's generation, a
+    mismatch is `Corrupt`. It never overwrites existing bytes. A timeout or a
+    5xx is `Unavailable`, and the write may have occurred. The caller then
+    stages the same bytes again and retries, and gets `Existed` with the same
+    generation.
+  - **Deletes.** `delete_if_generation` sends `ifGenerationMatch=<generation>`
+    with the delete, so the service compares and deletes in one step. 204 is
+    `Deleted`, 404 is `Gone` and 412 is `GenerationChanged`; the replacement
+    object stays. Any other status, also 202 or a 403 from a hold or a
+    retention lock, is `Unavailable`, so the caller keeps its erasure record.
+    `delete` and `delete_many` read the live generation and delete it the same
+    way, never without a fence. A changed generation is `Unavailable`, and a
+    missing key still gets the erasure check below. `delete_many` counts only
+    `Deleted` keys.
+  - **Bucket settings.** `timeCreated` and `iamConfiguration` are required,
+    with `publicAccessPrevention` `enforced` and uniform bucket-level access
+    enabled, so no object ACL applies and no object can be made public. An
+    omitted `retentionPolicy`, `versioning`, `defaultEventBasedHold` or
+    `softDeletePolicy` is off; a `null` one is `Unavailable`. A present one
+    must be complete: `retentionPolicy` with `retentionPeriod` 0 and
+    `isLocked`, when sent, `false`; `versioning` with `enabled` `false`;
+    `defaultEventBasedHold` `false`; `softDeletePolicy` with
+    `retentionDurationSeconds` 0 and a valid `effectiveTime`. A missing child
+    field is `Unavailable`, and a setting that keeps or holds deleted objects
+    is refused. An omitted `softDeletePolicy` is off at `open` and at upload,
+    but after a delete it cannot prove that no earlier soft-deleted copy
+    remains (see below). Cloud Storage turns soft delete on by default for a
+    new bucket, so the operator turns it off.
+  - **Settings can change.** The backend reads the settings again before each
+    upload, after it, after a 412 reuse and after each delete. An upload has
+    no bucket-settings precondition, so this is a named limit: deployment
     controls must keep the settings from weakening while writes are admitted.
     A change found before an upload returns `Unavailable` with no upload. A
-    change found after it, or a wrong `size` or `crc32c`, deletes the new
-    generation (fenced on it) and returns the error.
+    change found after it, or an upload reply that does not match, returns
+    `Unavailable` and leaves the object: another caller may already use that
+    generation, so the backend never deletes it. The store's per-key state row
+    (planned) reconciles such an object.
   - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
-    So after a fenced delete gets 204, 404 or 412, `delete_if_generation`
-    lists the object name with `versions=true`, then with `softDeleted=true`,
-    each for at most 1,000 pages. A kept copy is a noncurrent version (any
-    `timeDeleted`) or a soft-deleted object of that name, of any generation, a
-    listed item without a valid generation, or the requested generation. A
-    kept copy, a setting that is on or the page limit gives `Unavailable`, and
-    the caller keeps its erasure record and tries again. A newer live
-    generation is not a kept copy. A bucket without a soft delete policy
-    answers the `softDeleted=true` listing with 400. That answer proves no
-    soft-deleted copy only on the first page, only with code 400 and reason
-    `SoftDeletePolicyRequired` in the JSON error (read up to 64 KiB, never
-    shown), and only when soft delete is proven off: `softDeletePolicy` is
-    present with a zero duration, and its `effectiveTime` is at or before the
-    bucket's `timeCreated` or more than 90 days ago (the longest retention).
-    Any other answer is `Unavailable`. The operator removes noncurrent
-    versions left from before, because they block deletes. `delete` and
-    `delete_many` do not make these checks.
-  - **Reads.** Media reads accept only 200, so a 206 or a redirect fails. A
-    media response without `Content-Length` (chunked) takes its size from the
-    metadata of the same generation. A body shorter or longer than the size
-    ends the read with an invalid-data error, which `copy_to_dir` reports as
-    `Corrupt`.
+    So after each delete the backend lists the object name with
+    `versions=true`, then with `softDeleted=true`, each for at most 1,000
+    pages. Every version item must be well formed. A noncurrent version of the
+    name (any `timeDeleted`), the requested generation, or any soft-deleted
+    object under the prefix (also another name) is a kept copy. A kept copy, a
+    setting that is on or the page limit gives `Unavailable`, and the caller
+    keeps its erasure record and tries again. A newer live generation is not a
+    kept copy. A bucket without a soft delete policy answers the
+    `softDeleted=true` listing with 400. That answer proves no soft-deleted
+    copy only on the first page, only as a strict JSON error (read up to 64
+    KiB, never shown) with code 400 and exactly one error of reason
+    `SoftDeletePolicyRequired`, and only when soft delete is proven off:
+    `softDeletePolicy` is present with a zero duration, and its
+    `effectiveTime` is at or before the bucket's `timeCreated`, or more than
+    90 days (the longest retention) before now. Any other answer is
+    `Unavailable`.
+  - **Reads.** Media reads accept only a full 200 reply: a 206, a redirect or
+    a `Content-Range` fails. The size comes from the metadata of the same
+    generation; a `Content-Length`, when sent, must equal it. A body shorter
+    or longer than the size ends the read with an invalid-data error, which
+    `copy_to_dir` reports as `Corrupt`.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
-    `Authorization` header, and `Debug` does not show it. An error carries the
-    HTTP status, or the transport error without its URL. It never carries a
-    response body, a token or a signed URL. Redirects and proxies are off.
+    `Authorization` header, and `Debug` does not show it. An error carries
+    fixed text or the HTTP status only, never a response body, a token, a URL
+    or the text of an I/O or transport error. Redirects and proxies are off.
   - **Current limits.** Staged bytes stay in memory, so the file cap bounds
     each upload. `stat` returns no modification time, so the collector's age
     check never passes. `presign_get` returns no URL, the store identity calls
@@ -1766,6 +1781,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     restore that writes the same bytes makes a new generation, so a pending
     erasure gets `GenerationChanged` and its record stays until it is checked
     again against the live generation.
+    A noncurrent version left from before blocks deletes of its key. After the
+    reference and recovery reconciliation, the operator removes it only by
+    its workspace, key and generation, never in bulk during a restore.
     Run the conformance suite on disposable storage, never on a live bucket.
 
 ### Pagination and filtering
