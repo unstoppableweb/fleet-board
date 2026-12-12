@@ -413,8 +413,12 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
                 waited < std::time::Duration::from_secs(2),
                 "{table}: waited {waited:?}"
             );
-            // The stopped work gave its permits back: the next poll runs.
-            store.events_after_budgeted(&start, &filter, 10).await?;
+            // The stopped work ends near the deadline and gives both permits back.
+            let back = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                store.hold_query_permits(),
+            );
+            assert!(back.await.is_ok(), "{table}: the permits did not come back");
         }
         let _held = store.hold_query_permits().await?;
         let busy = store.events_after_budgeted(&start, &filter, 10).await;
