@@ -1256,8 +1256,8 @@ activity feed (history with values and comments interleaved by time; see
   read, whatever its versions (a restored snapshot may be older and may
   reuse version and seq numbers), the comment count's sequence restarted,
   and both lists emptied (items, dedup keys, held live entries) and paged
-  again from the start. An open editor keeps its draft. A reload answering
-  `not_found` (deleted in the gap) takes the deleted path; one from another
+  again from the start. An open editor keeps its draft. A local reload
+  answering `not_found` takes the deleted path. A reload from another
   store id marks the controller `replaced` and the view mounts a fresh panel
   (`data-mount`). A reload failing otherwise keeps the old timeline (its
   lists stay live; a first page it interrupted is requested again) and
@@ -1279,6 +1279,10 @@ activity feed (history with values and comments interleaved by time; see
   no item #n") with a Retry (`item-retry`). The error is the controller's
   `loadError`: any later successful load (Retry, or the board's reload)
   clears it and shows the item.
+- **Hosted reads** (`board.join_requires_grant`). A `not_found` from an item
+  load or re-pull, or a board snapshot, shows an unavailable state with
+  administrator grant guidance and Retry. The panel keeps open drafts while
+  its content is hidden. A successful retry shows the content again.
 - **Reload pending.** While a reload's `get_item` is in flight
   (`data-reloading`, "Refreshing…"), nothing starts from the old timeline:
   no page request ("Load older", Retry are disabled and the
