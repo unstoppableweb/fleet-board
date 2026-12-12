@@ -203,16 +203,7 @@ fn require_delete_access(m: &mut Mutation<'_>, comment: &Comment, item: &ItemDet
     if actor == comment.author.id {
         return Ok(());
     }
-    let admin: bool = m
-        .conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-            params![board.to_string(), actor.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(db::error)?;
-    if admin {
-        m.replay_admin_board = Some(board);
+    if m.uses_board_admin(board)? {
         Ok(())
     } else {
         Err(StoreError::Forbidden(

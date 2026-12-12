@@ -25,7 +25,7 @@ use board_core::{
     },
     limits,
 };
-use board_core::{ItemId, ItemKind, OwnerFilter, ProjectId, TaskId};
+use board_core::{ItemId, ItemKind, OwnerFilter, ProjectId, StatusId, StatusRef, TaskId};
 use board_protocol::{
     ApiError, Manifest, ManifestLimits,
     event::EventEnvelope,
@@ -866,7 +866,8 @@ impl Board {
                 .map_err(|_| ApiError::internal("identity lock poisoned"))?;
             Arc::clone(&identities.entry(agent).or_default().credential)
         };
-        tokio::spawn(async move {
+        let scope = board_store::write_scope::capture();
+        tokio::spawn(board_store::write_scope::resume(scope, async move {
             // The shared side, from before the commit until the signal; an
             // error after the commit or a panic marks the state unknown
             // (#174 Table E).
@@ -942,7 +943,7 @@ impl Board {
             drop(pending);
             guard.signalled();
             Ok(written)
-        })
+        }))
         .await
         .map_err(|_| ApiError::internal("credential operation interrupted"))?
     }
@@ -3476,27 +3477,14 @@ impl Board {
                 item_updated_written(written)
             }
             RequestBody::MoveItem(params) => {
-                let item = self.item_of_kind(&params.item, params.kind).await?;
-                let detail = self
-                    .store
-                    .get_item(item)
-                    .await
-                    .map_err(map_store_error)?
-                    .value;
-                let status = self
-                    .store
-                    .resolve_status(detail.card.board_id, detail.card.kind, &params.to.status)
-                    .await
-                    .map_err(map_store_error)?;
-                let if_status = match params.if_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
+                let (item, [status, if_status]) = self
+                    .prepare_transition(
+                        &params.item,
+                        params.kind,
+                        [Some(&params.to.status), params.if_status.as_ref()],
+                    )
+                    .await?;
+                let status = status.ok_or_else(|| ApiError::internal("move status is missing"))?;
                 let position = self.position(params.to.position).await?;
                 let written = self
                     .store
@@ -3555,31 +3543,14 @@ impl Board {
                 item_board_written(written)
             }
             RequestBody::MarkDuplicate(params) => {
-                let item = self
-                    .store
-                    .resolve_item(&params.item)
-                    .await
-                    .map_err(map_store_error)?;
                 let canonical = self
                     .store
                     .resolve_item(&params.of)
                     .await
                     .map_err(map_store_error)?;
-                let detail = self
-                    .store
-                    .get_item(item)
-                    .await
-                    .map_err(map_store_error)?
-                    .value;
-                let if_status = match params.if_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
+                let (item, [_, if_status]) = self
+                    .prepare_transition(&params.item, None, [None, params.if_status.as_ref()])
+                    .await?;
                 let written = self
                     .store
                     .mark_duplicate(
@@ -3655,31 +3626,13 @@ impl Board {
                 })
             }
             RequestBody::ClaimItem(params) => {
-                let item = self.item_of_kind(&params.item, params.kind).await?;
-                let detail = self
-                    .store
-                    .get_item(item)
-                    .await
-                    .map_err(map_store_error)?
-                    .value;
-                let to_status = match params.to_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
-                let if_status = match params.if_status.as_ref() {
-                    Some(status) => Some(
-                        self.store
-                            .resolve_status(detail.card.board_id, detail.card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    None => None,
-                };
+                let (item, [to_status, if_status]) = self
+                    .prepare_transition(
+                        &params.item,
+                        params.kind,
+                        [params.to_status.as_ref(), params.if_status.as_ref()],
+                    )
+                    .await?;
                 let owner = self
                     .target_agent(params.owner.as_ref(), &ctx.actor)
                     .await?
@@ -3712,37 +3665,13 @@ impl Board {
                 self.claim_next(ctx, params.into(), true).await
             }
             RequestBody::ReleaseItem(params) => {
-                let item = self.item_of_kind(&params.item, params.kind).await?;
-                let card = if params.to_status.is_some() || params.if_status.is_some() {
-                    Some(
-                        self.store
-                            .get_item(item)
-                            .await
-                            .map_err(map_store_error)?
-                            .value
-                            .card,
+                let (item, [to_status, if_status]) = self
+                    .prepare_transition(
+                        &params.item,
+                        params.kind,
+                        [params.to_status.as_ref(), params.if_status.as_ref()],
                     )
-                } else {
-                    None
-                };
-                let to_status = match (card.as_ref(), params.to_status.as_ref()) {
-                    (Some(card), Some(status)) => Some(
-                        self.store
-                            .resolve_status(card.board_id, card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    _ => None,
-                };
-                let if_status = match (card.as_ref(), params.if_status.as_ref()) {
-                    (Some(card), Some(status)) => Some(
-                        self.store
-                            .resolve_status(card.board_id, card.kind, status)
-                            .await
-                            .map_err(map_store_error)?,
-                    ),
-                    _ => None,
-                };
+                    .await?;
                 item_transition_written(
                     self.store
                         .release_item(
@@ -4790,13 +4719,47 @@ impl Board {
             .resolve_item(reference)
             .await
             .map_err(map_store_error)?;
-        match expected {
-            Some(kind) if item.kind() != kind => Err(ApiError::invalid_request(format!(
-                "expected a {} item",
-                kind.as_str()
-            ))),
-            _ => Ok(item),
+        check_item_kind(item, expected)
+    }
+
+    async fn prepare_transition(
+        &self,
+        item: &ItemRef,
+        kind: Option<ItemKind>,
+        statuses: [Option<&StatusRef>; 2],
+    ) -> Result<(ItemId, [Option<StatusId>; 2]), ApiError> {
+        if let Some(member) = board_store::write_scope::agent() {
+            let (detail, resolved) = self
+                .store
+                .get_item_and_statuses_for_member(item, statuses, member)
+                .await
+                .map_err(map_store_error)?;
+            let id = detail.value.card.id;
+            board_store::write_scope::record_item(item.clone(), id);
+            return Ok((check_item_kind(id, kind)?, resolved));
         }
+        let id = self.item_of_kind(item, kind).await?;
+        let mut resolved = [None, None];
+        if statuses.iter().any(Option::is_some) {
+            let card = self
+                .store
+                .get_item(id)
+                .await
+                .map_err(map_store_error)?
+                .value
+                .card;
+            for (output, status) in resolved.iter_mut().zip(statuses) {
+                if let Some(status) = status {
+                    *output = Some(
+                        self.store
+                            .resolve_status(card.board_id, card.kind, status)
+                            .await
+                            .map_err(map_store_error)?,
+                    );
+                }
+            }
+        }
+        Ok((id, resolved))
     }
 
     async fn task_ref(&self, reference: &board_core::ItemRef) -> Result<TaskId, ApiError> {
@@ -5220,6 +5183,18 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::QueryBusy(_) => "query_busy",
         StoreError::Internal(_) => "internal",
     }
+}
+
+fn check_item_kind(item: ItemId, expected: Option<ItemKind>) -> Result<ItemId, ApiError> {
+    if let Some(kind) = expected
+        && item.kind() != kind
+    {
+        return Err(ApiError::invalid_request(format!(
+            "expected a {} item",
+            kind.as_str()
+        )));
+    }
+    Ok(item)
 }
 
 fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {

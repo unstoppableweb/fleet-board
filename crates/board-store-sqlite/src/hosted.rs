@@ -181,10 +181,10 @@ impl<'a> HostedGate<'a> {
 
     pub(crate) fn remember(
         mut proof: Proof,
-        admin_board: Option<BoardId>,
+        admin_boards: Vec<BoardId>,
         value: Value,
     ) -> Result<Value> {
-        if let Some(board) = admin_board {
+        for board in admin_boards {
             proof.boards.push((board, true));
         }
         serde_json::to_value(Ledger {
@@ -391,6 +391,7 @@ impl<'a> HostedGate<'a> {
             "read_messages" => checked::<Vec<board_core::Message>>(value),
             "mark_read" => checked::<Vec<board_core::MessageId>>(value),
             "set_settings" => checked::<board_core::Settings>(value),
+            "wiki.create" | "wiki.update" => checked::<board_store::WikiPageHead>(value),
             "ack_inbox_hook" => checked::<board_core::Seq>(value),
             _ => Err(invalid_reply()),
         }

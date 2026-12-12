@@ -2482,7 +2482,7 @@ fn join(m: &mut Mutation<'_>, board: BoardId, agent: AgentId, auto: bool) -> Res
         return Ok(());
     }
     if auto && m.admin_grants_only {
-        db::require_admin(m.conn, m.ctx, board)?;
+        m.require_admin(board)?;
     }
     let count: u64 = m
         .conn
@@ -2680,7 +2680,11 @@ fn promote_admins_after_disable(m: &mut Mutation<'_>, disabled: AgentId) -> Resu
 }
 
 /// Applies the board's owner move policy at the write-transaction boundary.
-fn enforce_move_policy(m: &Mutation<'_>, item: &ItemCard, allow_unowned_claim: bool) -> Result<()> {
+fn enforce_move_policy(
+    m: &mut Mutation<'_>,
+    item: &ItemCard,
+    allow_unowned_claim: bool,
+) -> Result<()> {
     let board: Board = db::one(m.conn, "boards", item.board_id, "board")?;
     if board.move_policy != MovePolicy::Owner {
         return Ok(());
@@ -2696,18 +2700,7 @@ fn enforce_move_policy(m: &Mutation<'_>, item: &ItemCard, allow_unowned_claim: b
     {
         return Ok(());
     }
-    let is_admin = if let Some(agent) = m.ctx.actor.id() {
-        m.conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-                params![item.board_id.to_string(), agent.to_string()],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(db::error)?
-    } else {
-        false
-    };
-    if is_admin {
+    if m.uses_board_admin(item.board_id)? {
         Ok(())
     } else {
         Err(StoreError::Conflict(ConflictReason::OwnerOnly {
@@ -2856,27 +2849,15 @@ fn move_item_board(
                 board: target_board,
             }));
         }
-        let is_source_admin = if let Some(agent) = actor {
-            m.conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-                    params![source.id.to_string(), agent.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(db::error)?
-        } else {
-            false
-        };
-        let may_move = is_source_admin
-            || actor.is_some_and(|agent| {
-                detail.card.created_by.id == agent
-                    || detail
-                        .card
-                        .owner
-                        .as_ref()
-                        .is_some_and(|owner| owner.id == agent)
-            });
-        if !may_move {
+        let creator_or_owner = actor.is_some_and(|agent| {
+            detail.card.created_by.id == agent
+                || detail
+                    .card
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.id == agent)
+        });
+        if !creator_or_owner && !m.uses_board_admin(source.id)? {
             return Err(StoreError::Forbidden(ForbiddenReason::MoveBoardSource {
                 source_slug: source.slug.to_string(),
             }));
@@ -4512,8 +4493,7 @@ impl Store for SqliteStore {
                 || patch.name.is_some()
                 || patch.description.is_some()
             {
-                db::require_admin(m.conn, m.ctx, id)?;
-                m.replay_admin_board = Some(id);
+                m.require_admin(id)?;
             } else {
                 db::member(m.conn, m.ctx, id)?;
             }
@@ -4647,7 +4627,7 @@ impl Store for SqliteStore {
     ) -> Result<Written<BoardWithStatuses>> {
         self.write(ctx, move |m| {
             let mut board: Board = db::one(m.conn, "boards", id, "board")?;
-            db::require_admin(m.conn, m.ctx, id)?;
+            m.require_admin(id)?;
             let deleted = m
                 .conn
                 .execute(
@@ -4684,7 +4664,7 @@ impl Store for SqliteStore {
         // writer batch, as a comment delete does.
         self.write_job(ctx.clone(), true, db::authorize_write, move |m| {
             let _: Board = db::one(m.conn, "boards", id, "board")?;
-            db::require_admin(m.conn, m.ctx, id)?;
+            m.require_admin(id)?;
             crate::wiki::require_empty(m.conn, id)?;
             let start = crate::item_redaction::Start::read(m.conn)?;
             let count = m
@@ -4836,7 +4816,7 @@ impl Store for SqliteStore {
         role: Option<BoardRole>,
     ) -> Result<Written<board_core::BoardMember>> {
         self.write(ctx, move |m| {
-            db::require_admin(m.conn, m.ctx, board)?;
+            m.require_admin(board)?;
             if role == Some(BoardRole::Unknown) {
                 return Err(StoreError::Invalid("unknown board role".into()));
             }
@@ -4922,7 +4902,7 @@ impl Store for SqliteStore {
         release: bool,
     ) -> Result<Written<()>> {
         self.write(ctx, move |m| {
-            db::require_admin(m.conn, m.ctx, board)?;
+            m.require_admin(board)?;
             let agent_id = resolve_agent_id(m.conn, &agent)?;
             let is_member: bool = m
                 .conn
@@ -5274,7 +5254,7 @@ impl Store for SqliteStore {
         role: BoardRole,
     ) -> Result<Written<board_core::BoardMember>> {
         self.write(ctx, move |m| {
-            db::require_admin(m.conn, m.ctx, board)?;
+            m.require_admin(board)?;
             if role == BoardRole::Unknown {
                 return Err(StoreError::Invalid("unknown board role".into()));
             }
@@ -5569,7 +5549,7 @@ impl Store for SqliteStore {
         after: Option<StatusId>,
     ) -> Result<Written<Status>> {
         self.write(ctx, move |m| {
-            db::require_admin(m.conn, m.ctx, board)?;
+            m.require_admin(board)?;
             if new.category == StatusCategory::Unknown {
                 return Err(StoreError::Invalid("unknown category".into()));
             }
@@ -5639,7 +5619,7 @@ impl Store for SqliteStore {
         ids: Vec<StatusId>,
     ) -> Result<Written<Vec<Status>>> {
         self.write(ctx, move |m| {
-            db::require_admin(m.conn, m.ctx, board)?;
+            m.require_admin(board)?;
             let old = db::statuses(m.conn, board, kind)?;
             let mut expected = old.iter().map(|s| s.id).collect::<Vec<_>>();
             let mut supplied = ids.clone();
@@ -5685,7 +5665,7 @@ impl Store for SqliteStore {
     ) -> Result<Written<u64>> {
         self.write(ctx, move |m| {
             let s: Status = db::one(m.conn, "statuses", id, "status")?;
-            db::require_admin(m.conn, m.ctx, s.board_id)?;
+            m.require_admin(s.board_id)?;
             if s.role == Some(StatusRole::Duplicate) {
                 return Err(StoreError::Conflict(ConflictReason::DuplicateStatus));
             }
@@ -5818,18 +5798,37 @@ impl Store for SqliteStore {
         item: &ItemRef,
         member: AgentId,
     ) -> Result<Snapshot<ItemDetail>> {
+        self.get_item_and_statuses_for_member(item, [None; 2], member)
+            .await
+            .map(|(detail, _)| detail)
+    }
+    async fn get_item_and_statuses_for_member(
+        &self,
+        item: &ItemRef,
+        statuses: [Option<&StatusRef>; 2],
+        member: AgentId,
+    ) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2])> {
         let item = item.clone();
+        let [to, expected] = statuses.map(Option::<&StatusRef>::cloned);
         #[cfg(feature = "test-support")]
         let probe = crate::test_support::MEMBER_READ_PROBE
             .try_with(Arc::clone)
             .ok();
         self.read(move |conn, store| {
             let id = queries::item_for_member(conn, &item, member)?;
+            let snapshot = queries::item_snapshot(conn, store, id, Some(member))?;
             #[cfg(feature = "test-support")]
             if let Some(probe) = probe {
                 probe();
             }
-            queries::item_snapshot(conn, store, id, Some(member))
+            let board = snapshot.value.card.board_id;
+            let kind = snapshot.value.card.kind;
+            let resolve = |status: Option<StatusRef>| {
+                status
+                    .map(|status| queries::status(conn, board, kind, &status))
+                    .transpose()
+            };
+            Ok((snapshot, [resolve(to)?, resolve(expected)?]))
         })
         .await
     }
@@ -6656,7 +6655,7 @@ impl Store for SqliteStore {
     async fn purge_description_revisions(&self, ctx: &WriteCtx, id: ItemId) -> Result<Written<()>> {
         self.write(ctx, move |m| {
             let item: ItemDetail = db::one(m.conn, "items", id, "item")?;
-            db::require_admin(m.conn, m.ctx, item.card.board_id)?;
+            m.require_admin(item.card.board_id)?;
             let removed = m
                 .conn
                 .execute(
@@ -9316,7 +9315,7 @@ fn delete_label(m: &mut Mutation<'_>, id: LabelId) -> Result<()> {
 
 fn update_status(m: &mut Mutation<'_>, id: StatusId, patch: StatusPatch) -> Result<Status> {
     let mut s: Status = db::one(m.conn, "statuses", id, "status")?;
-    db::require_admin(m.conn, m.ctx, s.board_id)?;
+    m.require_admin(s.board_id)?;
     if patch.category == Some(StatusCategory::Unknown) {
         return Err(StoreError::Invalid("unknown category".into()));
     }

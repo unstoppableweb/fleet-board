@@ -121,6 +121,8 @@ async fn assert_edit_event(
 /// Two members edit one revision; only the winner can replay it, and only while authorized.
 #[doc(hidden)]
 pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
     let limits = WikiLimits::default();
     let fixture = fixture(&store, "wiki-replay-contract", limits).await?;
     let Fixture {
@@ -366,6 +368,32 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
         Err(StoreError::Invalid(_))
     ));
     assert_eq!(store.head().await?, first_create.cursor);
+
+    let scope = || Target::Board(board_core::BoardRef::Id(board));
+    let create = keyed(create, "wiki.create", "hosted-create", 15)?;
+    let path = WikiPath::parse("hosted.md")?;
+    store.set_admin_grants_only(true);
+    let head = run(agent, "wiki.create", scope(), async {
+        let create = || store.create_wiki_page(&create, board, path.clone(), "new".into(), limits);
+        let first = create().await?;
+        assert!(create().await?.replayed);
+        Ok::<_, StoreError>(first.value)
+    })
+    .await?;
+    let update = keyed(create, "wiki.update", "hosted-update", 16)?;
+    run(agent, "wiki.update", scope(), async {
+        let edit =
+            |body: &str| store.update_wiki_page(&update, board, head.id, 1, body.into(), limits);
+        assert_eq!(edit("after").await?.value.revision, 2);
+        assert!(edit("after").await?.replayed);
+        assert!(matches!(
+            edit("changed").await,
+            Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+        ));
+        Ok::<_, StoreError>(())
+    })
+    .await?;
+    store.set_admin_grants_only(false);
 
     let local_admin = WriteCtx {
         actor: ActorRef::LocalAdmin,

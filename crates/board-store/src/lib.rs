@@ -935,6 +935,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         status: &StatusRef,
     ) -> Result<StatusId, StoreError>;
 
+    /// Reads an item and resolves its requested statuses in one scoped snapshot.
+    async fn get_item_and_statuses_for_member(
+        &self,
+        item: &ItemRef,
+        statuses: [Option<&StatusRef>; 2],
+        member: AgentId,
+    ) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2]), StoreError> {
+        let _ = (item, statuses, member);
+        Err(StoreError::Unavailable(
+            "scoped item preparation is not supported".into(),
+        ))
+    }
+
     /// Resolves a item id, board number, or board key to its stable id.
     async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId, StoreError>;
 

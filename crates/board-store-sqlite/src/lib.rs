@@ -603,7 +603,7 @@ impl SqliteStore {
                 conn,
                 ctx: &ctx,
                 admin_grants_only,
-                replay_admin_board: None,
+                replay_admin_boards: Vec::new(),
                 now_at_write,
                 events: Vec::new(),
                 inbox_events: Vec::new(),
@@ -639,7 +639,7 @@ impl SqliteStore {
                 (Some(_), Some(proof)) if ctx.idempotency.is_some() => {
                     Some(hosted::HostedGate::remember(
                         proof,
-                        mutation.replay_admin_board,
+                        mutation.replay_admin_boards,
                         value.clone(),
                     )?)
                 }

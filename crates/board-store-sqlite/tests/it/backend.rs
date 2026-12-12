@@ -1,5 +1,5 @@
 use board_core::{
-    ActorRef, AgentKind, AgentName, AgentRef, BoardSlug, CommentBody, CommentKind, Cursor,
+    ActorRef, AgentKind, AgentName, AgentRef, BoardId, BoardSlug, CommentBody, CommentKind, Cursor,
     Description, ItemKey, ItemKind, ItemTitle, NewAgent, PageRequest, Priority, StatusCategory,
     StatusName, Timestamp, TokenDigest,
     input::{
@@ -15,7 +15,7 @@ use board_store_sqlite::{
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Undoes `0014` (item fields) and `0013` (subscription levels); every
 /// downgrade below version 13 runs it after the newer migrations.
@@ -2650,23 +2650,44 @@ pub(crate) fn board_input(slug: &str) -> Result<NewBoard, Box<dyn std::error::Er
     })
 }
 
-#[tokio::test]
-async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("activation.db");
-    let store = SqliteStore::open(&path)?;
-    let admin = WriteCtx {
-        actor: test_actor(&store).await?,
-        now: Timestamp(10),
-        idempotency: None,
-        surface: None,
-    };
-    let board = store
-        .create_board(&admin, board_input("audited")?)
+struct ScopedReadFixture {
+    dir: tempfile::TempDir,
+    store: SqliteStore,
+    admin: WriteCtx,
+}
+
+impl ScopedReadFixture {
+    async fn new() -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteStore::open(&dir.path().join("board.db"))?;
+        let admin = WriteCtx {
+            actor: test_actor(&store).await?,
+            now: Timestamp(10),
+            idempotency: None,
+            surface: None,
+        };
+        Ok(Self { dir, store, admin })
+    }
+}
+
+async fn scoped_fixture_board(
+    store: &SqliteStore,
+    admin: &WriteCtx,
+    slug: &str,
+) -> TestResult<BoardId> {
+    Ok(store
+        .create_board(admin, board_input(slug)?)
         .await?
         .value
         .board
-        .id;
+        .id)
+}
+
+#[tokio::test]
+async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "audited").await?;
     let retained = fixture_actor(&store, "retained", 12, 10).await?;
     let removed = fixture_actor(&store, "removed", 13, 10).await?;
     for actor in [&retained, &removed] {
@@ -2710,27 +2731,11 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
 
 #[tokio::test]
 async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("legacy-dependencies.db");
-    let store = SqliteStore::open(&path)?;
-    let admin = WriteCtx {
-        actor: test_actor(&store).await?,
-        now: Timestamp(10),
-        idempotency: None,
-        surface: None,
-    };
-    let visible = store
-        .create_board(&admin, board_input("visible")?)
-        .await?
-        .value
-        .board
-        .id;
-    let private = store
-        .create_board(&admin, board_input("private")?)
-        .await?
-        .value
-        .board
-        .id;
+    let fixture = ScopedReadFixture::new().await?;
+    let path = fixture.dir.path().join("board.db");
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let visible = scoped_fixture_board(&store, &admin, "visible").await?;
+    let private = scoped_fixture_board(&store, &admin, "private").await?;
     let reader = fixture_actor(&store, "saved-reader", 12, 10)
         .await?
         .id()
@@ -2746,12 +2751,13 @@ async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestRes
         .value
         .item
         .id;
-    let mut task = task_input(visible, "Visible task")?;
-    task.dependencies.push(blocker.to_string().parse()?);
-    let item = store.create_item(&admin, task, None).await?.value.item.id;
-    let mut dependent = task_input(private, "Private dependent")?;
-    dependent.dependencies.push(item.to_string().parse()?);
-    store.create_item(&admin, dependent, None).await?;
+    let mut parent = blocker;
+    for (board, title) in [(visible, "Visible task"), (private, "Private dependent")] {
+        let mut task = task_input(board, title)?;
+        task.dependencies.push(parent.to_string().parse()?);
+        parent = store.create_item(&admin, task, None).await?.value.item.id;
+    }
+    let item = store.resolve_item(&"visible#1".parse()?).await?;
 
     let legacy = store.get_item(item).await?.value;
     assert_eq!(legacy.dependencies.len(), 1);
@@ -2810,26 +2816,10 @@ fn hosted_gate_refuses_unknown_methods_and_malformed_results() -> TestResult {
 
 #[tokio::test]
 async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let store = SqliteStore::open(&temp.path().join("snapshot.db"))?;
-    let admin = WriteCtx {
-        actor: test_actor(&store).await?,
-        now: Timestamp(10),
-        idempotency: None,
-        surface: None,
-    };
-    let board = store
-        .create_board(&admin, board_input("before-move")?)
-        .await?
-        .value
-        .board
-        .id;
-    let destination = store
-        .create_board(&admin, board_input("after-move")?)
-        .await?
-        .value
-        .board
-        .id;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "before-move").await?;
+    let destination = scoped_fixture_board(&store, &admin, "after-move").await?;
     let reader = fixture_actor(&store, "snapshot-reader", 12, 10)
         .await?
         .id()
@@ -2877,9 +2867,12 @@ async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResu
             }
         })
     };
-    let project_detail = test_support::interleave_member_read(
+    let statuses = ["Done".parse()?, "Queued".parse()?];
+    let resolve = |status| store.resolve_status(board, ItemKind::Task, status);
+    let expected = [resolve(&statuses[0]).await?, resolve(&statuses[1]).await?];
+    let prepared = test_support::interleave_member_read(
         probe(item_ready, wait_item),
-        store.get_item_for_member(&alias, reader),
+        store.get_item_and_statuses_for_member(&alias, statuses.each_ref().map(Some), reader),
     );
     let project_page = test_support::interleave_member_read(
         probe(comments_ready, wait_comments),
@@ -2903,14 +2896,23 @@ async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResu
                 u64::MAX,
             )
             .await?;
+        for (id, name) in expected.into_iter().zip(["Renamed done", "Renamed queued"]) {
+            let patch = board_core::input::StatusPatch {
+                name: Some(name.parse()?),
+                ..Default::default()
+            };
+            store.update_status(&admin, id, patch).await?;
+        }
         release_item.send(())?;
         release_comments.send(())?;
         Ok::<_, Box<dyn std::error::Error>>(())
     };
-    let (detail, comments, changed) = tokio::join!(project_detail, project_page, revoke_and_move);
+    let (prepared, comments, changed) = tokio::join!(prepared, project_page, revoke_and_move);
     changed?;
-    assert_eq!(detail?.value.card.board_id, board);
     assert_eq!(comments?.items.len(), 1);
+    let (prepared, resolved) = prepared?;
+    assert_eq!(prepared.value.card.board_id, board);
+    assert_eq!(resolved, expected.map(Some));
     assert!(matches!(
         store.get_item_for_member(&alias, reader).await,
         Err(StoreError::NotFound { what: "item" })

@@ -1667,20 +1667,21 @@ pub(crate) fn require_admin(conn: &Connection, ctx: &WriteCtx, board: BoardId) -
 
 pub(crate) fn require_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<()> {
     require_board_member(conn, board, agent)?;
-    let is_admin: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-            params![board.to_string(), agent.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(error)?;
-    if is_admin {
+    if is_board_admin(conn, board, agent)? {
         Ok(())
     } else {
         Err(StoreError::Forbidden(
             board_store::ForbiddenReason::AdminRequired { board },
         ))
     }
+}
+fn is_board_admin(conn: &Connection, board: BoardId, agent: AgentId) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
+        params![board.to_string(), agent.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(error)
 }
 pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
     conn.execute("INSERT INTO labels(id,board_id,name,name_fold,color,description,group_id,applies_to,version,created_by,created_at,updated_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,name_fold=excluded.name_fold,color=excluded.color,description=excluded.description,group_id=excluded.group_id,applies_to=excluded.applies_to,version=excluded.version,updated_at=excluded.updated_at,data=excluded.data",params![l.id.to_string(),l.board_id.to_string(),l.name.as_str(),l.name.fold(),l.color.as_ref().map(Color::as_str),l.description,l.group.map(|g|g.to_string()),enum_text(&l.applies_to)?,integer(l.version)?,l.created_by.id.to_string(),l.created_at.0,l.updated_at.0,encode(l)?]).map_err(|e|if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation){StoreError::Conflict(ConflictReason::NameTaken)}else{error(e)})?;
@@ -1822,7 +1823,7 @@ pub(crate) struct Mutation<'a> {
     pub(crate) conn: &'a Connection,
     pub(crate) ctx: &'a WriteCtx,
     pub(crate) admin_grants_only: bool,
-    pub(crate) replay_admin_board: Option<BoardId>,
+    pub(crate) replay_admin_boards: Vec<BoardId>,
     /// Writer-side timestamp computed when the job starts (`max(ctx.now, clock)`).
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
@@ -1843,6 +1844,26 @@ enum EventProject {
 }
 
 impl Mutation<'_> {
+    fn record_admin_board(&mut self, board: BoardId) {
+        if self.admin_grants_only && !self.replay_admin_boards.contains(&board) {
+            self.replay_admin_boards.push(board);
+        }
+    }
+    pub(crate) fn require_admin(&mut self, board: BoardId) -> Result<()> {
+        require_admin(self.conn, self.ctx, board)?;
+        self.record_admin_board(board);
+        Ok(())
+    }
+    pub(crate) fn uses_board_admin(&mut self, board: BoardId) -> Result<bool> {
+        let Some(agent) = self.ctx.actor.id() else {
+            return Ok(false);
+        };
+        let admin = is_board_admin(self.conn, board, agent)?;
+        if admin {
+            self.record_admin_board(board);
+        }
+        Ok(admin)
+    }
     pub(crate) fn emit(
         &mut self,
         board: impl Into<Option<BoardId>>,
