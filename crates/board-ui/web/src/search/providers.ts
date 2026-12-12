@@ -10,7 +10,6 @@ import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken } fr
 import { setHash } from "../egress";
 import { boardHash, UNIFIED_HASH } from "../route";
 import { redactText } from "../safeLinks";
-import { allBoards } from "../views/BoardPicker";
 import { cardText, matchCard } from "./cards";
 import { fuzzy, matchPrepared, prepare, type FuzzyQuery, type Span } from "./fuzzy";
 
@@ -85,20 +84,43 @@ export function matchBoard(query: FuzzyQuery, name: string, slug?: string): { sc
   return { score: Math.max(byName?.score ?? -Infinity, bySlug?.score ?? -Infinity), spans: byName?.spans ?? [] };
 }
 
+const BOARD_LIST_PAGES = 20;
+
 type BoardEntry = { id: string; slug: string; name: string };
 
+async function fetchBoardEntries(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardEntry[]> {
+  const entries: BoardEntry[] = [];
+  let after: PageToken | undefined;
+  for (let page = 0; page < BOARD_LIST_PAGES; page += 1) {
+    signal?.throwIfAborted();
+    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
+    for (const { id, slug, name } of result.items) entries.push({ id, slug, name });
+    if (!result.next) break;
+    after = result.next;
+  }
+  return entries;
+}
+
 /**
- * Boards returned by the board list (`list_boards` via `allBoards`), plus Unified (`#/unified`),
- * matched fuzzily by name and slug. Loaded once when first needed, for the palette's life.
+ * Boards returned by `list_boards`, plus Unified (`#/unified`), matched fuzzily
+ * by name and slug. Loaded once when first needed and cached on success for the
+ * palette's life.
  */
 export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: AbortSignal): PaletteProvider {
-  let cached: readonly BoardEntry[] | null | undefined;
+  let cached: readonly BoardEntry[] | undefined;
   let ready: Promise<readonly BoardEntry[] | null> | undefined;
-  const load = (): Promise<readonly BoardEntry[] | null> =>
-    (ready ??= allBoards(client, signal).then(
-      (list) => (cached = list.map(({ id: boardId, slug, name }) => ({ id: boardId, slug, name }))),
-      () => (cached = null),
-    ));
+  const load = (): Promise<readonly BoardEntry[] | null> => {
+    if (ready !== undefined) return ready;
+    const pending = fetchBoardEntries(client, signal).then(
+      (list) => (cached = list),
+      () => {
+        if (ready === pending) ready = undefined;
+        return null;
+      },
+    );
+    ready = pending;
+    return pending;
+  };
   const match = (query: string, list: readonly BoardEntry[] | null): PaletteResult[] => {
     const prepared = prepare(query);
     if (prepared === null) return [];
