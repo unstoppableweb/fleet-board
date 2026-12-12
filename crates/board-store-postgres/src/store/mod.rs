@@ -261,20 +261,19 @@ impl PgStore {
                     StoreError::Internal("read pool exhausted despite permit".into())
                 })?
             };
-            let mut client = match slot.filter(|client| !client.is_closed()) {
-                Some(client) => client,
-                None => {
-                    let left = deadline.map(|(_, at)| at.saturating_duration_since(Instant::now()));
-                    let opened = match left {
-                        Some(left) if left.is_zero() => Err(StoreError::QueryBudget(String::new())),
-                        _ => connect.as_ref()(Some(store_id), left).map_err(lost),
-                    };
-                    match opened {
-                        Ok((client, _)) => client,
-                        Err(error) => {
-                            pool(&readers)?.push_back(None);
-                            return Err(error);
-                        }
+            let mut client = if let Some(client) = slot.filter(|client| !client.is_closed()) {
+                client
+            } else {
+                let left = deadline.map(|(_, at)| at.saturating_duration_since(Instant::now()));
+                let opened = match left {
+                    Some(left) if left.is_zero() => Err(StoreError::QueryBudget(String::new())),
+                    _ => connect.as_ref()(Some(store_id), left).map_err(lost),
+                };
+                match opened {
+                    Ok((client, _)) => client,
+                    Err(error) => {
+                        pool(&readers)?.push_back(None);
+                        return Err(error);
                     }
                 }
             };
