@@ -1,7 +1,5 @@
-//! The PostgreSQL `Store`: one writer thread and a small pool of read-only
-//! connections, the same shape as the SQLite store. Every statement names
-//! its table with the workspace schema, and every connection has the search
-//! path `pg_catalog, pg_temp`.
+//! The PostgreSQL `Store`: one writer thread and five read-only connections,
+//! the SQLite store's shape, each with the search path `pg_catalog, pg_temp`.
 
 mod db;
 mod ops;
@@ -28,7 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 use crate::open::{RuntimeOpenError, open_runtime};
 pub(crate) use db::{Conn, Mutation};
 
-pub(crate) type Result<T> = std::result::Result<T, StoreError>;
+pub(crate) type Result<T, E = StoreError> = std::result::Result<T, E>;
 
 /// The read connections of the pool.
 const READERS: usize = 5;
@@ -61,7 +59,7 @@ struct Job {
 
 /// Opens one session and validates its workspace. With `Some(id)`, a
 /// workspace with another `store_id` is refused.
-type Connector = Arc<dyn Fn(Option<StoreId>) -> Session + Send + Sync>;
+type Connector = Arc<dyn Fn(Option<StoreId>, Option<Duration>) -> Session + Send + Sync>;
 type Session = std::result::Result<(Client, StoreId), RuntimeOpenError>;
 
 /// The PostgreSQL implementation of the backend-neutral store contract,
@@ -93,6 +91,26 @@ fn alive(client: &mut Client) -> bool {
     !client.is_closed() && client.is_valid(Duration::from_secs(2)).is_ok()
 }
 
+/// Whether the server cannot log bind values: both settings are 0, and the
+/// main one is pinned for the role, database or session, not in a
+/// configuration file that a reload can change.
+fn logs_no_bind_values(settings: &[(String, String, String)]) -> bool {
+    settings.len() == 2
+        && settings.iter().all(|(name, setting, source)| {
+            setting == "0"
+                && (name != "log_parameter_max_length"
+                    || matches!(
+                        source.as_str(),
+                        "user"
+                            | "database"
+                            | "database user"
+                            | "session"
+                            | "client"
+                            | "command line"
+                    ))
+        })
+}
+
 /// A session that was lost and could not be opened and validated again.
 fn lost(error: RuntimeOpenError) -> StoreError {
     StoreError::Unavailable(format!("PostgreSQL session not restored: {error}"))
@@ -121,33 +139,43 @@ impl PgStore {
         // Writes and snapshots need the primary, never a standby.
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
-        let connect: Connector = Arc::new(move |expected: Option<StoreId>| -> Session {
-            let mut client = config
-                .connect(tls.clone())
-                .map_err(|_| RuntimeOpenError::Database)?;
-            // The server must never log bind values (token digests, text).
-            client
-                .batch_execute(&format!(
-                    "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0"
-                ))
-                .map_err(|_| RuntimeOpenError::Database)?;
-            let quiet: bool = client
-                .query_one(
-                    "SELECT current_setting('log_parameter_max_length') = '0' \
-                     AND current_setting('log_parameter_max_length_on_error') = '0'",
+        let connect: Connector = Arc::new(
+            move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
+                let mut session = config.clone();
+                if let Some(timeout) = timeout {
+                    session.connect_timeout(timeout);
+                }
+                let mut client = session
+                    .connect(tls.clone())
+                    .map_err(|_| RuntimeOpenError::Database)?;
+                // The server must never log bind values (token digests, text).
+                client
+                    .batch_execute(&format!(
+                        "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0"
+                    ))
+                    .map_err(|_| RuntimeOpenError::Database)?;
+                let settings = client
+                .query(
+                    "SELECT name, setting, source FROM pg_settings WHERE name IN \
+                     ('log_parameter_max_length', 'log_parameter_max_length_on_error')",
                     &[],
                 )
-                .and_then(|row| row.try_get(0))
+                .and_then(|rows| {
+                    rows.iter()
+                        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)))
+                        .collect::<std::result::Result<Vec<(String, String, String)>, postgres::Error>>()
+                })
                 .map_err(|_| RuntimeOpenError::Database)?;
-            if !quiet {
-                return Err(RuntimeOpenError::ParameterLogging);
-            }
-            let store_id = open_runtime(&mut client, &workspace, expected)?;
-            Ok((client, store_id))
-        });
-        let (mut writer, store_id) = connect.as_ref()(expected)?;
+                if !logs_no_bind_values(&settings) {
+                    return Err(RuntimeOpenError::ParameterLogging);
+                }
+                let store_id = open_runtime(&mut client, &workspace, expected)?;
+                Ok((client, store_id))
+            },
+        );
+        let (mut writer, store_id) = connect.as_ref()(expected, None)?;
         let readers = (0..READERS)
-            .map(|_| connect.as_ref()(Some(store_id)).map(|(client, _)| Some(client)))
+            .map(|_| connect.as_ref()(Some(store_id), None).map(|(client, _)| Some(client)))
             .collect::<std::result::Result<VecDeque<_>, _>>()?;
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
@@ -162,7 +190,7 @@ impl PgStore {
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
                     if stale || writer.is_closed() {
-                        match reconnect.as_ref()(Some(store_id)) {
+                        match reconnect.as_ref()(Some(store_id), None) {
                             Ok((client, _)) => writer = client,
                             Err(error) => {
                                 let _ = job.reply.send(Err(lost(error)));
@@ -223,7 +251,7 @@ impl PgStore {
         let store_id = self.store_id;
         // The worker owns the permits until it returns its connection, also
         // when the caller stops waiting.
-        let result = tokio::task::spawn_blocking(move || {
+        let work = tokio::task::spawn_blocking(move || {
             let _permits = (permit, query_permit);
             // A live idle reader first; an empty slot only when none is left.
             let slot = {
@@ -235,13 +263,20 @@ impl PgStore {
             };
             let mut client = match slot.filter(|client| !client.is_closed()) {
                 Some(client) => client,
-                None => match connect.as_ref()(Some(store_id)) {
-                    Ok((client, _)) => client,
-                    Err(error) => {
-                        pool(&readers)?.push_back(None);
-                        return Err(lost(error));
+                None => {
+                    let left = deadline.map(|(_, at)| at.saturating_duration_since(Instant::now()));
+                    let opened = match left {
+                        Some(left) if left.is_zero() => Err(StoreError::QueryBudget(String::new())),
+                        _ => connect.as_ref()(Some(store_id), left).map_err(lost),
+                    };
+                    match opened {
+                        Ok((client, _)) => client,
+                        Err(error) => {
+                            pool(&readers)?.push_back(None);
+                            return Err(error);
+                        }
                     }
-                },
+                }
             };
             // One absolute deadline: a read that cannot start in time is busy.
             let timeout_ms = match deadline {
@@ -262,11 +297,12 @@ impl PgStore {
             };
             pool(&readers)?.push_back(keep.then_some(client));
             result
-        })
-        .await
-        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        });
+        let joined = |joined: std::result::Result<Result<T>, tokio::task::JoinError>| {
+            joined.map_err(|e| StoreError::Internal(e.to_string()))?
+        };
         let Some((budget, at)) = deadline else {
-            return result;
+            return joined(work.await);
         };
         let spent = || {
             StoreError::QueryBudget(format!(
@@ -274,7 +310,13 @@ impl PgStore {
                 budget.as_millis()
             ))
         };
-        match result {
+        // Nothing waits past the deadline: a stalled reconnect or statement
+        // keeps its permits until it ends, but the caller gets its answer.
+        let Ok(result) = tokio::time::timeout_at(at.into(), work).await else {
+            return Err(spent());
+        };
+        match joined(result) {
+            Err(StoreError::QueryBudget(_)) => Err(spent()),
             Err(StoreError::Unavailable(text)) if text == CANCELED => Err(spent()),
             // A result that arrives after the deadline is not delivered.
             Ok(_) if Instant::now() > at => Err(spent()),
@@ -384,6 +426,15 @@ fn read_once<T>(
 }
 
 impl PgStore {
+    /// Empties every reader slot, so the next read opens a session (tests
+    /// only; call it off the runtime: a client blocks when it closes).
+    pub(crate) fn forget_readers(&self) -> Result<()> {
+        pool(&self.readers)?
+            .iter_mut()
+            .for_each(|slot| *slot = None);
+        Ok(())
+    }
+
     /// Holds every budgeted-read permit until the guard drops (tests only).
     pub(crate) async fn hold_query_permits(&self) -> Result<OwnedSemaphorePermit> {
         let all = u32::try_from(QUERY_READERS).map_err(db::invalid)?;

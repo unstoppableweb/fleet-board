@@ -786,8 +786,7 @@ pub(crate) fn create_status(
     Ok(status)
 }
 
-/// No item rows exist in this backend yet, so a category change moves no
-/// item counter (the items change adds them).
+/// No item rows exist yet, so a category change moves no item counter.
 pub(crate) fn update_status(
     m: &mut Mutation<'_, '_>,
     (id, patch): (StatusId, StatusPatch),
@@ -864,8 +863,7 @@ pub(crate) fn reorder_statuses(
     Ok(result)
 }
 
-/// No item rows exist in this backend yet, so a status has no items to
-/// move (the items change adds them).
+/// No item rows exist yet, so a status has no items to move.
 pub(crate) fn delete_status(
     m: &mut Mutation<'_, '_>,
     (id, move_to): (StatusId, Option<StatusId>),

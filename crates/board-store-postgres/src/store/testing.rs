@@ -239,17 +239,19 @@ pub fn concurrent_event_order_contract(new: NewFixture<'_>) -> TestResult {
 }
 
 /// Two handles on one workspace stand for two processes. A test trigger
-/// stops writer 1 after it adds its first event and before it commits,
-/// while writer 2 waits for the write lock. A reader sees no event of
-/// either during the overlap. After the release both commit, with one event
-/// per number from the head before, writer 1's board before writer 2's.
+/// stops each writer at its board's first event, before its commit, on its
+/// own advisory lock (key 4242, or 4243 for `race-two`). While writer 1 is
+/// stopped and writer 2 waits for the write lock, a reader sees no event.
+/// After writer 1 commits, the reader sees its board and not writer 2's;
+/// after writer 2 commits, one event per number, writer 1's board first.
 pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     let (workspace, first) = workspace(new)?;
     let second = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
     let admin = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
     workspace.migrator.connect(NoTls)?.batch_execute(&format!(
-        "CREATE FUNCTION {s}.pause() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN PERFORM pg_catalog.pg_advisory_xact_lock(4242); RETURN NEW; END $$; \
+        "CREATE FUNCTION {s}.pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         PERFORM pg_catalog.pg_advisory_xact_lock(CASE WHEN NEW.data LIKE '%race-two%' \
+         THEN 4243 ELSE 4242 END); RETURN NEW; END $$; \
          CREATE TRIGGER pause AFTER INSERT ON {s}.events FOR EACH ROW EXECUTE FUNCTION {s}.pause()",
         s = workspace.schema
     ))?;
@@ -258,40 +260,55 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     run(async {
         let ctx = agent(first.as_ref(), "writer").await?;
         let start = first.head().await?;
-        as_admin(&admin, "SELECT pg_advisory_lock(4242)".into()).await?;
+        // The boards that the reader sees, in log order, and the numbers.
+        let seen = || async {
+            let events = second.events_after(&start, &filter, 500).await?;
+            let boards: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &event.body {
+                    EventBody::BoardCreated { board, .. } => Some(board.id),
+                    _ => None,
+                })
+                .collect();
+            let seqs: Vec<u64> = events.iter().map(|event| event.seq.0).collect();
+            Ok::<_, StoreError>((boards, seqs))
+        };
+        as_admin(
+            &admin,
+            "SELECT pg_advisory_lock(4242), pg_advisory_lock(4243)".into(),
+        )
+        .await?;
         let write = |store: &Arc<PgStore>, slug: &'static str| {
             let (store, ctx) = (Arc::clone(store), ctx.clone());
             tokio::spawn(async move { store.create_board(&ctx, board(slug)?).await })
         };
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(200));
         let one = write(&first, "race-one");
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        pause().await;
         let two = write(&second, "race-two");
-        for _ in 0..3 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            assert_eq!(
-                second.head().await?,
-                start,
-                "an event showed before its commit"
-            );
-            assert_eq!(second.events_after(&start, &filter, 500).await?, Vec::new());
-        }
+        pause().await;
+        assert_eq!(
+            seen().await?,
+            (Vec::new(), Vec::new()),
+            "an event showed before its commit"
+        );
         as_admin(&admin, "SELECT pg_advisory_unlock(4242)".into()).await?;
-        let (one, two) = (one.await??.value.board.id, two.await??.value.board.id);
-        let events = first.events_after(&start, &filter, 500).await?;
-        let seqs: Vec<u64> = events.iter().map(|event| event.seq.0).collect();
+        let one = one.await??.value.board.id;
+        pause().await;
+        assert_eq!(
+            seen().await?.0,
+            vec![one],
+            "writer 2 showed before its commit"
+        );
+        as_admin(&admin, "SELECT pg_advisory_unlock(4243)".into()).await?;
+        let two = two.await??.value.board.id;
+        let (boards, seqs) = seen().await?;
+        assert_eq!(boards, vec![one, two]);
         let from = start.seq.0 + 1;
         assert_eq!(
             seqs,
             (from..from + u64::try_from(seqs.len())?).collect::<Vec<_>>()
         );
-        let created: Vec<_> = events
-            .iter()
-            .filter_map(|event| match &event.body {
-                EventBody::BoardCreated { board, .. } => Some(board.id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(created, vec![one, two]);
         Ok(())
     })
 }
@@ -386,41 +403,70 @@ pub fn lost_sessions_reconnect_and_revalidate(new: NewFixture<'_>) -> TestResult
     })
 }
 
-/// A budgeted event read waits for a read share and runs only within its
-/// budget: `QueryBusy` before it starts, `QueryBudget` after.
+/// A budgeted event read never waits past its budget: `QueryBudget` when
+/// a reconnect or a statement waits for a lock, `QueryBusy` before a start.
 pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResult {
     let (workspace, store) = workspace(new)?;
+    store.forget_readers()?;
     let admin = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
-    let start = board_core::Cursor::start(store.store_id());
-    let filter = EventFilter::default();
+    let (start, filter) = (
+        board_core::Cursor::start(store.store_id()),
+        EventFilter::default(),
+    );
+    let lock = |table| {
+        format!(
+            "BEGIN; LOCK TABLE ONLY {}.{table} IN ACCESS EXCLUSIVE MODE",
+            workspace.schema
+        )
+    };
     run(async {
-        let held = store.hold_query_permits().await?;
+        for table in ["meta", "events"] {
+            // `meta` stops the reconnect (every reader slot is empty), `events` the read.
+            as_admin(&admin, lock(table)).await?;
+            let begun = std::time::Instant::now();
+            let spent = store.events_after_budgeted(&start, &filter, 10).await;
+            let waited = begun.elapsed();
+            as_admin(&admin, "ROLLBACK".into()).await?;
+            expect!(spent, Err(StoreError::QueryBudget(_)));
+            assert!(
+                waited < std::time::Duration::from_secs(2),
+                "{table}: waited {waited:?}"
+            );
+        }
+        let _held = store.hold_query_permits().await?;
         let busy = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(busy, Err(StoreError::QueryBusy(_)));
-        drop(held);
-        store.events_after_budgeted(&start, &filter, 10).await?;
-        // An open admin transaction holds `events` exclusively: the read
-        // waits until its budget ends.
-        let lock = format!(
-            "BEGIN; LOCK TABLE ONLY {}.events IN ACCESS EXCLUSIVE MODE",
-            workspace.schema
-        );
-        as_admin(&admin, lock).await?;
-        let spent = store.events_after_budgeted(&start, &filter, 10).await;
-        as_admin(&admin, "ROLLBACK".into()).await?;
-        expect!(spent, Err(StoreError::QueryBudget(_)));
         Ok(())
     })
 }
 
-/// A session where the server can log bind values is refused: each
-/// connection checks `log_parameter_max_length` and its `_on_error` form.
+/// A session where the server can log bind values is refused. Only a role,
+/// database, session or start-up setting pins the log off, not a reloadable
+/// configuration file or a default.
 pub fn sessions_refuse_parameter_logging(new: NewFixture<'_>) -> TestResult {
+    let settings = |max: &str, source: &str| {
+        [
+            ("log_parameter_max_length", max, source),
+            ("log_parameter_max_length_on_error", "0", "session"),
+        ]
+        .map(|(name, setting, source)| (name.to_owned(), setting.to_owned(), source.to_owned()))
+    };
+    for (max, source, quiet) in [
+        ("0", "user", true),
+        ("0", "database", true),
+        ("0", "configuration file", false),
+        ("0", "default", false),
+    ] {
+        assert_eq!(
+            super::logs_no_bind_values(&settings(max, source)),
+            quiet,
+            "{max} {source}"
+        );
+    }
     let workspace = new()?;
     let role = workspace.runtime.get_user().ok_or("no runtime user")?;
-    workspace.admin.connect(NoTls)?.batch_execute(&format!(
-        "ALTER ROLE {role} SET log_parameter_max_length = -1"
-    ))?;
+    let sql = format!("ALTER ROLE {role} SET log_parameter_max_length = -1");
+    workspace.admin.connect(NoTls)?.batch_execute(&sql)?;
     let open = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None);
     expect!(open, Err(RuntimeOpenError::ParameterLogging));
     Ok(())

@@ -45,7 +45,7 @@ path `pg_catalog, pg_temp`. Besides read access, the store needs `INSERT`,
 `boards`, `board_aliases`, `board_members`, `statuses` and
 `instruction_revisions`; grant them by name. Store errors hold the SQLSTATE
 only. Server notices are dropped, and the driver's debug log shows each bind
-value as `<hidden>`. The server must not log bind values: set
-`log_parameter_max_length = 0` for the database or the runtime role (a
-superuser setting). Each session sets `log_parameter_max_length_on_error = 0`
-and refuses to open unless both are 0.
+value as `<hidden>`. The server must not log bind values: pin
+`log_parameter_max_length = 0` with `ALTER ROLE` or `ALTER DATABASE` (a
+superuser setting; a configuration-file value is refused, because a reload can
+change it). Each session sets `log_parameter_max_length_on_error = 0`.
