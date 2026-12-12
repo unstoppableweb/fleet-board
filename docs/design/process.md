@@ -37,6 +37,21 @@ scripts/build-ui.sh   # npm ci, typecheck, design lint, unit tests, vite build, 
   panel that most sessions never open is lazy (docs/agents/web.md,
   "Bundle budget"). Report the first-load and total figures in the PR when
   they change.
+- The PR total cap follows main. Measure main and the PR with the same
+  build and gzip settings. Record the main commit, the measured totals,
+  and the PR's own delta in bytes for review. The cap is main's measured
+  total plus the reviewed delta plus 100 B. If main grows, measure again
+  and keep the reviewed delta. Take any increase in the PR's own delta
+  back to review.
+- To run the check with the PR cap, supply both the current main total
+  and the reviewed delta in bytes. The check computes the cap and
+  requires at least 100 B of room. With those inputs, the computed cap
+  takes precedence over `UI_TOTAL_BUDGET_KB`.
+
+  ```bash
+  UI_MAIN_TOTAL_BYTES="$main_total" UI_REVIEWED_DELTA_BYTES="$reviewed_delta" \
+    scripts/check-ui-budget.sh /path/to/pr/dist
+  ```
 
 ## Screenshots
 
