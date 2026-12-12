@@ -1735,6 +1735,18 @@ async fn events(
         Ok(params) => params,
         Err(error) => return api_error(error),
     };
+    let Ok(boards) = params
+        .iter()
+        .filter(|(key, _)| key == "board")
+        .map(|(_, value)| value.parse::<BoardRef>())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return api_error(ApiError::malformed_request(Some("board")));
+    };
+    let mut hosted_stream = match state.hosted_sse(&authentication) {
+        Ok(stream) => stream,
+        Err(error) => return api_error(error),
+    };
     let presence_opt_in = !hosted
         && params
             .iter()
@@ -1763,71 +1775,19 @@ async fn events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let mut boards = Vec::new();
-    let mut local_item = None;
-    let mut hosted_items = Vec::new();
-    let hosted_boards = if hosted {
-        match params
-            .iter()
-            .filter(|(key, _)| key == "board")
-            .map(|(_, value)| value.parse::<BoardRef>())
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(boards) => boards,
-            Err(_) => return api_error(ApiError::malformed_request(Some("board"))),
-        }
-    } else {
-        Vec::new()
-    };
-    for (key, value) in params {
-        let result = match key.as_str() {
-            "board" if !hosted => match value.parse::<BoardRef>() {
-                Ok(BoardRef::Id(id)) => {
-                    boards.push(id);
-                    Ok(())
-                }
-                Ok(board) => state
-                    .board
-                    .store()
-                    .resolve_board(&board)
-                    .await
-                    .map(|id| boards.push(id))
-                    .map_err(map_store_error),
-                Err(_) => Err(ApiError::malformed_request(Some("board"))),
-            },
-            "item" if hosted => {
-                hosted_items.push(value);
-                Ok(())
-            }
-            "item" => sse_item(&state.board, &value, &actor)
-                .await
-                .map(|id| local_item = Some(id)),
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            return api_error(error);
-        }
-    }
-    let filter = if hosted {
-        state.board.event_filter_refs(&hosted_boards, &actor).await
-    } else {
-        state.board.event_filter(boards, &actor).await
-    };
-    let mut filter = match filter {
+    let mut filter = match state.board.event_filter_refs(&boards, &actor).await {
         Ok(filter) => filter,
         Err(error) => return api_error(error),
     };
-    filter.item = local_item;
-    for item in hosted_items {
-        match sse_item(&state.board, &item, &actor).await {
+    for (_, item) in params.iter().filter(|(key, _)| key == "item") {
+        match sse_item(&state.board, item, &actor).await {
             Ok(id) => filter.item = Some(id),
             Err(error) => return api_error(error),
         }
     }
-    let hosted_stream = match state.hosted_sse(&authentication, filter.boards.clone()) {
-        Ok(stream) => stream,
-        Err(error) => return api_error(error),
-    };
+    if let Some(stream) = &mut hosted_stream {
+        stream.selected.clone_from(&filter.boards);
+    }
     let subscription = state.board.hub().subscribe_tagged(filter, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -1954,7 +1914,7 @@ async fn inbox_events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let hosted_stream = match state.hosted_sse(&auth, Vec::new()) {
+    let hosted_stream = match state.hosted_sse(&auth) {
         Ok(stream) => stream,
         Err(error) => return api_error(error),
     };
@@ -2089,11 +2049,7 @@ impl Drop for HostedStreamPermit {
 }
 
 impl HttpState {
-    fn hosted_sse(
-        &self,
-        auth: &Authenticated,
-        selected: Vec<BoardId>,
-    ) -> Result<Option<HostedSse>, ApiError> {
+    fn hosted_sse(&self, auth: &Authenticated) -> Result<Option<HostedSse>, ApiError> {
         let Some(agent) = self.board.hosted_read_member(&auth.actor()) else {
             return Ok(None);
         };
@@ -2108,7 +2064,7 @@ impl HttpState {
         *count += 1;
         Ok(Some(HostedSse {
             auth: auth.clone(),
-            selected,
+            selected: Vec::new(),
             _permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
         }))
     }

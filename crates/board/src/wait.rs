@@ -426,19 +426,24 @@ where
             return Ok(Some(progress));
         }
         let page_after = progress.after;
-        let batch = read_page(EventsAfterParams {
+        let batch = match read_page(EventsAfterParams {
             after: progress.after,
             boards: vec![BoardRef::Id(progress.board_id)],
             item: None,
             limit: Some(500),
             budgeted: false,
         })
-        .await?;
-        if batch.snapshot_required == Some(true) {
+        .await
+        {
+            Ok(batch) => Some(batch),
+            Err(ClientError::Api(err)) if err.code == ErrorCode::SnapshotRequired => None,
+            Err(err) => return Err(err.into()),
+        };
+        let Some(batch) = batch.filter(|batch| batch.snapshot_required != Some(true)) else {
             missed.set();
             progress.reset = true;
             return Ok(Some(progress));
-        }
+        };
         let mut rebound = false;
         for envelope in &batch.events {
             if envelope.seq.0 > through.seq.0 {
@@ -635,6 +640,15 @@ mod tests {
 
     #[tokio::test]
     async fn hosted_replay_continues_then_reports_a_snapshot_gap() {
+        assert_replay_snapshot_gap(false).await;
+    }
+
+    #[tokio::test]
+    async fn replay_treats_snapshot_error_as_a_gap() {
+        assert_replay_snapshot_gap(true).await;
+    }
+
+    async fn assert_replay_snapshot_gap(typed_error: bool) {
         use super::*;
         let start = Cursor::start(board_core::StoreId::new());
         let cursor = |seq| Cursor {
@@ -647,12 +661,18 @@ mod tests {
             |params| {
                 after.push(params.after);
                 let reset = params.after != start;
-                std::future::ready(Ok(EventBatch {
-                    events: Vec::new(),
-                    cursor: cursor(if reset { 2 } else { 1 }),
-                    has_more: Some(!reset),
-                    snapshot_required: Some(reset),
-                }))
+                std::future::ready(if reset && typed_error {
+                    Err(ClientError::Api(ApiError::snapshot_required(
+                        "event log changed",
+                    )))
+                } else {
+                    Ok(EventBatch {
+                        events: Vec::new(),
+                        cursor: cursor(if reset { 2 } else { 1 }),
+                        has_more: Some(!reset),
+                        snapshot_required: Some(reset),
+                    })
+                })
             },
             ReplayProgress {
                 after: start,

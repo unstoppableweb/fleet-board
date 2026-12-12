@@ -2012,6 +2012,26 @@ async fn hosted_board_events_authorize_boards_before_items() -> TestResult {
     let auth = [("Authorization", bearer.as_str())];
     let after = h.board.store().head().await?;
     let expected = json!({"code":"not_found","message":"board not found","retryable":false});
+    for (boards, expected) in [
+        (vec!["GRANTED", "granted"], StatusCode::OK),
+        (vec!["missing"; 65], StatusCode::BAD_REQUEST),
+    ] {
+        let path = format!("/api/v1/events?board={}", boards.join("&board="));
+        assert_eq!(h.tcp(&path, &auth).await?.status(), expected);
+        let (status, reply) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({
+                    "method":"events_after","params":{"after":after,"boards":boards}
+                }),
+            )
+            .await?;
+        assert_eq!(status, expected);
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(reply["error"]["code"], "invalid_request");
+        }
+    }
     for board in ["hidden", "missing"] {
         let malformed = h
             .tcp(&format!("/api/v1/events?board={board}&board="), &auth)
@@ -2676,14 +2696,14 @@ async fn hosted_sse_limit_is_shared_and_released_on_disconnect() -> TestResult {
         streams.push(stream);
     }
     assert_eq!(
-        h.tcp("/api/v1/events", &auth).await?.status(),
+        h.tcp("/api/v1/events?board=missing", &auth).await?.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
     drop(streams.pop());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let status = h.tcp("/api/v1/events", &auth).await?.status();
-            if status == StatusCode::OK {
+            let status = h.tcp("/api/v1/events?board=missing", &auth).await?.status();
+            if status == StatusCode::NOT_FOUND {
                 return Ok::<(), Box<dyn Error + Send + Sync>>(());
             }
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -2691,6 +2711,10 @@ async fn hosted_sse_limit_is_shared_and_released_on_disconnect() -> TestResult {
         }
     })
     .await??;
+    assert_eq!(
+        h.tcp("/api/v1/events", &auth).await?.status(),
+        StatusCode::OK
+    );
     drop(streams);
     h.finish().await
 }

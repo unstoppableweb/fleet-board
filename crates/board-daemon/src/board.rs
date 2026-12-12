@@ -603,9 +603,10 @@ impl Board {
         boards: &[BoardRef],
         actor: &ActorRef,
     ) -> Result<EventFilter, ApiError> {
+        let selectors = event_board_selectors(boards)?;
         let member = self.hosted_read_member(actor);
         let mut ids = Vec::with_capacity(boards.len());
-        for board in boards {
+        for board in selectors {
             ids.push(match board {
                 BoardRef::Id(id) => *id,
                 BoardRef::Slug(_) => self.resolve_read_board(board, member).await?,
@@ -6455,6 +6456,17 @@ fn refuse_scrubbed_env(
     )))
 }
 
+fn event_board_selectors(boards: &[BoardRef]) -> Result<impl Iterator<Item = &BoardRef>, ApiError> {
+    const MAX_EVENT_BOARD_SELECTORS: usize = 64;
+    if boards.len() > MAX_EVENT_BOARD_SELECTORS {
+        return Err(ApiError::invalid_request(
+            "at most 64 event board selectors are allowed",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(boards.len());
+    Ok(boards.iter().filter(move |board| seen.insert(*board)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -6581,6 +6593,12 @@ mod tests {
             http_url: None,
             fleet_bin: None,
         }
+    }
+
+    #[test]
+    fn event_selectors_resolve_each_normalized_slug_once() {
+        let boards = ["Team", "team"].map(|slug| slug.parse().unwrap());
+        assert_eq!(super::event_board_selectors(&boards).unwrap().count(), 1);
     }
 
     /// #174 Table S, S3: a store `Unavailable` in `events_after` (the read
