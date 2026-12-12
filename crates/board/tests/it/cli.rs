@@ -4970,6 +4970,11 @@ fn inbox_notifications_stream_and_clear_after_read() -> Result<()> {
     let second: Value = serde_json::from_str(&watch.stdout_line(LINE_WAIT)?)?;
     assert_eq!(first["kind"], "message_received");
     assert_eq!(first["data"]["message"]["topic"], "comment");
+    assert_eq!(first["data"]["message"]["sender"], "system");
+    assert_eq!(
+        first["data"]["message"]["subject"],
+        "@carol commented on web#1 Endpoint"
+    );
     assert!(first["data"]["message"].get("body").is_none());
     assert_eq!(second["kind"], "message_received");
     assert_eq!(second["data"]["message"]["topic"], "status");
@@ -5004,6 +5009,8 @@ fn inbox_notifications_stream_and_clear_after_read() -> Result<()> {
     assert_eq!(bob_counts["unread"], 2);
     assert_eq!(bob_counts["by_topic"]["comment"], 1);
     assert_eq!(bob_counts["by_topic"]["status"], 1);
+    let listed = board.output_as("bob", &["inbox", "list", "--topic", "comment"], 0)?;
+    assert!(String::from_utf8(listed.stdout)?.contains("@carol commented on web#1 Endpoint"));
 
     let comment_id = bob_all_unread["items"]
         .as_array()
@@ -5033,6 +5040,10 @@ fn inbox_notifications_stream_and_clear_after_read() -> Result<()> {
                 && message["body"] == "Implementation passed review")
     );
     assert_eq!(read["messages"][0]["ref"]["comment"], source_comment_id);
+    assert_eq!(
+        read["messages"][0]["subject"],
+        first["data"]["message"]["subject"]
+    );
     assert!(
         read["messages"][0]["body"] == comment_body,
         "wrong inbox comment body"
@@ -5049,8 +5060,10 @@ fn inbox_notifications_stream_and_clear_after_read() -> Result<()> {
         .find(|line| line.starts_with(status_id))
         .context("status message line")?;
     assert!(
-        comment_line.ends_with(&format!(" · comment {source_comment_id}")),
-        "comment notice lacks the source comment ID"
+        comment_line.ends_with(&format!(
+            "@carol commented on web#1 Endpoint · comment {source_comment_id}"
+        )),
+        "comment notice lacks the author or the source comment ID"
     );
     assert!(!status_line.contains("cmt_"), "unexpected comment ID");
     assert!(
@@ -5130,6 +5143,40 @@ fn inbox_notifications_stream_and_clear_after_read() -> Result<()> {
     assert!(!removed.contains("Referenced comment text"), "deleted text");
     assert!(!removed.contains("Unrelated newer comment"), "newer text");
     assert!(!removed.contains("\n  Preview: "), "unexpected preview");
+
+    board.json(&[
+        "agent",
+        "register",
+        "Human-Reviewer",
+        "--kind",
+        "human",
+        "--display-name",
+        "Reviewer",
+    ])?;
+    board.json_as("human-reviewer", &["board", "join", "web"])?;
+    let human_comment = board.json_as(
+        "human-reviewer",
+        &["comment", "add", task_id, "Reviewed the update"],
+    )?;
+    let source = &human_comment["comment"]["id"];
+    let listed = board.json_as("bob", &["inbox", "list", "--topic", "comment"])?;
+    let notice = listed["items"]
+        .as_array()
+        .context("comment inbox")?
+        .iter()
+        .find(|notice| &notice["ref"]["comment"] == source)
+        .context("human comment notice")?;
+    assert_eq!(notice["sender"], "system");
+    assert_eq!(
+        notice["subject"],
+        "@human-reviewer commented on web#1 Endpoint"
+    );
+    let id = notice["id"].as_str().context("human comment notice ID")?;
+    let read = board.output_as("bob", &["inbox", "read", id], 0)?;
+    let source = source.as_str().context("human comment ID")?;
+    assert!(String::from_utf8(read.stdout)?.contains(&format!(
+        "@human-reviewer commented on web#1 Endpoint · comment {source}"
+    )));
     Ok(())
 }
 

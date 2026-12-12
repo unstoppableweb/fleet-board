@@ -340,18 +340,20 @@ pub(crate) fn hides_item_title(
 
 fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
     for message in &mut payload.messages {
-        message.sender_name = Some(match message.sender {
-            Some(sender) => conn
-                .query_row(
-                    "SELECT name FROM agents WHERE id=?",
-                    [sender.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(db::error)?
-                .unwrap_or_else(|| sender.to_string()),
-            None => "fleet-board".to_owned(),
-        });
+        if message.sender_name.is_none() {
+            message.sender_name = Some(match message.sender {
+                Some(sender) => conn
+                    .query_row(
+                        "SELECT name FROM agents WHERE id=?",
+                        [sender.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db::error)?
+                    .unwrap_or_else(|| sender.to_string()),
+                None => "fleet-board".to_owned(),
+            });
+        }
         if let Some(item) = message
             .reference
             .as_ref()

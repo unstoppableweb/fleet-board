@@ -918,10 +918,9 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                 &mut out,
                 targets(&change, Topic::Comment, recipients, Roles::Item(&[])),
                 Topic::Comment,
-                &item_subject(
-                    &change.board.slug,
-                    &item.item,
-                    &format!("Comment by {}", comment.author.name),
+                &format!(
+                    "@{} commented on {}#{} {}",
+                    comment.author.name, change.board.slug, item.item.number, item.item.title
                 ),
                 comment.body.as_str(),
                 &item_reference(change.board.id, item.item.id, Some(comment.id), change.seq),
