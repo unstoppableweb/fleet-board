@@ -1136,15 +1136,27 @@ pub(crate) fn list_reactions(
     conn: &Connection,
     store_id: StoreId,
     target: ReactionTarget,
+    scoped: bool,
 ) -> Result<Snapshot<Vec<ReactionSummary>>> {
     let _: ItemDetail = db::one(conn, "items", target.item, "item")?;
     if let Some(comment) = target.comment {
-        let comment: Comment = db::one(conn, "comments", comment, "comment")?;
-        if comment.item_id != target.item {
-            return Err(StoreError::Invalid(format!(
-                "comment {} belongs to another item",
-                comment.id
-            )));
+        if scoped {
+            let belongs = conn
+                .prepare_cached("SELECT 1 FROM comments WHERE id=? AND item_id=?")
+                .map_err(db::error)?
+                .exists([comment.to_string(), target.item.to_string()])
+                .map_err(db::error)?;
+            if !belongs {
+                return Err(StoreError::NotFound { what: "item" });
+            }
+        } else {
+            let comment: Comment = db::one(conn, "comments", comment, "comment")?;
+            if comment.item_id != target.item {
+                return Err(StoreError::Invalid(format!(
+                    "comment {} belongs to another item",
+                    comment.id
+                )));
+            }
         }
     }
     Ok(Snapshot {

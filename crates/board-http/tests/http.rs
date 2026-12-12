@@ -3670,6 +3670,18 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
             assert!(reply["error"]["details"].is_null());
         }
     }
+    for (board, status, message) in [
+        (
+            "z-shared",
+            StatusCode::NOT_FOUND,
+            "label; run board label create not found",
+        ),
+        ("a-private", StatusCode::NOT_FOUND, "board not found"),
+    ] {
+        let params = json!({"board":board,"kind":"task","label":"unknown-label"});
+        let reply = expect(status, "list_items", params).await?;
+        assert_eq!(reply["error"]["message"], message);
+    }
     for blocked in [true, false] {
         let list = json!({"board":"z-shared","kind":"task","blocked":blocked});
         let page = read("list_items", list).await?;
@@ -3723,6 +3735,19 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
         let comment = h.fixture_rpc("add_comment", root).await?;
         let root_id = &comment["result"]["comment"]["id"];
         let root = root_id.as_str().ok_or("missing root id")?;
+        if expected == StatusCode::NOT_FOUND {
+            let reactions = |comment: Value| {
+                let params = json!({"item":"z-shared#1","comment":comment});
+                expect(StatusCode::NOT_FOUND, "list_reactions", params)
+            };
+            let denied = reactions(json!(root)).await?;
+            assert_eq!(denied["error"]["code"], "not_found");
+            assert!(denied["error"]["details"].is_null());
+            assert_eq!(
+                denied,
+                reactions(json!(board_core::CommentId::new())).await?
+            );
+        }
         let reply = json!({"item":item,"body":"Thread reply","reply_to":root});
         let wait = json!({"item":item,"agent":"scope-wait-target","question":"Ready?"});
         h.fixture_rpc("add_comment", reply).await?;
@@ -3823,6 +3848,22 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     let download = || h.tcp(&path, &headers);
     let handoff = Duration::from_secs(10);
     let response_timeout = Duration::from_secs(15);
+    setup("add_member", membership("a-private")).await?;
+    let (held, release) = gate.hold_next_row();
+    let (response, removed) = tokio::join!(download(), async {
+        tokio::time::timeout(handoff, held).await??;
+        setup("remove_member", membership("a-private")).await?;
+        let _ = release.send(());
+        TestResult::Ok(())
+    });
+    removed?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await?.to_bytes(),
+        download_bytes
+    );
+
     let (held, release) = gate.hold_next_row();
     let (response, revoked) = tokio::join!(download(), revoke(held, release));
     revoked?;
@@ -3837,6 +3878,13 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     let (response, permits) =
         tokio::join!(tokio::time::timeout(response_timeout, download()), async {
             tokio::time::timeout(handoff, held).await??;
+            let current = h.sqlite.membership_revocation_generation();
+            read("update_agent", json!({"display_name":"Scope Reader"})).await?;
+            assert_eq!(
+                h.sqlite.membership_revocation_generation(),
+                current,
+                "profile update changed the download fence"
+            );
             let hold = board_store_sqlite::test_support::hold_read_permits(&h.sqlite);
             let permits = tokio::time::timeout(handoff, hold).await??;
             let _ = release.send(());
@@ -3960,6 +4008,8 @@ async fn hosted_direct_item_detail_hides_links_to_ungranted_boards() -> TestResu
         }
         let duplicate = json!({"item":item,"of":"links-private#1"});
         h.fixture_rpc("mark_duplicate", duplicate).await?;
+        let extra = json!({"item":"links-home#2","add_dependencies":["links-private#1"]});
+        h.fixture_rpc("update_item", extra).await?;
         let reply = read("get_item", json!({"item":item})).await?;
         let detail = &reply["result"]["item"];
         assert_eq!(detail["duplicate_of"].is_null(), scoped);
@@ -3992,6 +4042,19 @@ async fn hosted_direct_item_detail_hides_links_to_ungranted_boards() -> TestResu
                 .ok_or("missing linked card")?;
             for field in ["duplicate_of", "dep_count", "open_deps"] {
                 assert_eq!(card[field], detail[field], "{method}: {field}");
+            }
+            let other = sources
+                .iter()
+                .filter_map(|source| source["items"].as_array())
+                .flatten()
+                .find(|card| card["title"] == "links-home second")
+                .ok_or("missing second linked card")?;
+            for field in ["dep_count", "open_deps"] {
+                assert_eq!(
+                    other[field],
+                    json!((!scoped).then_some(1)),
+                    "{method}: {field}"
+                );
             }
         }
         for (links, suffix, home) in [

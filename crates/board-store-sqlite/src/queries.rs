@@ -15,7 +15,10 @@ use board_store::{
 };
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 pub(crate) fn resolve_board(conn: &Connection, reference: &BoardRef) -> Result<BoardId> {
     match reference {
@@ -821,37 +824,62 @@ pub(crate) fn item_detail(
     Ok(detail)
 }
 
-pub(crate) fn redact_card_links(
+pub(crate) fn redact_card_links<'a>(
     conn: &Connection,
-    cards: &mut [ItemCard],
+    cards: impl IntoIterator<Item = &'a mut ItemCard>,
     member: AgentId,
 ) -> Result<()> {
+    let cards: Vec<_> = cards.into_iter().collect();
+    let ids: BTreeSet<_> = cards
+        .iter()
+        .filter(|card| card.dep_count.is_some())
+        .map(|card| card.id)
+        .collect();
+    let mut counts = HashMap::new();
+    if !ids.is_empty() {
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT d.task,COUNT(*),SUM(s.category != 'done')
+             FROM json_each(?1) ids CROSS JOIN task_deps d ON d.task=ids.value
+             JOIN items i ON i.id=d.depends_on
+             JOIN statuses s ON s.id=i.status_id
+             JOIN board_members m ON m.board_id=i.board_id AND m.agent_id=?2
+             GROUP BY d.task",
+            )
+            .map_err(db::error)?;
+        let rows = statement
+            .query_map([db::encode(&ids)?, member.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (db::unsigned(row, 1)?, db::unsigned(row, 2)?),
+                ))
+            })
+            .map_err(db::error)?;
+        for row in rows {
+            let (id, count) = row.map_err(db::error)?;
+            counts.insert(id.parse::<ItemId>().map_err(db::invalid)?, count);
+        }
+    }
+    let mut grants = HashMap::new();
     for card in cards {
         if let Some(duplicate) = card.duplicate_of
             && duplicate.board_id != card.board_id
-            && !db::is_board_member(conn, duplicate.board_id, member)?
         {
-            card.duplicate_of = None;
+            let granted = match grants.entry(duplicate.board_id) {
+                Entry::Occupied(grant) => *grant.get(),
+                Entry::Vacant(grant) => {
+                    *grant.insert(db::is_board_member(conn, duplicate.board_id, member)?)
+                }
+            };
+            if !granted {
+                card.duplicate_of = None;
+            }
         }
-        if card.dep_count.is_none() {
-            continue;
+        let count = counts.get(&card.id);
+        if card.dep_count.is_some() {
+            card.dep_count = count.map(|(total, _)| *total);
+            card.open_deps = count.map(|(_, open)| *open);
         }
-        let (count, open) = conn
-            .prepare_cached(
-                "SELECT COUNT(*), COALESCE(SUM(s.category != 'done'),0)
-                 FROM task_deps d
-                 JOIN items i ON i.id=d.depends_on
-                 JOIN statuses s ON s.id=i.status_id
-                 JOIN board_members m ON m.board_id=i.board_id AND m.agent_id=?2
-                 WHERE d.task=?1",
-            )
-            .map_err(db::error)?
-            .query_row([card.id.to_string(), member.to_string()], |row| {
-                Ok((db::unsigned(row, 0)?, db::unsigned(row, 1)?))
-            })
-            .map_err(db::error)?;
-        card.dep_count = (count != 0).then_some(count);
-        card.open_deps = (count != 0).then_some(open);
     }
     Ok(())
 }
@@ -2377,9 +2405,6 @@ pub(crate) fn mentions_of(
         item.status_category = Some(
             serde_json::from_value(serde_json::Value::String(category)).map_err(db::json_error)?,
         );
-        if let Some(member) = member {
-            redact_card_links(conn, std::slice::from_mut(&mut item), member)?;
-        }
         let source = match source_kind.as_str() {
             "title" => MentionSource::Title,
             "description" => MentionSource::Description,
@@ -2395,6 +2420,9 @@ pub(crate) fn mentions_of(
             mentioned_by: AgentRef::from(&agent),
             at: Timestamp(at),
         });
+    }
+    if let Some(member) = member {
+        redact_card_links(conn, items.iter_mut().map(|row| &mut row.item), member)?;
     }
     let next = if more {
         last_key

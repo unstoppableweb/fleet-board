@@ -25,7 +25,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -592,7 +595,7 @@ async fn guard(
                 // credential and redaction checks, with no await before the
                 // hand-off. A failed check replaces the response, which then
                 // gets the headers below.
-                if let Some(check) = response.extensions().get::<LastCheck>().copied()
+                if let Some(check) = response.extensions().get::<LastCheck>().cloned()
                     && let Err(error) = last_check(&state, request_identity.as_ref(), check).await
                 {
                     // `/mcp` sends its challenge only with a 401.
@@ -872,7 +875,7 @@ async fn hello(
 /// handler puts it on the response, and the request guard runs it after its
 /// own awaits, right before the response goes to hyper (ARCHITECTURE §5
 /// "Buffered copies").
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum LastCheck {
     /// A read's reply, read after `generation`.
     Reply(u64),
@@ -886,7 +889,7 @@ enum LastCheck {
     Download {
         generation: u64,
         attachment: AttachmentId,
-        membership: Option<u64>,
+        membership: Option<Arc<AtomicU64>>,
     },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
@@ -941,7 +944,7 @@ async fn last_check(
         LastCheck::Download {
             generation,
             attachment,
-            membership,
+            ref membership,
         } => {
             let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
             if membership.is_none() {
@@ -987,6 +990,16 @@ async fn last_check(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
+    if let LastCheck::Download {
+        attachment,
+        membership: Some(ref expected),
+        ..
+    } = check
+        && store.membership_revocation_generation().started != expected.load(Ordering::Relaxed)
+    {
+        let auth = identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
+        refresh_download_grant(&state.board, auth, attachment, expected).await?;
+    }
     let (refused, pending) = credential_answers(&check, identity);
     if let Some(refusal) = refused {
         return Err(refusal);
@@ -1005,12 +1018,12 @@ async fn last_check(
         return Err(pending);
     }
     if let LastCheck::Download {
-        membership: Some(expected),
+        membership: Some(ref expected),
         ..
     } = check
-        && store.membership_revocation_generation().started != expected
+        && store.membership_revocation_generation().started != expected.load(Ordering::Relaxed)
     {
-        return Err(ApiError::not_found("attachment not found"));
+        return Err(download_grant_busy());
     }
     if overtaken {
         return Err(ApiError::unavailable(
@@ -1319,57 +1332,62 @@ async fn download_attachment(
         {
             return api_error(error);
         }
-        if membership
-            .is_some_and(|expected| store.membership_revocation_generation().started != expected)
-        {
-            return api_error(ApiError::not_found("attachment not found"));
-        }
-        // A delete or purge since the open opens the download again. The
-        // guard checks the row and the generation last, after its awaits.
-        if store.redaction_generation().started == generation {
+        let stable_grant = membership
+            .is_none_or(|expected| store.membership_revocation_generation().started == expected);
+        if stable_grant && store.redaction_generation().started == generation {
             break (attachment, object, generation, membership);
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {
             return api_error(ApiError::unavailable(
-                "a delete committed while the download started; request it again",
+                "attachment access changed while the download started; request it again",
                 true,
             ));
         }
         board_daemon::hub::settled_generation(store.as_ref()).await;
+        if !stable_grant {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     };
 
     let disposition = format!(
         "attachment; filename*=UTF-8''{}",
         encode_rfc5987_filename(attachment.name.as_str())
     );
-    // A lost grant, delete or purge ends the body before the next chunk.
+    let membership = membership.map(|expected| Arc::new(AtomicU64::new(expected)));
     let chunks = {
-        let store = Arc::clone(store);
+        let board = Arc::clone(&state.board);
         let gate = state.egress.clone();
         let authentication = identity.0.filter(|_| hosted).map(Arc::new);
+        let membership = membership.clone();
         ReaderStream::new(object.reader).take_while(move |_| {
-            let store = Arc::clone(&store);
+            let board = Arc::clone(&board);
             let gate = gate.clone();
             let authentication = authentication.clone();
+            let membership = membership.clone();
             async move {
-                if let Some(authentication) = authentication {
+                let store = board.store();
+                if let Some((authentication, expected)) = authentication.zip(membership) {
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
+                    if store.membership_revocation_generation().started
+                        != expected.load(Ordering::Relaxed)
+                        && refresh_download_grant(&board, &authentication, id, &expected)
+                            .await
+                            .is_err()
+                    {
+                        return false;
+                    }
                     if authentication.refusal().is_some()
-                        || authentication
-                            .agent
-                            .expires_at
-                            .is_some_and(|at| at <= board_core::Timestamp::now())
+                        || mcp::expired(authentication.agent.expires_at)
+                        || store.membership_revocation_generation().started
+                            != expected.load(Ordering::Relaxed)
                     {
                         return false;
                     }
                 }
                 store.redaction_generation().started == generation
-                    && membership.is_none_or(|expected| {
-                        store.membership_revocation_generation().started == expected
-                    })
             }
         })
     };
@@ -1410,6 +1428,33 @@ async fn download_attachment(
         membership,
     });
     response
+}
+
+async fn refresh_download_grant(
+    board: &Board,
+    auth: &Authenticated,
+    attachment: AttachmentId,
+    expected: &AtomicU64,
+) -> Result<(), ApiError> {
+    let store = board.store();
+    for _ in 0..RPC_REDACTION_RUNS {
+        let fence = store.membership_revocation_generation();
+        if fence.settled() {
+            board.still_valid(auth).await?;
+            let row = board.read_attachment(attachment, &auth.actor()).await;
+            if store.membership_revocation_generation().started == fence.finished {
+                row?;
+                expected.store(fence.finished, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    Err(download_grant_busy())
+}
+
+fn download_grant_busy() -> ApiError {
+    ApiError::unavailable("attachment access changed; request it again", true)
 }
 
 fn upload_request(headers: &HeaderMap) -> Result<board_daemon::UploadRequest, ApiError> {

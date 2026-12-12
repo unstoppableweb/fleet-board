@@ -3292,9 +3292,7 @@ impl Board {
                     self.store.list_items(query, page).await
                 }
                 .map_err(|error| match error {
-                    StoreError::NotFound {
-                        what: "item" | "status",
-                    } => map_store_error(error),
+                    StoreError::NotFound { .. } => map_store_error(error),
                     error => map_read_error(member, error, "board"),
                 })?;
                 value(&page)

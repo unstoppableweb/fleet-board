@@ -4106,6 +4106,7 @@ impl Store for SqliteStore {
                     params![digest.as_bytes().as_slice(), id.to_string()],
                 )
                 .map_err(db::error)?;
+            m.revokes_credentials = true;
             m.emit(
                 None,
                 None,
@@ -6101,9 +6102,8 @@ impl Store for SqliteStore {
         self.read(move |conn, store| {
             queries::require_hosted_board(conn, board, member)?;
             let mut view = queries::board_view(conn, store, board, kind, per_status)?;
-            for column in &mut view.columns {
-                queries::redact_card_links(conn, &mut column.items, member)?;
-            }
+            let cards = view.columns.iter_mut().flat_map(|column| &mut column.items);
+            queries::redact_card_links(conn, cards, member)?;
             Ok(view)
         })
         .await
@@ -7180,7 +7180,7 @@ impl Store for SqliteStore {
         target: board_store::ReactionTarget,
     ) -> Result<Snapshot<Vec<board_core::ReactionSummary>>> {
         self.read(move |conn, store_id| {
-            crate::comment_edits::list_reactions(conn, store_id, target)
+            crate::comment_edits::list_reactions(conn, store_id, target, false)
         })
         .await
     }
@@ -7197,6 +7197,7 @@ impl Store for SqliteStore {
                 conn,
                 store,
                 board_store::ReactionTarget { item, comment },
+                true,
             )
         })
         .await
@@ -8249,6 +8250,7 @@ fn disable_agent(
     }
     agent.state = board_core::AgentState::Disabled;
     save_agent(m.conn, &agent)?;
+    m.revokes_credentials = true;
     crate::delivery::cancel_agent(m.conn, id, m.ctx.now)?;
     release_owned_items(m, id, None, false, HandOffReason::AgentDisabled, detail)?;
     // Phase 10: a board left without an active admin promotes its

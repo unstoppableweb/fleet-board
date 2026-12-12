@@ -207,6 +207,7 @@ struct Outcome {
     replayed: bool,
     /// The writer truncates the WAL after this job's commit.
     checkpoint: bool,
+    revokes_credentials: bool,
     /// The redaction generation `started` right after this job's commit
     /// (the writer sets it).
     generation: u64,
@@ -594,6 +595,7 @@ impl SqliteStore {
                         inbox_events: vec![],
                         replayed: true,
                         checkpoint: false,
+                        revokes_credentials: false,
                         generation: 0,
                     });
                 }
@@ -615,6 +617,7 @@ impl SqliteStore {
                 mention_notices: Vec::new(),
                 replayed: false,
                 checkpoint: false,
+                revokes_credentials: false,
             };
             let value = f(&mut mutation)
                 .and_then(|value| serde_json::to_value(value).map_err(db::json_error));
@@ -662,6 +665,7 @@ impl SqliteStore {
                 inbox_events: mutation.inbox_events,
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
+                revokes_credentials: mutation.revokes_credentials,
                 generation: 0,
             };
             db::remember(
@@ -847,15 +851,15 @@ fn writer_loop(
         }
         let revoking = replies.iter().any(|(_, result)| {
             result.as_ref().is_ok_and(|outcome| {
-                outcome.events.iter().any(|event| {
-                    matches!(
-                        event.body,
-                        board_core::EventBody::MemberLeft { .. }
-                            | board_core::EventBody::BoardDeleted { .. }
-                            | board_core::EventBody::ItemBoardChanged { .. }
-                            | board_core::EventBody::AgentUpdated { .. }
-                    )
-                })
+                outcome.revokes_credentials
+                    || outcome.events.iter().any(|event| {
+                        matches!(
+                            event.body,
+                            board_core::EventBody::MemberLeft { .. }
+                                | board_core::EventBody::BoardDeleted { .. }
+                                | board_core::EventBody::ItemBoardChanged { .. }
+                        )
+                    })
             })
         });
         if revoking {

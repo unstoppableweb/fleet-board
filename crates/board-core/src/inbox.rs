@@ -914,14 +914,18 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                 recipients.sort_unstable();
                 recipients.dedup();
             }
+            let author = if crate::holds_token(comment.author.name.as_str()) {
+                "comment author".to_owned()
+            } else {
+                format!("@{}", comment.author.name)
+            };
             push_notifications(
                 &mut out,
                 targets(&change, Topic::Comment, recipients, Roles::Item(&[])),
                 Topic::Comment,
-                &item_subject(
-                    &change.board.slug,
-                    &item.item,
-                    &format!("Comment by {}", comment.author.name),
+                &format!(
+                    "{author} commented on {}#{} {}",
+                    change.board.slug, item.item.number, item.item.title
                 ),
                 comment.body.as_str(),
                 &item_reference(change.board.id, item.item.id, Some(comment.id), change.seq),
@@ -2292,7 +2296,7 @@ mod tests {
         let comment = crate::comment::Comment {
             id: CommentId::new(),
             item_id: before.item.id,
-            author: agent("writer"),
+            author: agent(&format!("bat_{}", "a".repeat(52))),
             body: crate::comment::CommentBody::parse("progress update").unwrap(),
             kind: crate::comment::CommentKind::default(),
             mentions: Vec::new(),
@@ -2337,6 +2341,10 @@ mod tests {
             vec![subscriber.id]
         );
         assert_eq!(result[0].topic, Topic::Comment);
+        assert!(
+            !crate::holds_token(result[0].subject.as_str()),
+            "the comment subject contains the legacy credential-shaped name"
+        );
 
         let result = notifications(change(
             &event,
