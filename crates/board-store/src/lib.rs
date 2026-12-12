@@ -41,6 +41,7 @@ pub use wiki::{WikiPage, WikiPageHead, WikiRevision};
 pub mod commit_note;
 #[cfg(feature = "conformance")]
 pub mod conformance;
+pub mod write_scope;
 
 /// Capacity of the bounded store event feed.
 pub const EVENT_FEED_CAPACITY: usize = 4_096;
@@ -158,6 +159,8 @@ pub fn attachment_add_fingerprint(
 /// A persisted mutation value and the exact cursor stored with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredResult {
+    /// Trusted source for finishing a hosted delete's pending blob erasure.
+    pub erasure: Option<ErasureSource>,
     /// Serialized store result, decoded by the caller for the original method.
     pub value: serde_json::Value,
     /// Cursor of the original mutation, never the current log head.
@@ -169,6 +172,8 @@ pub struct StoredResult {
 /// A mutation result, its committed events, and the cursor after the write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written<T> {
+    /// Trusted erasure source for a hosted delete replay.
+    pub erasure: Option<ErasureSource>,
     /// The command's result value.
     pub value: T,
     /// Events committed by this operation; empty for a no-op or replay.
@@ -585,6 +590,23 @@ pub enum FeedError {
 /// its state change and corresponding events atomically.
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
+    /// Whether automatic enrollment requires a board or local administrator.
+    fn admin_grants_only(&self) -> bool {
+        false
+    }
+
+    /// Configures the policy for this store before serving requests.
+    /// The store must check the caller's role in the write transaction.
+    ///
+    /// # Panics
+    /// Panics if enabled on a backend that does not support this policy.
+    fn set_admin_grants_only(&self, enabled: bool) {
+        assert!(
+            !enabled,
+            "this store does not support hosted membership grants"
+        );
+    }
+
     /// Atomically freezes and leases the oldest due batch of an eligible channel.
     /// A channel in `excluded` is skipped whatever its state (fresh, retrying
     /// or a reclaimed lease): none of its rows is returned or leased.
@@ -883,6 +905,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         now: Timestamp,
     ) -> Result<Option<StoredResult>, StoreError>;
 
+    /// Looks up a replay under the hosted write scope, including credential and target checks.
+    async fn lookup_scoped_idempotency(
+        &self,
+        ctx: &WriteCtx,
+    ) -> Result<Option<StoredResult>, StoreError> {
+        let _ = ctx;
+        Err(StoreError::Unavailable(
+            "hosted replays are not supported by this store".into(),
+        ))
+    }
+
     /// Returns the method of a live idempotency row without decoding its result.
     async fn idempotency_method(
         &self,
@@ -902,11 +935,36 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         status: &StatusRef,
     ) -> Result<StatusId, StoreError>;
 
+    /// Reads an item and resolves its requested statuses in one scoped snapshot.
+    async fn get_item_and_statuses_for_member(
+        &self,
+        item: &ItemRef,
+        statuses: [Option<&StatusRef>; 2],
+        member: AgentId,
+    ) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2]), StoreError> {
+        let _ = (item, statuses, member);
+        Err(StoreError::Unavailable(
+            "scoped item preparation is not supported".into(),
+        ))
+    }
+
     /// Resolves a item id, board number, or board key to its stable id.
     async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId, StoreError>;
 
     /// Reads a board and its statuses from one consistent snapshot.
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError>;
+
+    /// Reads a board and checks the agent's membership in the same snapshot.
+    async fn get_board_for_member(
+        &self,
+        board: BoardId,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
+        let _ = (board, member);
+        Err(StoreError::Unavailable(
+            "scoped board reads are not supported by this store".into(),
+        ))
+    }
 
     /// Lists boards by slug, optionally restricted to one member before paging.
     /// `None` lists all boards.
@@ -1065,7 +1123,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         set: SetOwner,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Adds subscribers atomically, with auto-membership.
+    /// Adds subscribers atomically, with auto-membership subject to the write context.
     async fn add_subscribers(
         &self,
         ctx: &WriteCtx,
@@ -1208,6 +1266,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Reads an item and its detail from one consistent snapshot.
     async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>, StoreError>;
+
+    /// Resolves and reads an item in one snapshot. Requires membership of
+    /// its current board and, for a board-qualified reference, the named board.
+    async fn get_item_for_member(
+        &self,
+        item: &ItemRef,
+        member: AgentId,
+    ) -> Result<Snapshot<ItemDetail>, StoreError> {
+        let _ = (item, member);
+        Err(StoreError::Unavailable(
+            "scoped item reads are not supported by this store".into(),
+        ))
+    }
 
     /// Finds tasks across boards ordered by `(board_id, number)`.
     async fn find_items(
@@ -1587,6 +1658,21 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         item: ItemId,
         page: PageRequest,
     ) -> Result<Page<Comment>, StoreError>;
+
+    /// Resolves an item and lists comments in the same snapshot. Requires
+    /// membership of the current board and any board named in the reference.
+    async fn list_comments_for_member(
+        &self,
+        item: &ItemRef,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Comment>, StoreError> {
+        let _ = (item, page, newest_first, member);
+        Err(StoreError::Unavailable(
+            "scoped comment reads are not supported by this store".into(),
+        ))
+    }
 
     /// Lists the replies to one root comment in creation order.
     async fn list_thread(
@@ -2410,6 +2496,9 @@ impl ItemSearch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ForbiddenReason {
+    /// An administrator must make hosted membership changes.
+    #[error("an administrator must change board membership")]
+    MembershipGrantRequired,
     /// The caller is a board member but lacks administrator privileges.
     #[error("board {board} requires an admin")]
     AdminRequired {

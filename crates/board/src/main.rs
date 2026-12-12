@@ -270,12 +270,6 @@ async fn main() -> ExitCode {
                 || error
                     .downcast_ref::<ClientError>()
                     .is_some_and(|e| matches!(e, ClientError::Unauthorized));
-            let membership =
-                api.and_then(ApiError::conflict_reason)
-                    .and_then(|reason| match reason {
-                        ConflictReason::NotAMember { board } => Some(board),
-                        _ => None,
-                    });
             let admin_required = api.is_some_and(|api| {
                 api.code == ErrorCode::Forbidden
                     && api
@@ -354,9 +348,7 @@ async fn main() -> ExitCode {
             }
             let code = error_exit_code(&error, &value, context, daemon_status);
             normalize_owner_conflict(&mut value);
-            if let Some(board) = membership {
-                value.message = format!("{}; run `board board join {board}`", value.message);
-            }
+            add_membership_hint(&mut value);
             let line = json!({"error": value}).to_string();
             if json_mode {
                 eprintln!("{line}");
@@ -498,6 +490,43 @@ fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
         assert_eq!(
             error_exit_code(&failure.into(), &error, "agent", false) as u8,
             exit
+        );
+    }
+}
+
+fn add_membership_hint(error: &mut ApiError) {
+    if let Some(ConflictReason::NotAMember { board }) = error.conflict_reason()
+        && error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("self_join_allowed"))
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
+        error.message = format!("{}; run `board board join {board}`", error.message);
+    }
+}
+
+#[test]
+fn membership_hint_respects_hosted_grants_without_changing_the_exit_code() {
+    let board = board_core::BoardId::new();
+    let mut local = ApiError::conflict(ConflictReason::NotAMember { board });
+    let mut hosted = local.clone();
+    hosted.details = Some(json!({"reason":"not_a_member","board":board,"self_join_allowed":false}));
+    hosted.message = "ask a board administrator for access".into();
+
+    add_membership_hint(&mut local);
+    add_membership_hint(&mut hosted);
+    assert!(
+        local
+            .message
+            .ends_with(&format!("run `board board join {board}`"))
+    );
+    assert_eq!(hosted.message, "ask a board administrator for access");
+    for error in [local, hosted] {
+        assert_eq!(
+            error_exit_code(&error.clone().into(), &error, "comment", false) as u8,
+            8
         );
     }
 }

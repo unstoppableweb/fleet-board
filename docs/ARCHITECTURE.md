@@ -242,10 +242,19 @@ messages and enforces ownership.
   demoted, and disabling the last admin promotes the longest-standing active
   member (earliest `joined_at`, then agent id). If no active member remains,
   the board has no admin until the local administrator uses `set_member_role`
-  to recover it. An agent **joins** a board with `join_board`, which returns
-  the board, its status sets and current instructions with their version, so
-  it starts with the process it must follow. Leaving or being removed does
-  not release claims, change item ownership or remove item subscriptions;
+  to recover it. In local mode, an agent **joins** a board with `join_board`,
+  which returns the board, its status sets and current instructions with their
+  version, so it starts with the process it must follow. Hosted read scoping
+  announces `board.join_requires_grant` and disables agent `create_board`,
+  `join_board`, and `leave_board` with `forbidden` before resolving the target.
+  A local administrator provisions a hosted board on behalf of an active
+  creator. A board or local administrator uses `add_member`, `remove_member`,
+  and `set_member_role` to manage grants. MCP omits `board_create`, `board_join`,
+  and `board_leave` in this mode. Enable hosted mode only on a freshly
+  provisioned database or after explicitly auditing and reconciling all existing
+  `board_members` rows. Never enable it on an unaudited local database. Existing
+  rows are grants, and removed rows stay removed. Leaving or being removed
+  does not release claims, change item ownership or remove item subscriptions;
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
@@ -253,11 +262,38 @@ messages and enforces ownership.
   membership removal also deletes the member's board watch in the same
   transaction.
 - Creating, changing, claiming or commenting on items of a board requires
-  membership (`conflict/not_a_member`, naming `join_board`). Reads only need
-  a registered agent.
+  membership. Local `conflict/not_a_member` responses direct agents to
+  `join_board`. Other hosted membership conflicts direct agents to a board
+  administrator and carry `details.self_join_allowed: false`. Reads only need a registered agent by
+  default. With hosted read scoping enabled,
+  `list_boards` filters by the authenticated agent's membership before paging.
+  `get_board`, `get_item` and `list_comments` check membership of the target
+  board in the same snapshot as the data they return. Board-qualified item
+  references also require membership of the referenced board, including for
+  moved-item aliases. Item detail omits relation and dependency endpoints on
+  ungranted boards and counts only visible dependencies. Denied reads and
+  hosted item-targeted writes, including comment and attachment creation,
+  return the same `not_found` response as a missing target. The write
+  transaction checks current membership and any named board; keyed replies
+  recheck membership in the snapshot that reads the stored result. A keyed
+  item create checks both the requested board and the item's current board
+  before returning a card or a key conflict.
+- The scoped read list is exhaustive for this change. Agent registry and
+  presence; item listing, search, mentions, unified columns, queries, facets,
+  stats and board views; status, label, membership and watch lists; waits,
+  history, activity, single-comment lookup, revisions, threads and reactions;
+  and attachment reads still use their existing visibility rules. The wiki
+  Store methods keep their own access checks and have no RPC methods.
+  Event streams and inbox retain
+  their existing rules, including actor-scoped inbox access. Do not use this
+  option alone as a complete hosted read boundary.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
+  With hosted read scoping, automatic enrollment requires a board or local
+  administrator. This check runs in the write transaction. It also covers
+  mentions, wait targets, and item moves. Ordinary members can still assign or
+  subscribe agents who already belong to the board.
 - `update_board { instructions }` bumps `instructions_version`.
   `append_instructions` appends a paragraph in the write transaction instead
   (one blank line between, ending with a newline; whitespace-only text is
@@ -1056,8 +1092,8 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   a multi-terabyte disk (184 GiB on a 3.6 TiB volume) and refused every
   upload with 168 GiB free; 10 GiB still leaves the database and the
   daemon's own writes far more room than they need.
-- **Don't attach secrets.** Any registered agent may read every board and
-  its attachments (§7); the board-cli skill says so.
+- **Don't attach secrets.** Any registered agent may list and download
+  attachments from any board (§7). Hosted read scoping does not cover these methods.
 - **On the wire:** an item's card carries `attachment_count` (its own
   attachments plus its comments'), and a comment carries `attachments` (the
   metadata, at most 20), read from the table.
@@ -1483,7 +1519,8 @@ unauthenticated local-administrator Unix socket.
   current owner or null), `has_children` (with a count), `has_tasks` (with a
   count), `slug_taken`, `slug_reserved` (with the owning board), `name_taken`,
   `dependency_cycle` (with the dependency), `quota_exceeded` (with `used` and
-  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `used` and `limit`),
+  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `limit` and,
+  in local mode, `used`),
   `too_many_attachments` (with `limit`), `duplicate_chain` (with the
   canonical to use instead), `duplicate_status`, `too_many_relations` (with
   `limit`), `mark_duplicate_required` (with the role status).
@@ -1620,7 +1657,8 @@ length, it stops as soon as the bytes exceed the cap. Both cases return HTTP
 Daemon shutdown cancels the read with HTTP 503. No Store transaction stays
 open during the read.
 The Store checks credentials and membership before it checks the revision or
-returns a keyed result. A non-member gets the existing `not_a_member` conflict.
+returns a keyed result. In local mode, a non-member gets `409 not_a_member`.
+In hosted mode, a missing or ungranted board returns the same `404 not_found`.
 The Store checks the resulting page and vault byte caps, and
 saves the revision and metadata-only event in one transaction. `replace` uses
 the body as the full page. `append` adds the body exactly, with no separator.
@@ -1821,7 +1859,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. Every registered agent can read every board, so `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow the same rule.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. These statistics do not require board membership. `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow the same rule.
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
   - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.

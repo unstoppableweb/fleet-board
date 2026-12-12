@@ -1,8 +1,9 @@
 use board_core::{
-    BoardId, Fingerprint, IdempotencyKey, Surface, Timestamp, WikiPath, id::WikiPageId,
+    BoardId, BoardRef, ConflictReason, Fingerprint, IdempotencyKey, Surface, Timestamp, WikiPath,
+    id::WikiPageId,
 };
 use board_protocol::{ApiError, wiki::WikiWriteResult};
-use board_store::{Idempotency, StoreError, WriteCtx};
+use board_store::{Idempotency, StoreError, WriteCtx, write_scope};
 
 use crate::{Authenticated, Board, board::token_refused, map_store_error};
 
@@ -60,25 +61,34 @@ impl Board {
         };
         let store = self.store();
         let limits = self.wiki_limits();
-        let written = match target {
+        let member = self.hosted_read_member(&context.actor);
+        let write = match target {
             WikiWriteTarget::Create(path) => {
-                store
-                    .create_wiki_page(&context, board, path, markdown, limits)
-                    .await
+                store.create_wiki_page(&context, board, path, markdown, limits)
             }
             WikiWriteTarget::Replace(page, revision) => {
-                store
-                    .update_wiki_page(&context, board, page, revision, markdown, limits)
-                    .await
+                store.update_wiki_page(&context, board, page, revision, markdown, limits)
             }
             WikiWriteTarget::Append(page, revision) => {
-                store
-                    .append_wiki_page(&context, board, page, revision, markdown, limits)
-                    .await
+                store.append_wiki_page(&context, board, page, revision, markdown, limits)
             }
+        };
+        let written = if let Some(member) = member {
+            write_scope::run(
+                member,
+                method,
+                write_scope::Target::Board(BoardRef::Id(board)),
+                write,
+            )
+            .await
+        } else {
+            write.await
         }
         .map_err(|error| match error {
             StoreError::TokenInText { field } => token_refused(method, field),
+            StoreError::Conflict(ConflictReason::NotAMember { .. }) if member.is_some() => {
+                ApiError::not_found("board not found")
+            }
             error => map_store_error(error),
         })?;
         Ok(WikiWriteResult {

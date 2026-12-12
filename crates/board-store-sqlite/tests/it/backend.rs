@@ -1,5 +1,5 @@
 use board_core::{
-    ActorRef, AgentKind, AgentName, AgentRef, BoardSlug, CommentBody, CommentKind, Cursor,
+    ActorRef, AgentKind, AgentName, AgentRef, BoardId, BoardSlug, CommentBody, CommentKind, Cursor,
     Description, ItemKey, ItemKind, ItemTitle, NewAgent, PageRequest, Priority, StatusCategory,
     StatusName, Timestamp, TokenDigest,
     input::{
@@ -15,7 +15,7 @@ use board_store_sqlite::{
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Undoes `0014` (item fields) and `0013` (subscription levels); every
 /// downgrade below version 13 runs it after the newer migrations.
@@ -2648,6 +2648,283 @@ pub(crate) fn board_input(slug: &str) -> Result<NewBoard, Box<dyn std::error::Er
         description: String::new(),
         task_statuses: None,
     })
+}
+
+struct ScopedReadFixture {
+    dir: tempfile::TempDir,
+    store: SqliteStore,
+    admin: WriteCtx,
+}
+
+impl ScopedReadFixture {
+    async fn new() -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteStore::open(&dir.path().join("board.db"))?;
+        let admin = WriteCtx {
+            actor: test_actor(&store).await?,
+            now: Timestamp(10),
+            idempotency: None,
+            surface: None,
+        };
+        Ok(Self { dir, store, admin })
+    }
+}
+
+async fn scoped_fixture_board(
+    store: &SqliteStore,
+    admin: &WriteCtx,
+    slug: &str,
+) -> TestResult<BoardId> {
+    Ok(store
+        .create_board(admin, board_input(slug)?)
+        .await?
+        .value
+        .board
+        .id)
+}
+
+#[tokio::test]
+async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "audited").await?;
+    let retained = fixture_actor(&store, "retained", 12, 10).await?;
+    let removed = fixture_actor(&store, "removed", 13, 10).await?;
+    for actor in [&retained, &removed] {
+        store
+            .join_board(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    ..admin.clone()
+                },
+                board,
+            )
+            .await?;
+    }
+    let retained = retained.id().ok_or("missing retained agent")?;
+    let removed = removed.id().ok_or("missing removed agent")?;
+    store
+        .remove_member(&admin, board, board_core::AgentLookup::Id(removed), false)
+        .await?;
+    let cursor = store.head().await?;
+    store.close().await?;
+
+    let store = SqliteStore::open(&path)?;
+    store.set_admin_grants_only(true);
+    assert_eq!(store.head().await?, cursor);
+    assert_eq!(
+        store
+            .get_board_for_member(board, retained)
+            .await?
+            .value
+            .board
+            .id,
+        board
+    );
+    assert!(matches!(
+        store.get_board_for_member(board, removed).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let path = fixture.dir.path().join("board.db");
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let visible = scoped_fixture_board(&store, &admin, "visible").await?;
+    let private = scoped_fixture_board(&store, &admin, "private").await?;
+    let reader = fixture_actor(&store, "saved-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    for board in [visible, private] {
+        store
+            .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+            .await?;
+    }
+    let blocker = store
+        .create_item(&admin, task_input(private, "Private blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let mut parent = blocker;
+    for (board, title) in [(visible, "Visible task"), (private, "Private dependent")] {
+        let mut task = task_input(board, title)?;
+        task.dependencies.push(parent.to_string().parse()?);
+        parent = store.create_item(&admin, task, None).await?.value.item.id;
+    }
+    let item = store.resolve_item(&"visible#1".parse()?).await?;
+
+    let legacy = store.get_item(item).await?.value;
+    assert_eq!(legacy.dependencies.len(), 1);
+    assert_eq!(legacy.dependents.len(), 1);
+    assert_eq!(
+        Connection::open(&path)?.execute(
+            "UPDATE items SET data=?1 WHERE id=?2",
+            params![serde_json::to_string(&legacy)?, item.to_string()],
+        )?,
+        1
+    );
+    let reference = board_core::ItemRef::Id(item);
+    let before = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(before.dependencies, legacy.dependencies);
+    assert_eq!(before.dependents, legacy.dependents);
+
+    store
+        .remove_member(&admin, private, board_core::AgentLookup::Id(reader), false)
+        .await?;
+    let after = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(after.card.id, item);
+    assert_eq!(after.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(after.dependents, [] as [board_core::DependencyRef; 0]);
+    assert_eq!((after.card.dep_count, after.card.open_deps), (None, None));
+
+    let patch = ItemPatch {
+        title: Some(ItemTitle::parse("Renamed task")?),
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&admin, item, patch, Precondition::default())
+        .await?;
+    let data: String = Connection::open(&path)?.query_row(
+        "SELECT data FROM items WHERE id=?1",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    let saved: board_core::ItemDetail = serde_json::from_str(&data)?;
+    assert_eq!(saved.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(saved.dependents, [] as [board_core::DependencyRef; 0]);
+    store.close().await?;
+    Ok(())
+}
+
+#[test]
+fn hosted_gate_refuses_unknown_methods_and_malformed_results() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    for method in ["unknown", "create_item", "read_messages"] {
+        assert!(matches!(
+            test_support::hosted_reply(&conn, method, serde_json::Value::Null),
+            Err(StoreError::Internal(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "before-move").await?;
+    let destination = scoped_fixture_board(&store, &admin, "after-move").await?;
+    let reader = fixture_actor(&store, "snapshot-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Before move")?, None)
+        .await?
+        .value
+        .item;
+    let alias = format!("before-move#{}", item.number).parse()?;
+    for body in ["First", "Second"] {
+        store
+            .add_comment(
+                &admin,
+                item.id,
+                CommentBody::parse(body)?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let first = store
+        .list_comments_for_member(&alias, PageRequest::new(Some(1), None)?, false, reader)
+        .await?;
+    let page = PageRequest::new(Some(1), first.next)?;
+    let (item_ready, recv_item) = tokio::sync::oneshot::channel();
+    let (comments_ready, recv_comments) = tokio::sync::oneshot::channel();
+    let (release_item, wait_item) = std::sync::mpsc::channel();
+    let (release_comments, wait_comments) = std::sync::mpsc::channel();
+    let probe = |ready: tokio::sync::oneshot::Sender<()>,
+                 wait: std::sync::mpsc::Receiver<()>|
+     -> Arc<dyn Fn() + Send + Sync> {
+        let gate = std::sync::Mutex::new(Some((ready, wait)));
+        Arc::new(move || {
+            let Ok(mut gate) = gate.lock() else {
+                return;
+            };
+            if let Some((ready, wait)) = gate.take() {
+                let _ = ready.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        })
+    };
+    let statuses = ["Done".parse()?, "Queued".parse()?];
+    let resolve = |status| store.resolve_status(board, ItemKind::Task, status);
+    let expected = [resolve(&statuses[0]).await?, resolve(&statuses[1]).await?];
+    let prepared = test_support::interleave_member_read(
+        probe(item_ready, wait_item),
+        store.get_item_and_statuses_for_member(&alias, statuses.each_ref().map(Some), reader),
+    );
+    let project_page = test_support::interleave_member_read(
+        probe(comments_ready, wait_comments),
+        store.list_comments_for_member(&alias, page.clone(), false, reader),
+    );
+    let revoke_and_move = async {
+        recv_item.await?;
+        recv_comments.await?;
+        store
+            .remove_member(&admin, board, board_core::AgentLookup::Id(reader), false)
+            .await?;
+        store
+            .move_item_board(
+                &admin,
+                item.id,
+                destination,
+                None,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )
+            .await?;
+        for (id, name) in expected.into_iter().zip(["Renamed done", "Renamed queued"]) {
+            let patch = board_core::input::StatusPatch {
+                name: Some(name.parse()?),
+                ..Default::default()
+            };
+            store.update_status(&admin, id, patch).await?;
+        }
+        release_item.send(())?;
+        release_comments.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (prepared, comments, changed) = tokio::join!(prepared, project_page, revoke_and_move);
+    changed?;
+    assert_eq!(comments?.items.len(), 1);
+    let (prepared, resolved) = prepared?;
+    assert_eq!(prepared.value.card.board_id, board);
+    assert_eq!(resolved, expected.map(Some));
+    assert!(matches!(
+        store.get_item_for_member(&alias, reader).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        store
+            .list_comments_for_member(&alias, page, false, reader)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    store.close().await?;
+    Ok(())
 }
 
 /// SQL itself keeps a board's current slug from being another board's alias:

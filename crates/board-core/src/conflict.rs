@@ -114,10 +114,11 @@ pub enum ConflictReason {
         limit: u64,
     },
     /// Adding this attachment would exceed the daemon-wide byte cap.
-    #[error("daemon attachment storage full: {used} bytes used of {limit}")]
+    #[error("daemon attachment storage full{suffix}", suffix = storage_usage(*used, *limit))]
     StorageFull {
-        /// Attachment bytes stored across every board.
-        used: u64,
+        /// Attachment bytes stored across every board, omitted for hosted agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used: Option<u64>,
         /// Configured daemon-wide attachment cap.
         limit: u64,
     },
@@ -208,4 +209,10 @@ pub enum ConflictReason {
     #[serde(other)]
     #[error("conflict")]
     Unknown,
+}
+
+fn storage_usage(used: Option<u64>, limit: u64) -> String {
+    used.map_or_else(String::new, |used| {
+        format!(": {used} bytes used of {limit}")
+    })
 }
