@@ -111,6 +111,8 @@ pub mod feature {
     /// comment only when the item is still at that version.
     /// A daemon without this feature ignores the field.
     pub const COMMENT_IF_VERSION: &str = "comment.if_version";
+    /// `add_comment` can restrict mention side effects to current board members.
+    pub const COMMENT_MENTIONS_MEMBERS_ONLY: &str = "comment.mentions_members_only";
     /// Durable opt-in exec, webhook and fleet notifications.
     pub const INBOX_DELIVERY: &str = "inbox.delivery";
     /// Per-harness-session two-step hook cursors.
@@ -205,6 +207,8 @@ pub mod feature {
     pub const ATTACHMENTS: &str = "attachments";
     /// The raw Markdown wiki write route is available.
     pub const WIKI_WRITE: &str = "wiki.write";
+    /// The wiki read and list routes are available.
+    pub const WIKI_READ: &str = "wiki.read";
     /// `get_unified_column` lists one status category's tasks across boards
     /// in priority, board, status and rank order, keyset-paged.
     pub const BOARD_UNIFIED_COLUMN: &str = "board.unified_column";
@@ -416,6 +420,7 @@ impl Manifest {
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
                 feature::WIKI_WRITE,
+                feature::WIKI_READ,
                 feature::DELIVERY_RECOVERY,
                 feature::DELIVERY_SUMMARY,
                 feature::ITEM_OWNER_ACTIVITY,
@@ -446,6 +451,7 @@ impl Manifest {
                 feature::COMMENT_DELETE,
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
+                feature::COMMENT_MENTIONS_MEMBERS_ONLY,
                 feature::DELIVERY_URGENCY,
                 feature::DELIVERY_MAYBE_STARTED,
                 feature::DELIVERY_STATUS,

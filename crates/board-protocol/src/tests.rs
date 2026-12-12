@@ -1251,6 +1251,7 @@ fn requests() -> Vec<Request> {
             reply_to: Some(comment_id()),
             if_version: Some(4),
             if_owner: Some(Some(agent_ref())),
+            mentions_members_only: true,
         })),
         request(RequestBody::ListComments(ListCommentsParams {
             item: item_ref(),
@@ -3793,6 +3794,19 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         cursor: cursor(),
         replayed: false,
     });
+    let wiki_page = board_core::wiki::WikiPage {
+        head: board_core::wiki::WikiPageHead {
+            id: "wpg_00000000000000000000000000".parse().unwrap(),
+            path: board_core::WikiPath::parse("notes/Start.md").unwrap(),
+            revision: 2,
+        },
+        markdown: "# Notes\n".into(),
+    };
+    let wiki_listed = round_trip(&Page {
+        items: vec![wiki_page.head.clone()],
+        next: Some(PageToken("wiki-page-next".into())),
+        cursor: cursor(),
+    });
 
     insta::assert_json_snapshot!(
         "wire_contract",
@@ -3815,6 +3829,24 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             "delivery_payload": round_trip(&delivery_payload()),
             "agent_delivery_prefs": round_trip(&agent_with_delivery_prefs()),
             "structured_wait_message_summary": round_trip(&structured_message_summary),
+            "wiki_read": {
+                "method": "POST",
+                "path": wiki::PATH_WIKI_READ,
+                "max_metadata_bytes": wiki::MAX_METADATA_BYTES,
+                "max_response_bytes": wiki::MAX_READ_RESPONSE_BYTES,
+                "headers": {"board_id": wiki::HEADER_BOARD, "path": wiki::HEADER_PATH},
+                "response": round_trip(&crate::Response::Ok(round_trip(&wiki_page))),
+            },
+            "wiki_pages": {
+                "method": "GET",
+                "path": wiki::PATH_WIKI_PAGES,
+                "query": round_trip(&wiki::WikiListQuery {
+                    board: board_id(),
+                    limit: Some(1),
+                    after: None,
+                }),
+                "response": round_trip(&crate::Response::Ok(wiki_listed)),
+            },
             "wiki_write": {
                 "method": "POST",
                 "path": wiki::PATH_WIKI_WRITE,
@@ -3894,6 +3926,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ITEM_OWNER_GUARD,
         feature::ATTACHMENTS,
         feature::WIKI_WRITE,
+        feature::WIKI_READ,
         feature::BOARD_ROLES,
         feature::BOARD_MEMBERS_ADMIN,
         feature::BOARD_MEMBER_REMOVAL_RELEASE,

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use board_core::{
     ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, BoardId, BoardRole, ConflictReason,
-    Cursor, Fingerprint, IdempotencyKey, NewAgent, Timestamp, TokenDigest, WikiLimits, WikiPath,
-    id::WikiPageId,
+    Cursor, Fingerprint, IdempotencyKey, NewAgent, PageRequest, Timestamp, TokenDigest, WikiLimits,
+    WikiPath, id::WikiPageId,
 };
 
 use super::{CaseResult, context, context_as, make_board};
@@ -352,6 +352,16 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
     store
         .remove_member(&later, board, AgentLookup::Id(agent), false)
         .await?;
+    let last = store
+        .create_wiki_page(
+            admin,
+            board,
+            WikiPath::parse("z.md")?,
+            "beta".into(),
+            limits,
+        )
+        .await?
+        .value;
     let after_removal = store.head().await?;
     assert_eq!(
         store
@@ -369,6 +379,29 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
             .len(),
         2
     );
+    let first = store
+        .list_wiki_pages(
+            &retry.actor,
+            board,
+            PageRequest::new(Some(1), None)?,
+            retry.now,
+        )
+        .await?;
+    assert_eq!(first.items, [latest.value]);
+    assert_eq!(first.cursor, after_removal);
+    assert!(first.next.is_some());
+    let next = PageRequest::new(Some(1), first.next)?;
+    let last_page = store
+        .list_wiki_pages(&retry.actor, board, next.clone(), retry.now)
+        .await?;
+    assert_eq!(last_page.items, [last]);
+    assert!(last_page.next.is_none());
+    assert!(matches!(
+        store
+            .list_wiki_pages(&retry.actor, other_board, next, retry.now)
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
     retry.now = Timestamp(8);
     assert!(
         matches!(store.update_wiki_page(&retry, board, page, 1, winning_text.into(), limits).await,
@@ -447,6 +480,7 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
     let scope = || Target::Board(board_core::BoardRef::Id(board));
     let create = keyed(create, "wiki.create", "hosted-create", 15)?;
     let path = WikiPath::parse("hosted.md")?;
+    let outsider = context_as(store.as_ref(), "wiki-hosted-outsider", 8).await?;
     store.set_admin_grants_only(true);
     let head = run(agent, "wiki.create", scope(), async {
         let create = || store.create_wiki_page(&create, board, path.clone(), "new".into(), limits);
@@ -468,6 +502,18 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
         Ok::<_, StoreError>(())
     })
     .await?;
+    assert!(matches!(
+        store
+            .read_wiki_page(&outsider.actor, board, &path, outsider.now)
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert!(matches!(
+        store
+            .list_wiki_pages(&outsider.actor, board, PageRequest::first(), outsider.now)
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
     store.set_admin_grants_only(false);
 
     let local_admin = WriteCtx {
@@ -496,6 +542,12 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
     assert!(matches!(
         store
             .list_wiki_revisions(&retry.actor, board, page, retry.now)
+            .await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        store
+            .list_wiki_pages(&retry.actor, board, PageRequest::first(), retry.now)
             .await,
         Err(StoreError::Unauthorized)
     ));

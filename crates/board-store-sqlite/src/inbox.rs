@@ -687,6 +687,7 @@ pub(crate) fn prune(
         mention_notices: Vec::new(),
         replayed: false,
         checkpoint: false,
+        revoked_agents: Vec::new(),
     };
     loop {
         let mut statement = conn
@@ -735,7 +736,7 @@ pub(crate) fn notify_event(
     m: &mut Mutation<'_>,
     event: &board_core::Event,
     explicit_before: Option<&board_core::ItemDetail>,
-    suppressed_recipients: &[board_core::AgentId],
+    suppression: db::NotificationSuppression<'_>,
 ) -> Result<()> {
     use board_core::{EventBody, HandOffReason, MoveReason, NotificationItemState};
     if matches!(
@@ -933,6 +934,9 @@ pub(crate) fn notify_event(
     if let Some(actor) = event.actor {
         mention_recipients.remove(&actor);
     }
+    if !suppression.mentions.is_empty() {
+        mention_recipients.retain(|recipient, _| !suppression.mentions.contains(recipient));
+    }
     let members = if matches!(&event.body,EventBody::BoardUpdated{fields,..} if fields.iter().any(|f|f=="instructions"))
     {
         let mut statement = m
@@ -1051,7 +1055,7 @@ pub(crate) fn notify_event(
             notifications.push(notification);
         }
     }
-    notifications.retain(|notification| !suppressed_recipients.contains(&notification.recipient));
+    notifications.retain(|notification| !suppression.recipients.contains(&notification.recipient));
     // Decide every mention notice first: a recipient whose `mentioned` notice
     // is sent gets only that one, while one whose notice is coalesced or
     // rate-limited keeps its ordinary subscriber or owner notice. Notices

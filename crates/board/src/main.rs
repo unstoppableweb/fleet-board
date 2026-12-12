@@ -741,19 +741,20 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     ) {
         require_comment_threads(&client)?;
     }
-    // An older daemon ignores `if_version` on `add_comment`, so the guard
-    // would not hold: refuse the flag there. The send checks it again on
-    // its own connection ([`comment_if_version`]).
-    if matches!(
-        &cli.command,
-        Command::Comment {
-            command: Comment::Add {
-                if_version: Some(_),
+    if let Command::Comment {
+        command:
+            Comment::Add {
+                if_version,
+                mentions_members_only,
                 ..
-            }
-        }
-    ) {
-        comment_if_version(&client.welcome().manifest)?;
+            },
+    } = &cli.command
+    {
+        check_comment_features(
+            &client.welcome().manifest,
+            if_version.is_some(),
+            *mentions_members_only,
+        )?;
     }
     if let Command::Comment { command } = &cli.command {
         let needs = match command {
@@ -1777,6 +1778,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 body: raw,
                 reply_to,
                 if_version,
+                mentions_members_only,
                 progress,
                 owner_guard,
                 attachments: _,
@@ -1792,8 +1794,12 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     reply_to,
                     if_version,
                     if_owner: owner_precondition(client, owner_guard).await?,
+                    mentions_members_only,
                 };
-                (add_comment(client, params).await?, "commented")
+                (
+                    serde_json::to_value(add_comment(client, params).await?)?,
+                    "commented",
+                )
             }
             Comment::List { item, page } => (
                 value::<ListCommentsMethod>(
@@ -2128,31 +2134,45 @@ async fn update_agent(
     }
 }
 
-/// The check of the `--if-version` flag of `comment add` on any manifest. A
-/// guarded comment runs it on the welcome of the connection that sends it
-/// (`Client::call_checked`): an older daemon that replaced the one this
-/// client connected to would ignore the field and add the comment unguarded.
-pub(crate) fn comment_if_version(manifest: &board_protocol::Manifest) -> Result<(), ClientError> {
-    if manifest.has_feature(board_protocol::feature::COMMENT_IF_VERSION) {
-        Ok(())
-    } else {
-        Err(ClientError::Unsupported(
-            "daemon does not support comment.if_version".into(),
-        ))
+fn check_comment_features(
+    manifest: &board_protocol::Manifest,
+    if_version: bool,
+    mentions_members_only: bool,
+) -> Result<(), ClientError> {
+    for (required, feature) in [
+        (if_version, board_protocol::feature::COMMENT_IF_VERSION),
+        (
+            mentions_members_only,
+            board_protocol::feature::COMMENT_MENTIONS_MEMBERS_ONLY,
+        ),
+    ] {
+        if required && !manifest.has_feature(feature) {
+            return Err(ClientError::Unsupported(format!(
+                "daemon does not support {feature}"
+            )));
+        }
     }
+    Ok(())
 }
 
-/// Sends `add_comment`. A guarded comment (`if_version`) checks
-/// [`comment_if_version`] on the connection that carries it.
-pub(crate) async fn add_comment(client: &Client, params: AddCommentParams) -> Result<Value> {
-    let added = if params.if_version.is_some() {
+/// Check the manifest on the connection that sends the comment. A daemon
+/// that replaced the startup daemon might ignore the requested guard.
+pub(crate) async fn add_comment(
+    client: &Client,
+    params: AddCommentParams,
+) -> Result<rpc::CommentWritten> {
+    let if_version = params.if_version.is_some();
+    let mentions_members_only = params.mentions_members_only;
+    let added = if if_version || mentions_members_only {
         client
-            .call_checked::<AddCommentMethod>(params, comment_if_version)
+            .call_checked::<AddCommentMethod>(params, |manifest| {
+                check_comment_features(manifest, if_version, mentions_members_only)
+            })
             .await?
     } else {
         client.call::<AddCommentMethod>(params).await?
     };
-    Ok(serde_json::to_value(added)?)
+    Ok(added)
 }
 
 /// The check of `task ask --clear --wait` on any manifest (`wait.identity`).

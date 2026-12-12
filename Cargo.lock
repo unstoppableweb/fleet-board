@@ -230,16 +230,20 @@ name = "board-blob"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "board-blob",
  "board-core",
+ "futures",
  "nix",
  "rand",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
 ]

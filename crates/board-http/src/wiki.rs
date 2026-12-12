@@ -4,11 +4,11 @@ use std::time::Duration;
 use axum::{
     Extension, Json,
     body::Body,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use board_core::{BoardId, IdempotencyKey, WikiPath};
+use board_core::{BoardId, IdempotencyKey, PageRequest, WikiPath};
 use board_daemon::WikiWriteTarget;
 use board_protocol::{ApiError, HEADER_X_BOARD_IDEMPOTENCY_KEY, Response as RpcResponse, wiki};
 use futures::StreamExt;
@@ -91,6 +91,133 @@ pub(super) async fn write(
         response.extensions_mut().insert(LastCheck::Credential);
     }
     response
+}
+
+/// Reads one page through the typed-header route. The path is never in the URL.
+pub(super) async fn read(
+    State(state): State<Arc<HttpState>>,
+    Extension(Identity(auth)): Extension<Identity>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(auth) = auth else {
+        return api_error(ApiError::unauthorized(
+            "an agent token is required to read wiki pages",
+        ));
+    };
+    let metadata = match read_metadata(&headers) {
+        Ok(metadata) => metadata,
+        Err(error) => return api_error(error),
+    };
+    let generation = state.board.store().redaction_generation().started;
+    let page = match state
+        .board
+        .read_wiki(&auth, metadata.board, &metadata.path)
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => return api_error(error),
+    };
+    let Ok(response) = RpcResponse::ok(&page) else {
+        return api_error(ApiError::internal("response encoding failed"));
+    };
+    let Ok(encoded) = serde_json::to_vec(&response) else {
+        return api_error(ApiError::internal("response encoding failed"));
+    };
+    if u64::try_from(encoded.len())
+        .ok()
+        .is_none_or(|bytes| bytes > wiki::MAX_READ_RESPONSE_BYTES)
+    {
+        return api_error(ApiError::internal(
+            "wiki read response exceeds the response limit",
+        ));
+    }
+    let mut response = ([(header::CONTENT_TYPE, "application/json")], encoded).into_response();
+    response
+        .extensions_mut()
+        .insert(LastCheck::Reply(generation));
+    response
+}
+
+/// Lists page metadata through the query route.
+pub(super) async fn list(
+    State(state): State<Arc<HttpState>>,
+    Extension(Identity(auth)): Extension<Identity>,
+    uri: Uri,
+) -> Response {
+    let Some(auth) = auth else {
+        return api_error(ApiError::unauthorized(
+            "an agent token is required to read wiki pages",
+        ));
+    };
+    if uri
+        .query()
+        .is_some_and(|query| query.len() > wiki::MAX_METADATA_BYTES)
+    {
+        return api_error(ApiError::invalid_request(
+            "wiki list query exceeds 8192 bytes",
+        ));
+    }
+    let Ok(Query(query)) = Query::<wiki::WikiListQuery>::try_from_uri(&uri) else {
+        return api_error(ApiError::malformed_request(None));
+    };
+    let page = match PageRequest::new(query.limit, query.after) {
+        Ok(page) => page,
+        Err(error) => return api_error(ApiError::invalid_request(error.to_string())),
+    };
+    let generation = state.board.store().redaction_generation().started;
+    let page = match state.board.list_wiki(&auth, query.board, page).await {
+        Ok(page) => page,
+        Err(error) => return api_error(error),
+    };
+    let Ok(reply) = RpcResponse::ok(&page) else {
+        return api_error(ApiError::internal("response encoding failed"));
+    };
+    let mut response = Json(reply).into_response();
+    response
+        .extensions_mut()
+        .insert(LastCheck::Reply(generation));
+    response
+}
+
+struct ReadMetadata {
+    board: BoardId,
+    path: WikiPath,
+}
+
+fn read_metadata(headers: &HeaderMap) -> Result<ReadMetadata, ApiError> {
+    if headers.contains_key(header::TRANSFER_ENCODING)
+        || !matches!(
+            optional_header(headers, header::CONTENT_LENGTH.as_str())?,
+            None | Some("0")
+        )
+    {
+        return Err(ApiError::invalid_request(
+            "wiki read requires an empty body",
+        ));
+    }
+    let bytes: usize = [wiki::HEADER_BOARD, wiki::HEADER_PATH]
+        .into_iter()
+        .map(|name| {
+            headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.as_bytes().len())
+                .sum::<usize>()
+        })
+        .sum();
+    if bytes > wiki::MAX_METADATA_BYTES {
+        return Err(ApiError::invalid_request(
+            "wiki read metadata exceeds 8192 bytes",
+        ));
+    }
+    let board = required_header(headers, wiki::HEADER_BOARD)?
+        .parse()
+        .map_err(|_| ApiError::malformed_request(Some(wiki::HEADER_BOARD)))?;
+    let encoded = required_header(headers, wiki::HEADER_PATH)?;
+    let path = percent_decode_utf8(encoded)
+        .and_then(|decoded| WikiPath::parse(&decoded).ok())
+        .ok_or_else(|| ApiError::malformed_request(Some(wiki::HEADER_PATH)))?;
+    Ok(ReadMetadata { board, path })
 }
 
 type InputError = (StatusCode, ApiError);

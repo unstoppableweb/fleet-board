@@ -1,6 +1,6 @@
 ---
 source: crates/board-protocol/src/tests.rs
-expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"delivery_channels\": channels,\n    \"delivery_private_events\": private_events, \"requests\": request_values,\n    \"responses\": responses, \"events\": event_values, \"historical_item_moved\":\n    round_trip(&historical), \"handoff_reasons\": handoff_reasons, \"errors\":\n    error_values, \"conflicts\": conflict_values, \"duplicate_status\":\n    round_trip(&duplicate_status()), \"welcome\": welcome, \"presence_sse\":\n    presence_sse, \"daemon_info\": daemon_info, \"structured_wait_message\":\n    round_trip(&structured_message), \"delivery_payload\":\n    round_trip(&delivery_payload()), \"agent_delivery_prefs\":\n    round_trip(&agent_with_delivery_prefs()),\n    \"structured_wait_message_summary\":\n    round_trip(&structured_message_summary), \"wiki_write\":\n    {\n        \"method\": \"POST\", \"path\": wiki::PATH_WIKI_WRITE, \"content_type\":\n        wiki::CONTENT_TYPE, \"max_metadata_bytes\": wiki::MAX_METADATA_BYTES,\n        \"operations\": [\"create\", \"replace\", \"append\"], \"headers\":\n        {\n            \"operation\": wiki::HEADER_OPERATION, \"board_id\":\n            wiki::HEADER_BOARD, \"path\": wiki::HEADER_PATH, \"page_id\":\n            wiki::HEADER_PAGE, \"expected_revision\":\n            wiki::HEADER_EXPECTED_REVISION, \"idempotency_key\":\n            crate::HEADER_X_BOARD_IDEMPOTENCY_KEY,\n        }, \"response\": round_trip(&crate::Response::Ok(wiki_written)),\n    },\n})"
+expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"delivery_channels\": channels,\n    \"delivery_private_events\": private_events, \"requests\": request_values,\n    \"responses\": responses, \"events\": event_values, \"historical_item_moved\":\n    round_trip(&historical), \"handoff_reasons\": handoff_reasons, \"errors\":\n    error_values, \"conflicts\": conflict_values, \"duplicate_status\":\n    round_trip(&duplicate_status()), \"welcome\": welcome, \"presence_sse\":\n    presence_sse, \"daemon_info\": daemon_info, \"structured_wait_message\":\n    round_trip(&structured_message), \"delivery_payload\":\n    round_trip(&delivery_payload()), \"agent_delivery_prefs\":\n    round_trip(&agent_with_delivery_prefs()),\n    \"structured_wait_message_summary\":\n    round_trip(&structured_message_summary), \"wiki_read\":\n    {\n        \"method\": \"POST\", \"path\": wiki::PATH_WIKI_READ, \"max_metadata_bytes\":\n        wiki::MAX_METADATA_BYTES, \"max_response_bytes\":\n        wiki::MAX_READ_RESPONSE_BYTES, \"headers\":\n        {\"board_id\": wiki::HEADER_BOARD, \"path\": wiki::HEADER_PATH},\n        \"response\": round_trip(&crate::Response::Ok(round_trip(&wiki_page))),\n    }, \"wiki_pages\":\n    {\n        \"method\": \"GET\", \"path\": wiki::PATH_WIKI_PAGES, \"query\":\n        round_trip(&wiki::WikiListQuery\n        { board: board_id(), limit: Some(1), after: None, }), \"response\":\n        round_trip(&crate::Response::Ok(wiki_listed)),\n    }, \"wiki_write\":\n    {\n        \"method\": \"POST\", \"path\": wiki::PATH_WIKI_WRITE, \"content_type\":\n        wiki::CONTENT_TYPE, \"max_metadata_bytes\": wiki::MAX_METADATA_BYTES,\n        \"operations\": [\"create\", \"replace\", \"append\"], \"headers\":\n        {\n            \"operation\": wiki::HEADER_OPERATION, \"board_id\":\n            wiki::HEADER_BOARD, \"path\": wiki::HEADER_PATH, \"page_id\":\n            wiki::HEADER_PAGE, \"expected_revision\":\n            wiki::HEADER_EXPECTED_REVISION, \"idempotency_key\":\n            crate::HEADER_X_BOARD_IDEMPOTENCY_KEY,\n        }, \"response\": round_trip(&crate::Response::Ok(wiki_written)),\n    },\n})"
 ---
 {
   "agent_delivery_channels": [
@@ -2733,6 +2733,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "if_version": 4,
         "item": "web#42",
         "kind": "progress",
+        "mentions_members_only": true,
         "reply_to": "cmt_0000000000000000000000000o"
       }
     },
@@ -7991,6 +7992,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "item.owner_guard",
         "attachments",
         "wiki.write",
+        "wiki.read",
         "delivery.recovery",
         "delivery.summary",
         "item.owner_activity",
@@ -8021,6 +8023,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment.delete",
         "comment.reactions",
         "comment.if_version",
+        "comment.mentions_members_only",
         "delivery.urgency",
         "delivery.maybe_started",
         "delivery.status",
@@ -8201,6 +8204,47 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
     "protocol": 4,
     "store_id": "dbs_00000000000000000000000000",
     "version": "0.1.0"
+  },
+  "wiki_pages": {
+    "method": "GET",
+    "path": "/api/v1/wiki/pages",
+    "query": {
+      "board": "brd_00000000000000000000000000",
+      "limit": 1
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "items": [
+          {
+            "id": "wpg_00000000000000000000000000",
+            "path": "notes/Start.md",
+            "revision": 2
+          }
+        ],
+        "next": "wiki-page-next"
+      }
+    }
+  },
+  "wiki_read": {
+    "headers": {
+      "board_id": "X-Board-Wiki-Board",
+      "path": "X-Board-Wiki-Path"
+    },
+    "max_metadata_bytes": 8192,
+    "max_response_bytes": 12633088,
+    "method": "POST",
+    "path": "/api/v1/wiki/read",
+    "response": {
+      "ok": true,
+      "result": {
+        "id": "wpg_00000000000000000000000000",
+        "markdown": "# Notes\n",
+        "path": "notes/Start.md",
+        "revision": 2
+      }
+    }
   },
   "wiki_write": {
     "content_type": "text/markdown",

@@ -36,7 +36,8 @@ use board_core::{
 mod inbox;
 pub use inbox::*;
 mod wiki;
-pub use wiki::{WikiPage, WikiPageHead, WikiRevision};
+pub use board_core::wiki::{WikiPage, WikiPageHead};
+pub use wiki::WikiRevision;
 
 pub mod commit_note;
 #[cfg(feature = "conformance")]
@@ -262,6 +263,17 @@ pub struct MemberListQuery {
     pub delivery_reader: DeliveryReader,
 }
 
+/// Named filters resolved in the same snapshot as a member-scoped list.
+#[derive(Debug, Default)]
+pub struct ItemListRefs {
+    /// Optional status name or ID on the requested board.
+    pub status: Option<StatusRef>,
+    /// Optional task reference, including a board-qualified alias.
+    pub parent: Option<ItemRef>,
+    /// Optional project reference, including a board-qualified alias.
+    pub project: Option<ItemRef>,
+}
+
 /// A board together with both ordered status sets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardWithStatuses {
@@ -411,6 +423,19 @@ impl<'de> Deserialize<'de> for ItemUpdated {
             },
         })
     }
+}
+
+/// Options for one comment write.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommentOptions {
+    /// Comment or progress note.
+    pub kind: CommentKind,
+    /// Root comment for a reply.
+    pub reply_to: Option<CommentId>,
+    /// Checks on the target item before writing.
+    pub precondition: Precondition,
+    /// Allow mention notices and automatic subscriptions only for board members.
+    pub mentions_members_only: bool,
 }
 
 /// The result of adding a comment and the item's new comment count.
@@ -584,6 +609,10 @@ pub enum FeedError {
     /// The feed's sender has been dropped.
     #[error("event feed is closed")]
     Closed,
+}
+
+fn hosted_read_unavailable() -> StoreError {
+    StoreError::Unavailable("scoped reads are not supported by this store".into())
 }
 
 /// A backend-neutral storage interface. Every successful mutation commits
@@ -806,6 +835,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     async fn list_agents(&self, page: PageRequest) -> Result<Page<Agent>, StoreError>;
     /// Applies presence and board filters before paging, in name order.
     async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<Agent>, StoreError>;
+    /// Checks the board filter's grant in the same snapshot as the agent page.
+    async fn list_agents_filtered_scoped(
+        &self,
+        query: AgentListQuery,
+        member: Option<AgentId>,
+    ) -> Result<Page<Agent>, StoreError> {
+        if member.is_some() {
+            Err(hosted_read_unavailable())
+        } else {
+            self.list_agents_filtered(query).await
+        }
+    }
     /// Changes public agent metadata.
     async fn update_agent(
         &self,
@@ -875,6 +916,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         RedactionGeneration::default()
     }
 
+    /// Watches for changes that can revoke a hosted attachment read.
+    /// Register before checking access. A relevant write sets the flag
+    /// before commit. Dropping the last reference ends the watch.
+    async fn watch_attachment_grant(
+        &self,
+        agent: AgentId,
+        attachment: &Attachment,
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+        let _ = (agent, attachment);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads a claimed delivery batch again by its key, with the payload as
     /// stored now (a delete rewrites a frozen excerpt); none when no row
     /// holds the batch any more.
@@ -927,6 +980,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Resolves a board id or slug to its stable id.
     async fn resolve_board(&self, board: &BoardRef) -> Result<BoardId, StoreError>;
 
+    /// Resolves a board reference and checks the member's grant in one snapshot.
+    async fn resolve_board_for_member(
+        &self,
+        board: &BoardRef,
+        member: AgentId,
+    ) -> Result<BoardId, StoreError> {
+        let _ = (board, member);
+        Err(hosted_read_unavailable())
+    }
+
     /// Resolves a status id or name within a board.
     async fn resolve_status(
         &self,
@@ -950,6 +1013,15 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Resolves a item id, board number, or board key to its stable id.
     async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId, StoreError>;
+    /// Resolves an item for a board member. An inaccessible item is not found.
+    async fn resolve_item_for_member(
+        &self,
+        item: &ItemRef,
+        member: AgentId,
+    ) -> Result<ItemId, StoreError> {
+        let _ = (item, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Reads a board and its statuses from one consistent snapshot.
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError>;
@@ -1062,6 +1134,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         board: BoardId,
         page: PageRequest,
     ) -> Result<Page<board_core::BoardMember>, StoreError>;
+    /// Lists members with the optional membership check in the same snapshot.
+    async fn list_members_scoped(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+        member: Option<AgentId>,
+    ) -> Result<Page<board_core::BoardMember>, StoreError> {
+        if member.is_some() {
+            return Err(hosted_read_unavailable());
+        }
+        self.list_members(board, page).await
+    }
     /// Returns the `targets` that are a member of at least one board of
     /// which `caller` is also a member. The caller itself is
     /// in the result only when it is in `targets` and a member of a board.
@@ -1082,6 +1166,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         &self,
         query: MemberListQuery,
     ) -> Result<Page<board_core::BoardMember>, StoreError>;
+    /// Lists member presence with the optional membership check in the same snapshot.
+    async fn list_members_with_presence_scoped(
+        &self,
+        query: MemberListQuery,
+        member: Option<AgentId>,
+    ) -> Result<Page<board_core::BoardMember>, StoreError> {
+        if member.is_some() {
+            return Err(hosted_read_unavailable());
+        }
+        self.list_members_with_presence(query).await
+    }
     /// Changes one member's role; a no-op returns the current row without an event.
     async fn set_member_role(
         &self,
@@ -1105,6 +1200,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         board: BoardId,
         page: PageRequest,
     ) -> Result<Page<Label>, StoreError>;
+    /// Reads the label catalog and its grant from one snapshot.
+    async fn list_labels_for_member(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Label>, StoreError> {
+        let _ = (board, page, member);
+        Err(hosted_read_unavailable())
+    }
     /// Changes label metadata.
     async fn update_label(
         &self,
@@ -1177,6 +1282,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// cleared wait is read from the newest events of the item
     /// ([`board_core::limits::WAIT_LOOKUP_EVENTS`]).
     async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError>;
+    /// Reads the wait and checks membership of the item's board in one snapshot.
+    async fn get_wait_for_member(
+        &self,
+        item: &ItemRef,
+        kind: Option<ItemKind>,
+        member: AgentId,
+    ) -> Result<board_core::WaitRead, StoreError> {
+        let _ = (item, kind, member);
+        Err(StoreError::Unavailable(
+            "scoped wait reads are not supported by this store".into(),
+        ))
+    }
     /// Stores one structured answer comment and clears its wait atomically.
     /// A cleared wait that [`Store::get_wait`] reads as cleared can still be
     /// answered: the comment and the answers are recorded the same way.
@@ -1228,6 +1345,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         board: BoardId,
         kind: ItemKind,
     ) -> Result<Snapshot<Vec<Status>>, StoreError>;
+    /// Lists statuses and checks board membership in the same snapshot.
+    async fn list_statuses_for_member(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<Status>>, StoreError> {
+        let _ = (board, kind, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Creates a status, optionally placing it after another status.
     async fn create_status(
@@ -1286,6 +1413,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         query: FindItemsQuery,
         page: PageRequest,
     ) -> Result<Page<ItemCard>, StoreError>;
+
+    /// Finds item cards inside the member's board scope before paging.
+    async fn find_items_for_member(
+        &self,
+        query: FindItemsQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<ItemCard>, StoreError> {
+        let _ = (query, page, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Lists the task cards of one status category across boards, in the
     /// unified order: priority (urgent first, unknown last), then board slug
@@ -1392,6 +1530,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     ///
     /// - The catalog is the one that [`Store::filter_catalog`] gives for
     ///   `scope`.
+    /// - `scope.member` restricts both the catalog and all rows and counts.
+    ///   It is independent of the resolver's filter and explicit board list.
+    ///   Named items in `scope.item_names` are only resolved for this member.
     /// - The names in the filter resolve against the snapshot that the page
     ///   reads. So the page is consistent with its `cursor`: a board, status
     ///   or label change after the catalog read is also after the cursor.
@@ -1453,6 +1594,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         agent: AgentId,
         page: PageRequest,
     ) -> Result<Page<MentionListItem>, StoreError>;
+    /// Lists occurrences on the member's boards before paging.
+    async fn mentions_of_for_member(
+        &self,
+        agent: AgentId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<MentionListItem>, StoreError> {
+        let _ = (agent, page, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Lists item cards in the query's documented order.
     async fn list_items(
@@ -1460,6 +1611,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         query: ItemQuery,
         page: PageRequest,
     ) -> Result<Page<ItemCard>, StoreError>;
+    /// Lists cards and checks board membership in the same snapshot.
+    async fn list_items_for_member(
+        &self,
+        query: ItemQuery,
+        references: ItemListRefs,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<ItemCard>, StoreError> {
+        let _ = (query, references, page, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Returns a bounded first page for each status column.
     async fn get_board_view(
@@ -1468,6 +1630,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         kind: ItemKind,
         per_status: u32,
     ) -> Result<BoardView, StoreError>;
+    /// Reads a board view and checks board membership in the same snapshot.
+    async fn get_board_view_for_member(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        per_status: u32,
+        member: AgentId,
+    ) -> Result<BoardView, StoreError> {
+        let _ = (board, kind, per_status, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Creates an item, using its key fingerprint to check keyed-create retries.
     async fn create_item(
@@ -1610,6 +1783,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         item: ItemId,
         revision: u64,
     ) -> Result<Snapshot<DescriptionRevision>, StoreError>;
+    /// Resolves the item and reads the description revision for a board member.
+    async fn get_description_revision_for_member(
+        &self,
+        item: &ItemRef,
+        revision: u64,
+        member: AgentId,
+    ) -> Result<Snapshot<DescriptionRevision>, StoreError> {
+        let _ = (item, revision, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Removes older description revisions while retaining the current text.
     /// The item owner or a board member may purge; the purge event is committed
@@ -1620,7 +1803,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         item: ItemId,
     ) -> Result<Written<()>, StoreError>;
 
-    /// Adds an immutable comment or progress note to a item.
+    /// Adds a comment or progress note with the default mention behavior.
     async fn add_comment(
         &self,
         ctx: &WriteCtx,
@@ -1629,10 +1812,43 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         kind: CommentKind,
         reply_to: Option<CommentId>,
         pre: Precondition,
+    ) -> Result<Written<CommentAdded>, StoreError> {
+        self.add_comment_with_options(
+            ctx,
+            item,
+            body,
+            CommentOptions {
+                kind,
+                reply_to,
+                precondition: pre,
+                ..CommentOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Adds a comment or progress note. If requested, checks membership for
+    /// mention side effects in the same transaction as the comment write.
+    async fn add_comment_with_options(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        body: CommentBody,
+        options: CommentOptions,
     ) -> Result<Written<CommentAdded>, StoreError>;
 
     /// Gets one comment by id. A deleted comment returns its tombstone.
     async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError>;
+
+    /// Reads a comment and checks membership of its item's board in one snapshot.
+    async fn get_comment_for_member(
+        &self,
+        comment: CommentId,
+        member: AgentId,
+    ) -> Result<Comment, StoreError> {
+        let _ = (comment, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Reads the current body by exact id without loading attachments or reactions.
     /// A deleted or redacted comment has no body for delivery.
@@ -1683,6 +1899,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         let _ = (root, page);
         Err(StoreError::Unavailable(
             "comment threads are not supported by this store".into(),
+        ))
+    }
+
+    /// Lists replies and checks membership of the root's item board in one snapshot.
+    async fn list_thread_for_member(
+        &self,
+        root: CommentId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Comment>, StoreError> {
+        let _ = (root, page, member);
+        Err(StoreError::Unavailable(
+            "scoped thread reads are not supported by this store".into(),
         ))
     }
 
@@ -1738,6 +1967,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(StoreError::Unavailable(
             "comment edits are not supported by this store".into(),
         ))
+    }
+
+    /// Reads comment revisions and checks the comment's current board grant.
+    async fn list_comment_revisions_for_member(
+        &self,
+        comment: CommentId,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<CommentRevision>>, StoreError> {
+        let _ = (comment, member);
+        Err(hosted_read_unavailable())
     }
 
     /// Deletes a comment: its author, a board admin or the local
@@ -1809,6 +2048,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(StoreError::Unavailable(
             "reactions are not supported by this store".into(),
         ))
+    }
+
+    /// Resolves the item and reads its reactions for a board member.
+    async fn list_reactions_for_member(
+        &self,
+        item: &ItemRef,
+        comment: Option<CommentId>,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<ReactionSummary>>, StoreError> {
+        let _ = (item, comment, member);
+        Err(hosted_read_unavailable())
     }
 
     /// Lists the blob keys that a comment delete left for erasure:
@@ -1899,6 +2149,20 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Attachment>, StoreError>;
 
+    /// Lists attachments and checks membership of the item's board in one snapshot.
+    async fn list_attachments_for_member(
+        &self,
+        item: &ItemRef,
+        comment: Option<CommentId>,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Attachment>, StoreError> {
+        let _ = (item, comment, page, member);
+        Err(StoreError::Unavailable(
+            "scoped attachment lists are not supported by this store".into(),
+        ))
+    }
+
     /// Reads attachment metadata from one consistent snapshot.
     async fn get_attachment(
         &self,
@@ -1910,6 +2174,27 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         &self,
         attachment: AttachmentId,
     ) -> Result<Snapshot<(Attachment, String)>, StoreError>;
+    /// Reads attachment metadata and checks board membership in the same snapshot.
+    async fn get_attachment_for_member(
+        &self,
+        attachment: board_core::AttachmentId,
+        member: AgentId,
+    ) -> Result<Snapshot<Attachment>, StoreError> {
+        let snapshot = self.attachment_blob_for_member(attachment, member).await?;
+        Ok(Snapshot {
+            value: snapshot.value.0,
+            cursor: snapshot.cursor,
+        })
+    }
+    /// Reads an attachment and its blob key with the membership check in the same snapshot.
+    async fn attachment_blob_for_member(
+        &self,
+        attachment: board_core::AttachmentId,
+        member: AgentId,
+    ) -> Result<Snapshot<(Attachment, String)>, StoreError> {
+        let _ = (attachment, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Returns the supplied keys that remain referenced by attachment rows.
     async fn attachment_keys_referenced(
@@ -2005,9 +2290,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Reads current Markdown by exact path in one board vault. Check the
     /// credential and current board read access in the same snapshot before
-    /// returning the page. Local task reads do not require membership. Check
-    /// expiry against trusted time sampled after acquiring the reader, no
-    /// earlier than the request timestamp `now`.
+    /// returning the page. Local task reads do not require membership. When
+    /// administrator grants are required, check membership in that same
+    /// snapshot and return not found for a hidden board. Check expiry against
+    /// trusted time sampled after acquiring the reader, no earlier than `now`.
     async fn read_wiki_page(
         &self,
         actor: &ActorRef,
@@ -2019,9 +2305,22 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(wiki::unavailable())
     }
 
+    /// Lists page metadata in exact path order with the same access check as
+    /// [`Store::read_wiki_page`]. The page token is scoped to the board.
+    async fn list_wiki_pages(
+        &self,
+        actor: &ActorRef,
+        board: BoardId,
+        page: PageRequest,
+        now: Timestamp,
+    ) -> Result<Page<WikiPageHead>, StoreError> {
+        let _ = (actor, board, page, now);
+        Err(wiki::unavailable())
+    }
+
     /// Reads the retained prior revisions, newest first, excluding current text.
-    /// Apply the same read check as [`Store::read_wiki_page`] before returning
-    /// text or counts. The page id must belong to the selected board.
+    /// Check the credential and board access in the same snapshot before
+    /// returning text or counts. The page id must belong to the selected board.
     async fn list_wiki_revisions(
         &self,
         actor: &ActorRef,
@@ -2301,10 +2600,16 @@ pub struct StatsQuery {
 pub struct CatalogQuery {
     /// These boards (ids or slugs), in this order. `None` means every board.
     pub boards: Option<Vec<BoardRef>>,
+    /// Limits an all-board catalog to this agent's boards. An explicit list
+    /// that names a board the agent has not joined returns `NotAMember`.
+    pub member: Option<AgentId>,
     /// Also read the statuses of the boards.
     pub statuses: bool,
     /// Also read the labels of the boards.
     pub labels: bool,
+    /// Item references to resolve for `member`, in the same snapshot as the catalog.
+    /// Unqualified references use the only board in scope, if there is one.
+    pub item_names: std::collections::BTreeSet<String>,
 }
 
 impl CatalogQuery {
@@ -2333,6 +2638,8 @@ pub struct ScopeCatalog {
     pub statuses: Vec<board_core::filter::CatalogStatus>,
     /// Their labels, when the query asks for them. Else empty.
     pub labels: Vec<board_core::filter::CatalogLabel>,
+    /// Requested item references visible to the member, keyed by the original name.
+    pub items: std::collections::BTreeMap<String, ItemId>,
 }
 
 /// Makes the [`FilterQuery`] of a page from the catalog of the page's own

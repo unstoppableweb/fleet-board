@@ -929,6 +929,42 @@ pub async fn comment_reactions_contract(store: Arc<dyn Store>) -> CaseResult {
 
     // Reads: the summary per name, oldest reactor first.
     let summary = store.list_reactions(target).await?.value;
+    let reference = board_core::ItemRef::Id(item.id);
+    let wrong_reference = board_core::ItemRef::Id(other.id);
+    for id in [comment.id, board_core::CommentId::new()] {
+        assert!(matches!(
+            store
+                .list_reactions_for_member(&wrong_reference, Some(id), author_id)
+                .await,
+            Err(StoreError::NotFound { what: "item" })
+        ));
+    }
+    assert_eq!(
+        store
+            .list_reactions_for_member(&reference, Some(comment.id), author_id)
+            .await?
+            .value,
+        summary
+    );
+    assert!(matches!(
+        store
+            .list_reactions_for_member(&reference, Some(comment.id), actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert_eq!(
+        store
+            .list_comment_revisions_for_member(comment.id, author_id)
+            .await?
+            .value,
+        store.list_comment_revisions(comment.id).await?.value
+    );
+    assert!(matches!(
+        store
+            .list_comment_revisions_for_member(comment.id, actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
     assert_eq!(summary.len(), 1);
     assert_eq!(summary[0].name, ReactionName::PlusOne);
     assert_eq!(summary[0].count, 2);

@@ -76,7 +76,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd` does not open it yet. `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -278,15 +278,16 @@ messages and enforces ownership.
   recheck membership in the snapshot that reads the stored result. A keyed
   item create checks both the requested board and the item's current board
   before returning a card or a key conflict.
-- The scoped read list is exhaustive for this change. Agent registry and
-  presence; item listing, search, mentions, unified columns, queries, facets,
-  stats and board views; status, label, membership and watch lists; waits,
-  history, activity, single-comment lookup, revisions, threads and reactions;
-  and attachment reads still use their existing visibility rules. The wiki
-  Store methods keep their own access checks and have no RPC methods.
-  Event streams and inbox retain
-  their existing rules, including actor-scoped inbox access. Do not use this
-  option alone as a complete hosted read boundary.
+- Hosted agent reads check membership in the snapshot that returns board and
+  item data. This includes board-scoped agent and member lists, labels,
+  statuses, board views, item search, unified columns, queries, facets,
+  mentions, waits, comments, revisions, threads, reactions and attachments.
+  Cards and blocked filters use only visible dependencies. Scoped queries
+  check grants before paging, grouping and counting.
+- The global agent directory, presence and recipient-private inbox keep their
+  access rules. A membership removal also removes the board watch. Hosted
+  agents cannot read statistics, history, activity or board event streams.
+  The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
@@ -1026,6 +1027,14 @@ description or in a comment (maintainer request, phase 15).
   the result lists `not_subscribed`. A removed mention neither unsubscribes
   nor notifies. A recipient who would also get a subscriber notice for the
   same event gets only the `mentioned` one.
+- **Members-only comment mentions** (`comment.mentions_members_only`):
+  `add_comment` with `mentions_members_only: true` checks membership in the
+  comment write transaction. It records every resolved mention. A mention
+  of a non-member sends no `mentioned` notice and adds no membership or
+  subscription. Existing subscriptions and ownership still route notices
+  as usual. Omit the field to use the default behavior above.
+  The mode controls only mention-caused joins, subscriptions, and notices,
+  and the existing access rules govern who can read comments and events.
 - **Rate limits**, counted from `mention_events` in the write transaction
   (so a rolled-back write consumes nothing, and a restart forgets nothing).
   They can't be read from `mentions`, which holds only the current
@@ -1092,8 +1101,9 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   a multi-terabyte disk (184 GiB on a 3.6 TiB volume) and refused every
   upload with 168 GiB free; 10 GiB still leaves the database and the
   daemon's own writes far more room than they need.
-- **Don't attach secrets.** Any registered agent may list and download
-  attachments from any board (§7). Hosted read scoping does not cover these methods.
+- **Don't attach secrets.** By default, any registered agent may list and
+  download attachments from any board (§7). With hosted read scoping enabled,
+  the caller needs membership of the item's board.
 - **On the wire:** an item's card carries `attachment_count` (its own
   attachments plus its comments'), and a comment carries `attachments` (the
   metadata, at most 20), read from the table.
@@ -1684,6 +1694,31 @@ Byte counts accept `K`, `M`, or `G` suffixes for binary multiples. An invalid
 limit prevents startup. Lower limits do not change existing pages. This route
 does not supply a CLI command, UI, or import or export surface.
 
+### Wiki read transport
+
+The `wiki.read` feature announces two routes on both listeners. They require
+an agent token. They follow the local task read rule: a registered agent can
+read a vault without board membership. Hosted agents must be board members.
+The Store checks credentials, expiry, and board access in the same snapshot
+as the read. For a hosted non-member, both routes return the same response
+as they return for an unknown board.
+
+- `POST /api/v1/wiki/read` takes `X-Board-Wiki-Board` and
+  `X-Board-Wiki-Path` with an empty body. Use the same header validation,
+  single percent decoding, and 8,192-byte metadata cap as the write route.
+  Success returns `id`, `path`, `revision`, and `markdown` in `result`.
+  An unknown or inaccessible page returns `wiki page not found`.
+- `GET /api/v1/wiki/pages?board=<board-id>` takes an optional `limit` and
+  `after`. Results contain `items` with `id`, `path`, and `revision`, a
+  snapshot `cursor`, and `next` when more pages exist. Pass `next` as `after`
+  to continue in exact path order. The `next` value is scoped to its board and
+  contains a page ID.
+
+The read route allows six JSON bytes per Markdown or metadata byte, plus
+1,024 bytes for the JSON envelope. Its bound uses the 2 MiB maximum so a
+lower write limit does not stop reads of existing pages. The HTTP guard
+checks the credential again before it sends the assembled response.
+
 ### Attachment transport and blob I/O
 
 - **I/O rule.** Outbound I/O (network calls, spawned processes) happens only in
@@ -1764,6 +1799,129 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   manifest's optional `limits` object carries `attachment_max_bytes`,
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
+- **Hosted object storage** (`GcsBlobStore` in `board-blob`). This backend
+  uses the Google Cloud Storage JSON API over HTTPS. It accepts plain HTTP
+  only for a loopback host, for tests. Its calls are blob I/O under the
+  exception above: they go only to the endpoint and bucket that the operator
+  configures, and only through the `BlobStore` calls of the attachment
+  routes, the collector and `backup`. `boardd` does not wire or open this
+  backend yet, and it is not ready for production use until the store-side
+  wiring, state-row guards, and real-bucket verification land. `open`
+  checks the endpoint and the bucket name (the Cloud Storage rules, also no
+  IPv4 address form, no `goog` prefix and no `google`) before it
+  makes a client or a request, and refuses bad input as `Internal`.
+  - **Workspace keys.** One handle serves one workspace in one bucket. The
+    object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
+    ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
+    lowercase hex digits. So a name cannot hold `.`, a control character or
+    a path into another workspace. Each path segment is percent-encoded.
+    Listing reads only the workspace prefix and skips names that are not in
+    the key form. Deduplication stays inside one workspace.
+  - **Replies.** Each JSON request names its `fields`, and the reply must
+    match a strict type for exactly those fields: an unknown field (also
+    `error` in a 200 reply), a `null`, a missing required field, an invalid
+    generation (0 or not a decimal string) or any other status is
+    `Unavailable`. The bucket request selects nested fields
+    (`uniformBucketLevelAccess/enabled`,
+    `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
+    `lockedTime` stay out. Times are RFC 3339 in UTC, checked against the
+    calendar and compared to the nanosecond.
+  - **Create-only publish.** Staged bytes are bound to one endpoint, bucket
+    and workspace; another handle refuses them as `Corrupt` before any
+    request. `publish_new` checks the staged size and digest and the bucket
+    settings, then uploads with `ifGenerationMatch=0`. The service creates the
+    object with a new generation, or refuses with 412 when an object exists.
+    Only 200 is a create, and the reply must name the object and give a
+    generation, the staged `size` and the staged `crc32c`. On 412 the backend
+    reads the existing object and compares its size and SHA-256 with the
+    staged bytes: a match is `Existed` with that object's generation, a
+    mismatch is `Corrupt`. It never overwrites existing bytes. A timeout or a
+    5xx is `Unavailable`, and the write may have occurred. The caller then
+    stages the same bytes again and retries, and gets `Existed` with the same
+    generation.
+  - **Deletes.** `delete_if_generation` sends `ifGenerationMatch=<generation>`
+    with the delete, so the service compares and deletes in one step. 204 is
+    `Deleted`, 404 is `Gone` and 412 is `GenerationChanged`; the replacement
+    object stays. Any other status, also 202 or a 403 from a hold or a
+    retention lock, is `Unavailable`, so the caller keeps its erasure record.
+    `delete` and `delete_many` read the live generation and delete it the same
+    way, never without a fence. A changed generation is `Unavailable`, and a
+    missing key still gets the erasure check below. `delete_many` counts only
+    `Deleted` keys.
+  - **Bucket settings.** `timeCreated` and `iamConfiguration` are required,
+    with `publicAccessPrevention` `enforced` and uniform bucket-level access
+    enabled, so no object ACL applies and no object can be made public. An
+    omitted `retentionPolicy`, `versioning`, `defaultEventBasedHold` or
+    `softDeletePolicy` is off; a `null` one is `Unavailable`. A present one
+    must be complete: `retentionPolicy` with `retentionPeriod` 0 and
+    `isLocked`, when sent, `false`; `versioning` with `enabled` `false`;
+    `defaultEventBasedHold` `false`; `softDeletePolicy` with
+    `retentionDurationSeconds` 0 and a valid `effectiveTime`. A missing child
+    field is `Unavailable`, and a setting that keeps or holds deleted objects
+    is refused. An omitted `softDeletePolicy` is off at `open` and at upload,
+    but after a delete it cannot prove that no earlier soft-deleted copy
+    remains (see below). Cloud Storage turns soft delete on by default for a
+    new bucket, so the operator turns it off.
+  - **Settings can change.** The backend reads the settings again before each
+    upload, after it, after a 412 reuse and after each delete. An upload has
+    no bucket-settings precondition, so this is a named limit: deployment
+    controls must keep the settings from weakening while writes are admitted.
+    A change found before an upload returns `Unavailable` with no upload. A
+    change found after it, or an upload reply that does not match, returns
+    `Unavailable` and leaves the object: another caller may already use that
+    generation, so the backend never deletes it. The PostgreSQL store does not
+    yet implement the per-key state row or same-generation reuse and erasure
+    guards, so such objects are not reconciled until that store-side follow-up
+    lands.
+  - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
+    So after each delete the backend lists the object name with
+    `versions=true`, then with `softDeleted=true`, each for at most 1,000
+    pages. Every version item must be well formed. A noncurrent version of the
+    name (any `timeDeleted`), the requested generation, or any soft-deleted
+    object under the prefix (also another name) is a kept copy. A kept copy, a
+    setting that is on or the page limit gives `Unavailable`, and the caller
+    keeps its erasure record and tries again. A newer live generation is not a
+    kept copy. A bucket without a soft delete policy answers the
+    `softDeleted=true` listing with 400. That answer proves no soft-deleted
+    copy only on the first page, only as a strict JSON error (read up to 64
+    KiB, never shown) with code 400 and exactly one error of reason
+    `SoftDeletePolicyRequired`, and only when soft delete is proven off:
+    `softDeletePolicy` is present with a zero duration, and its
+    `effectiveTime` is at or before the bucket's `timeCreated`, or more than
+    90 days (the longest retention) before now. Any other answer is
+    `Unavailable`.
+  - **Reads.** Media reads accept only a full 200 reply: a 206, a redirect or
+    a `Content-Range` fails. The size comes from the metadata of the same
+    generation; a `Content-Length`, when sent, must equal it. A body shorter
+    or longer than the size ends the read with an invalid-data error, which
+    `copy_to_dir` reports as `Corrupt`.
+  - **Secrets.** The backend logs nothing. The bearer token goes only in the
+    `Authorization` header, and `Debug` does not show it. An error carries
+    fixed text or the HTTP status only, never a response body, a token, a URL
+    or the text of an I/O or transport error. Redirects and proxies are off.
+  - **Current limits.** Staged bytes stay in memory, so the file cap bounds
+    each upload. `stat` returns no modification time, so the collector's age
+    check never passes. `presign_get` returns no URL, the store identity calls
+    keep their defaults, and the token is static. The backend is not wired into
+    `boardd` and is not ready for production use: the PostgreSQL per-key blob
+    state row, same-generation reuse-vs-removal guards, pending-erasure
+    persistence, and real-bucket verification of the
+    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure)
+    do not exist yet.
+  - **Restore prerequisites (staging).** Restore the database and the bucket
+    objects of each workspace from one recovery point, and verify them
+    together: each referenced key exists with its recorded size and digest.
+    Keep admission and authenticated access closed until reconciliation is
+    complete ([decision 0004](decisions/0004-hosted-federation.md#deployment-and-recovery)).
+    Reconcile generations before access opens: for each key, compare the live
+    generation with the references and the pending erasure records. A
+    restore that writes the same bytes makes a new generation, so a pending
+    erasure gets `GenerationChanged` and its record stays until it is checked
+    again against the live generation.
+    A noncurrent version left from before blocks deletes of its key. After the
+    reference and recovery reconciliation, the operator removes it only by
+    its workspace, key and generation, never in bulk during a restore.
+    Run the conformance suite on disposable storage, never on a live bucket.
 
 ### Pagination and filtering
 
@@ -1859,7 +2017,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. These statistics do not require board membership. `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow the same rule.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` includes every board and a named board counts for any caller. A missing board returns `not_found`. With hosted read scoping enabled, `query_items` and `facet_counts` follow the [board membership rule](#boards-membership-and-orchestration-instructions). Statistics are unavailable to hosted agents.
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
   - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
@@ -1870,7 +2028,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - A page never lists a card twice. The store lists a card whose sort key did not change exactly once, in order, while a client pages. A card that moved can be skipped or listed again. The event stream reconciles it: one `events_after` from the first page's cursor names every card that a write changed. The committed concurrency test forces one batch of writes between each two pages and checks this for `updated_desc`, `unified` and `rank`. It runs each walk on the usual read and on the small set of the SQLite store. It also runs each walk with changes between the two at each page, in both directions. A batch has a status move, a priority change, a board transfer, an insert and a deletion. A conformance case checks it for a group whose members change between pages.
   - One page reads one snapshot. The daemon's catalog read, the name resolution and the page run in one store read transaction (`Store::query_items_in_scope`). So a board, status or label change after the catalog read is also after the page's cursor. The events after the cursor name the change. The committed conformance case `query_items_scope_snapshot_contract` forces two changes between the catalog read and the page. One is a new board with a matching status. The other is a new name for the status that the filter names.
   - A grouped result and a facet count are one snapshot: the totals, the pages and the `cursor` agree. The catalog read and the name resolution of the request are in the same snapshot, as for a page (`Store::query_groups_in_scope`, `Store::facet_counts_in_scope`). The committed conformance case `grouped_scope_snapshot_contract` forces catalog changes between the catalog read and the work: a new board with a card, and two status renames. Each result must equal the result of the same request before the changes.
-  - The daemon looks up the agents and the items that the filter names (`owner:@name`, `project:#12`) before that read transaction. Between the lookup and the page, an agent can get a new name or an item can move. That can give the name a different meaning for that page.
+  - The daemon looks up agents named by a filter before the read transaction. For hosted agents, the transaction resolves named projects and parents and checks their board membership. Local reads resolve these item names before the transaction.
   - Some changes move cards that no item event names. The `unified` order sorts by board slug, and `rank` and `unified` sort by status position. The names in the filter resolve again on each page. So the client restarts the walk from the first page when the events show one of these changes in the scope:
     - `board_updated` with a new slug.
     - `statuses_reordered`.
@@ -2535,11 +2693,13 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  While the body streams, each chunk checks `started` after its read and
-  before it goes to hyper; when it changed, the body ends short of its
-  `Content-Length`. An attachment delete without a comment delete does not
-  change the generation: one that commits after the row read is a
-  delivered copy.
+  Hosted downloads register a watch for the caller, board, item and
+  attachment before the final credential and membership reads. Relevant
+  writes flag the watch before they commit. If the flag changes during
+  those reads, the download checks access again before handing off headers.
+  After handoff, each chunk checks the flag in memory. A flagged watch or
+  revoked credential ends the body before the next chunk. Local downloads
+  still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload
   that the delete rewrote (`deliveries.batch_data`). Each channel checks
@@ -2596,7 +2756,7 @@ bytes. A follow-up change closes these open paths:
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
   RPC and upload replies have one, above).
-- **An open download after a revocation.** A download body that already
+- **An open local download after a revocation.** A local download body that already
   streams checks only `started` at each chunk: a revocation of the
   caller's credential does not end it. An attachment delete without a
   comment delete does not end it either (above).
@@ -4626,12 +4786,12 @@ exists, and a clean install is tested from the first migration.
 - **Status changes carry a message.** `move_item`, the claims and
   `release_item` take an optional `message`. It is part of the status-change
   event and of the notifications to the owner and subscribers.
-- **Attachments.** Reading (list, get, download) follows reading the item: any
-  registered agent, no membership needed. Uploading needs board membership, as
+- **Attachments.** Reading (list, get, download) follows reading the item:
+  any registered agent by default, or a member of the board with hosted read
+  scoping enabled. Uploading needs board membership, as
   commenting does. Deleting needs the uploader, the item's owner or a board
   admin (the role added by orchestrator-gaps phase 10). `if_owner` applies to
-  add and delete (§4). The owner kept this read model: any registered agent
-  may list and download any board's attachments (2026-11-12).
+  add and delete (§4).
 - **Notify, don't poll.** Comments and status changes notify the item's
   owner and subscribers through their inboxes (§3 "Inbox"), and a pushing
   delivery channel (§8.5) wakes the agent, so an orchestrator learns that a

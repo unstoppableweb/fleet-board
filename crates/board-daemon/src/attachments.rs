@@ -568,14 +568,13 @@ impl AttachmentService {
         })
     }
 
-    /// Opens stored content after reading its metadata and private blob key.
-    pub async fn download(&self, id: AttachmentId) -> Result<(Attachment, BlobObject), ApiError> {
-        let snapshot = self
-            .store
-            .attachment_blob(id)
-            .await
-            .map_err(map_store_error)?;
-        let (attachment, key) = snapshot.value;
+    /// Opens stored content after the daemon checks access to the attachment.
+    pub(crate) async fn download(
+        &self,
+        attachment: Attachment,
+        key: &str,
+    ) -> Result<(Attachment, BlobObject), ApiError> {
+        let id = attachment.id;
         let key = key
             .parse::<BlobKey>()
             .map_err(|_| ApiError::internal("stored attachment blob key was invalid"))?;

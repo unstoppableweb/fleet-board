@@ -7,10 +7,12 @@
 //! skips and logs unexpected entries while listing, replaces existing objects
 //! on publish, and fsyncs each touched shard once during bulk deletion. Copies
 //! are checked against their content key. Other backends may omit optional
-//! capacity and store-identity support. A cloud backend such as GCS is expected
-//! later behind the same trait, with [`BlobStore::presign_get`] reserved for
-//! signed download URLs.
+//! capacity and store-identity support. The hosted backend, [`GcsBlobStore`],
+//! stores each workspace's objects under a workspace prefix in one bucket
+//! through the Google Cloud Storage JSON API. [`BlobStore::presign_get`] is
+//! reserved for signed download URLs.
 
+mod gcs;
 mod local;
 mod lock;
 mod model;
@@ -19,11 +21,14 @@ pub mod sniff;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 #[cfg(feature = "conformance")]
+pub use gcs::fixture_crc32c;
+#[cfg(feature = "conformance")]
 pub use local::{
     after_leaf_check, after_marker_parse, directory_syncs, fail_directory_sync, fail_marker_sync,
     last_directory_sync, links_unsupported, shard_reads, short_marker_write, sync_clock,
 };
 
+pub use gcs::GcsBlobStore;
 pub use local::LocalBlobStore;
 pub use lock::{BlobLock, ExclusiveGuard, SharedGuard};
 pub use model::{
