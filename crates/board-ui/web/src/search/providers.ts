@@ -25,6 +25,8 @@ export interface PaletteResult {
   detail?: string;
   /** Higher first within the provider's group. */
   score: number;
+  /** Promotes this row to the top while the highlight has not moved (exact board slug). */
+  pinFirst?: boolean;
   /** What Enter or a click does; the palette closes first. */
   run: () => void;
 }
@@ -95,27 +97,31 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
     const prepared = prepare(query);
     if (prepared === null) return [];
     const results: PaletteResult[] = [];
-    const unified = matchBoard(prepared, "Unified");
-    if (unified !== null) {
-      results.push({ id: "board:unified", label: "Unified", spans: unified.spans, detail: "View · All boards", score: unified.score, run: () => setHash(UNIFIED_HASH) });
-    }
     if (list !== null) {
+      const exactSlug = query.trim().toLowerCase();
       for (const board of list) {
         const name = redactText(board.name);
         const found = matchBoard(prepared, name, board.slug);
         if (found === null) continue;
+        const exact = board.slug.toLowerCase() === exactSlug;
         results.push({
           id: `board:${board.id}`,
           label: name,
           spans: found.spans,
           detail: name === board.slug ? "Board" : `Board · ${board.slug}`,
           score: found.score,
+          ...(exact ? { pinFirst: true } : {}),
           run: () => setHash(boardHash(board.slug, "task")),
         });
       }
     }
-    results.sort((a, b) => b.score - a.score);
-    return results.slice(0, PROVIDER_LIMIT);
+    results.sort((a, b) => Number(b.pinFirst === true) - Number(a.pinFirst === true) || b.score - a.score);
+    const unified = matchBoard(prepared, "Unified");
+    if (unified === null) return results.slice(0, PROVIDER_LIMIT);
+    return [
+      ...results.slice(0, PROVIDER_LIMIT - 1),
+      { id: "board:unified", label: "Unified", spans: unified.spans, detail: "View · All boards", score: -1, run: () => setHash(UNIFIED_HASH) },
+    ];
   };
   let latest = 0;
   return {

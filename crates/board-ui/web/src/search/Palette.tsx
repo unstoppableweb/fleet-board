@@ -2,9 +2,11 @@
 // palette"): a Combobox in a modal dialog on the spotlight layer, opened with
 // ⌘K / Ctrl+K. It asks every provider (`providers.ts`) for results as the user
 // types and lists them in groups, in the providers' order, each best first:
-// the view's loaded cards (fuzzy), then the daemon's title search for cards
-// not loaded yet. Arrows, Home and End move the current row while focus stays
-// in the field; Enter or a click runs it (opening the item); Esc closes the
+// the view's loaded cards (fuzzy), the daemon's title search for cards not
+// loaded yet, then boards and Unified (an exact board slug goes first while
+// the highlight has not moved). Arrows, Home and End move the current row
+// while focus stays in the field; Enter opens the highlighted row now or waits
+// once until all providers settle when no row is highlighted; Esc closes the
 // palette and focus returns to what opened it. A provider that fails leaves
 // the others' results; a later command-palette change adds providers of commands and places. Lazy:
 // only its shortcut is in the first load.
@@ -37,7 +39,7 @@ export function arrange(groups: ReadonlyArray<readonly PaletteResult[]>): Palett
   return groups.map((results) => {
     const group = results.filter((result) => !seen.has(result.id));
     for (const result of group) seen.add(result.id);
-    return [...group].sort((a, b) => b.score - a.score);
+    return [...group].sort((a, b) => Number(b.pinFirst === true) - Number(a.pinFirst === true) || b.score - a.score);
   });
 }
 
@@ -74,17 +76,48 @@ export function Palette(props: PaletteProps): JSX.Element {
 
   let navigated = false;
   let pendingEnter = false;
+  let pinnedId: string | undefined;
   let firstId: string | undefined;
   const publish = (groups: ReadonlyArray<readonly PaletteResult[]>): void => {
+    const arranged = arrange(groups);
     const next: MenuItem[] = [];
-    arrange(groups).forEach((group, index) => {
+    const push = (result: PaletteResult, group: string, groupLabel?: string): void => {
+      results.set(result.id, result);
+      // Titles are agent-written: shown with no sign-in token. The matched
+      // spans index the title as written, so a redacted one shows none.
+      const label = redactText(result.label);
+      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group, groupLabel, title: label, testid: "palette-result" });
+    };
+    if (pinnedId === undefined && !navigated) {
+      for (const group of arranged) {
+        const hit = group.find((result) => result.pinFirst === true);
+        if (hit !== undefined) {
+          pinnedId = hit.id;
+          break;
+        }
+      }
+    }
+    let promoted: string | undefined;
+    if (pinnedId !== undefined) {
+      let hasEarlier = false;
+      for (let index = 0; index < arranged.length; index += 1) {
+        const group = arranged[index] ?? [];
+        const hit = group.find((result) => result.id === pinnedId);
+        if (hit !== undefined) {
+          if (hasEarlier) {
+            promoted = hit.id;
+            push(hit, "pinned", providers[index]?.label);
+          }
+          break;
+        }
+        if (group.length > 0) hasEarlier = true;
+      }
+    }
+    arranged.forEach((group, index) => {
       const groupLabel = providers[index]?.label;
       for (const result of group) {
-        results.set(result.id, result);
-        // Titles are agent-written: shown with no sign-in token. The matched
-        // spans index the title as written, so a redacted one shows none.
-        const label = redactText(result.label);
-        next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group: String(index), groupLabel, title: label, testid: "palette-result" });
+        if (result.id === promoted) continue;
+        push(result, String(index), groupLabel);
       }
     });
     const nextFirst = next[0]?.id;
@@ -108,6 +141,7 @@ export function Palette(props: PaletteProps): JSX.Element {
       const mine = generation;
       navigated = false;
       pendingEnter = false;
+      pinnedId = undefined;
       firstId = undefined;
       if (prepare(q) === null) {
         setPending(0);
@@ -143,7 +177,6 @@ export function Palette(props: PaletteProps): JSX.Element {
               if (mine !== generation) return;
               groups[index] = [...answer];
               publish(groups);
-              if (pendingEnter && api()?.pick() === true) pendingEnter = false;
             },
             () => undefined,
           )
@@ -151,7 +184,10 @@ export function Palette(props: PaletteProps): JSX.Element {
             if (mine !== generation) return;
             const left = Math.max(0, pending() - 1);
             setPending(left);
-            if (left === 0) pendingEnter = false;
+            if (left === 0 && pendingEnter) {
+              pendingEnter = false;
+              api()?.pick();
+            }
           });
       };
       for (const { index, answer } of immediate) settle(index, answer);
@@ -193,7 +229,7 @@ export function Palette(props: PaletteProps): JSX.Element {
         api()?.last();
         break;
       case "Enter":
-        // Enter picks the highlighted row now; with no row it waits for the providers once.
+        // Enter opens the highlighted row now; with no row it waits once until all providers settle.
         if (api()?.pick() !== true && pending() > 0) pendingEnter = true;
         break;
       case "Escape":
@@ -261,7 +297,7 @@ export function Palette(props: PaletteProps): JSX.Element {
             mode="listbox"
             maxItems={providers.length * PROVIDER_LIMIT}
             emptyText={emptyText()}
-            footer={pending() > 0 && rows().length > 0 ? () => <span data-testid="palette-searching">Searching other tasks…</span> : undefined}
+            footer={pending() > 0 && rows().length > 0 ? () => <span data-testid="palette-searching">Searching…</span> : undefined}
             api={(next) => setApi(() => next)}
             onSelect={run}
             onClose={() => props.onClose()}

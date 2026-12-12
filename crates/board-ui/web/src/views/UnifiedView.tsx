@@ -538,7 +538,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
-  /** What quick open lists: boards returned by the board list (plus Unified), every shown board's loaded cards, then the daemon's title search. */
+  /** What quick open lists: every shown board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
   const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
     const slugOf = (board: string): string | undefined => byId.get(board)?.ctx.slug() ?? slugById.get(board);
     const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
@@ -568,8 +568,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       }
     };
     const server = titleSearch("daemon", props.client, { kind: "task", slugOf, describe });
-    const list = [boards("boards", props.client), loadedCards("unified", known)];
-    return server === null ? list : [...list, server];
+    const boardsProvider = boards("boards", props.client);
+    return server === null ? [loadedCards("unified", known), boardsProvider] : [loadedCards("unified", known), server, boardsProvider];
   };
 
   let root: HTMLElement | undefined;

@@ -591,7 +591,7 @@ export function BoardView(props: {
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
-  /** What quick open lists: boards returned by the board list (plus Unified), this board's loaded cards, then the daemon's title search. */
+  /** What quick open lists: this board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
   const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
     const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
       const cardSlug = slug ?? boardSlug(card.board_id) ?? card.board_id;
@@ -615,8 +615,8 @@ export function BoardView(props: {
       }
     };
     const server = titleSearch("daemon", props.client, { kind, preferBoard: () => store.board()?.id, slugOf: (board) => boardSlug(board), describe });
-    const list = [boards("boards", props.client), loadedCards("board", known, kind)];
-    return server === null ? list : [...list, server];
+    const boardsProvider = boards("boards", props.client);
+    return server === null ? [loadedCards("board", known, kind), boardsProvider] : [loadedCards("board", known, kind), server, boardsProvider];
   };
   /** Opens the create form (from a column's "+", with its status preset). */
   const openCreate = (preset?: StatusId): void => {
