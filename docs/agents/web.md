@@ -156,7 +156,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 304,362 B** (about 297.2 KB) covers all JS and CSS in
+- **Total at most 304,738 B** (about 297.6 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -164,7 +164,7 @@ user-facing guards. Two growth guards follow:
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
   current cap is main's CI-measured total after the hosted stream change
-  (303,177 B), plus 1,085 B for the wait marks and 100 B of room. The cap
+  (303,177 B), plus 1,461 B for the wait marks and 100 B of room. The cap
   before it (303,277 B) allowed 315 B above the cap before that (302,862 B),
   plus 100 B of room. That one used the 2026-12-11 main measurement
   (294,429 B), plus the measured increase of the "Waiting on you" view
