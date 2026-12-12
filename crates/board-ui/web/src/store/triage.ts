@@ -76,7 +76,6 @@ export class WaitingPages {
     private readonly rpc: Rpc,
     /** Told after each read (not after `dispose`): `ok` is false when it failed (the items stay as they were). */
     private readonly changed: (ok: boolean) => void,
-    private readonly enabled = true,
   ) {}
 
   onInboxReset = (): void => {
@@ -102,7 +101,6 @@ export class WaitingPages {
 
   /** Reads the kept pages (again): the view opened, or the feed read again (a notice, a board event, Refresh). */
   refresh(): void {
-    if (!this.enabled) return;
     void this.read();
   }
 

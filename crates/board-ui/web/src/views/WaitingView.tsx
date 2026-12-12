@@ -126,7 +126,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       readFor = null;
     }
     setPagesTick(0);
-  }, props.waiting.ordered);
+  });
   if (props.inbox !== null) {
     onCleanup(
       props.inbox.onReset(() => {
