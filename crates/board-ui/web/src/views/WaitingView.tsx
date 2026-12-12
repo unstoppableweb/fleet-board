@@ -20,9 +20,7 @@
 // - When the open item is no longer listed (another client ended the wait, or
 //   the item was deleted), the pane stays mounted with its note.
 // - Rows come from the view's own pages (`WaitingPages`, up to 500 waits,
-//   newest wait first; the session feed's page shows until the first read),
-//   plus the addressed item while its own read shows it waits on the viewer.
-//   The address read only adds a row, never removes a listed one.
+//   newest wait first; the session feed's page shows until the first read).
 // - Each board with an item opened here gets a BoardController (membership,
 //   labels, the panel's events), and one event stream carries them all.
 import { createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, Show, untrack, type JSX } from "solid-js";
@@ -38,7 +36,9 @@ import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { askedBy, countText, WAITING_PAGE } from "../store/waiting";
 import { boardsToDrop, nextAfter, PAGE_CAP, rowsOf, WaitingPages, type TriageRow } from "../store/triage";
+import { createWaitingState, reduceWaiting, waitingEventCard, type WaitingInput } from "../store/waitingReducer";
 import { Button } from "../ui/Button";
+import { Badge } from "../ui/Marker";
 import { bridge } from "./bridge";
 import { Entries } from "./entries";
 import { minuteNow } from "./clock";
@@ -61,35 +61,7 @@ const waitingItemHash = (board: string, item: number): string => `#/waiting/b/${
  */
 const rowAddress = (card: ItemCard): { key: string; hash: string } => ({ key: `${card.board_id}#${card.number}`, hash: waitingItemHash(card.board_id, card.number) });
 const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
-type WaitChange = { field?: string; from?: { wait_id?: string; agent?: { id: string } }; to?: { wait_id?: string } | null; comment?: string };
-type EndedRow = { card: ItemCard; mark?: "Answered" | "Cleared" };
 const END_HISTORY_LIMIT = 8;
-/** An event's `waiting_on` changes (a wait set, replaced or ended). */
-const waitChanges = (data: unknown): WaitChange[] => {
-  const changes = (data as { changes?: unknown } | null)?.changes;
-  return Array.isArray(changes) ? (changes as WaitChange[]).filter((c) => c.field === "waiting_on") : [];
-};
-const eventVersion = (data: unknown): number => (data as { item?: { version?: number } } | null)?.item?.version ?? 0;
-
-/** Find the first clear of the wait shown on the card, unless another wait became active since. */
-function waitEnd(page: Paged<EventEnvelope>, wait: string, version: number): EventEnvelope | undefined {
-  // Other events at the same version can appear without the event that cleared the wait.
-  if (page.next !== undefined && !page.items.some(({ data }) => {
-    const item = (data as { item?: { version?: number; wait_id?: string } } | null)?.item;
-    if (item?.version === undefined) return false;
-    return item.version <= version || (item.version === version + 1 &&
-      (item.wait_id === wait || waitChanges(data).some(({ from, to }) => from?.wait_id === wait && to == null)));
-  })) return;
-  let end: EventEnvelope | undefined;
-  for (const event of page.items.slice().reverse()) {
-    if (eventVersion(event.data) <= version) continue;
-    for (const { from, to } of waitChanges(event.data)) {
-      if (to != null && (end !== undefined || to.wait_id !== wait || from?.wait_id !== wait)) return;
-      if (end === undefined && from?.wait_id === wait && to == null) end = event;
-    }
-  }
-  return end;
-}
 
 interface OpenPane {
   id: string;
@@ -140,9 +112,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   const [pagesState, setPagesState] = createSignal<"loading" | "ok" | "failed">("loading");
   /** After a stream reset the feed's page has no reset guard: stop reading live `feed.items`. */
   let feedFallback = true;
-  const [endedRows, setEndedRows] = createSignal(new Map<string, EndedRow>());
-  let previous = feed.items;
-  let dropAfter: number | null = null;
+  const [waitingState, setWaitingState] = createSignal(createWaitingState(feed.self));
+  let feedAfter = 0;
   let historyReads = 0;
   const historyAbort = new AbortController();
   const queuedHistory: { valid: () => boolean; start: () => void; cancel: () => void }[] = [];
@@ -173,83 +144,25 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     else queuedHistory.push(read);
     drainHistory();
   });
-  const stillPending = (row: EndedRow): boolean => untrack(endedRows).get(row.card.id) === row;
-  const publishEnded = (rows: Map<string, EndedRow>): void => { setEndedRows(rows); discardHistory(); };
-  const markedRow = (card: ItemCard, end: EventEnvelope): EndedRow => ({
-    card, mark: end.actor === feed.self ? "Answered" : "Cleared",
-  });
-  const forget = (id: string): void => {
-    const rows = untrack(endedRows);
-    if (!rows.has(id)) return;
-    const next = new Map(rows);
-    next.delete(id);
-    publishEnded(next);
-  };
-  const readEnd = async (row: EndedRow): Promise<void> => {
-    const { card } = row;
-    let end: EventEnvelope | undefined;
-    try {
-      const write = own;
-      const page = await (write?.id === card.id && write.wait === card.wait_id ? write.history(row) : waitHistory(card.id, () => stillPending(row)));
-      if (card.wait_id !== undefined) end = waitEnd(page, card.wait_id, card.version);
-    } catch {
-      // Keep only rows whose history proves the end of their wait.
+  const dispatch = (input: WaitingInput): void => {
+    const { state, effects } = reduceWaiting(untrack(waitingState), input);
+    setWaitingState(state);
+    discardHistory();
+    for (const check of effects) {
+      void waitHistory(check.card.id, () => untrack(waitingState).rows.get(check.card.id)?.check === check ||
+        untrack(waitingState).own?.check === check, check.write !== undefined).then(
+        ({ items, next }) => dispatch({ kind: "history", check, events: items, more: next !== undefined }),
+        () => dispatch({ kind: "history", check }),
+      );
     }
-    if (historyAbort.signal.aborted || !stillPending(row)) return;
-    if (end === undefined) forget(card.id);
-    else publishEnded(new Map(untrack(endedRows)).set(card.id, markedRow(card, end)));
-  };
-  /** Active cards supersede older waits. Missing cards need history before they can show a mark. */
-  const reconcile = (active: readonly Pick<ItemCard, "id" | "version">[], before: readonly ItemCard[] = [], proof?: EventEnvelope): void => {
-    const prior = untrack(endedRows);
-    if (prior.size === 0 && before.length === 0 && own === null) return;
-    const rows = new Map(prior);
-    for (const card of active) {
-      const row = rows.get(card.id);
-      if (row !== undefined && card.version > row.card.version) rows.delete(card.id);
-      if (own?.id === card.id && card.version > own.version) setOwn(null);
-    }
-    const added: EndedRow[] = [];
-    if (dropAfter === null && before.length > 0) {
-      const present = new Set(active.map(({ id }) => id));
-      const versions = new Map<string, number>();
-      const addressed = untrack(addressRead)?.card;
-      for (const cards of [feed.items, pages.items ?? [], addressed == null ? [] : [addressed]]) {
-        for (const { id, version } of cards) versions.set(id, Math.max(versions.get(id) ?? 0, version));
-      }
-      for (const card of before) {
-        if (card.wait_id === undefined || present.has(card.id) || pages.isDeleted(card.id) || (versions.get(card.id) ?? 0) > card.version) continue;
-        const row = rows.get(card.id);
-        if (row === undefined && rows.size >= PAGE_CAP * WAITING_PAGE) break;
-        if (row !== undefined && (proof === undefined || row.mark !== undefined || row.card.wait_id !== card.wait_id || row.card.version !== card.version)) continue;
-        const candidate = proof === undefined ? { card } : markedRow(card, proof);
-        rows.set(card.id, candidate);
-        if (proof === undefined) added.push(candidate);
-      }
-    }
-    if (rows.size !== prior.size || added.length > 0 || proof !== undefined) publishEnded(rows);
-    for (const row of added) void readEnd(row);
-  };
-  const updateEnded = (items: ItemCard[]): void => {
-    const before = previous;
-    previous = items;
-    if (dropAfter !== null) {
-      if (pages.gen > dropAfter) {
-        dropAfter = null;
-        publishEnded(new Map());
-      }
-      return;
-    }
-    // The inbox can refresh before the board event arrives, even on a board whose pane never opened.
-    reconcile(items, before);
   };
   const resetEnds = (): void => {
-    dropAfter = pages.started;
-    setOwn(null);
-    publishEnded(new Map([...untrack(endedRows)].filter(([, row]) => row.mark !== undefined)));
+    feedAfter = feed.started;
+    dispatch({ kind: "refresh", after: pages.started, reset: true });
   };
-  const pages = new WaitingPages(feed.rpc, (ok) => {
-    if (ok) updateEnded(pages.items ?? []);
+  dispatch({ kind: "feed", cards: feed.items });
+  const pages = new WaitingPages(feed.rpc, (ok, before) => {
+    if (ok) dispatch({ kind: "page", cards: pages.items ?? [], read: pages.gen, before });
     setPagesState(ok ? "ok" : "failed");
     for (const item of pages.items ?? []) feed.readSlug(item.board_id);
     // A new list read supersedes a pending address read, and the address read starts again after it.
@@ -258,7 +171,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       readFor = null;
     }
     setPagesTick(0);
-  });
+  }, () => untrack(waitingState).latest);
   if (props.inbox !== null) {
     onCleanup(
       props.inbox.onReset(() => {
@@ -349,17 +262,18 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
             return;
           }
           feed.readSlug(item.board_id);
-          const card = item.waiting_on?.id === feed.self ? item : null;
-          const prior = untrack(addressRead)?.card;
-          const missing = card === null && prior?.id === item.id && prior.version < item.version ? [prior] : [];
-          reconcile(item.waiting_on !== undefined ? [item] : [], missing);
+          dispatch({ kind: "address", cards: [item] });
+          const latest = untrack(waitingState).latest.get(item.id);
+          const card = latest?.waiting_on?.id === feed.self ? latest : null;
           setExtra({ visit: mine, id: item.id, card });
           setFailedVisit(null);
         },
         (error: unknown) => {
           if (read !== generation) return;
           if (isApiError(error) && (error.code === "not_found" || error.code === "forbidden")) {
-            setExtra({ visit: mine, id: addressId(), card: null });
+            const id = addressId();
+            if (id !== null) dispatch({ kind: "drop", id, reason: error.code });
+            setExtra({ visit: mine, id, card: null });
             setFailedVisit(null);
           } else {
             setFailedVisit(mine);
@@ -390,25 +304,16 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     props.waiting.tick();
     if (feed.items === seen) return;
     seen = feed.items;
-    const fallback = pages.items === null && feedFallback;
-    if (dropAfter === null) reconcile(seen, fallback ? previous : []);
-    if (fallback) previous = seen;
+    if (feed.gen > feedAfter) dispatch({ kind: "feed", cards: seen });
     pages.refresh();
   });
-  // The address read only adds a row. Ended rows keep their last waiting card until Refresh.
   const rows = createMemo((last: TriageRow[]): TriageRow[] => {
-    const read = addressRead();
-    const extraCard = read?.card ?? null;
-    const add = extraCard !== null && !pages.isDeleted(extraCard.id) ? extraCard : null;
-    const items = listed().items;
-    const retained = endedRows();
-    if (retained.size === 0) return rowsOf(items, add);
     const order = new Map(last.map(({ card }, index) => [card.id, index]));
-    return rowsOf([...items, ...[...retained.values()].map(({ card }) => card)], add, order);
+    return rowsOf([...waitingState().rows.values()].map(({ card }) => card), null, order);
   }, []);
-  const endedOf = (card: ItemCard): EndedRow | undefined => {
-    const ended = endedRows().get(card.id);
-    return ended?.card.wait_id === card.wait_id && ended?.card.version === card.version ? ended : undefined;
+  const endedOf = (card: ItemCard) => {
+    const row = waitingState().rows.get(card.id);
+    return row?.mark !== undefined || row?.check?.card.version === card.version ? row : undefined;
   };
   const open = createMemo(() => rows().filter(({ card }) => endedOf(card) === undefined));
   const capped = (): boolean => listed().more && pages.items !== null;
@@ -431,26 +336,15 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const item = props.item();
     return item === null ? null : `${item.slug}#${item.number}`;
   });
-  /**
-   * The viewer's own write in the pane that can end its wait (an answer, a comment or reply, or Clear): the
-   * exact wait it acted on, the pane binding it belongs to, `proof` once the item's history shows that this
-   * write ended that wait, and `after`, the list reads started when its whole submission settled.
-   */
-  type Own = { id: string; wait?: string; version: number; legacy?: { version: number; since?: number }; key: string; proof: boolean; after: number | null; history: (row?: EndedRow) => ReturnType<typeof waitHistory> };
-  let own: Own | null = null;
-  const [ownTick, setOwnTick] = createSignal(0, { equals: false });
-  const setOwn = (next: Own | null): void => {
-    own = next;
-    discardHistory();
-    setOwnTick(0);
-  };
+  let after: number | null = null;
   // Each route address change is a new visit: its own address read, and only its own pick.
   let readFor: string | null = null;
   createEffect(
     on(addressKey, (key) => {
       if (extraBusy) dropRead();
       readFor = null;
-      setOwn(null);
+      dispatch({ kind: "write", write: null });
+      dispatch({ kind: "address", cards: [] });
       setFailedVisit(null);
       const picked = key !== null && pick !== null && pick.key === key ? pick.card : null;
       pick = null;
@@ -567,29 +461,27 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   // submission settled and a list read that started after that no longer lists the item. Never on an external
   // change, a reset's old rows, an old pane binding, or a new wait on the same item.
   createEffect(() => {
-    ownTick();
     pagesTick();
-    const mine = own;
-    if (mine === null) return;
+    const mine = waitingState().own;
+    if (mine === undefined) return;
+    const { id } = mine.write.card;
     // Another binding, or a new wait on the item (a list read shows it): this write can no longer move the pane.
-    if (paneKey() !== mine.key || pages.items?.some((card) => card.id === mine.id && (card.wait_id !== mine.wait || (mine.legacy !== undefined && card.waiting_since !== mine.legacy.since)))) return setOwn(null);
+    if (paneKey() !== mine.write.key) return dispatch({ kind: "write", write: null });
     if (paneBusy()) return;
     // The write's own control can go with its form: the focus goes to the pane, never the page body.
     if (document.activeElement === document.body) document.getElementById("item-panel")?.focus({ preventScroll: true });
     const order = paneOrder();
-    if (!mine.proof || order === null || order.id !== mine.id || parseUnifiedRoute(location.hash, "waiting")?.item === undefined) return;
-    if (mine.after === null) {
-      mine.after = pages.started;
+    if (mine.end === undefined || order === null || order.id !== id || parseUnifiedRoute(location.hash, "waiting")?.item === undefined) return;
+    if (after === null) {
+      after = pages.started;
       refresh();
       const key = addressKey();
-      if (key !== null && addressRead()?.card?.id === mine.id) readExtra(key, visit());
+      if (key !== null && addressRead()?.card?.id === id) readExtra(key, visit());
       return;
     }
-    if (pages.gen <= mine.after) return;
-    setOwn(null);
-    // Listed again: a new wait on the viewer; the pane stays.
-    if (pages.items?.some((card) => card.id === mine.id)) return;
-    const id = mine.id;
+    if (pages.gen <= after) return;
+    dispatch({ kind: "write", write: null });
+    if (pages.items?.some((card) => card.id === id)) return;
     const ids = open().map((row) => row.card.id);
     const visibleRows = rowById();
     const before = order.order.filter((candidate) => candidate === id || visibleRows.has(candidate));
@@ -709,17 +601,15 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       const wasListed = typeof touched === "string" && untrack(rowById).has(touched);
       if (envelope.kind === "item_deleted" && typeof touched === "string") {
         pages.noteDeleted(touched);
-        previous = previous.filter((card) => card.id !== touched);
-        forget(touched);
+        dispatch({ kind: "drop", id: touched, reason: "deleted" });
         if (untrack(addressRead)?.card?.id === touched) setExtra((prev) => (prev === null ? null : { ...prev, card: null }));
         if (untrack(paneId) === touched) setDeletedId(touched);
         setPagesTick(0);
         if (pages.busy || wasListed) pages.refresh();
         return;
       }
-      if (typeof touched === "string" && waitChanges(envelope.data).some(({ from, to }) => to != null && (from == null || to.wait_id !== from.wait_id))) {
-        reconcile([{ id: touched, version: eventVersion(data) }]);
-      }
+      const card = waitingEventCard(envelope.data);
+      if (card !== undefined && card.id === touched && Number.isSafeInteger(card.version)) dispatch({ kind: "event", cards: [card] });
       const fields = Array.isArray(data.fields) ? data.fields : [];
       const changesList = envelope.kind === "item_board_changed" || (envelope.kind === "item_updated" && (fields.includes("waiting_on") || fields.includes("title")));
       if (changesList && wasListed) pages.refresh();
@@ -779,41 +669,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   // ---- The panel ----
   const [agents] = createResource(() => listAgents(props.client.rpc).catch(() => []));
   const panelState = createMultiBoardPanelState(props.client);
-  /** Proof from the item's history: the viewer's own event of this write ended exactly that wait. */
-  const prove = (mine: Own, written: { cursor: string; comment?: { id: string }; item?: ItemCard }): void => {
-    const settle = (end?: EventEnvelope): void => {
-      if (own !== mine) return;
-      const address = untrack(addressRead);
-      const card = address?.card;
-      if (address !== null && card?.id === mine.id && card.wait_id === mine.wait && !pages.items?.some(({ id }) => id === mine.id)) {
-        if (end !== undefined && eventVersion(end.data) > card.version) {
-          reconcile([], [card], end);
-          setExtra({ ...address, card: null });
-        } else if (written.item?.id === card.id && written.item.version > card.version && written.item.waiting_on?.id !== feed.self) {
-          setExtra({ ...address, card: null });
-        }
-      }
-      if (end === undefined) return setOwn(null);
-      mine.proof = true;
-      setOwnTick(0);
-    };
-    void mine.history().then(
-      (page) => {
-        if (own !== mine) return;
-        const events = mine.wait === undefined ? page.items : [waitEnd(page, mine.wait, mine.version)];
-        const ended = events.find((e) => e?.actor === feed.self && waitChanges(e.data).some((c) => {
-          if (mine.legacy !== undefined) {
-            // A plain legacy wait has no id. Its clearing event advances its card by one version.
-            return c.from?.agent?.id === e.actor && c.from?.wait_id === undefined && c.to == null &&
-              c.comment !== undefined && c.comment === written.comment?.id && eventVersion(e.data) === mine.legacy.version + 1;
-          }
-          return e.cursor === written.cursor || (c.comment !== undefined && c.comment === written.comment?.id);
-        }));
-        settle(ended);
-      },
-      () => settle(),
-    );
-  };
   /** The pane's three writes that can end the wait outlive their panel (another row selected meanwhile). */
   const paneRpc = ((method, params, signal, meta) => {
     const ends = method === "answer_wait" || method === "add_comment" || method === "clear_waiting";
@@ -823,25 +678,19 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     // The exact wait it acts on: its own `wait`, else the item's live card on its board, else its row.
     const target = params as { wait?: string; if_version?: number };
     const row = p === null ? undefined : untrack(rowById).get(p.id)?.card;
-    const current = p === null ? undefined : entries.get(p.boardId)?.controller.store.card(p.id);
+    const current = p === null ? undefined : untrack(waitingState).latest.get(p.id);
     const wait = target.wait ?? current?.wait_id ?? row?.wait_id;
     const card = current?.waiting_on?.id === feed.self && current.wait_id === wait ? current : row;
     const legacy = wait === undefined && method === "add_comment" && card?.waiting_on?.id === feed.self
       ? { version: target.if_version ?? card.version, since: card.waiting_since }
       : undefined;
     if (ends && p !== null && key !== null && (wait !== undefined || legacy !== undefined) && row !== undefined && card !== undefined) {
-      // The row's mark and the pane's advance can use the same history read.
-      let history: ReturnType<typeof waitHistory> | undefined;
-      let marked: EndedRow | undefined;
-      const afterWrite = () => waitHistory(p.id, () => own === mine || (marked !== undefined && stillPending(marked)), own === mine);
-      const mine: Own = { id: p.id, wait, version: card.version, legacy, key, proof: false, after: null, history: (candidate) => {
-        if (candidate !== undefined) marked = candidate;
-        return (history ??= result.then(afterWrite, afterWrite));
-      } };
-      setOwn(mine);
+      const write = { card: legacy === undefined ? card : { ...card, version: legacy.version }, key };
+      after = null;
+      dispatch({ kind: "write", write });
       void result.then(
-        (written) => prove(mine, written as Parameters<typeof prove>[1]),
-        () => own === mine && setOwn(null),
+        (reply) => dispatch({ kind: "written", write, ...(reply as { cursor: string; comment?: { id: string }; item?: ItemCard }) }),
+        () => untrack(waitingState).own?.write === write && dispatch({ kind: "write", write: null }),
       );
     }
     return result;
@@ -860,7 +709,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
             </span>
             {"\n\n"}
             <span class="spacer" />
-            <Button size="sm" testid="waiting-refresh" onClick={() => { dropAfter = pages.started; refresh(); }}>
+            <Button size="sm" testid="waiting-refresh" onClick={() => { dispatch({ kind: "refresh", after: pages.started }); refresh(); }}>
               Refresh
             </Button>
           </div>
@@ -908,7 +757,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                     // The row's latest data, by id (kept for the moment its id leaves the list).
                     let last = rowById().get(id) as TriageRow;
                     const row = (): TriageRow => (last = rowById().get(id) ?? last);
-                    const mark = (): EndedRow["mark"] => endedOf(row().card)?.mark;
+                    const mark = () => endedOf(row().card)?.mark?.label;
                     const metadata = (): string | undefined => {
                       const questions = row().card.waiting_questions?.length ?? 0;
                       return mark() ?? (questions > 0 ? questionCount(questions) : undefined);
@@ -943,7 +792,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                           <span class="waiting-row-meta">
                             <span class="waiting-row-asker">{askedBy(row().card) === null ? "asked" : redactText(`@${askedBy(row().card)}`)}</span>
                             <Show when={metadata()}>
-                              {(text) => <>{" · "}<span class="waiting-row-mark">{text()}</span></>}
+                              {(text) => <>{" · "}{mark() ? <Badge>{text()}</Badge> : <span class="waiting-row-mark">{text()}</span>}</>}
                             </Show>
                           </span>
                           <span class="waiting-row-age muted">
