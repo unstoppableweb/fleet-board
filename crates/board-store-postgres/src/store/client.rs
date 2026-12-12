@@ -5,7 +5,13 @@
 
 use std::{
     future::poll_fn,
+    net::{IpAddr, ToSocketAddrs},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     task::Poll,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -111,6 +117,71 @@ pub(crate) fn attempt_order(configs: &[tokio_postgres::Config]) -> Vec<&tokio_po
     order
 }
 
+/// DNS lookups in this process that have not returned.
+static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+/// The lookups that can run at once: a DNS server that never answers holds
+/// at most this many threads, however many attempts time out.
+const MAX_LOOKUPS: usize = 8;
+
+/// The addresses of a host name, looked up on a thread of its own and
+/// awaited until `until`. Empty when the lookup fails or ends late, or when
+/// [`MAX_LOOKUPS`] lookups still run. A literal address needs no lookup.
+fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
+    if let Ok(ip) = name.parse() {
+        return vec![ip];
+    }
+    if LOOKUPS.fetch_add(1, Ordering::SeqCst) >= MAX_LOOKUPS {
+        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        return Vec::new();
+    }
+    let (done, found) = mpsc::sync_channel(1);
+    let name = name.to_owned();
+    let lookup = move || {
+        let ips = (name.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|addr| addr.ip()).collect::<Vec<_>>());
+        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        let _ = done.send(ips);
+    };
+    if thread::Builder::new()
+        .name("board-postgres-dns".into())
+        .spawn(lookup)
+        .is_err()
+    {
+        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        return Vec::new();
+    }
+    let wait = until.saturating_duration_since(Instant::now());
+    found
+        .recv_timeout(wait)
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+/// The connect targets of one host entry: a host address or a Unix socket
+/// as it is; a host name once for each address that it resolves to, in the
+/// lookup's order (shuffled with `load_balance_hosts=random`), each with
+/// that address as its `hostaddr` (the name stays for TLS).
+pub(crate) fn targets(one: &tokio_postgres::Config, until: Instant) -> Vec<tokio_postgres::Config> {
+    let name = match one.get_hosts() {
+        [Host::Tcp(name)] if one.get_hostaddrs().is_empty() => name,
+        _ => return vec![one.clone()],
+    };
+    let port = one.get_ports().first().copied().unwrap_or(5432);
+    let mut ips = resolve(name, port, until);
+    if one.get_load_balance_hosts() == LoadBalanceHosts::Random {
+        ips.shuffle(&mut rand::rng());
+    }
+    ips.into_iter()
+        .map(|ip| {
+            let mut at = one.clone();
+            at.hostaddr(ip);
+            at
+        })
+        .collect()
+}
+
 /// One session and the runtime that drives it. The client drops first, so
 /// the driver then ends the session (with its pending statements) and
 /// closes the socket.
@@ -138,14 +209,15 @@ impl Drop for Driver {
 }
 
 impl PgClient {
-    /// Opens a session on the first host that answers, each host within
-    /// `per_host` (TCP, TLS, startup and authentication) and all of them
-    /// within `deadline`; `None` when none does. Until [`Self::ready`], the
-    /// session ends at `deadline`, its setup and checks too.
+    /// Opens a session on the first address that answers (see [`targets`]),
+    /// each host name's lookup and each address within `per_address` (TCP,
+    /// TLS, startup and authentication) and all of them within `deadline`;
+    /// `None` when none does. Until [`Self::ready`], the session ends at
+    /// `deadline`, its setup and checks too.
     pub(crate) fn connect<T>(
         configs: &[tokio_postgres::Config],
         tls: &T,
-        per_host: Duration,
+        per_address: Duration,
         deadline: Instant,
     ) -> Option<Self>
     where
@@ -154,26 +226,29 @@ impl PgClient {
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        // Each host attempt has its own runtime: a failed one shuts down in
-        // the background, so a DNS lookup on its blocking pool holds no one.
-        let opened = attempt_order(configs).into_iter().find_map(|one| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            let until = deadline.min(Instant::now() + per_host);
-            // A timer is made in the context of the runtime that drives it.
-            let connect = {
-                let _context = runtime.enter();
-                tokio::time::timeout_at(until.into(), one.connect(tls.clone()))
-            };
-            if let Ok(Ok(opened)) = runtime.block_on(connect) {
-                Some((runtime, opened))
-            } else {
-                runtime.shutdown_background();
-                None
-            }
-        });
+        // Each address attempt has its own runtime, shut down when it fails.
+        let until = || deadline.min(Instant::now() + per_address);
+        let opened = attempt_order(configs)
+            .into_iter()
+            .flat_map(|one| targets(one, until()))
+            .find_map(|one| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()?;
+                let until = until();
+                // A timer is made in the context of the runtime that drives it.
+                let connect = {
+                    let _context = runtime.enter();
+                    tokio::time::timeout_at(until.into(), one.connect(tls.clone()))
+                };
+                if let Ok(Ok(opened)) = runtime.block_on(connect) {
+                    Some((runtime, opened))
+                } else {
+                    runtime.shutdown_background();
+                    None
+                }
+            });
         let (runtime, (client, mut connection)) = opened?;
         // A server notice can hold server text: it is dropped, never logged.
         let task = runtime.spawn(poll_fn(move |cx| {
@@ -185,11 +260,7 @@ impl PgClient {
                 }
             }
         }));
-        let abort = task.abort_handle();
-        let watchdog = runtime.spawn(async move {
-            tokio::time::sleep_until(deadline.into()).await;
-            abort.abort();
-        });
+        let watchdog = watchdog(&runtime, &task, deadline);
         Some(Self {
             client,
             watchdog,
@@ -200,9 +271,19 @@ impl PgClient {
         })
     }
 
-    /// Ends the setup deadline: the session is in use.
+    /// Ends the setup deadline, or the one of [`Self::arm`].
     pub(crate) fn ready(&self) {
         self.watchdog.abort();
+    }
+
+    /// Ends the session at `deadline` unless [`Self::ready`] comes first, so
+    /// no `BEGIN`, statement or `COMMIT` waits past it on a peer that keeps
+    /// the socket open and never answers: each pending call fails at once.
+    pub(crate) fn arm(&mut self, deadline: Instant) {
+        if let Some(task) = &self.driver.task {
+            self.watchdog.abort();
+            self.watchdog = watchdog(&self.driver.runtime, task, deadline);
+        }
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -247,6 +328,15 @@ impl PgClient {
             tx,
         })
     }
+}
+
+/// Stops the session's driver task at `deadline`.
+fn watchdog(runtime: &Runtime, task: &JoinHandle<()>, deadline: Instant) -> JoinHandle<()> {
+    let abort = task.abort_handle();
+    runtime.spawn(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        abort.abort();
+    })
 }
 
 /// A transaction of a [`PgClient`]. Dropped without a commit, it rolls back.

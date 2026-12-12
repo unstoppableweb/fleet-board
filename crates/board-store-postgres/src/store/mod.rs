@@ -50,6 +50,10 @@ const CANCELED: &str = "PostgreSQL statement canceled";
 /// The deadline of one session reconnect when the configuration sets no
 /// `connect_timeout`.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long past its deadline a budgeted read's session stays open, so the
+/// server's `statement_timeout` ends a slow statement first and the session
+/// stays in the pool.
+const STALL_GRACE: Duration = Duration::from_millis(250);
 
 /// A committed write: its value as JSON and its events.
 struct Outcome {
@@ -174,16 +178,25 @@ impl PgStore {
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
         let configs = client::async_configs(&config).ok_or(RuntimeOpenError::Database)?;
-        // An attempt has `connect_timeout` (or the default) for each host.
-        let per_host = config
+        // An attempt has `connect_timeout` (or the default) for each address
+        // that the hosts have at open.
+        let per_address = config
             .get_connect_timeout()
             .copied()
             .unwrap_or(RECONNECT_TIMEOUT);
-        let attempt = per_host * u32::try_from(configs.len()).unwrap_or(1);
+        let addresses: usize = configs
+            .iter()
+            .map(|one| {
+                client::targets(one, Instant::now() + per_address)
+                    .len()
+                    .max(1)
+            })
+            .sum();
+        let attempt = per_address * u32::try_from(addresses).unwrap_or(1);
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
                 let deadline = Instant::now() + timeout.unwrap_or(attempt);
-                let mut client = PgClient::connect(&configs, &tls, per_host, deadline)
+                let mut client = PgClient::connect(&configs, &tls, per_address, deadline)
                     .ok_or(RuntimeOpenError::Database)?;
                 // The server must never log bind values (token digests, text). A
                 // budgeted reconnect bounds every statement, `open_runtime` too.
@@ -225,7 +238,7 @@ impl PgStore {
                 Ok((client, store_id))
             },
         );
-        let (mut writer, store_id) = connect.as_ref()(expected, None)?;
+        let (writer, store_id) = connect.as_ref()(expected, None)?;
         let readers = (0..READERS)
             .map(|_| {
                 connect.as_ref()(Some(store_id), None)
@@ -240,21 +253,29 @@ impl PgStore {
         let writer = thread::Builder::new()
             .name("board-postgres-writer".into())
             .spawn(move || {
-                let mut stale = false;
+                let mut writer = Some(writer);
                 while let Some(job) = receiver.blocking_recv() {
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
-                    if stale || writer.is_closed() {
-                        match reconnect.as_ref()(Some(store_id), Some(attempt)) {
-                            Ok((client, _)) => writer = client,
+                    let open = writer.take().filter(|client| !client.is_closed());
+                    let mut client = match open {
+                        Some(client) => client,
+                        None => match reconnect.as_ref()(Some(store_id), Some(attempt)) {
+                            Ok((client, _)) => client,
                             Err(error) => {
                                 let _ = job.reply.send(Err(lost(error)));
                                 continue;
                             }
-                        }
+                        },
+                    };
+                    let result = (job.work)(&mut client);
+                    // A lost session closes before the reply, so it never
+                    // holds a server connection that the reconnect needs.
+                    if lost_session(&result, &mut client) {
+                        drop(client);
+                    } else {
+                        writer = Some(client);
                     }
-                    let result = (job.work)(&mut writer);
-                    stale = lost_session(&result, &mut writer);
                     if let Ok(outcome) = &result {
                         for event in &outcome.events {
                             let _ = publisher.send(Arc::clone(event));
@@ -336,8 +357,16 @@ impl PgStore {
                 }
                 None => None,
             };
+            // The client also ends the whole transaction, a little after the
+            // server's own `statement_timeout`: a peer that keeps the socket
+            // open and never answers cannot keep the permits.
+            if let Some((_, at)) = deadline {
+                client.arm(at + STALL_GRACE);
+            }
             let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
-            let slot = if client.is_closed() || lost_session(&result, &mut client) {
+            let lost = client.is_closed() || lost_session(&result, &mut client);
+            client.ready();
+            let slot = if lost || client.is_closed() {
                 // A dropped client blocks while it closes: never under the pool lock.
                 drop(client);
                 Slot::Empty

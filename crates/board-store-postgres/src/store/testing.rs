@@ -723,27 +723,144 @@ pub fn host_lists_follow_the_driver_rules(_new: NewFixture<'_>) -> TestResult {
     Ok(())
 }
 
-/// Pipes `client` to `endpoint` both ways, on two threads.
-fn forward(client: std::net::TcpStream, endpoint: &Endpoint) -> std::io::Result<()> {
+/// Pipes `client` to `endpoint` both ways, on two threads. While `hold` is
+/// set, what the client sends waits in the proxy and the socket stays open.
+fn forward(
+    client: std::net::TcpStream,
+    endpoint: &Endpoint,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
     fn pipe<S: std::io::Read + std::io::Write + Send + 'static>(
         client: std::net::TcpStream,
         (mut to_server, mut from_server): (S, S),
+        hold: Arc<std::sync::atomic::AtomicBool>,
+        close: fn(&S) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let (mut from_client, mut to_client) = (client.try_clone()?, client);
-        std::thread::spawn(move || std::io::copy(&mut from_client, &mut to_server));
+        std::thread::spawn(move || -> std::io::Result<()> {
+            let mut buffer = [0; 8192];
+            loop {
+                let read = std::io::Read::read(&mut from_client, &mut buffer)?;
+                while hold.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if read == 0 {
+                    // The server ends the session, also after an abort.
+                    return close(&to_server);
+                }
+                to_server.write_all(&buffer[..read])?;
+            }
+        });
         std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
         Ok(())
     }
     match endpoint {
         Endpoint::Tcp(host, port) => {
             let server = std::net::TcpStream::connect((host.as_str(), *port))?;
-            pipe(client, (server.try_clone()?, server))
+            let close = |server: &std::net::TcpStream| server.shutdown(std::net::Shutdown::Write);
+            pipe(client, (server.try_clone()?, server), hold, close)
         }
         #[cfg(unix)]
         Endpoint::Unix(path) => {
             let server = std::os::unix::net::UnixStream::connect(path)?;
-            pipe(client, (server.try_clone()?, server))
+            let close = |server: &std::os::unix::net::UnixStream| {
+                server.shutdown(std::net::Shutdown::Write)
+            };
+            pipe(client, (server.try_clone()?, server), hold, close)
         }
+    }
+}
+
+/// A local TCP proxy to the fixture server. Once `stall` is set, it accepts
+/// and never answers (`held` keeps those sockets). `holds[i]` holds what
+/// connection `i` sends (see [`forward`]).
+struct Proxy {
+    port: u16,
+    stall: Arc<std::sync::atomic::AtomicBool>,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    held: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    holds: Arc<Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>>,
+}
+
+impl Proxy {
+    /// Listens on `ip`, any port.
+    fn start(workspace: &Fixture, ip: std::net::IpAddr) -> Result<Self, Box<dyn Error>> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        // The first fixture endpoint that answers, in order (a host address
+        // before its host, as libpq): a TCP name or a Unix socket directory.
+        let config = &workspace.runtime;
+        let (hosts, addrs, ports) = (
+            config.get_hosts(),
+            config.get_hostaddrs(),
+            config.get_ports(),
+        );
+        let server = (0..hosts.len().max(addrs.len()))
+            .filter_map(|i| {
+                let port = *ports.get(i).or(ports.first()).unwrap_or(&5432);
+                Some(match (addrs.get(i), hosts.get(i)) {
+                    (Some(addr), _) => Endpoint::Tcp(addr.to_string(), port),
+                    (None, Some(postgres::config::Host::Tcp(name))) => {
+                        Endpoint::Tcp(name.clone(), port)
+                    }
+                    #[cfg(unix)]
+                    (None, Some(postgres::config::Host::Unix(dir))) => {
+                        Endpoint::Unix(dir.join(format!(".s.PGSQL.{port}")))
+                    }
+                    (None, None) => return None,
+                })
+            })
+            .find(Endpoint::answers)
+            .ok_or("no fixture endpoint answers")?;
+        let listener = std::net::TcpListener::bind((ip, 0))?;
+        let proxy = Self {
+            port: listener.local_addr()?.port(),
+            stall: Arc::new(AtomicBool::new(false)),
+            accepted: Arc::new(AtomicUsize::new(0)),
+            held: Arc::new(Mutex::new(Vec::new())),
+            holds: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (stall, accepted, held, holds) = (
+            Arc::clone(&proxy.stall),
+            Arc::clone(&proxy.accepted),
+            Arc::clone(&proxy.held),
+            Arc::clone(&proxy.holds),
+        );
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let hold = Arc::new(AtomicBool::new(false));
+                holds
+                    .lock()
+                    .map(|mut holds| holds.push(Arc::clone(&hold)))
+                    .ok();
+                if stall.load(Ordering::SeqCst) {
+                    held.lock().map(|mut held| held.push(client)).ok();
+                    continue;
+                }
+                let _ = forward(client, &server, hold);
+            }
+        });
+        Ok(proxy)
+    }
+
+    /// The runtime role's configuration through the proxy at `host`.
+    fn config(&self, workspace: &Fixture, host: &str, timeout: std::time::Duration) -> Config {
+        let mut config = Config::new();
+        config.host(host).port(self.port).connect_timeout(timeout);
+        config.user(workspace.runtime.get_user().unwrap_or_default());
+        config.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
+        if let Some(password) = workspace.runtime.get_password() {
+            config.password(password);
+        }
+        config
+    }
+
+    /// Holds (or releases) what connection `index` sends.
+    fn hold(&self, index: usize, hold: bool) -> Result<(), Box<dyn Error>> {
+        let holds = self.holds.lock().map_err(|e| e.to_string())?;
+        let flag = holds.get(index).ok_or("no such proxy connection")?;
+        flag.store(hold, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -809,79 +926,51 @@ pub fn refused_writes_release_the_write_lock(new: NewFixture<'_>) -> TestResult 
     })
 }
 
-/// A reconnect to a server that accepts and never answers: the budgeted
-/// poll ends at its budget with its permits back at once, the next poll
-/// reconnects another empty slot, more stalled attempts than reader slots
-/// each end at their own deadline, a read then reconnects to the healthy
-/// server, and a host that never answers leaves time for the next host.
+/// A warm reader whose server stops answering ends with its poll's budget,
+/// so its permits come back. A reconnect to a server that accepts and never
+/// answers: the budgeted poll ends at its budget with its permits back at
+/// once, the next poll reconnects another empty slot, more stalled attempts
+/// than reader slots each end at their own deadline, a read then reconnects
+/// to the healthy server, and a host (or one address of a host name) that
+/// never answers leaves time for the next one.
 pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
-    use std::{
-        net::TcpListener,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use std::{net::TcpListener, sync::atomic::Ordering};
     let workspace = new()?;
-    // The first fixture endpoint that answers, in order (a host address
-    // before its host, as libpq): a TCP name or a Unix socket directory.
-    let config = &workspace.runtime;
-    let (hosts, addrs, ports) = (
-        config.get_hosts(),
-        config.get_hostaddrs(),
-        config.get_ports(),
-    );
-    let server = (0..hosts.len().max(addrs.len()))
-        .filter_map(|i| {
-            let port = *ports.get(i).or(ports.first()).unwrap_or(&5432);
-            Some(match (addrs.get(i), hosts.get(i)) {
-                (Some(addr), _) => Endpoint::Tcp(addr.to_string(), port),
-                (None, Some(postgres::config::Host::Tcp(name))) => {
-                    Endpoint::Tcp(name.clone(), port)
-                }
-                #[cfg(unix)]
-                (None, Some(postgres::config::Host::Unix(dir))) => {
-                    Endpoint::Unix(dir.join(format!(".s.PGSQL.{port}")))
-                }
-                (None, None) => return None,
-            })
-        })
-        .find(Endpoint::answers)
-        .ok_or("no fixture endpoint answers")?;
-    // A local proxy to the server that, once told to stall, accepts and
-    // never answers.
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let stall = Arc::new(AtomicBool::new(false));
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let held = Arc::new(Mutex::new(Vec::new()));
-    let proxy = (Arc::clone(&stall), Arc::clone(&accepted), Arc::clone(&held));
-    std::thread::spawn(move || {
-        for client in listener.incoming().flatten() {
-            proxy.1.fetch_add(1, Ordering::SeqCst);
-            if proxy.0.load(Ordering::SeqCst) {
-                proxy.2.lock().map(|mut held| held.push(client)).ok();
-                continue;
-            }
-            let _ = forward(client, &server);
-        }
-    });
-    let mut proxied = Config::new();
+    let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+    let proxy = Proxy::start(&workspace, loopback)?;
+    let (port, stall, accepted, held) = (proxy.port, &proxy.stall, &proxy.accepted, &proxy.held);
     // Each reconnect attempt ends at 1.5 s, past the 500 ms poll budget.
-    proxied
-        .host("127.0.0.1")
-        .port(port)
-        .connect_timeout(std::time::Duration::from_millis(1500));
-    proxied.user(workspace.runtime.get_user().unwrap_or_default());
-    proxied.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
-    if let Some(password) = workspace.runtime.get_password() {
-        proxied.password(password);
-    }
+    let proxied = proxy.config(
+        &workspace,
+        "127.0.0.1",
+        std::time::Duration::from_millis(1500),
+    );
     let store = PgStore::open(&proxied, NoTls, &workspace.schema, None)?;
-    stall.store(true, Ordering::SeqCst);
-    store.forget_readers()?;
-    let before = accepted.load(Ordering::SeqCst);
     let (start, filter) = (
         board_core::Cursor::start(store.store_id()),
         EventFilter::default(),
     );
+    // One warm reader, then its server stops answering on an open socket.
+    store.forget_readers()?;
+    run(async {
+        store.head().await?;
+        let warm = accepted.load(Ordering::SeqCst) - 1;
+        proxy.hold(warm, true)?;
+        let stalled = store.events_after_budgeted(&start, &filter, 10).await;
+        expect!(stalled, Err(StoreError::QueryBudget(_)));
+        let permits = store.hold_query_permits();
+        let back = tokio::time::timeout(std::time::Duration::from_millis(600), permits).await;
+        assert!(
+            matches!(back, Ok(Ok(_))),
+            "a stalled reader kept the permits"
+        );
+        drop(back);
+        store.events_after_budgeted(&start, &filter, 10).await?;
+        proxy.hold(warm, false)
+    })?;
+    stall.store(true, Ordering::SeqCst);
+    store.forget_readers()?;
+    let before = accepted.load(Ordering::SeqCst);
     let result = run(async {
         let begun = std::time::Instant::now();
         let spent = store.events_after_budgeted(&start, &filter, 10).await;
@@ -939,6 +1028,19 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         failover.password(password);
     }
     PgStore::open(&failover, NoTls, &workspace.schema, None)?;
+    // One host name with two addresses (`localhost` where it has two): the
+    // first never answers, the second is a proxy.
+    let ips: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0))?
+        .map(|addr| addr.ip())
+        .collect();
+    if let [first, second, ..] = ips[..]
+        && first != second
+    {
+        let live = Proxy::start(&workspace, second)?;
+        let _dead = TcpListener::bind((first, live.port))?;
+        let named = live.config(&workspace, "localhost", std::time::Duration::from_secs(1));
+        PgStore::open(&named, NoTls, &workspace.schema, None)?;
+    }
     Ok(())
 }
 
@@ -1061,5 +1163,122 @@ pub fn writes_retry_serialization_failures(new: NewFixture<'_>) -> TestResult {
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+/// A writer session whose health check times out closes before the reply.
+/// With a role connection limit that fits only the pool, the next write then
+/// opens its replacement once the server answers again.
+pub fn failed_writer_checks_close_the_session(new: NewFixture<'_>) -> TestResult {
+    let workspace = new()?;
+    let role = format!("{}_rt", workspace.schema);
+    let schema = &workspace.schema;
+    let admin = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
+    let locker = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
+    let limit = format!("ALTER ROLE {role} CONNECTION LIMIT {}", READERS + 1);
+    workspace.admin.connect(NoTls)?.batch_execute(&limit)?;
+    let proxy = Proxy::start(&workspace, std::net::Ipv4Addr::LOCALHOST.into())?;
+    let config = proxy.config(&workspace, "127.0.0.1", std::time::Duration::from_secs(2));
+    let store = PgStore::open(&config, NoTls, schema, None)?;
+    run(async {
+        let ctx = agent(&store, "capped").await?;
+        let lock = format!("BEGIN; LOCK TABLE ONLY {schema}.settings IN ACCESS EXCLUSIVE MODE");
+        as_admin(&locker, lock).await?;
+        let waiting =
+            format!("FROM pg_stat_activity WHERE usename = '{role}' AND wait_event_type = 'Lock'");
+        // The writer (the first session) waits on the lock. Its next messages
+        // are held, so the health check after the canceled write times out.
+        let steps = async {
+            let mut seen = false;
+            for _ in 0..100 {
+                seen = as_admin(&admin, format!("SELECT count(*) > 0 {waiting}")).await?;
+                if seen {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(seen, "the write never waited on the lock");
+            proxy.hold(0, true)?;
+            as_admin(&admin, format!("SELECT pg_cancel_backend(pid) {waiting}")).await?;
+            Ok::<_, Box<dyn Error>>(())
+        };
+        let (written, steps) = tokio::join!(store.create_board(&ctx, board("held")?), steps);
+        steps?;
+        expect!(written, Err(StoreError::Unavailable(_)));
+        as_admin(&locker, "ROLLBACK".into()).await?;
+        proxy.hold(0, false)?;
+        until_ok(10, || async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            store.create_board(&ctx, board("after")?).await
+        })
+        .await?;
+        Ok(())
+    })
+}
+
+/// A keyed hosted result is stored as `hosted:` and its JSON ledger. A
+/// reader that decodes the column as JSON (an older build, or the
+/// non-hosted lookup) refuses it, and the hosted replay refuses a result
+/// stored without a proof.
+pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
+    use board_store::write_scope::{Target, run as scoped};
+    let (workspace, store) = workspace(new)?;
+    let (ctx, id) = run(async {
+        let ctx = agent(&store, "ledger").await?;
+        let id = store_board(&store, &ctx, "ledger").await?;
+        Ok((ctx, id))
+    })?;
+    let member = ctx.actor.id().ok_or("no agent")?;
+    let fingerprint = Fingerprint::from_bytes([4; 32]);
+    let keyed = |key: &str| -> Result<WriteCtx, StoreError> {
+        Ok(WriteCtx {
+            idempotency: Some(Idempotency {
+                key: IdempotencyKey::parse(key)?,
+                method: "update_board".into(),
+                fingerprint: fingerprint.clone(),
+            }),
+            ..ctx.clone()
+        })
+    };
+    let (plain, hosted) = (keyed("plain")?, keyed("hosted")?);
+    let store = &store;
+    let update = |ctx: WriteCtx| async move {
+        let target = Target::Board(BoardRef::Id(id));
+        let patch = BoardPatch::default();
+        scoped(
+            member,
+            "update_board",
+            target,
+            store.update_board(&ctx, id, patch),
+        )
+        .await
+    };
+    run(async {
+        store
+            .update_board(&plain, id, BoardPatch::default())
+            .await?;
+        store.set_grants_only(true);
+        update(hosted.clone()).await?;
+        assert!(update(hosted).await?.replayed, "no hosted replay");
+        let refused = update(plain).await;
+        expect!(refused, Err(StoreError::NotFound { .. }));
+        store.set_grants_only(false);
+        let key = IdempotencyKey::parse("hosted")?;
+        let direct = store.lookup_idempotency(member, &key, "update_board", &fingerprint, ctx.now);
+        let direct = direct.await;
+        expect!(direct, Err(StoreError::Internal(_)));
+        Ok(())
+    })?;
+    let sql = format!(
+        "SELECT result FROM {}.idempotency WHERE key = 'hosted'",
+        workspace.schema
+    );
+    let text: String = workspace.admin.connect(NoTls)?.query_one(&sql, &[])?.get(0);
+    assert!(
+        text.starts_with("hosted:"),
+        "the hosted result has no prefix"
+    );
+    let json = serde_json::from_str::<serde_json::Value>(&text);
+    assert!(json.is_err(), "a JSON reader decodes the hosted result");
     Ok(())
 }

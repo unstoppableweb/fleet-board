@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{
     Conn, Result,
-    db::{col, decode, deferred, invalid, json_error},
+    db::{col, decode, deferred, encode, invalid},
     ops,
 };
 
@@ -30,13 +30,10 @@ struct Ledger {
     payload: Value,
 }
 
-/// A stored result without its proof (a plain result is its own payload).
-pub(crate) fn payload(mut result: Value) -> Value {
-    if result.get("hosted_scope").is_some() && result.get("payload").is_some() {
-        return result["payload"].take();
-    }
-    result
-}
+/// The start of a stored hosted result. The text after it is the JSON
+/// [`Ledger`]. A reader that decodes the whole column as JSON (the non-hosted
+/// lookup, or an older build) refuses it, so it never returns the proof.
+const LEDGER: &str = "hosted:";
 
 /// An outsider sees a missing board, never a membership conflict.
 fn hidden(error: StoreError) -> StoreError {
@@ -125,15 +122,15 @@ pub(crate) fn remember(
     mut proof: Proof,
     admin_boards: &[BoardId],
     payload: Value,
-) -> Result<Value> {
+) -> Result<String> {
     proof
         .boards
         .extend(admin_boards.iter().map(|board| (*board, true)));
-    serde_json::to_value(Ledger {
+    let ledger = Ledger {
         hosted_scope: proof,
         payload,
-    })
-    .map_err(json_error)
+    };
+    Ok(format!("{LEDGER}{}", encode(&ledger)?))
 }
 
 /// Replays a keyed result only while the caller still has the access that
@@ -155,8 +152,10 @@ pub(crate) fn replay(
         method == scope.method && col::<&str>(&row, 1)? == identity.fingerprint.to_string();
     let current = authorize(c, member, scope)?;
     // A result written without a hosted scope has no proof: refused.
-    let saved: Ledger =
-        decode(col(&row, 2)?).map_err(|_| StoreError::NotFound { what: "board" })?;
+    let saved: Ledger = col::<&str>(&row, 2)?
+        .strip_prefix(LEDGER)
+        .and_then(|ledger| decode(ledger).ok())
+        .ok_or(StoreError::NotFound { what: "board" })?;
     if matched
         && !current
             .named

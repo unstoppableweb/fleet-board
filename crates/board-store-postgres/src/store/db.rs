@@ -373,12 +373,12 @@ pub(super) fn write_once<T: Serialize>(
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
                 Some(proof) => hosted::remember(proof, &m.admin_boards, value.clone())?,
-                None => value.clone(),
+                None => encode(&value)?,
             };
             #[rustfmt::skip]
             let params: Params<'_> = &[
                 &agent.to_string(), &idem.key.as_str(), &idem.method,
-                &idem.fingerprint.to_string(), &encode(&stored)?, &cursor.to_string(), &ctx.now.0,
+                &idem.fingerprint.to_string(), &stored, &cursor.to_string(), &ctx.now.0,
             ];
             m.c.exec(
                 "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
@@ -446,7 +446,8 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
-        value: hosted::payload(decode(col(&row, 2)?)?),
+        // A hosted result (`hosted::remember`) is not JSON: refused here.
+        value: decode(col(&row, 2)?)?,
         events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?

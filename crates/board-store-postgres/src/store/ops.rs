@@ -1032,7 +1032,8 @@ pub(crate) fn lookup_idempotency(
     }
     Ok(Some(board_store::StoredResult {
         erasure: None,
-        value: super::hosted::payload(decode(col(&row, 2)?)?),
+        // A hosted result (`hosted::remember`) is not JSON: refused here.
+        value: decode(col(&row, 2)?)?,
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))
