@@ -95,6 +95,19 @@ describe("waiting rows by item version", () => {
     expect(row()).toBeUndefined();
   });
 
+  it("keeps a wait listed again at the same version after an omission", () => {
+    const { send, row } = harness();
+    send({ kind: "feed", cards: [active] });
+    const [omitted] = send({ kind: "feed", cards: [] });
+    send({ kind: "page", cards: [active], read: 1 });
+    send({ kind: "history", check: omitted!, events: [] });
+    expect(row()).toEqual({ card: active });
+
+    const [stillOmitted] = send({ kind: "page", cards: [], read: 2 });
+    send({ kind: "history", check: stillOmitted!, events: [] });
+    expect(row()).toBeUndefined();
+  });
+
   it("keeps a feed mark when the first pages arrive", () => {
     const { send, row } = harness();
     send({ kind: "feed", cards: [active] });
@@ -128,6 +141,35 @@ describe("waiting rows by item version", () => {
     const [check] = send({ kind: "written", write, cursor: matches ? "clear" : "another" });
     send({ kind: "history", check: check!, events: [clear(self)] });
     expect(state().own?.end?.cursor).toBe(matches ? "clear" : undefined);
+  });
+
+  it("proves the clear only when reactivation precedes or matches the submitted version", () => {
+    for (const reactivationVersion of [4, 5]) {
+      const { send, state } = harness();
+      send({ kind: "feed", cards: [active] });
+      const write = { card: active, key: "current pane", if_version: 4 };
+      send({ kind: "write", write });
+      const [check] = send({ kind: "written", write, cursor: "clear" });
+      const reactivation = {
+        ...clear(other, reactivationVersion, "reactivation"),
+        data: { item: card(reactivationVersion, "wait_a"), changes: [{ field: "waiting_on", from: null, to: { wait_id: "wait_a" } }] },
+      };
+      send({ kind: "history", check: check!, events: [clear(self, reactivationVersion + 1), reactivation] });
+      expect(state().own?.end?.cursor).toBe(reactivationVersion === 4 ? "clear" : undefined);
+    }
+  });
+
+  it("retains the row for exact own-write history after its row check fails", () => {
+    const { send, row, state } = harness();
+    send({ kind: "feed", cards: [active] });
+    const write = { card: active, key: "current pane" };
+    send({ kind: "write", write });
+    const [rowCheck, ownCheck] = send({ kind: "written", write, cursor: "clear", item: absent });
+    send({ kind: "history", check: rowCheck! });
+    expect(row()?.card).toBe(active);
+    send({ kind: "history", check: ownCheck!, events: [clear(self)] });
+    expect(row()?.mark).toEqual({ label: "Answered", version: 4, wait: "wait_a" });
+    expect(state().own?.end?.cursor).toBe("clear");
   });
 
   it("marks an address row when the viewer's comment proves the clear before other sources", () => {

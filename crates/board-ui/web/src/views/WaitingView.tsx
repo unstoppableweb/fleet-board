@@ -681,11 +681,9 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const current = p === null ? undefined : untrack(waitingState).latest.get(p.id);
     const wait = target.wait ?? current?.wait_id ?? row?.wait_id;
     const card = current?.waiting_on?.id === feed.self && current.wait_id === wait ? current : row;
-    const legacy = wait === undefined && method === "add_comment" && card?.waiting_on?.id === feed.self
-      ? { version: target.if_version ?? card.version, since: card.waiting_since }
-      : undefined;
-    if (ends && p !== null && key !== null && (wait !== undefined || legacy !== undefined) && row !== undefined && card !== undefined) {
-      const write = { card: legacy === undefined ? card : { ...card, version: legacy.version }, key };
+    const legacy = method === "add_comment" && card?.waiting_on?.id === feed.self;
+    if (ends && p !== null && key !== null && (wait !== undefined || legacy) && row !== undefined && card !== undefined) {
+      const write = { card, key, if_version: target.if_version };
       after = null;
       dispatch({ kind: "write", write });
       void result.then(

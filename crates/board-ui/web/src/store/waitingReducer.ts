@@ -1,6 +1,6 @@
 import type { EventEnvelope, ItemCard } from "../api/types";
 
-type Write = { card: ItemCard; key: string };
+type Write = { card: ItemCard; key: string; if_version?: number };
 type Check = { card: ItemCard; through?: number; write?: Write; cursor?: string; comment?: string };
 type Mark = { wait: string; version: number; label: "Answered" | "Cleared" };
 type Row = { card: ItemCard; check?: Check; mark?: Mark };
@@ -35,11 +35,12 @@ function historyEnd({ check, events, more }: Extract<WaitingInput, { kind: "hist
   const { card, through, write, cursor, comment } = check;
   if (events === undefined) return;
   const wait = card.wait_id;
-  const newer = events.filter((e) => e.item === card.id && version(e) > card.version);
+  const cutoff = write?.if_version ?? card.version;
+  const newer = events.filter((e) => e.item === card.id && version(e) > cutoff);
   if (wait === undefined) return newer.find((e) => write !== undefined && e.actor === card.waiting_on?.id &&
-    version(e) === card.version + 1 && comment !== undefined && changes(e.data).some((c) =>
+    version(e) === cutoff + 1 && comment !== undefined && changes(e.data).some((c) =>
       c.to == null && c.from?.wait_id === undefined && c.from?.agent?.id === e.actor && c.comment === comment));
-  if (more && !events.some((e) => version(e) > 0 && version(e) <= card.version + 1)) return;
+  if (more && !events.some((e) => version(e) > 0 && version(e) <= cutoff + 1)) return;
   if (newer.some((e) => changes(e.data).some((c) => c.to?.wait_id === wait && c.from?.wait_id !== wait))) return;
   for (const e of newer.reverse()) {
     for (const c of changes(e.data)) {
@@ -62,7 +63,7 @@ export function reduceWaiting(previous: State, input: WaitingInput): { state: St
     rows.set(card.id, { card, check });
     effects.push(check);
   };
-  const observe = (card: ItemCard): void => {
+  const observe = (card: ItemCard, listed = false): void => {
     const { id } = card;
     const old = latest.get(id);
     if (old === null || (old !== undefined && old.version > card.version)) return;
@@ -74,7 +75,7 @@ export function reduceWaiting(previous: State, input: WaitingInput): { state: St
       (own.end !== undefined && card.version > version(own.end)))) state.own = undefined;
     if (active(card)) {
       if (row?.check !== undefined && row.card.wait_id === card.wait_id &&
-        (row.check.through === undefined || card.version <= row.check.through)) {
+        (row.check.through === undefined ? !listed : card.version <= row.check.through)) {
         rows.set(id, { card, check: row.check });
         return;
       }
@@ -105,7 +106,8 @@ export function reduceWaiting(previous: State, input: WaitingInput): { state: St
       const { check } = input;
       const { id, wait_id: wait } = check.card;
       const row = rows.get(id);
-      const own = state.own?.check === check ? state.own : undefined;
+      const pending = state.own?.check;
+      const own = pending === check ? state.own : undefined;
       if ((row?.check !== check && own === undefined) || state.refresh?.reset) break;
       const end = historyEnd(input);
       const current = latest.get(id);
@@ -116,6 +118,7 @@ export function reduceWaiting(previous: State, input: WaitingInput): { state: St
           if ((current?.version ?? 0) < card.version) latest.set(id, card);
           rows.set(id, { card: check.card, mark: { wait, version: card.version, label: end.actor === state.self ? "Answered" : "Cleared" } });
         } else if (current && active(current) && current.version > check.card.version) rows.set(id, { card: current });
+        else if (!own && pending?.card.id === id && pending.card.wait_id === wait) rows.set(id, { card: row!.card, check: pending });
         else rows.delete(id);
       }
       if (own !== undefined) state.own = valid && end.actor === state.self ? { write: own.write, end } : undefined;
@@ -142,7 +145,7 @@ export function reduceWaiting(previous: State, input: WaitingInput): { state: St
       const listed = kind === "page" || (kind === "feed" && !state.paged);
       for (const card of cards) {
         if (kind === "page" && before?.get(card.id) === null) latest.delete(card.id);
-        if (listed || kind === "address" || latest.has(card.id) || (kind === "event" && active(card))) observe(card);
+        if (listed || kind === "address" || latest.has(card.id) || (kind === "event" && active(card))) observe(card, listed);
       }
       if (listed) {
         state.paged ||= kind === "page";
