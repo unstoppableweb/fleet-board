@@ -2465,6 +2465,8 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
     duplicate()?;
     assert_eq!(write(json!({"method":"update_item","params":{"item":"granted#1","title":"Visible between scans"}})).await?, StatusCode::OK);
     duplicate()?;
+    let latest = h.board.store().head().await?;
+    let mut leaks = Vec::new();
     for (method, newest) in [
         ("events_after", false),
         ("activity", true),
@@ -2491,6 +2493,38 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
         if method == "events_after" {
             assert_eq!(first["result"]["has_more"], true);
         }
+        let boundary = if newest {
+            latest.seq.0 - 4095
+        } else {
+            u64::try_from(recount)? + 4095
+        };
+        let issued = first["result"][next]
+            .as_str()
+            .ok_or("missing continuation")?;
+        if method == "events_after" {
+            let cursor: board_core::Cursor = issued.parse()?;
+            if cursor.seq.0 == boundary {
+                leaks.push(method);
+            }
+            // The cursor belongs to this selector, even if the caller can read the board.
+            let (status, _) = h
+                .rpc_as(
+                    true,
+                    Some(&token),
+                    json!({
+                        "method":method,"params":{"after":issued,"boards":["granted"]}
+                    }),
+                )
+                .await?;
+            if status != StatusCode::GONE {
+                leaks.push("poll cursor accepted under different selectors");
+            }
+        } else {
+            let encoded: Value = serde_json::from_str(issued)?;
+            if encoded == boundary || encoded["newest_first"] == boundary {
+                leaks.push(method);
+            }
+        }
         params["after"] = first["result"][next].clone();
         let (status, second) = h
             .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
@@ -2501,6 +2535,10 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
             "Visible between scans"
         );
     }
+    assert!(
+        leaks.is_empty(),
+        "continuations exposed scan positions: {leaks:?}"
+    );
     h.finish().await
 }
 
@@ -2989,6 +3027,23 @@ async fn hosted_mcp_idle_wake_skips_membership_queries_for_hidden_events() -> Te
             .is_err(),
         "a recount with an ungranted source must not wake the stream"
     );
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","remove_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_where(|message| {
+            notification(message) == "notifications/events/active"
+                && message["params"]["truncated"] == true
+        }),
+    )
+    .await
+    .map_err(|_| "ordinary partial-scope event did not wake MCP")??;
     assert_eq!(
         h.rpc_as(
             false,

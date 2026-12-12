@@ -6,6 +6,7 @@
 mod attachments;
 mod budget;
 mod comment_edits;
+mod continuations;
 mod db;
 mod delivery;
 mod group;
@@ -301,6 +302,7 @@ pub struct SqliteStore {
     feed: broadcast::Sender<Arc<Event>>,
     inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
     readers: Arc<Mutex<Vec<Connection>>>,
+    scan_continuations: Arc<continuations::Continuations>,
     permits: Arc<Semaphore>,
     /// A budgeted page holds one of these and one of `permits`.
     query_permits: Arc<Semaphore>,
@@ -458,6 +460,7 @@ impl SqliteStore {
             inbox_feed,
             admin_grants_only,
             readers: Arc::new(Mutex::new(readers)),
+            scan_continuations: Arc::default(),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             stats_permits: Arc::new(Semaphore::new(STATS_READERS)),

@@ -32,6 +32,8 @@ export interface ControllerOptions {
   roles?: boolean;
   /** Task view: also keep the board's projects, for the project filter. */
   projectList?: boolean;
+  /** A missing board can become readable again in hosted Unified. */
+  recoverGrant?: boolean;
   /** Clock and timers, injectable for tests. */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -141,6 +143,7 @@ export class BoardController {
    */
   private board: string;
   readonly kind: ItemKind;
+  private readonly recoverGrant: boolean;
   private readonly projectList: boolean;
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
@@ -163,6 +166,7 @@ export class BoardController {
   constructor(private readonly rpc: Rpc, board: string, options: ControllerOptions = {}) {
     this.board = board;
     this.kind = options.kind ?? "task";
+    this.recoverGrant = options.recoverGrant ?? false;
     this.projectList = (options.projectList ?? false) && this.kind === "task";
     this.perStatus = options.perStatus ?? 50;
     this.pageSize = options.pageSize ?? 100;
@@ -200,6 +204,15 @@ export class BoardController {
     this.resources.clear();
     this.reloadListeners.clear();
     this.moveListeners.clear();
+  }
+
+  /** Hides a board and invalidates in-flight reads until its next snapshot. */
+  suspendGrant(): void {
+    if (this.disposed) return;
+    this.epoch += 1;
+    this.snapshotLoading = false;
+    this.bufferedEvents = [];
+    this.store.markBoardDeleted();
   }
 
   /** Closes `resource` on `dispose` (at once if already disposed). */
@@ -488,7 +501,7 @@ export class BoardController {
    * when the cursor is another store's (which reloads the board).
    */
   applyForeignCards(cards: readonly ItemCard[], cursor: Cursor): boolean {
-    if (this.disposed || this.snapshotLoading || this.store.storeId === null) return false;
+    if (this.disposed || this.store.boardDeleted || this.snapshotLoading || this.store.storeId === null) return false;
     if (!this.acceptCursor(cursor, this.epoch)) return false;
     for (const card of cards) this.store.applyHeldCard(card, cursor);
     this.reloadOnOverflow();
@@ -583,11 +596,9 @@ export class BoardController {
         await this.fetchSnapshot(epoch, retries + 1, failures);
         return;
       }
-      // The id resolved once and no longer does: the board was deleted.
       if (hasCode(error, "not_found") && this.store.board() !== null) {
-        this.snapshotLoading = false;
-        this.store.markBoardDeleted();
-        this.dispose();
+        this.suspendGrant();
+        if (!this.recoverGrant) this.dispose();
         return;
       }
       if (isPermanent(error)) {

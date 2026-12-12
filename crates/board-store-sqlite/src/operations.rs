@@ -988,42 +988,46 @@ fn dependency_ids(conn: &rusqlite::Connection, task: TaskId) -> Result<Vec<TaskI
         .collect()
 }
 
-fn dependent_tasks(
-    m: &Mutation<'_>,
-    sources: impl IntoIterator<Item = TaskId>,
-) -> Result<BTreeSet<TaskId>> {
-    let mut dependents = BTreeSet::new();
-    let mut statement = m
-        .conn
-        .prepare("SELECT task FROM task_deps INDEXED BY task_deps_reverse WHERE depends_on=? ORDER BY task")
-        .map_err(db::error)?;
-    for source in sources {
-        let rows = statement
-            .query_map([source.to_string()], |row| row.get::<_, String>(0))
-            .map_err(db::error)?;
-        for row in rows {
-            dependents.insert(row.map_err(db::error)?.parse().map_err(db::invalid)?);
-        }
-    }
-    Ok(dependents)
-}
-
-fn refresh_dependents(
+fn refresh_dependents<'a>(
     m: &mut Mutation<'_>,
     source_boards: &[BoardId],
-    sources: impl IntoIterator<Item = TaskId>,
+    sources: impl IntoIterator<Item = (TaskId, Option<&'a ClearedRelation>)>,
 ) -> Result<()> {
-    let dependents = dependent_tasks(m, sources)?;
+    let mut dependents = BTreeMap::<TaskId, Vec<BoardId>>::new();
+    {
+        let mut statement = m
+            .conn
+            .prepare("SELECT task FROM task_deps INDEXED BY task_deps_reverse WHERE depends_on=? ORDER BY task")
+            .map_err(db::error)?;
+        for (source, cleared) in sources {
+            let rows = statement
+                .query_map([source.to_string()], |row| row.get::<_, String>(0))
+                .map_err(db::error)?;
+            for row in rows {
+                let boards = dependents
+                    .entry(row.map_err(db::error)?.parse().map_err(db::invalid)?)
+                    .or_default();
+                if let Some(cleared) = cleared {
+                    boards.push(cleared.canonical.board_id);
+                    boards.extend(
+                        cleared.repointed.iter().flat_map(|transfer| {
+                            [transfer.dependent.board_id, transfer.to.board_id]
+                        }),
+                    );
+                }
+            }
+        }
+    }
     refresh_dependent_items(m, dependents, BTreeMap::new(), source_boards)
 }
 
 fn refresh_dependent_items(
     m: &mut Mutation<'_>,
-    dependents: BTreeSet<TaskId>,
+    dependents: impl IntoIterator<Item = (TaskId, Vec<BoardId>)>,
     mut removed_by_dependent: BTreeMap<TaskId, Vec<ItemSnapshot>>,
-    source_boards: &[BoardId],
+    common_boards: &[BoardId],
 ) -> Result<()> {
-    for task in dependents {
+    for (task, mut source_boards) in dependents {
         let mut item: ItemDetail = db::one(m.conn, "items", task, "item")?;
         let before = item.clone();
         let old_open = before.card.open_deps.unwrap_or(0);
@@ -1052,8 +1056,16 @@ fn refresh_dependent_items(
         };
         // A recount follows a change to another item, so it is not the
         // dependent's owner acting on the dependent: its activity stays.
+        let scope = if source_boards.is_empty() {
+            common_boards
+        } else {
+            source_boards.extend_from_slice(common_boards);
+            source_boards.sort_unstable();
+            source_boards.dedup();
+            &source_boards
+        };
         let dependency_recount_boards =
-            save_dependency_update(m, &mut item, changes.is_empty(), source_boards)?;
+            save_dependency_update(m, &mut item, changes.is_empty(), scope)?;
         m.emit_with_before(
             item.card.board_id,
             Some(item.card.id),
@@ -1712,7 +1724,7 @@ fn apply_dependency_repoints(
 fn emit_dependency_repoint_events(
     m: &mut Mutation<'_>,
     mut applied: AppliedDependencyRepoints,
-    source_board: BoardId,
+    source_boards: &[BoardId],
 ) -> Result<()> {
     for dependent in applied.before.keys().copied().collect::<Vec<_>>() {
         let before = applied
@@ -1745,7 +1757,7 @@ fn emit_dependency_repoint_events(
             vec![ItemChange::Dependencies { added, removed }]
         };
         let dependency_recount_boards =
-            save_dependency_update(m, &mut item, changes.is_empty(), &[source_board])?;
+            save_dependency_update(m, &mut item, changes.is_empty(), source_boards)?;
         m.emit_with_before(
             item.card.board_id,
             Some(item.card.id),
@@ -2081,36 +2093,29 @@ fn mark_duplicate(
         });
     }
 
-    if old_owner.is_some() {
-        m.emit(
-            duplicate.card.board_id,
-            Some(item_id),
-            EventBody::ItemReleased {
-                item: duplicate.card.clone(),
-                from_status: old_card.status_id,
-                changes: (!changes.is_empty()).then_some(changes),
-                previous_owner: old_owner
-                    .ok_or_else(|| StoreError::Internal("missing previous owner".into()))?,
-                message: options.message,
-                reason: Some(HandOffReason::MarkedDuplicate),
-                detail: None,
-                cleared_relation: None,
-            },
-        )?;
+    let transition = if let Some(previous_owner) = old_owner {
+        EventBody::ItemReleased {
+            item: duplicate.card.clone(),
+            from_status: old_card.status_id,
+            changes: (!changes.is_empty()).then_some(changes),
+            previous_owner,
+            message: options.message,
+            reason: Some(HandOffReason::MarkedDuplicate),
+            detail: None,
+            cleared_relation: None,
+        }
     } else {
-        m.emit(
-            duplicate.card.board_id,
-            Some(item_id),
-            EventBody::ItemMoved {
-                item: duplicate.card.clone(),
-                from_status: old_card.status_id,
-                changes: (!changes.is_empty()).then_some(changes),
-                reason: MoveReason::MarkedDuplicate,
-                message: options.message,
-                cleared_relation: None,
-            },
-        )?;
-    }
+        EventBody::ItemMoved {
+            item: duplicate.card.clone(),
+            from_status: old_card.status_id,
+            changes: (!changes.is_empty()).then_some(changes),
+            reason: MoveReason::MarkedDuplicate,
+            message: options.message,
+            cleared_relation: None,
+        }
+    };
+    let source_boards = transition.board_scope(Some(duplicate.card.board_id));
+    m.emit(duplicate.card.board_id, Some(item_id), transition)?;
 
     if old_canonical_id != Some(canonical_id)
         && let Some(old_canonical_id) = old_canonical_id
@@ -2140,13 +2145,13 @@ fn mark_duplicate(
     }
 
     if let Some(applied) = applied_dependencies {
-        emit_dependency_repoint_events(m, applied, duplicate.card.board_id)?;
+        emit_dependency_repoint_events(m, applied, &source_boards)?;
     } else if !options.repoint_deps
         && let ItemId::Task(task) = item_id
         && is_open(m.conn, old_card.status_id)?
         && !is_open(m.conn, duplicate.card.status_id)?
     {
-        refresh_dependents(m, &[duplicate.card.board_id], [task])?;
+        refresh_dependents(m, &source_boards, [(task, None)])?;
     }
 
     // The dependency recount above can save a newer canonical (one that
@@ -3179,7 +3184,7 @@ fn move_item_board(
     if let ItemId::Task(task) = id
         && old_open != new_open
     {
-        refresh_dependents(m, &[source.id, target_board], [task])?;
+        refresh_dependents(m, &[source.id, target_board], [(task, None)])?;
     }
 
     let to_position = ItemBoardPosition {
@@ -4833,7 +4838,10 @@ impl Store for SqliteStore {
             m.conn
                 .execute("DELETE FROM items WHERE board_id=?", [id.to_string()])
                 .map_err(db::error)?;
-            let dependents = removed_by_dependent.keys().copied().collect();
+            let dependents: Vec<_> = removed_by_dependent
+                .keys()
+                .map(|&id| (id, Vec::new()))
+                .collect();
             refresh_dependent_items(m, dependents, removed_by_dependent, &[])?;
             emit_dependents_changes(m, removed_by_dependency)?;
             // A board delete cascades grants without emitting member events.
@@ -5893,21 +5901,7 @@ impl Store for SqliteStore {
                     }
                 }
             }
-            let dependency_sources = if s.kind == ItemKind::Task
-                && dest.as_ref().is_some_and(|destination| {
-                    (s.category == StatusCategory::Done)
-                        != (destination.category == StatusCategory::Done)
-                }) {
-                items
-                    .iter()
-                    .filter_map(|item| match item.card.id {
-                        ItemId::Task(task) => Some(task),
-                        ItemId::Project(_) => None,
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
+            let mut dependency_sources = Vec::new();
             if let Some(dest) = dest {
                 for item in items {
                     // A preceding child's relocation can update this parent's counters.
@@ -5920,6 +5914,12 @@ impl Store for SqliteStore {
                     } else {
                         None
                     };
+                    if (s.category == StatusCategory::Done)
+                        != (dest.category == StatusCategory::Done)
+                        && let ItemId::Task(task) = t.card.id
+                    {
+                        dependency_sources.push((task, cleared.clone()));
+                    }
                     changed_without_activity(m, &mut t)?;
                     let mut changes =
                         status_changes(m.conn, id, t.card.status_id)?.unwrap_or_default();
@@ -5947,7 +5947,13 @@ impl Store for SqliteStore {
                 db::save_status(m.conn, s)?;
             }
             if !dependency_sources.is_empty() {
-                refresh_dependents(m, &[s.board_id], dependency_sources)?;
+                refresh_dependents(
+                    m,
+                    &[s.board_id],
+                    dependency_sources
+                        .iter()
+                        .map(|(task, cleared)| (*task, cleared.as_ref())),
+                )?;
             }
             m.emit(
                 s.board_id,
@@ -6785,7 +6791,7 @@ impl Store for SqliteStore {
                 if old_open != is_open(m.conn, t.card.status_id)?
                     && let ItemId::Task(task) = id
                 {
-                    refresh_dependents(m, &[t.card.board_id], [task])?;
+                    refresh_dependents(m, &[t.card.board_id], [(task, cleared_relation.as_ref())])?;
                 }
             }
             Ok(ItemTransition {
@@ -6904,6 +6910,7 @@ impl Store for SqliteStore {
         newest_first: bool,
         member: AgentId,
     ) -> Result<Page<Event>> {
+        let scans = Arc::clone(&self.scan_continuations);
         self.read_budgeted(move |conn, timeline, deadline| {
             queries::history_page(
                 conn,
@@ -6912,7 +6919,7 @@ impl Store for SqliteStore {
                 since,
                 &page,
                 newest_first,
-                Some((member, deadline.expiry())),
+                Some((member, deadline.expiry(), &scans)),
             )
         })
         .await
@@ -6931,13 +6938,14 @@ impl Store for SqliteStore {
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<Event>> {
+        let scans = Arc::clone(&self.scan_continuations);
         self.read_budgeted(move |conn, timeline, deadline| {
             queries::activity(
                 conn,
                 timeline,
                 &query,
                 &page,
-                Some((member, deadline.expiry())),
+                Some((member, deadline.expiry(), &scans)),
             )
         })
         .await
@@ -7902,12 +7910,21 @@ impl Store for SqliteStore {
             return Err(error);
         }
         let cursor = *cursor;
-        let filter = filter.clone();
+        let scope = crate::continuations::Scope::Poll(filter.clone());
+        let scans = Arc::clone(&self.scan_continuations);
         // The progress handler stops the scan at the deadline: a selective
         // filter over an old cursor cannot hold a reader.
         self.read_budgeted(move |c, b, deadline| {
-            db::check_cursor(c, b, &cursor)?;
-            queries::events(c, cursor, &filter, limit, Some(deadline.expiry()))
+            let cursor = scans.resolve(c, b, cursor, &scope)?;
+            let crate::continuations::Scope::Poll(filter) = &scope else {
+                return Err(StoreError::Internal("missing event filter".into()));
+            };
+            let mut page = queries::events(c, cursor, filter, limit, Some(deadline.expiry()))?;
+            page.continuation = page
+                .continuation
+                .map(|position| scans.issue(position, scope))
+                .transpose()?;
+            Ok(page)
         })
         .await
     }
@@ -7965,7 +7982,7 @@ fn move_one(
         if old_open != is_open(m.conn, t.card.status_id)?
             && let ItemId::Task(task) = id
         {
-            refresh_dependents(m, &[t.card.board_id], [task])?;
+            refresh_dependents(m, &[t.card.board_id], [(task, cleared_relation.as_ref())])?;
         }
     }
     Ok(ItemTransition {
@@ -8089,7 +8106,7 @@ fn claim_one(
     if was_open != is_open(m.conn, t.card.status_id)?
         && let ItemId::Task(task) = id
     {
-        refresh_dependents(m, &[t.card.board_id], [task])?;
+        refresh_dependents(m, &[t.card.board_id], [(task, cleared_relation.as_ref())])?;
     }
     Ok(ItemTransition {
         item: t.card,
@@ -8203,7 +8220,10 @@ fn delete_tree(
         }
         count += 1;
     }
-    let dependents = removed_by_dependent.keys().copied().collect();
+    let dependents: Vec<_> = removed_by_dependent
+        .keys()
+        .map(|&id| (id, Vec::new()))
+        .collect();
     refresh_dependent_items(m, dependents, removed_by_dependent, &[])?;
     emit_dependents_changes(m, removed_by_dependency)?;
     // Last, after the delete wrote its own events.
@@ -9884,17 +9904,7 @@ fn update_status(m: &mut Mutation<'_>, id: StatusId, patch: StatusPatch) -> Resu
                 "SELECT data FROM items WHERE status_id=? ORDER BY id",
                 vec![s.id.to_string().into()],
             )?;
-            let dependency_sources = if s.kind == ItemKind::Task {
-                items
-                    .iter()
-                    .filter_map(|item| match item.card.id {
-                        ItemId::Task(task) => Some(task),
-                        ItemId::Project(_) => None,
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
+            let mut dependency_sources = Vec::new();
             let completed_at = (s.category == StatusCategory::Done).then_some(m.ctx.now);
             for item in &mut items {
                 let cleared =
@@ -9903,6 +9913,9 @@ fn update_status(m: &mut Mutation<'_>, id: StatusId, patch: StatusPatch) -> Resu
                     } else {
                         None
                     };
+                if done_changed && let ItemId::Task(task) = item.card.id {
+                    dependency_sources.push((task, cleared.clone()));
+                }
                 item.card.status_category = Some(s.category);
                 let mut fields = vec!["status_category".to_owned()];
                 let changes = if let Some(cleared) = cleared.as_ref() {
@@ -9959,7 +9972,13 @@ fn update_status(m: &mut Mutation<'_>, id: StatusId, patch: StatusPatch) -> Resu
                 }
             }
             if !dependency_sources.is_empty() {
-                refresh_dependents(m, &[s.board_id], dependency_sources)?;
+                refresh_dependents(
+                    m,
+                    &[s.board_id],
+                    dependency_sources
+                        .iter()
+                        .map(|(task, cleared)| (*task, cleared.as_ref())),
+                )?;
             }
         }
     }

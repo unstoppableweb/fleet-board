@@ -2101,11 +2101,13 @@ impl Backend for HttpBackend {
                                     if event.board.is_none_or(|board| !grants.contains(&board)) {
                                         continue;
                                     }
-                                    let scope = event.board_scope();
-                                    if scope.is_empty()
-                                        || !scope.iter().all(|board| grants.contains(board))
-                                    {
-                                        continue;
+                                    if event.body.is_dependency_recount() {
+                                        let scope = event.board_scope();
+                                        if scope.is_empty()
+                                            || !scope.iter().all(|board| grants.contains(board))
+                                        {
+                                            continue;
+                                        }
                                     }
                                 }
                                 if wakes(&filter, &event) {

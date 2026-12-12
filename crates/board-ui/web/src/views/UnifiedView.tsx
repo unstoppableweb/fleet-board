@@ -178,7 +178,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
 
   const slugById = new Map(props.boards.map((b) => [b.id, b.slug]));
   const entries: Entry[] = props.boards.map((summary, order) => {
-    const controller = new BoardController(props.client.rpc, summary.id, { kind: "task", self: props.client.agent?.id ?? null, roles });
+    const controller = new BoardController(props.client.rpc, summary.id, { kind: "task", self: props.client.agent?.id ?? null, roles, recoverGrant: !selfJoinAllowed });
     const view = bridge(controller.store);
     const entry: Entry = {
       id: summary.id,
@@ -680,7 +680,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const item = props.item();
     if (item === null) return null;
     const entry = bySlugOrAlias(item.slug);
-    return entry === undefined ? null : { entry, number: item.number };
+    if (entry === undefined) return null;
+    entry.view.board();
+    return !selfJoinAllowed && entry.store.boardDeleted ? null : { entry, number: item.number };
   });
   const opener = itemOpener({
     root: () => root,

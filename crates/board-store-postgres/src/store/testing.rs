@@ -219,6 +219,10 @@ pub fn concurrent_event_order_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::concurrent_event_order_contract)
 }
 
+pub fn hosted_event_scan_continuation_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::hosted_event_scan_continuation_contract)
+}
+
 /// Two handles on one workspace stand for two processes. A test trigger
 /// stops writer 1 at its board's first event, before its commit. Writer 2
 /// has no gate: it waits on the store's own write lock (a row lock held by

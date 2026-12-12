@@ -1,4 +1,9 @@
-use crate::{Result, attachments, budget::Expiry, db};
+use crate::{
+    Result, attachments,
+    budget::Expiry,
+    continuations::{Continuations, Scope},
+    db,
+};
 use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, Board, BoardId,
     BoardRef, BoardSlug, Comment, CommentId, Cursor, DescriptionRevision, Event, EventBody,
@@ -1504,17 +1509,29 @@ fn read_event_rows(
     Ok((events, None))
 }
 
-// A visible lookahead wins over the scan boundary so it appears on the next page.
-fn event_page_boundary(
+type ScopedEventRead<'a> = (AgentId, Expiry, &'a Continuations);
+
+fn event_page_token(
     items: &mut Vec<Event>,
-    limit: u32,
+    request: &PageRequest,
     scanned: Option<(Seq, EventTag)>,
-) -> Option<u64> {
-    if items.len() > limit as usize {
-        items.truncate(limit as usize);
-        items.last().map(|event| event.seq.0)
+    encode_visible: impl FnOnce(u64) -> Result<String>,
+    scoped: Option<(&Continuations, Scope, StoreId)>,
+) -> Result<Option<PageToken>> {
+    if let Some((seq, tag)) = scanned {
+        let (scans, scope, store_id) = scoped.ok_or(StoreError::SnapshotRequired)?;
+        return Ok(Some(PageToken(db::encode(
+            &scans.issue(Cursor { store_id, seq, tag }, scope)?,
+        )?)));
+    }
+    if items.len() > request.limit as usize {
+        items.truncate(request.limit as usize);
+        items
+            .last()
+            .map(|event| encode_visible(event.seq.0).map(PageToken))
+            .transpose()
     } else {
-        scanned.map(|(seq, _)| seq.0)
+        Ok(None)
     }
 }
 
@@ -1585,9 +1602,9 @@ pub(crate) fn history_page(
     since: Option<ActivitySince>,
     request: &PageRequest,
     newest_first: bool,
-    access: Option<(AgentId, Expiry)>,
+    access: Option<ScopedEventRead<'_>>,
 ) -> Result<Page<Event>> {
-    let member = access.map(|(member, _)| member);
+    let member = access.map(|(member, _, _)| member);
     if let Some(member) = member {
         hosted_item(conn, &ItemRef::Id(item), member)?;
     }
@@ -1595,7 +1612,21 @@ pub(crate) fn history_page(
         ActivitySince::Cursor(cursor) => NewestSince::Cursor(*cursor),
         ActivitySince::Timestamp(at) => NewestSince::At(at.0),
     });
-    let token_seq: Option<u64> = if newest_first {
+    let scoped = access.map(|(member, _, scans)| {
+        (
+            scans,
+            Scope::History(member, item, since, newest_first),
+            timeline,
+        )
+    });
+    let private = scoped
+        .as_ref()
+        .map(|(scans, scope, _)| scans.page_after(conn, timeline, request, scope))
+        .transpose()?
+        .flatten();
+    let token_seq: Option<u64> = if private.is_some() {
+        private
+    } else if newest_first {
         newest_token(request, NewestRead::History, item, bound)?
     } else {
         token(request)?
@@ -1642,19 +1673,22 @@ pub(crate) fn history_page(
         request.limit + 1,
         member,
         false,
-        access.map(|(_, expiry)| expiry),
+        access.map(|(_, expiry, _)| expiry),
     )?;
     attachments::hydrate_comment_events(conn, &mut items, member)?;
-    let next = event_page_boundary(&mut items, request.limit, scanned)
-        .map(|seq| {
+    let next = event_page_token(
+        &mut items,
+        request,
+        scanned,
+        |seq| {
             if newest_first {
                 db::encode(&newest(seq, NewestRead::History, item, bound))
             } else {
                 db::encode(&seq)
             }
-            .map(PageToken)
-        })
-        .transpose()?;
+        },
+        scoped,
+    )?;
     Ok(Page {
         items,
         next,
@@ -1667,9 +1701,9 @@ pub(crate) fn activity(
     timeline: StoreId,
     query: &ActivityQuery,
     request: &PageRequest,
-    access: Option<(AgentId, Expiry)>,
+    access: Option<ScopedEventRead<'_>>,
 ) -> Result<Page<Event>> {
-    let member = access.map(|(member, _)| member);
+    let member = access.map(|(member, _, _)| member);
     if let Some(member) = member {
         match query.scope {
             ActivityScope::Board(board) => {
@@ -1685,7 +1719,18 @@ pub(crate) fn activity(
             }
         }
     }
-    let after: Option<u64> = token(request)?;
+    let scoped =
+        access.map(|(member, _, scans)| (scans, Scope::Activity(member, query.clone()), timeline));
+    let private = scoped
+        .as_ref()
+        .map(|(scans, scope, _)| scans.page_after(conn, timeline, request, scope))
+        .transpose()?
+        .flatten();
+    let after: Option<u64> = if private.is_some() {
+        private
+    } else {
+        token(request)?
+    };
     let mut since_seq = 0;
     let mut since_at = None;
     match query.since {
@@ -1772,12 +1817,10 @@ pub(crate) fn activity(
         request.limit + 1,
         member,
         false,
-        access.map(|(_, expiry)| expiry),
+        access.map(|(_, expiry, _)| expiry),
     )?;
     attachments::hydrate_comment_events(conn, &mut items, member)?;
-    let next = event_page_boundary(&mut items, request.limit, scanned)
-        .map(|seq| db::encode(&seq).map(PageToken))
-        .transpose()?;
+    let next = event_page_token(&mut items, request, scanned, |seq| db::encode(&seq), scoped)?;
     Ok(Page {
         items,
         next,

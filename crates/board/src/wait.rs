@@ -424,8 +424,11 @@ async fn replay_target_events<Page>(
 where
     Page: Future<Output = std::result::Result<EventBatch, ClientError>> + Send,
 {
+    // Private scan cursors use the range outside the signed event sequence.
+    let position = |cursor: Cursor| i64::try_from(cursor.seq.0).ok().map(|_| cursor.seq);
+    let reached = |cursor| position(cursor).is_some_and(|seq| seq >= through.seq);
     loop {
-        if progress.reset || progress.after.seq.0 >= through.seq.0 {
+        if progress.reset || reached(progress.after) {
             return Ok(Some(progress));
         }
         let page_after = progress.after;
@@ -495,8 +498,11 @@ where
             continue;
         }
         if !batch.has_more.unwrap_or(batch.events.len() >= 500)
-            || batch.cursor.seq.0 >= through.seq.0
-            || batch.cursor.seq.0 <= page_after.seq.0
+            || reached(batch.cursor)
+            || batch.cursor == page_after
+            || position(batch.cursor)
+                .zip(position(page_after))
+                .is_some_and(|(next, previous)| next <= previous)
         {
             return Ok(Some(progress));
         }
@@ -643,15 +649,20 @@ mod tests {
 
     #[tokio::test]
     async fn hosted_replay_continues_then_reports_a_snapshot_gap() {
-        assert_replay_snapshot_gap(false).await;
+        assert_replay_snapshot_gap(false, 1).await;
     }
 
     #[tokio::test]
     async fn replay_treats_snapshot_error_as_a_gap() {
-        assert_replay_snapshot_gap(true).await;
+        assert_replay_snapshot_gap(true, 1).await;
     }
 
-    async fn assert_replay_snapshot_gap(typed_error: bool) {
+    #[tokio::test]
+    async fn hosted_replay_accepts_an_opaque_scan_cursor() {
+        assert_replay_snapshot_gap(false, 1 << 63).await;
+    }
+
+    async fn assert_replay_snapshot_gap(typed_error: bool, continuation: u64) {
         use super::*;
         let start = Cursor::start(board_core::StoreId::new());
         let cursor = |seq| Cursor {
@@ -671,7 +682,7 @@ mod tests {
                 } else {
                     Ok(EventBatch {
                         events: Vec::new(),
-                        cursor: cursor(if reset { 2 } else { 1 }),
+                        cursor: cursor(if reset { 2 } else { continuation }),
                         has_more: Some(!reset),
                         snapshot_required: Some(reset),
                     })
@@ -694,7 +705,7 @@ mod tests {
         .await
         .expect("replay runs")
         .expect("condition does not match");
-        assert_eq!(after, [start, cursor(1)]);
+        assert_eq!(after, [start, cursor(continuation)]);
         assert!(result.reset && missed.get());
     }
 

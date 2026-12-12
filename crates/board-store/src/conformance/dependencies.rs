@@ -608,6 +608,9 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
                             && removed.is_empty()))
     )));
     let destination = make_board(&store, "cross-deps-recount-destination", 3).await?;
+    let canonical = make_item(&store, destination.board.id, None, "Canonical task", 3)
+        .await?
+        .item;
     let before = store.get_item(dependent.id).await?.value.card.version;
     let admin = WriteCtx {
         actor: board_core::ActorRef::LocalAdmin,
@@ -654,6 +657,48 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
             u64::MAX,
         )
         .await?;
+    let author = at(4);
+    let author = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: author
+                .actor
+                .as_agent()
+                .ok_or(StoreError::Unauthorized)?
+                .clone(),
+        },
+        ..author
+    };
+    let marked = store
+        .mark_duplicate(
+            &author,
+            blocker.id,
+            canonical.id,
+            board_core::input::MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    let reopened = store
+        .move_item(
+            &author,
+            blocker.id,
+            MoveTo {
+                status: blocker_board.task_statuses[0].id,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    for events in [marked.events, reopened.events] {
+        let recount = events
+            .iter()
+            .find(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount())
+            .ok_or_else(|| StoreError::Internal("missing duplicate recount".into()))?;
+        assert_eq!(recount.board_scope(), scope);
+    }
     store.set_admin_grants_only(false);
 
     let done_status = blocker_board.task_statuses[5].id;

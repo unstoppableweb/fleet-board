@@ -2363,6 +2363,140 @@ pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResul
 
 /// Checks the event feed, cursor validation, ordered event replay, and filters.
 #[doc(hidden)]
+pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> CaseResult {
+    let writer = context(store.as_ref(), 1).await?;
+    let writer = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: writer
+                .actor
+                .as_agent()
+                .ok_or(StoreError::Unauthorized)?
+                .clone(),
+        },
+        ..writer
+    };
+    let reader = context_as(store.as_ref(), "scan-reader", 1).await?;
+    let agent = reader
+        .actor
+        .id()
+        .ok_or_else(|| StoreError::Internal("missing reader".into()))?;
+    let mut filter = EventFilter {
+        member: Some(agent),
+        ..EventFilter::default()
+    };
+    let initial = store.head().await?;
+    match store.events_after_page(&initial, &filter, 1).await {
+        Err(StoreError::Unavailable(_)) => return Ok(()),
+        result => assert_eq!(result?.events, [] as [Arc<board_core::Event>; 0]),
+    }
+    let admin = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..reader
+    };
+    let visible = make_board(&store, "scan-visible", 1).await?;
+    let hidden = make_board(&store, "scan-hidden", 1).await?;
+    filter.boards.push(visible.board.id);
+    store
+        .add_member(
+            &admin,
+            visible.board.id,
+            board_core::AgentLookup::Id(agent),
+            None,
+        )
+        .await?;
+    let blocker = make_item(
+        &store,
+        hidden.board.id,
+        Some(hidden.task_statuses[0].id),
+        "Scan blocker",
+        1,
+    )
+    .await?
+    .item;
+    let ItemId::Task(blocker_task) = blocker.id else {
+        unreachable!("the fixture makes a task")
+    };
+    for _ in 0..32 {
+        let mut input = item_input(
+            visible.board.id,
+            None,
+            "Scan dependent",
+            Position::Bottom,
+            None,
+            None,
+        )?;
+        input.dependencies.push(blocker_task);
+        store.create_item(&writer, input, None).await?;
+    }
+    store.set_admin_grants_only(true);
+    let from = store.head().await?;
+    for n in 0..128 {
+        let status = hidden.task_statuses[if n % 2 == 0 { 5 } else { 0 }].id;
+        store
+            .move_item(
+                &writer,
+                blocker.id,
+                MoveTo {
+                    status,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let withheld = store.head().await?;
+    let visible = store
+        .create_item(
+            &writer,
+            item_input(
+                visible.board.id,
+                None,
+                "Visible after the scan",
+                Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?;
+    let first = store.events_after_page(&from, &filter, 10).await?;
+    assert_eq!(first.events, [] as [Arc<board_core::Event>; 0]);
+    let continuation = first
+        .continuation
+        .ok_or_else(|| StoreError::Internal("missing capped scan continuation".into()))?;
+    assert_ne!(continuation.seq, withheld.seq);
+    let mut wrong = filter.clone();
+    wrong.boards.clear();
+    assert!(matches!(
+        store.events_after_page(&continuation, &wrong, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let mut wrong = filter.clone();
+    wrong.member = writer.actor.id();
+    assert!(matches!(
+        store.events_after_page(&continuation, &wrong, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert!(matches!(
+        store.check_cursor(&continuation).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    for _ in 0..2 {
+        let next = store.events_after_page(&continuation, &filter, 10).await?;
+        assert_eq!(
+            next.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            vec![visible.cursor.seq]
+        );
+        assert!(next.continuation.is_none());
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
 pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(EVENT_FEED_CAPACITY, 4096);
     let ctx = context(store.as_ref(), 200).await?;
@@ -3555,6 +3689,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::events_feed_cursor_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_event_scan_continuation_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_event_scan_continuation_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
