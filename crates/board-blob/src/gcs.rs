@@ -5,8 +5,10 @@
 //! cannot leave its workspace prefix. Create-only publish sends
 //! `ifGenerationMatch=0`, and fenced delete sends the expected generation, so
 //! the service applies both checks atomically. `open` refuses a bucket that
-//! keeps deleted objects (soft delete, versioning or a retention policy), so a
-//! delete is permanent. The backend logs nothing and never puts the bearer
+//! keeps or holds deleted objects (soft delete, versioning, a retention policy
+//! or a default event-based hold), so a delete is permanent. It also refuses a
+//! bucket without enforced public access prevention and uniform bucket-level
+//! access, so objects stay private with no object ACLs. The backend logs nothing and never puts the bearer
 //! token, a URL or a response body in an error.
 
 use std::{
@@ -19,6 +21,7 @@ use async_trait::async_trait;
 use futures::stream;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header::CONTENT_TYPE};
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::io::StreamReader;
@@ -107,17 +110,26 @@ impl GcsBlobStore {
         Ok(store)
     }
 
-    /// Refuses a bucket that keeps deleted bytes recoverable. A present
-    /// setting other than zero or `false` counts as on, unknown forms too.
+    /// Refuses a bucket that keeps or holds deleted bytes, or that is not
+    /// private. A present erasure setting other than zero or `false` counts as
+    /// on, unknown forms too. Private access must be present and enforced.
     async fn check_permanent_erasure(&self) -> Result<(), BlobError> {
         let mut url = self.url(&["storage", "v1", "b", &self.bucket]);
-        url.query_pairs_mut()
-            .append_pair("fields", "softDeletePolicy,retentionPolicy,versioning");
+        url.query_pairs_mut().append_pair(
+            "fields",
+            "softDeletePolicy,retentionPolicy,versioning,defaultEventBasedHold,\
+             iamConfiguration(publicAccessPrevention,uniformBucketLevelAccess)",
+        );
         let response = self.send(self.client.get(url)).await?;
         if !response.status().is_success() {
             return Err(status_error(response.status()));
         }
-        let bucket: serde_json::Value = response.json().await.map_err(transport)?;
+        let bucket: Value = response.json().await.map_err(transport)?;
+        if !bucket.is_object() {
+            return Err(BlobError::Internal(
+                "invalid blob storage bucket metadata".to_owned(),
+            ));
+        }
         let on = |pointer: &str| {
             bucket.pointer(pointer).is_some_and(|value| {
                 value.as_bool() != Some(false)
@@ -128,10 +140,26 @@ impl GcsBlobStore {
         if on("/softDeletePolicy/retentionDurationSeconds")
             || on("/versioning/enabled")
             || on("/retentionPolicy/retentionPeriod")
+            || on("/defaultEventBasedHold")
         {
             return Err(BlobError::Internal(
                 "the blob storage bucket keeps deleted objects; turn off soft delete, \
-                 versioning and the retention policy"
+                 versioning, the retention policy and the default event-based hold"
+                    .to_owned(),
+            ));
+        }
+        let private = bucket
+            .pointer("/iamConfiguration/publicAccessPrevention")
+            .and_then(Value::as_str)
+            == Some("enforced")
+            && bucket
+                .pointer("/iamConfiguration/uniformBucketLevelAccess/enabled")
+                .and_then(Value::as_bool)
+                == Some(true);
+        if !private {
+            return Err(BlobError::Internal(
+                "the blob storage bucket must enforce public access prevention and \
+                 uniform bucket-level access"
                     .to_owned(),
             ));
         }
@@ -171,12 +199,12 @@ impl GcsBlobStore {
         request.send().await.map_err(transport)
     }
 
-    /// Reads one page of the bucket's object listing.
-    async fn list_page(
+    /// Requests one page of the bucket's object listing.
+    async fn list_response(
         &self,
         query: &[(&str, &str)],
         page_token: Option<&str>,
-    ) -> Result<ListPage, BlobError> {
+    ) -> Result<Response, BlobError> {
         let mut url = self.url(&["storage", "v1", "b", &self.bucket, "o"]);
         {
             let mut pairs = url.query_pairs_mut();
@@ -185,7 +213,16 @@ impl GcsBlobStore {
                 pairs.append_pair("pageToken", token);
             }
         }
-        let response = self.send(self.client.get(url)).await?;
+        self.send(self.client.get(url)).await
+    }
+
+    /// Reads one page of the bucket's object listing.
+    async fn list_page(
+        &self,
+        query: &[(&str, &str)],
+        page_token: Option<&str>,
+    ) -> Result<ListPage, BlobError> {
+        let response = self.list_response(query, page_token).await?;
         if !response.status().is_success() {
             return Err(status_error(response.status()));
         }
@@ -198,12 +235,7 @@ impl GcsBlobStore {
     /// `generation` is not listed. A newer live generation is not a copy. A
     /// failure is `Unavailable`, so the caller keeps its erasure record.
     async fn check_erased(&self, key: &BlobKey, generation: Generation) -> Result<(), BlobError> {
-        self.check_permanent_erasure()
-            .await
-            .map_err(|error| match error {
-                BlobError::Internal(message) => BlobError::Unavailable(message),
-                error => error,
-            })?;
+        self.check_permanent_erasure().await.map_err(retryable)?;
         let name = self.object_name(key);
         let expected = generation.to_string();
         for listing in ["versions", "softDeleted"] {
@@ -211,7 +243,23 @@ impl GcsBlobStore {
             let mut page_token: Option<String> = None;
             loop {
                 let query = [("prefix", name.as_str()), (listing, "true")];
-                let page = self.list_page(&query, page_token.as_deref()).await?;
+                let response = self.list_response(&query, page_token.as_deref()).await?;
+                // A bucket without a soft delete policy refuses this listing.
+                if soft_deleted
+                    && page_token.is_none()
+                    && response.status() == StatusCode::BAD_REQUEST
+                {
+                    if no_soft_delete_policy(&bounded_body(response).await?) {
+                        break;
+                    }
+                    return Err(BlobError::Unavailable(
+                        "blob storage refused the soft-deleted listing".to_owned(),
+                    ));
+                }
+                if !response.status().is_success() {
+                    return Err(retryable(status_error(response.status())));
+                }
+                let page: ListPage = response.json().await.map_err(transport)?;
                 if page.items.iter().any(|item| {
                     item.name == name
                         && (soft_deleted
@@ -569,6 +617,53 @@ fn parse_generation(value: &str) -> Result<Generation, BlobError> {
         .map_err(|_| BlobError::Corrupt("invalid object generation".to_owned()))
 }
 
+fn retryable(error: BlobError) -> BlobError {
+    match error {
+        BlobError::Internal(message) => BlobError::Unavailable(message),
+        error => error,
+    }
+}
+
+/// Reads an error body of at most 64 KiB. The body is never logged or shown.
+async fn bounded_body(mut response: Response) -> Result<Vec<u8>, BlobError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > 64 * 1024 {
+            return Err(BlobError::Unavailable(
+                "blob storage returned a large error body".to_owned(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Recognizes the Cloud Storage error for a soft-deleted listing on a bucket
+/// without a soft delete policy: code 400 with reason `SoftDeletePolicyRequired`,
+/// or reason `invalidArgument` and a message about soft delete.
+fn no_soft_delete_policy(body: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &body["error"];
+    let about_soft_delete = |message: &Value| {
+        let message = message.as_str().unwrap_or_default().to_ascii_lowercase();
+        ["soft delete", "soft-delete", "softdeleted"]
+            .iter()
+            .any(|words| message.contains(words))
+    };
+    error["code"].as_u64() == Some(400)
+        && error["errors"].as_array().is_some_and(|errors| {
+            errors.iter().any(|entry| match entry["reason"].as_str() {
+                Some("SoftDeletePolicyRequired") => true,
+                Some("invalidArgument") => {
+                    about_soft_delete(&entry["message"]) || about_soft_delete(&error["message"])
+                }
+                _ => false,
+            })
+        })
+}
+
 /// Maps a status that the caller did not expect. Never includes a body.
 fn status_error(status: StatusCode) -> BlobError {
     let message = format!("blob storage returned HTTP {}", status.as_u16());
@@ -589,7 +684,35 @@ fn transport(error: reqwest::Error) -> BlobError {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_bucket, validate_endpoint};
+    use super::{no_soft_delete_policy, validate_bucket, validate_endpoint};
+    use serde_json::json;
+
+    #[test]
+    fn only_the_no_soft_delete_policy_error_is_accepted() {
+        let error = |reason: &str, message: &str| {
+            let error = json!({ "code": 400, "message": message,
+                "errors": [{ "reason": reason, "message": message }] });
+            json!({ "error": error }).to_string()
+        };
+        let no_policy =
+            "Cannot list soft-deleted objects on a bucket without a soft delete policy.";
+        for body in [
+            error("invalidArgument", no_policy),
+            error("SoftDeletePolicyRequired", "Required."),
+        ] {
+            assert!(no_soft_delete_policy(body.as_bytes()), "refused {body}");
+        }
+        for body in [
+            error("invalidArgument", "Invalid prefix."),
+            error("required", no_policy),
+            json!({ "error": { "code": 500, "message": no_policy,
+                "errors": [{ "reason": "invalidArgument" }] } })
+            .to_string(),
+            "Bad Request".to_owned(),
+        ] {
+            assert!(!no_soft_delete_policy(body.as_bytes()), "accepted {body}");
+        }
+    }
 
     #[test]
     fn endpoints_must_be_https_service_roots() {

@@ -1697,10 +1697,14 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `ifGenerationMatch=<generation>` with the delete, so the service compares
     and deletes in one step. 404 is `Gone`. 412 is `GenerationChanged`, and
     the replacement object stays.
-  - **Permanent erasure.** `open` reads the bucket's soft delete, versioning
-    and retention settings. It refuses the bucket if any of them keeps
-    deleted objects. Cloud Storage turns soft delete on by default for a new
-    bucket, so the operator turns it off. A setting can change later, and a
+  - **Private bucket.** `open` refuses the bucket unless its metadata shows
+    `publicAccessPrevention` `enforced` and uniform bucket-level access
+    enabled. Then no object ACL applies and no object can be made public.
+  - **Permanent erasure.** `open` reads the bucket's soft delete, versioning,
+    retention and default event-based hold settings. It refuses the bucket if
+    any of them keeps or holds deleted objects. Cloud Storage turns soft
+    delete on by default for a new bucket, so the operator turns it off. A
+    setting (also private access) can change later, and a
     copy kept earlier stays after the setting goes off. So after a fenced
     delete gets 204, 404 or 412, `delete_if_generation` reads the settings
     again and lists the object name with `versions=true` and with
@@ -1710,6 +1714,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     setting is on or a kept copy exists, it returns `Unavailable`, and the
     caller keeps its erasure record and tries again. A newer live generation
     is not a kept copy: it stays, and 412 then gives `GenerationChanged`.
+    A bucket without a soft delete policy answers the `softDeleted=true`
+    listing with 400. The backend accepts that answer as "no soft-deleted
+    copy" only on the first page, and only when its JSON error has code 400
+    and reason `SoftDeletePolicyRequired`, or reason `invalidArgument` with a
+    message about soft delete. It reads at most 64 KiB of that body and never
+    shows it. Any other answer is `Unavailable`.
     `delete` and `delete_many` do not make these checks.
   - **Reads.** A media response without `Content-Length` (chunked) takes its
     size from the metadata of the same generation. A body shorter or longer

@@ -53,6 +53,40 @@ struct Bucket {
     soft_deleted: Vec<(String, u64)>,
     /// After a delete, stores the same bytes again as a new generation.
     republish_on_delete: bool,
+    /// Answers the `softDeleted` listing with this status and body.
+    soft_list_error: Option<(u16, &'static str)>,
+}
+
+/// The Cloud Storage answer to a `softDeleted` listing on a bucket without a
+/// soft delete policy.
+const NO_SOFT_DELETE_POLICY: &str = r#"{"error":{"code":400,"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","errors":[{"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","domain":"global","reason":"invalidArgument"}]}}"#;
+const UNRELATED_400: &str = r#"{"error":{"code":400,"message":"Invalid argument.","errors":[{"message":"Invalid argument.","domain":"global","reason":"invalidArgument"}]}}"#;
+
+/// Private bucket metadata with no erasure setting, changed by `policy`: a
+/// `null` value removes a field, and a value that is not an object replaces
+/// the whole metadata.
+fn bucket_metadata(policy: Option<&Value>) -> Value {
+    let mut metadata = json!({
+        "defaultEventBasedHold": false,
+        "iamConfiguration": {
+            "publicAccessPrevention": "enforced",
+            "uniformBucketLevelAccess": { "enabled": true },
+        },
+    });
+    let Some(policy) = policy else {
+        return metadata;
+    };
+    let (Value::Object(base), Value::Object(changes)) = (&mut metadata, policy) else {
+        return policy.clone();
+    };
+    for (field, value) in changes {
+        if value.is_null() {
+            base.remove(field);
+        } else {
+            base.insert(field.clone(), value.clone());
+        }
+    }
+    metadata
 }
 
 impl Bucket {
@@ -172,8 +206,7 @@ async fn bucket_policy(
         return status.into_response();
     }
     let policy = state.lock().expect("bucket lock").policy.clone();
-    let permanent = json!({ "softDeletePolicy": { "retentionDurationSeconds": "0" } });
-    Json(policy.unwrap_or(permanent)).into_response()
+    Json(bucket_metadata(policy.as_ref())).into_response()
 }
 
 async fn upload(
@@ -311,6 +344,18 @@ async fn list(
             .soft_deleted
             .iter()
             .map(|(name, generation)| (name, *generation, false));
+        if listed("softDeleted") {
+            if let Some((status, body)) = bucket.soft_list_error {
+                let status = StatusCode::from_u16(status).expect("status");
+                return (status, body).into_response();
+            }
+            if bucket.soft_deleted.is_empty()
+                && !bucket.setting_on("/softDeletePolicy/retentionDurationSeconds")
+            {
+                let json = [(header::CONTENT_TYPE, "application/json")];
+                return (StatusCode::BAD_REQUEST, json, NO_SOFT_DELETE_POLICY).into_response();
+            }
+        }
         let entries: Vec<(&String, u64, bool)> = if listed("softDeleted") {
             soft.collect()
         } else {
@@ -428,6 +473,11 @@ async fn open_requires_permanent_erasure() {
         json!({ "softDeletePolicy": { "retentionDurationSeconds": "604800" } }),
         json!({ "versioning": { "enabled": true } }),
         json!({ "retentionPolicy": { "retentionPeriod": "86400" } }),
+        json!({ "defaultEventBasedHold": true }),
+        json!({ "iamConfiguration": null }),
+        weak_access("inherited", true),
+        weak_access("enforced", false),
+        json!([]),
     ] {
         server.bucket().policy = Some(policy.clone());
         let opened = server.try_open("first").await;
@@ -497,6 +547,13 @@ async fn created(store: &GcsBlobStore, bytes: &[u8]) -> Result<(BlobKey, Generat
     }
 }
 
+fn weak_access(prevention: &str, uniform: bool) -> Value {
+    json!({ "iamConfiguration": {
+        "publicAccessPrevention": prevention,
+        "uniformBucketLevelAccess": { "enabled": uniform },
+    } })
+}
+
 fn keeping_policies() -> [Value; 2] {
     [
         json!({ "softDeletePolicy": { "retentionDurationSeconds": "604800" } }),
@@ -538,7 +595,11 @@ async fn open_refuses_invalid_input_without_a_request() {
 
 #[tokio::test]
 async fn fenced_delete_fails_closed_after_a_policy_change() -> Result<(), BlobError> {
-    for policy in keeping_policies() {
+    let weakened = [
+        json!({ "defaultEventBasedHold": true }),
+        weak_access("inherited", true),
+    ];
+    for policy in keeping_policies().into_iter().chain(weakened) {
         let server = Server::start().await;
         let store = server.open("first").await;
         let (key, generation) = created(&store, b"erase after a policy change").await?;
@@ -644,6 +705,35 @@ async fn generation_changed_checks_for_kept_copies() -> Result<(), BlobError> {
             "{policy}: {deleted:?}"
         );
         assert_eq!(store.stat_generation(&key).await?.1, live);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn soft_deleted_listing_errors() -> Result<(), BlobError> {
+    // The default bucket has no soft delete policy and answers with 400.
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, generation) = created(&store, b"no soft delete policy").await?;
+    assert_eq!(
+        store.delete_if_generation(&key, generation).await?,
+        DeleteOutcome::Deleted
+    );
+    // Any other answer fails closed.
+    for (status, body) in [
+        (400, UNRELATED_400),
+        (400, "Bad Request"),
+        (500, NO_SOFT_DELETE_POLICY),
+    ] {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        let (key, generation) = created(&store, b"other listing errors").await?;
+        server.bucket().soft_list_error = Some((status, body));
+        let deleted = store.delete_if_generation(&key, generation).await;
+        assert!(
+            matches!(deleted, Err(BlobError::Unavailable(_))),
+            "{status} {body}: {deleted:?}"
+        );
     }
     Ok(())
 }
