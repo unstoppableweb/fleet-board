@@ -4923,9 +4923,9 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, each raise sent to the orchestrator
-  first (302,663 B for the "Waiting on you" view adds the 2026-12-11 main
-  measurement (293,761 B), the measured increase (8,802 B), and
-  100 B of room; 288 KB from 2026-11-15, the UI budget plan, for
+  first (302,663 B for the "Waiting on you" view. The current total cap is the
+  2026-12-11 main measurement (293,761 B), plus the measured increase of the
+  "Waiting on you" view (8,802 B), plus 100 B of room; 288 KB from 2026-11-15, the UI budget plan, for
   Linear Visual Parity's phases 2 and 3, with main at 231,132 B; earlier
   144, 160, 168, 184, 192, 208 and 240 KB as features landed). A
   new

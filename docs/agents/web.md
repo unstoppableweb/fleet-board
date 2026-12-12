@@ -162,9 +162,9 @@ user-facing guards. Two growth guards follow:
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). It is
-  302,663 B for the "Waiting on you" view. This adds the 2026-12-11 main
-  measurement (293,761 B), the measured increase (8,802 B), and
-  100 B of room. Before it, the UI budget plan (agreed by the
+  302,663 B for the "Waiting on you" view. The current total cap is the
+  2026-12-11 main measurement (293,761 B), plus the measured increase of the
+  "Waiting on you" view (8,802 B), plus 100 B of room. Before it, the UI budget plan (agreed by the
   orchestrator 2026-11-15) set
   it to 288 KB in one step for Linear Visual Parity's phases 2 and 3, with
   main at 231,132 B (first load 69,487 B, a typical task open 154,751 B).

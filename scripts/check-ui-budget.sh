@@ -23,16 +23,16 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 302,663 B, about 295.6 KB). This is only a growth alarm: it counts code no user loads at once,
-#   and the overhead of splitting (each chunk compresses alone and carries
-#   import glue: the same code as one bundle measured 205,674 B against
-#   230,954 B split, on 2026-11-15). It does not measure what a user loads.
+#   unset: 302,663 B, about 295.6 KB). This is only a growth alarm: it
+#   counts code no user loads at once, and the overhead of splitting (each
+#   chunk compresses alone and carries import glue: the same code as one
+#   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
+#   does not measure what a user loads.
 #
-# The total cap for the "Waiting on you" view uses the 2026-12-11 main
-# measurement (293,761 B), the measured increase (8,802 B), and
-# 100 B of room. Before it (the UI
-# budget plan, agreed by the
-# orchestrator 2026-11-15): 288 KB (294,912 B) from 2026-11-15, raised once
+# The current total cap is the 2026-12-11 main measurement (293,761 B), plus
+# the measured increase of the "Waiting on you" view (8,802 B), plus 100 B
+# of room. Before it: the UI budget plan (agreed by the orchestrator
+# 2026-11-15) set 288 KB (294,912 B) from 2026-11-15, raised once
 # for Linear Visual Parity's phases 2 and 3 (about 40 KB), with main at
 # 231,132 B (first load 69,487 B; a typical task open 154,751 B; largest
 # chunk 35,756 B). The trim pass found no saving that keeps every surface's
