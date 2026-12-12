@@ -163,7 +163,7 @@ impl PgStore {
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let mut config = client::async_config(config);
+        let mut config = config.clone();
         // Short keepalives close a dead peer under a stalled connect.
         config
             .keepalives(true)
@@ -173,14 +173,17 @@ impl PgStore {
         // Writes and snapshots need the primary, never a standby.
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
-        let attempt = config
+        let configs = client::async_configs(&config);
+        // An attempt has `connect_timeout` (or the default) for each host.
+        let per_host = config
             .get_connect_timeout()
             .copied()
             .unwrap_or(RECONNECT_TIMEOUT);
+        let attempt = per_host * u32::try_from(configs.len()).unwrap_or(1);
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
-                let deadline = timeout.unwrap_or(attempt);
-                let mut client = PgClient::connect(&config, tls.clone(), deadline)
+                let deadline = Instant::now() + timeout.unwrap_or(attempt);
+                let mut client = PgClient::connect(&configs, &tls, per_host, deadline)
                     .ok_or(RuntimeOpenError::Database)?;
                 // The server must never log bind values (token digests, text). A
                 // budgeted reconnect bounds every statement, `open_runtime` too.
@@ -218,6 +221,7 @@ impl PgStore {
                         .batch_execute("SET statement_timeout TO DEFAULT")
                         .map_err(|_| RuntimeOpenError::Database)?;
                 }
+                client.ready();
                 Ok((client, store_id))
             },
         );
@@ -432,7 +436,7 @@ impl PgStore {
     }
 }
 
-/// A reader slot. At most one reader reconnect claims a slot at a time: the
+/// A reader slot. A read with no live reader reconnects an empty slot: the
 /// slot is `Reconnecting` until the attempt ends or its own deadline
 /// passes, then it holds the session or is empty again. A caller's permits
 /// never wait on an attempt past that deadline.
@@ -523,15 +527,15 @@ fn checkout(
                 pool.iter().position(|slot| matches!(slot, Slot::Empty)),
             ) {
                 (Some(live), ..) => pool.remove(live),
-                (None, true, _) => {
+                (None, true, None) => {
                     return Err(StoreError::Unavailable(
                         "a reader session is reconnecting".into(),
                     ));
                 }
-                (None, false, Some(_)) if left.is_some_and(|left| left.is_zero()) => {
+                (None, _, Some(_)) if left.is_some_and(|left| left.is_zero()) => {
                     return Err(StoreError::QueryBudget(String::new()));
                 }
-                (None, false, Some(empty)) => {
+                (None, _, Some(empty)) => {
                     if reconnect.running.fetch_add(1, Ordering::SeqCst) >= READERS {
                         reconnect.running.fetch_sub(1, Ordering::SeqCst);
                         return Err(StoreError::Unavailable(

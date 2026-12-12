@@ -439,6 +439,20 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
             workspace.schema
         )
     };
+    // A session that cannot pass its checks in time ends at its deadline.
+    let mut short = workspace.runtime.clone();
+    short.connect_timeout(std::time::Duration::from_millis(300));
+    admin
+        .lock()
+        .map_err(|e| e.to_string())?
+        .batch_execute(&lock("meta"))?;
+    let begun = std::time::Instant::now();
+    assert!(PgStore::open(&short, NoTls, &workspace.schema, None).is_err());
+    assert!(begun.elapsed() < std::time::Duration::from_secs(2));
+    admin
+        .lock()
+        .map_err(|e| e.to_string())?
+        .batch_execute("ROLLBACK")?;
     run(async {
         for (table, warm) in [("meta", false), ("meta", true), ("events", true)] {
             // A cold `meta` stops the reconnect (every reader slot is empty); a
@@ -715,9 +729,9 @@ pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
 
 /// A reconnect to a server that accepts and never answers: the budgeted
 /// poll ends at its budget with its permits back at once, the next poll
-/// starts no second connect while that one holds its slot, more stalled
-/// attempts than reader slots each end at their own deadline, and then a
-/// read reconnects to the healthy server.
+/// reconnects another empty slot, more stalled attempts than reader slots
+/// each end at their own deadline, a read then reconnects to the healthy
+/// server, and a host that never answers leaves time for the next host.
 pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
     use std::{
         net::TcpListener,
@@ -788,16 +802,12 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         assert!(matches!(back, Ok(Ok(_))), "the permits did not come back");
         drop(back);
         let second = store.events_after_budgeted(&start, &filter, 10).await;
-        assert!(second.is_err(), "{second:?}");
-        assert_eq!(
-            accepted.load(Ordering::SeqCst),
-            before + 1,
-            "a second connect started"
-        );
+        expect!(second, Err(StoreError::QueryBudget(_)));
+        assert_eq!(accepted.load(Ordering::SeqCst), before + 2);
         // More stalled attempts than reader slots, each after the last one's
         // deadline: each one ends there and frees its thread and socket.
         let pause = std::time::Duration::from_millis(1100);
-        for attempt in 2..=READERS + 1 {
+        for attempt in 3..=READERS + 2 {
             tokio::time::sleep(pause).await;
             let stalled = store.events_after_budgeted(&start, &filter, 10).await;
             expect!(stalled, Err(StoreError::QueryBudget(_)));
@@ -807,11 +817,24 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         stall.store(false, Ordering::SeqCst);
         tokio::time::sleep(pause).await;
         store.head().await?;
-        assert_eq!(accepted.load(Ordering::SeqCst), before + READERS + 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), before + READERS + 3);
         Ok(())
     });
     held.lock().map(|mut held| held.clear()).ok();
-    result
+    result?;
+    // A first host that never answers (a listener that never accepts).
+    let dead = TcpListener::bind("127.0.0.1:0")?;
+    let mut failover = Config::new();
+    failover.host("127.0.0.1").port(dead.local_addr()?.port());
+    failover.host("127.0.0.1").port(port);
+    failover.connect_timeout(std::time::Duration::from_millis(300));
+    failover.user(workspace.runtime.get_user().unwrap_or_default());
+    failover.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
+    if let Some(password) = workspace.runtime.get_password() {
+        failover.password(password);
+    }
+    PgStore::open(&failover, NoTls, &workspace.schema, None)?;
+    Ok(())
 }
 
 /// Row and workspace guards: a board update that changes no row rolls back

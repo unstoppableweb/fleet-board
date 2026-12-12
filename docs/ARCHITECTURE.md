@@ -4743,12 +4743,12 @@ the dispatch's board targets again in its transaction, enrollment needs a
 grant, and a keyed result keeps its proof of access, so its replay is refused
 after the caller lost that access (as in the SQLite store). Expected slug and
 status-name conflicts are refused before the write, so the server never logs
-the refused row. At most one reader reconnect claims a slot at a time, until
-it ends or its own deadline (`connect_timeout`, else 10 s) passes; no read
-waits for it past either deadline. Each session runs on `tokio-postgres`
-behind a blocking wrapper, so a connect that a peer never answers (in TCP,
-TLS, startup or authentication) is dropped at that deadline and closes its
-socket; at most five attempts run at once. The feed carries only
+the refused row. A read with no live reader reconnects an empty slot, until
+the attempt ends or its deadline (`connect_timeout`, else 10 s, per host)
+passes; no read waits past either deadline. Sessions run on `tokio-postgres`
+behind a blocking wrapper: a connect, its setup and its checks that a peer
+never answers end at that deadline and close the socket; at most five
+attempts run at once. The feed carries only
 the events of the same handle until `LISTEN/NOTIFY` is added.
 
 Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL

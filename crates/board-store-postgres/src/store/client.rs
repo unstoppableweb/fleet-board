@@ -3,7 +3,11 @@
 //! the dropped connect closes its socket, in the startup and the
 //! authentication too.
 
-use std::{future::poll_fn, task::Poll, time::Duration};
+use std::{
+    future::poll_fn,
+    task::Poll,
+    time::{Duration, Instant},
+};
 
 use postgres::{
     Config, IsolationLevel, Row, Socket,
@@ -16,8 +20,14 @@ use tokio_postgres::{Client, Error, Transaction};
 
 use crate::open::Sql;
 
-/// The same settings as a `tokio-postgres` configuration.
-pub(crate) fn async_config(config: &Config) -> tokio_postgres::Config {
+/// The same settings as `tokio-postgres` configurations, one for each host
+/// in order, so each host can have its own time (`PgClient::connect`).
+pub(crate) fn async_configs(config: &Config) -> Vec<tokio_postgres::Config> {
+    let (hosts, addrs, ports) = (
+        config.get_hosts(),
+        config.get_hostaddrs(),
+        config.get_ports(),
+    );
     let mut to = tokio_postgres::Config::new();
     if let Some(v) = config.get_user() {
         to.user(v);
@@ -33,19 +43,6 @@ pub(crate) fn async_config(config: &Config) -> tokio_postgres::Config {
     }
     if let Some(v) = config.get_application_name() {
         to.application_name(v);
-    }
-    for host in config.get_hosts() {
-        match host {
-            Host::Tcp(name) => to.host(name),
-            #[cfg(unix)]
-            Host::Unix(path) => to.host_path(path),
-        };
-    }
-    for addr in config.get_hostaddrs() {
-        to.hostaddr(*addr);
-    }
-    for port in config.get_ports() {
-        to.port(*port);
     }
     if let Some(v) = config.get_connect_timeout() {
         to.connect_timeout(*v);
@@ -66,7 +63,27 @@ pub(crate) fn async_config(config: &Config) -> tokio_postgres::Config {
         .target_session_attrs(config.get_target_session_attrs())
         .channel_binding(config.get_channel_binding())
         .load_balance_hosts(config.get_load_balance_hosts());
-    to
+    let one = |i: usize| {
+        let mut one = to.clone();
+        match hosts.get(i) {
+            Some(Host::Tcp(name)) => {
+                one.host(name);
+            }
+            #[cfg(unix)]
+            Some(Host::Unix(path)) => {
+                one.host_path(path);
+            }
+            None => {}
+        }
+        if let Some(addr) = addrs.get(i) {
+            one.hostaddr(*addr);
+        }
+        if let Some(port) = ports.get(i).or(ports.first()) {
+            one.port(*port);
+        }
+        one
+    };
+    (0..hosts.len().max(addrs.len()).max(1)).map(one).collect()
 }
 
 /// One session and the runtime that drives it. The client drops first, so
@@ -74,6 +91,7 @@ pub(crate) fn async_config(config: &Config) -> tokio_postgres::Config {
 /// closes the socket.
 pub(crate) struct PgClient {
     client: Client,
+    watchdog: JoinHandle<()>,
     driver: Driver,
 }
 
@@ -95,15 +113,18 @@ impl Drop for Driver {
 }
 
 impl PgClient {
-    /// Opens a session, all of it (TCP, TLS, startup and authentication)
-    /// within `deadline`; `None` when it fails or the deadline passes.
+    /// Opens a session on the first host that answers, each host within
+    /// `per_host` (TCP, TLS, startup and authentication) and all of them
+    /// within `deadline`; `None` when none does. Until [`Self::ready`], the
+    /// session ends at `deadline`, its setup and checks too.
     pub(crate) fn connect<T>(
-        config: &tokio_postgres::Config,
-        tls: T,
-        deadline: Duration,
+        configs: &[tokio_postgres::Config],
+        tls: &T,
+        per_host: Duration,
+        deadline: Instant,
     ) -> Option<Self>
     where
-        T: MakeTlsConnect<Socket> + 'static + Send,
+        T: MakeTlsConnect<Socket> + Clone + 'static + Send,
         T::TlsConnect: Send,
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
@@ -112,12 +133,20 @@ impl PgClient {
             .enable_all()
             .build()
             .ok()?;
-        // A timer is made in the context of the runtime that drives it.
-        let connect = {
-            let _context = runtime.enter();
-            tokio::time::timeout(deadline, config.connect(tls))
+        let opened = configs.iter().find_map(|one| {
+            let until = deadline.min(Instant::now() + per_host);
+            // A timer is made in the context of the runtime that drives it.
+            let connect = {
+                let _context = runtime.enter();
+                tokio::time::timeout_at(until.into(), one.connect(tls.clone()))
+            };
+            runtime.block_on(connect).ok()?.ok()
+        });
+        let Some((client, mut connection)) = opened else {
+            // A DNS lookup can still hold a blocking thread: never wait for it.
+            runtime.shutdown_background();
+            return None;
         };
-        let (client, mut connection) = runtime.block_on(connect).ok()?.ok()?;
         // A server notice can hold server text: it is dropped, never logged.
         let task = runtime.spawn(poll_fn(move |cx| {
             loop {
@@ -128,13 +157,24 @@ impl PgClient {
                 }
             }
         }));
+        let abort = task.abort_handle();
+        let watchdog = runtime.spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            abort.abort();
+        });
         Some(Self {
             client,
+            watchdog,
             driver: Driver {
                 runtime,
                 task: Some(task),
             },
         })
+    }
+
+    /// Ends the setup deadline: the session is in use.
+    pub(crate) fn ready(&self) {
+        self.watchdog.abort();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
