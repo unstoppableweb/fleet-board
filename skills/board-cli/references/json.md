@@ -448,6 +448,10 @@ The access rule and the redaction cover the `delivery` summary only. The rest of
 {"error":{"code":"conflict","message":"agent is not a member; run `board board join web`","details":{"reason":"not_a_member","board":"brd_00000000000000000000000001"},"retryable":false}}
 ```
 
+With hosted read scoping enabled, a membership conflict still exits 8. When
+`details.self_join_allowed` is `false`, ask a board administrator to grant
+membership instead of running `board board join`.
+
 A member who runs a board-admin command gets `forbidden` with `details.reason` `admin_required` and exit 7; its message names an admin to ask:
 
 ```text

@@ -5092,10 +5092,19 @@ fn inbox_notifications_stream_and_clear_after_read() -> Result<()> {
     assert_eq!(mention["ref"]["comment"], mentioned_comment);
     let mention_id = mention["id"].as_str().context("mention message id")?;
     let read_args = ["inbox", "read", mention_id];
+    let json_read = board.json_as("bob", &read_args)?;
+    assert!(
+        json_read["messages"][0]["body"] == "You were mentioned in a comment.",
+        "JSON mention body changed"
+    );
+    assert!(json_read["messages"][0].get("preview").is_none());
     let notice = String::from_utf8(board.output_as("bob", &read_args, 0)?.stdout)?;
     assert!(notice.contains(&format!(" · comment {mentioned_comment}")));
     assert!(!notice.contains("Unrelated newer comment"), "newer quote");
-    assert!(!notice.contains("\n  Preview: "), "mention has a preview");
+    assert!(
+        notice.contains("\n  Preview: @bob Referenced comment text\n"),
+        "mention lacks the exact source preview"
+    );
 
     let show_args = ["comment", "show", mentioned_comment];
     let exact = board.json_as("bob", &show_args)?;

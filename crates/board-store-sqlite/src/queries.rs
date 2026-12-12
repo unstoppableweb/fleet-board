@@ -62,15 +62,75 @@ pub(crate) fn status(
         .ok_or(StoreError::NotFound { what: "status" })
 }
 pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
+    item_lookup(conn, reference, None)
+}
+
+pub(crate) fn item_for_member(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    item_lookup(conn, reference, Some(member)).map_err(|error| match error {
+        StoreError::Invalid(_) => StoreError::NotFound { what: "item" },
+        error => hosted_target_error(error, "item"),
+    })
+}
+
+pub(crate) fn hosted_item(
+    conn: &Connection,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    crate::hosted::HostedGate::new(conn, member).item(reference)
+}
+
+pub(crate) fn hosted_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: AgentId,
+) -> Result<BoardId> {
+    resolve_board(conn, reference)
+        .and_then(|board| {
+            db::require_board_member(conn, board, member)?;
+            Ok(board)
+        })
+        .map_err(|error| hosted_target_error(error, "board"))
+}
+
+pub(crate) fn hosted_target_error(error: StoreError, what: &'static str) -> StoreError {
+    match error {
+        StoreError::NotFound { .. }
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what }
+        }
+        error => error,
+    }
+}
+
+fn item_reference_board(
+    conn: &Connection,
+    reference: &BoardRef,
+    member: Option<AgentId>,
+) -> Result<BoardId> {
+    let board = resolve_board(conn, reference)?;
+    if let Some(member) = member {
+        db::require_board_member(conn, board, member)?;
+    }
+    Ok(board)
+}
+
+fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
     if let ItemRef::Id(id) = reference {
-        let _: ItemDetail = db::one(conn, "items", id, "item")?;
+        if member.is_none() {
+            let _: ItemDetail = db::one(conn, "items", id, "item")?;
+        }
         return Ok(*id);
     }
     if let ItemRef::Number(board, number) = reference {
         // The board resolves as every ref's does (`resolve_board`); the
         // number then falls back to a moved task's alias in one statement,
         // so a concurrent move can't fall between the two lookups.
-        let board = resolve_board(conn, board)?;
+        let board = item_reference_board(conn, board, member)?;
         let number = i64::try_from(*number).map_err(db::invalid)?;
         let id: Option<String> = conn
             .query_row(
@@ -87,7 +147,7 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
             .map_err(db::invalid);
     }
     if let ItemRef::Key(board, key) = reference {
-        let board = resolve_board(conn, board)?;
+        let board = item_reference_board(conn, board, member)?;
         let id: Option<String> = conn
             .query_row(
                 "SELECT COALESCE(\
@@ -108,17 +168,23 @@ pub(crate) fn item(conn: &Connection, reference: &ItemRef) -> Result<ItemId> {
 }
 pub(crate) fn board_snapshot(
     conn: &Connection,
-    board: StoreId,
+    store: StoreId,
     id: BoardId,
+    member: Option<AgentId>,
 ) -> Result<Snapshot<BoardWithStatuses>> {
+    let board = db::one(conn, "boards", id, "board")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, id, member)
+            .map_err(|error| hosted_target_error(error, "board"))?;
+    }
     Ok(Snapshot {
         value: BoardWithStatuses {
-            board: db::one(conn, "boards", id, "board")?,
+            board,
             task_statuses: db::statuses(conn, id, ItemKind::Task)?,
             project_statuses: db::statuses(conn, id, ItemKind::Project)?,
             aliases: db::board_aliases(conn, id)?,
         },
-        cursor: db::head(conn, board)?,
+        cursor: db::head(conn, store)?,
     })
 }
 pub(crate) fn token<T: DeserializeOwned>(page: &PageRequest) -> Result<Option<T>> {
@@ -562,24 +628,69 @@ fn stale_rank_items(
     )
 }
 
-pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
+pub(crate) fn item_snapshot(
+    conn: &Connection,
+    store: StoreId,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<Snapshot<ItemDetail>> {
+    Ok(Snapshot {
+        value: item_detail(conn, id, member)?,
+        cursor: db::head(conn, store)?,
+    })
+}
+
+pub(crate) fn item_detail(
+    conn: &Connection,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<ItemDetail> {
     let mut detail: ItemDetail = db::one(conn, "items", id, "item")?;
+    detail.dependencies.clear();
+    detail.dependents.clear();
+    if let Some(member) = member {
+        db::require_board_member(conn, detail.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
+    }
     db::project_item_detail(conn, &mut detail)?;
     detail.mentions = db::item_mentions(conn, id)?;
     detail.subscribers = db::item_subscribers(conn, id)?;
     detail.relations = item_relations(conn, id)?;
+    if let Some(member) = member {
+        let visible = |item: &RelatedItem| db::is_board_member(conn, item.board_id, member);
+        detail.relations.related = visible_relations(detail.relations.related, visible)?;
+        detail.relations.duplicates = visible_relations(detail.relations.duplicates, visible)?;
+        if let Some(canonical) = &detail.relations.duplicate_of
+            && !visible(canonical)?
+        {
+            detail.relations.duplicate_of = None;
+        }
+        detail.card.duplicate_of =
+            detail
+                .relations
+                .duplicate_of
+                .as_ref()
+                .map(|item| board_core::DuplicateOf {
+                    id: item.id,
+                    board_id: item.board_id,
+                    number: item.number,
+                });
+    }
     if let ItemId::Task(task) = id {
+        let member_id = member.map(|agent| agent.to_string());
         let mut statement = conn
             .prepare(
                 "SELECT i.data,s.category,b.id,b.slug FROM task_deps d
                  JOIN items i ON i.id=d.depends_on
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.task=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.task=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -625,11 +736,13 @@ pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
                  JOIN items i ON i.id=d.task
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
-                 WHERE d.depends_on=? ORDER BY b.slug COLLATE BINARY,i.number,i.id",
+                 WHERE d.depends_on=?1 AND (?2 IS NULL OR EXISTS (
+                    SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?2
+                 )) ORDER BY b.slug COLLATE BINARY,i.number,i.id",
             )
             .map_err(db::error)?;
         let rows = statement
-            .query_map([task.to_string()], |row| {
+            .query_map(rusqlite::params![task.to_string(), member_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -669,7 +782,32 @@ pub(crate) fn item_detail(conn: &Connection, id: ItemId) -> Result<ItemDetail> {
             });
         }
     }
+    if member.is_some() {
+        detail.card.dep_count =
+            (!detail.dependencies.is_empty()).then_some(detail.dependencies.len() as u64);
+        detail.card.open_deps = detail.card.dep_count.map(|_| {
+            detail
+                .dependencies
+                .iter()
+                .filter(|dependency| !dependency.done)
+                .count() as u64
+        });
+    }
     Ok(detail)
+}
+
+fn visible_relations(
+    items: impl IntoIterator<Item = RelatedItem>,
+    visible: impl Fn(&RelatedItem) -> Result<bool>,
+) -> Result<Vec<RelatedItem>> {
+    items
+        .into_iter()
+        .filter_map(|item| match visible(&item) {
+            Ok(true) => Some(Ok(item)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
 }
 
 pub(crate) fn related_item(conn: &Connection, id: ItemId) -> Result<RelatedItem> {
@@ -811,13 +949,23 @@ pub(crate) fn board_view(
         cursor: db::head(conn, timeline)?,
     })
 }
+fn check_comment_item(conn: &Connection, item: ItemId, member: Option<AgentId>) -> Result<()> {
+    let item: ItemDetail = db::one(conn, "items", item, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, item.card.board_id, member)
+            .map_err(|error| hosted_target_error(error, "item"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn comments(
     conn: &Connection,
     board: StoreId,
     item: ItemId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    check_comment_item(conn, item, member)?;
     let after: Option<(i64, String)> = token(request)?;
     let (at, id) = after.unwrap_or((i64::MIN, String::new()));
     let mut rows = db::rows(
@@ -831,6 +979,11 @@ pub(crate) fn comments(
         ],
     )?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         (c.created_at.0, c.id.to_string())
@@ -855,8 +1008,9 @@ pub(crate) fn comments_newest_first(
     board: StoreId,
     item: ItemId,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Comment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    check_comment_item(conn, item, member)?;
     let before: Option<(i64, String)> = newest_token(request, NewestRead::Comments, item, None)?;
     let sql = comments_newest_first_sql(before.is_some());
     let mut values: Vec<Value> = vec![item.to_string().into()];
@@ -867,6 +1021,11 @@ pub(crate) fn comments_newest_first(
     values.push(i64::from(request.limit + 1).into());
     let mut rows = db::rows(conn, &sql, values)?;
     attachments::hydrate_comments(conn, &mut rows)?;
+    if let Some(member) = member {
+        let gate = crate::hosted::HostedGate::new(conn, member);
+        rows.iter_mut()
+            .try_for_each(|comment| gate.comment(comment))?;
+    }
     crate::comment_edits::hydrate_reactions(conn, &mut rows)?;
     page(rows, request, db::head(conn, board)?, |c: &Comment| {
         newest(
@@ -1654,6 +1813,7 @@ pub(crate) fn lookup_idempotency(
         ));
     }
     Ok(Some(board_store::StoredResult {
+        erasure: None,
         value: db::decode_replayed_result(&stored_method, &value)?,
         cursor: cursor.parse().map_err(db::invalid)?,
         inbox_cursor: inbox_cursor

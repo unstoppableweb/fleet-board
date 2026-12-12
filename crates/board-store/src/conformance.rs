@@ -189,7 +189,7 @@ pub use relations::{
 };
 mod wiki;
 pub use wiki::{
-    wiki_board_delete_contract, wiki_board_delete_expiry_contract,
+    wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,
     wiki_revision_byte_limits_contract, wiki_revision_expiry_contract,
     wiki_revision_keyed_replay_contract, wiki_revision_rollback_contract,
 };
@@ -2639,6 +2639,7 @@ where
     idempotency_contract(factory().await).await?;
     idempotency_lookup_contract(factory().await).await?;
     wiki_board_delete_contract(factory().await).await?;
+    Box::pin(wiki_append_contract(factory().await)).await?;
     wiki_revision_byte_limits_contract(factory().await).await?;
     Box::pin(wiki_revision_keyed_replay_contract(factory().await)).await?;
     Ok(())
@@ -3945,6 +3946,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::wiki_board_delete_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_append_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::wiki_append_contract($store)).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

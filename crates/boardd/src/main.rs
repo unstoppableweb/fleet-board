@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use board_blob::{BlobLock, BlobStore, LocalBlobStore};
-use board_core::{Timestamp, limits};
+use board_core::{Timestamp, WikiLimits, limits};
 use board_daemon::{
     AttachmentLimits, Board, DaemonMeta,
     run::{RunDir, RunError},
@@ -93,6 +93,18 @@ struct Cli {
         default_value_t = limits::ATTACHMENT_TOTAL_BYTES_DEFAULT
     )]
     attachment_total_bytes: u64,
+    /// Maximum UTF-8 Markdown bytes per wiki page or write request.
+    #[arg(long, env = "BOARD_WIKI_MAX_PAGE_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_PAGE_BYTES)]
+    wiki_max_page_bytes: u64,
+    /// Maximum prior revisions per wiki page, excluding the current version.
+    #[arg(long, env = "BOARD_WIKI_MAX_PRIOR_REVISIONS", default_value_t = limits::DEFAULT_WIKI_PRIOR_REVISIONS)]
+    wiki_max_prior_revisions: u32,
+    /// Maximum Markdown bytes in current pages and prior revisions per vault.
+    #[arg(long, env = "BOARD_WIKI_MAX_VAULT_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_VAULT_BYTES)]
+    wiki_max_vault_bytes: u64,
+    /// Maximum pages in one wiki import when import is available.
+    #[arg(long, env = "BOARD_WIKI_MAX_IMPORT_PAGES", default_value_t = limits::DEFAULT_WIKI_IMPORT_PAGES)]
+    wiki_max_import_pages: u32,
     /// Fleet executable for fleet delivery (defaults to resolving `fleet` on PATH).
     #[arg(long, env = "BOARD_FLEET_BIN")]
     fleet_bin: Option<PathBuf>,
@@ -291,10 +303,18 @@ async fn run(cli: Cli) -> Result<()> {
     )
     .map_err(anyhow::Error::msg)
     .context("invalid attachment limits")?;
+    let wiki_limits = WikiLimits::new(
+        cli.wiki_max_page_bytes,
+        cli.wiki_max_prior_revisions,
+        cli.wiki_max_vault_bytes,
+        cli.wiki_max_import_pages,
+    )
+    .context("invalid wiki limits")?;
     let settings = Settings {
         address: cli.http_addr,
         allow_remote_https: cli.allow_remote_https,
         attachment_limits,
+        wiki_limits,
         fleet_bin: resolve_fleet_bin(cli.fleet_bin)?,
         exit_with_pid: cli.exit_with_pid,
         presence_window: cli.presence_window,
@@ -326,6 +346,7 @@ struct Settings {
     address: SocketAddr,
     allow_remote_https: bool,
     attachment_limits: AttachmentLimits,
+    wiki_limits: WikiLimits,
     fleet_bin: Option<PathBuf>,
     exit_with_pid: Option<std::num::NonZeroU32>,
     presence_window: std::time::Duration,
@@ -343,6 +364,7 @@ async fn run_owned(
         address,
         allow_remote_https,
         attachment_limits,
+        wiki_limits,
         fleet_bin,
         exit_with_pid,
         presence_window,
@@ -392,6 +414,7 @@ async fn run_owned(
     let board = Arc::new(
         Board::with_presence_window(store.clone(), meta, presence_window)
             .with_attachments(blobs, BlobLock::default(), attachment_limits)
+            .with_wiki_limits(wiki_limits)
             .with_mcp_http(mcp_http)
             .with_mcp_events(mcp_events),
     );

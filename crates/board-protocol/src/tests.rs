@@ -28,7 +28,7 @@ use crate::handshake::{
 };
 use crate::inbox::*;
 use crate::rpc::*;
-use crate::sse;
+use crate::{sse, wiki};
 
 fn store_id() -> StoreId {
     "dbs_00000000000000000000000000".parse().unwrap()
@@ -3315,7 +3315,7 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
         (
             "storage_full",
             ConflictReason::StorageFull {
-                used: 4096,
+                used: Some(4096),
                 limit: 8192,
             },
         ),
@@ -3724,6 +3724,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
 
     let mut manifest = Manifest::current();
     manifest.limits = Some(ManifestLimits {
+        wiki_max_page_bytes: Some(board_core::limits::MAX_WIKI_PAGE_BYTES),
         attachment_max_bytes: Some(25 * 1024 * 1024),
         attachment_board_quota_bytes: Some(4 * 1024 * 1024 * 1024),
         attachment_total_bytes: Some(64 * 1024 * 1024 * 1024),
@@ -3786,6 +3787,12 @@ fn wire_contract_golden_snapshots_and_round_trips() {
     });
     let structured_message = structured_wait_message();
     let structured_message_summary = board_core::MessageSummary::from(&structured_message);
+    let wiki_written = round_trip(&wiki::WikiWriteResult {
+        id: "wpg_00000000000000000000000000".parse().unwrap(),
+        revision: 2,
+        cursor: cursor(),
+        replayed: false,
+    });
 
     insta::assert_json_snapshot!(
         "wire_contract",
@@ -3808,6 +3815,22 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             "delivery_payload": round_trip(&delivery_payload()),
             "agent_delivery_prefs": round_trip(&agent_with_delivery_prefs()),
             "structured_wait_message_summary": round_trip(&structured_message_summary),
+            "wiki_write": {
+                "method": "POST",
+                "path": wiki::PATH_WIKI_WRITE,
+                "content_type": wiki::CONTENT_TYPE,
+                "max_metadata_bytes": wiki::MAX_METADATA_BYTES,
+                "operations": ["create", "replace", "append"],
+                "headers": {
+                    "operation": wiki::HEADER_OPERATION,
+                    "board_id": wiki::HEADER_BOARD,
+                    "path": wiki::HEADER_PATH,
+                    "page_id": wiki::HEADER_PAGE,
+                    "expected_revision": wiki::HEADER_EXPECTED_REVISION,
+                    "idempotency_key": crate::HEADER_X_BOARD_IDEMPOTENCY_KEY,
+                },
+                "response": round_trip(&crate::Response::Ok(wiki_written)),
+            },
         })
     );
 }
@@ -3842,6 +3865,12 @@ fn manifest_lists_exact_methods_events_and_features() {
     assert_eq!(
         manifest
             .limits
+            .and_then(|limits| limits.wiki_max_page_bytes),
+        Some(board_core::limits::DEFAULT_WIKI_PAGE_BYTES)
+    );
+    assert_eq!(
+        manifest
+            .limits
             .and_then(|limits| limits.presence_window_secs),
         Some(300)
     );
@@ -3864,6 +3893,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ACTIVITY,
         feature::ITEM_OWNER_GUARD,
         feature::ATTACHMENTS,
+        feature::WIKI_WRITE,
         feature::BOARD_ROLES,
         feature::BOARD_MEMBERS_ADMIN,
         feature::BOARD_MEMBER_REMOVAL_RELEASE,

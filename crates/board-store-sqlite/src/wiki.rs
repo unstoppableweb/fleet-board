@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use board_core::{
     ActorRef, Board, BoardId, ConflictReason, EventBody, Fingerprint, Timestamp, WikiLimits,
     WikiPath, id::WikiPageId,
@@ -14,13 +16,14 @@ use crate::{
 const PAGE_NOT_FOUND: StoreError = StoreError::NotFound { what: "wiki page" };
 
 pub(crate) fn is_write_method(method: &str) -> bool {
-    matches!(method, "wiki.create" | "wiki.update")
+    matches!(method, "wiki.create" | "wiki.update" | "wiki.append")
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReplayTarget<'a> {
     Create(&'a WikiPath),
     Update(WikiPageId, u64),
+    Append(WikiPageId, u64),
 }
 
 pub(crate) fn bind_key(
@@ -43,6 +46,11 @@ pub(crate) fn bind_key(
             }
             ReplayTarget::Update(page, expected_revision) => {
                 digest.update([1]);
+                digest.update(page.as_uuid().as_bytes());
+                digest.update(expected_revision.to_be_bytes());
+            }
+            ReplayTarget::Append(page, expected_revision) => {
+                digest.update([2]);
                 digest.update(page.as_uuid().as_bytes());
                 digest.update(expected_revision.to_be_bytes());
             }
@@ -135,12 +143,18 @@ pub(crate) fn create(
     })
 }
 
-pub(crate) fn update(
+#[derive(Clone, Copy)]
+pub(crate) enum Edit<'a> {
+    Replace(&'a str),
+    Append(&'a str),
+}
+
+pub(crate) fn edit(
     mutation: &mut Mutation<'_>,
     board: BoardId,
     id: WikiPageId,
     expected: u64,
-    markdown: &str,
+    edit: Edit<'_>,
     limits: WikiLimits,
 ) -> Result<WikiPageHead> {
     let page = id.to_string();
@@ -161,6 +175,27 @@ pub(crate) fn update(
         }
         .into());
     }
+    let markdown = match edit {
+        Edit::Replace(text) => Cow::Borrowed(text),
+        Edit::Append(suffix) => {
+            let mut text: String = mutation
+                .conn
+                .query_row(
+                    "SELECT markdown FROM wiki_pages WHERE id=?",
+                    [&page],
+                    |row| row.get(0),
+                )
+                .map_err(db::error)?;
+            check_page_bytes(text.len().saturating_add(suffix.len()), limits)?;
+            text.push_str(suffix);
+            if board_core::holds_token(text.trim()) {
+                return Err(StoreError::TokenInText {
+                    field: "wiki.markdown",
+                });
+            }
+            Cow::Owned(text)
+        }
+    };
     let revision = current
         .checked_add(1)
         .ok_or_else(|| StoreError::Internal("wiki revision overflow".into()))?;
@@ -169,7 +204,7 @@ pub(crate) fn update(
         "SELECT COALESCE(sum(length(CAST(markdown AS BLOB))),0) FROM wiki_revisions WHERE page_id=? AND revision<=?",
         params![page, cutoff], |row| db::unsigned(row, 0),
     ).map_err(db::error)?;
-    let used = projected_usage(mutation.conn, board, markdown, pruned, limits)?;
+    let used = projected_usage(mutation.conn, board, &markdown, pruned, limits)?;
     mutation.conn.execute(
         "INSERT INTO wiki_revisions(page_id,revision,markdown) SELECT id,revision,markdown FROM wiki_pages WHERE id=?",
         [&page],
@@ -178,7 +213,7 @@ pub(crate) fn update(
         .conn
         .execute(
             "UPDATE wiki_pages SET revision=?,markdown=? WHERE id=?",
-            params![db::integer(revision)?, markdown, page],
+            params![db::integer(revision)?, markdown.as_ref(), page],
         )
         .map_err(db::error)?;
     mutation
@@ -254,13 +289,7 @@ fn projected_usage(
     pruned: u64,
     limits: WikiLimits,
 ) -> Result<u64> {
-    let added = u64::try_from(markdown.len()).map_err(db::invalid)?;
-    if added > limits.max_page_bytes() {
-        return Err(StoreError::Invalid(format!(
-            "wiki page exceeds {} Markdown bytes",
-            limits.max_page_bytes()
-        )));
-    }
+    let added = check_page_bytes(markdown.len(), limits)?;
     let previous = conn
         .query_row(
             "SELECT markdown_bytes FROM wiki_vault_usage WHERE board_id=?",
@@ -281,6 +310,17 @@ fn projected_usage(
         )));
     }
     Ok(total)
+}
+
+fn check_page_bytes(bytes: usize, limits: WikiLimits) -> Result<u64> {
+    let bytes = u64::try_from(bytes).map_err(db::invalid)?;
+    if bytes > limits.max_page_bytes() {
+        return Err(StoreError::Invalid(format!(
+            "wiki page exceeds {} Markdown bytes",
+            limits.max_page_bytes()
+        )));
+    }
+    Ok(bytes)
 }
 
 fn save_usage(conn: &Connection, board: BoardId, bytes: u64) -> Result<()> {

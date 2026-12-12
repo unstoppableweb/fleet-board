@@ -118,9 +118,86 @@ async fn assert_edit_event(
     Ok(())
 }
 
+/// Two appenders start at one revision. Only one suffix fits and commits.
+#[doc(hidden)]
+pub async fn wiki_append_contract(store: Arc<dyn Store>) -> CaseResult {
+    let limits = WikiLimits::new(7, 1, 100, 10)?;
+    let fixture = fixture(&store, "wiki-append-contract", limits).await?;
+    let board = fixture.board;
+    let page = fixture.created.id;
+    let first = context_as(store.as_ref(), "wiki-first-appender", 3).await?;
+    let second = context_as(store.as_ref(), "wiki-second-appender", 3).await?;
+    store.join_board(&first, board).await?;
+    store.join_board(&second, board).await?;
+    let before = store.head().await?;
+    let (first_result, second_result) = tokio::join!(
+        store.append_wiki_page(&first, board, page, 1, "é".into(), limits),
+        store.append_wiki_page(&second, board, page, 1, "ø".into(), limits),
+    );
+    let (winner, winning_text, write, stale) = match (first_result, second_result) {
+        (Ok(write), stale) => (&first, "alphaé", write, stale),
+        (stale, Ok(write)) => (&second, "alphaø", write, stale),
+        _ => return Err(StoreError::Internal("neither wiki append succeeded".into())),
+    };
+    assert!(matches!(
+        stale,
+        Err(StoreError::Conflict(ConflictReason::WikiRevisionMismatch {
+            current_revision: 2
+        }))
+    ));
+    assert_edit_event(
+        store.as_ref(),
+        before,
+        &write,
+        board,
+        winner,
+        ["alpha", winning_text],
+    )
+    .await?;
+    let over_limit = store
+        .append_wiki_page(winner, board, page, 2, "!".into(), limits)
+        .await;
+    assert!(matches!(over_limit, Err(StoreError::Invalid(_))));
+    assert_eq!(store.head().await?, write.cursor);
+    assert_state(
+        store.as_ref(),
+        &fixture,
+        (&write.value, winning_text),
+        &[(1, "alpha")],
+    )
+    .await?;
+
+    let limits = WikiLimits::default();
+    let path = WikiPath::parse("append-text-guard.md")?;
+    let initial = store
+        .create_wiki_page(winner, board, path.clone(), "bat_".into(), limits)
+        .await?;
+    let suffix = "aaaqeayeaudaocajbifqydiob4ibceqtcqkrmfyydenbwha5dypq";
+    assert!(!board_core::holds_token(suffix));
+    assert!(board_core::holds_token(&format!("bat_{suffix}")));
+    let refused = store
+        .append_wiki_page(winner, board, initial.value.id, 1, suffix.into(), limits)
+        .await;
+    assert!(matches!(
+        refused,
+        Err(StoreError::TokenInText {
+            field: "wiki.markdown"
+        })
+    ));
+    assert_eq!(store.head().await?, initial.cursor);
+    let current = store
+        .read_wiki_page(&winner.actor, board, &path, winner.now)
+        .await?;
+    assert_eq!(current.value.head.revision, 1);
+    assert_eq!(current.value.markdown, "bat_");
+    Ok(())
+}
+
 /// Two members edit one revision; only the winner can replay it, and only while authorized.
 #[doc(hidden)]
 pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
     let limits = WikiLimits::default();
     let fixture = fixture(&store, "wiki-replay-contract", limits).await?;
     let Fixture {
@@ -366,6 +443,32 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
         Err(StoreError::Invalid(_))
     ));
     assert_eq!(store.head().await?, first_create.cursor);
+
+    let scope = || Target::Board(board_core::BoardRef::Id(board));
+    let create = keyed(create, "wiki.create", "hosted-create", 15)?;
+    let path = WikiPath::parse("hosted.md")?;
+    store.set_admin_grants_only(true);
+    let head = run(agent, "wiki.create", scope(), async {
+        let create = || store.create_wiki_page(&create, board, path.clone(), "new".into(), limits);
+        let first = create().await?;
+        assert!(create().await?.replayed);
+        Ok::<_, StoreError>(first.value)
+    })
+    .await?;
+    let update = keyed(create, "wiki.update", "hosted-update", 16)?;
+    run(agent, "wiki.update", scope(), async {
+        let edit =
+            |body: &str| store.update_wiki_page(&update, board, head.id, 1, body.into(), limits);
+        assert_eq!(edit("after").await?.value.revision, 2);
+        assert!(edit("after").await?.replayed);
+        assert!(matches!(
+            edit("changed").await,
+            Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+        ));
+        Ok::<_, StoreError>(())
+    })
+    .await?;
+    store.set_admin_grants_only(false);
 
     let local_admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
