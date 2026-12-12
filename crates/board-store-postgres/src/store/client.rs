@@ -117,6 +117,18 @@ pub(crate) fn attempt_order(configs: &[tokio_postgres::Config]) -> Vec<&tokio_po
     order
 }
 
+/// The addresses of one host name that an attempt tries, at most, so the
+/// budget of an attempt is known before any lookup (see [`budget`]).
+const MAX_ADDRESSES: usize = 4;
+
+/// The longest connect attempt over `hosts` host entries: one `per_address`
+/// for each host's lookup and for each of its addresses, and one for the
+/// session's setup and checks. No host is looked up before it is reached.
+pub(crate) fn budget(hosts: usize, per_address: Duration) -> Duration {
+    let steps = hosts.saturating_mul(MAX_ADDRESSES + 1).saturating_add(1);
+    per_address.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX))
+}
+
 /// DNS lookups in this process that have not returned.
 static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 /// The lookups that can run at once: a DNS server that never answers holds
@@ -160,9 +172,10 @@ fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
 }
 
 /// The connect targets of one host entry: a host address or a Unix socket
-/// as it is; a host name once for each address that it resolves to, in the
-/// lookup's order (shuffled with `load_balance_hosts=random`), each with
-/// that address as its `hostaddr` (the name stays for TLS).
+/// as it is; a host name once for each of the first [`MAX_ADDRESSES`]
+/// addresses that it resolves to, in the lookup's order (shuffled with
+/// `load_balance_hosts=random`), each with that address as its `hostaddr`
+/// (the name stays for TLS).
 pub(crate) fn targets(one: &tokio_postgres::Config, until: Instant) -> Vec<tokio_postgres::Config> {
     let name = match one.get_hosts() {
         [Host::Tcp(name)] if one.get_hostaddrs().is_empty() => name,
@@ -173,6 +186,7 @@ pub(crate) fn targets(one: &tokio_postgres::Config, until: Instant) -> Vec<tokio
     if one.get_load_balance_hosts() == LoadBalanceHosts::Random {
         ips.shuffle(&mut rand::rng());
     }
+    ips.truncate(MAX_ADDRESSES);
     ips.into_iter()
         .map(|ip| {
             let mut at = one.clone();
@@ -209,11 +223,12 @@ impl Drop for Driver {
 }
 
 impl PgClient {
-    /// Opens a session on the first address that answers (see [`targets`]),
-    /// each host name's lookup and each address within `per_address` (TCP,
-    /// TLS, startup and authentication) and all of them within `deadline`;
-    /// `None` when none does. Until [`Self::ready`], the session ends at
-    /// `deadline`, its setup and checks too.
+    /// Opens a session on the first address that answers (see [`targets`]).
+    /// Each host name's lookup, each address (TCP, TLS, startup and
+    /// authentication) and then the session's setup get their own
+    /// `per_address`, and all of them end by `deadline`; `None` when no
+    /// address answers. Until [`Self::ready`], the session ends at the end
+    /// of its setup time.
     pub(crate) fn connect<T>(
         configs: &[tokio_postgres::Config],
         tls: &T,
@@ -260,7 +275,7 @@ impl PgClient {
                 }
             }
         }));
-        let watchdog = watchdog(&runtime, &task, deadline);
+        let watchdog = watchdog(&runtime, &task, until());
         Some(Self {
             client,
             watchdog,
@@ -283,6 +298,14 @@ impl PgClient {
         if let Some(task) = &self.driver.task {
             self.watchdog.abort();
             self.watchdog = watchdog(&self.driver.runtime, task, deadline);
+        }
+    }
+
+    /// Ends the session at once, with no graceful close: the driver task
+    /// stops and its socket closes before this returns.
+    pub(crate) fn abort(self) {
+        if let Some(task) = &self.driver.task {
+            task.abort();
         }
     }
 

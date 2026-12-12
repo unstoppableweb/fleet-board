@@ -4792,24 +4792,28 @@ after the caller lost that access (as in the SQLite store). That result is
 stored in `idempotency.result` as the text `hosted:` followed by the JSON
 `{"hosted_scope": proof, "payload": result}`. The text is not JSON, so the
 non-hosted lookup and replay, and an older build that decodes the column as
-JSON, refuse it with an internal error and never return the proof; the hosted
-replay refuses a result stored without the prefix. Expected slug and
+JSON, refuse it with an internal error and never return the proof. They
+refuse a bare JSON ledger with `hosted_scope` and `payload` (as an older build
+stored it) too. The hosted replay refuses a result stored without the prefix. Expected slug and
 status-name conflicts are refused before the write, so the server never logs
 the refused row. A read with no live reader reconnects an empty slot, until
-the attempt ends or its deadline (`connect_timeout`, else 10 s, for each
-address that the hosts had at open) passes; no read waits past either
-deadline. Sessions run on `tokio-postgres` behind a blocking wrapper: a
+the attempt ends or its deadline passes; no read waits past either
+deadline. The deadline is `connect_timeout` (else 10 s) for each host's
+lookup, for each of up to four addresses of each host, and for the session's
+setup. Sessions run on `tokio-postgres` behind a blocking wrapper: a
 connect, its setup and its checks that a peer never answers end at that
 deadline and close the socket; at most five attempts run at once, and polls
 reconnect at most two slots. The store looks up a host name on a thread of
 its own, at most eight lookups at a time in a process, and stops waiting for
 one after `connect_timeout`, so a DNS outage holds at most eight threads.
-Each address of the name then gets its own `connect_timeout`, in the
-lookup's order, on its own runtime. A budgeted read's session also ends from
+A host is looked up only when the attempt reaches it, and the lookup has its
+own `connect_timeout`. Each of the first four addresses of the name then gets
+its own `connect_timeout`, in the lookup's order, on its own runtime, and the
+session's setup and checks have one more. A budgeted read's session also ends from
 the client side 250 ms after the read's deadline, its `BEGIN` and `COMMIT`
 too, so a peer that keeps the socket open and never answers cannot keep the
 read's permits. A writer session that fails its health check after a failed
-write closes before that write's reply, and the next write opens a new one,
+write closes at once (no graceful close) before that write's reply, and the next write opens a new one,
 so a role connection limit that fits the pool is enough. The feed carries only
 the events of the same handle until `LISTEN/NOTIFY` is added.
 

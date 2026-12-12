@@ -446,8 +446,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
-        // A hosted result (`hosted::remember`) is not JSON: refused here.
-        value: decode(col(&row, 2)?)?,
+        value: hosted::plain(col(&row, 2)?)?,
         events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?

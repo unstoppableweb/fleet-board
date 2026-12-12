@@ -35,6 +35,19 @@ struct Ledger {
 /// lookup, or an older build) refuses it, so it never returns the proof.
 const LEDGER: &str = "hosted:";
 
+/// A stored result for a reader with no hosted scope. A hosted result is
+/// refused: the stored form is not JSON, and a bare JSON ledger (as an older
+/// build stored it) has the proof.
+pub(crate) fn plain(stored: &str) -> Result<Value> {
+    let value: Value = decode(stored)?;
+    if value.get("hosted_scope").is_some() && value.get("payload").is_some() {
+        return Err(StoreError::Internal(
+            "stored result needs the hosted scope".into(),
+        ));
+    }
+    Ok(value)
+}
+
 /// An outsider sees a missing board, never a membership conflict.
 fn hidden(error: StoreError) -> StoreError {
     match error {

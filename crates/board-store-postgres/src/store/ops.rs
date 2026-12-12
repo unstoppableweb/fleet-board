@@ -14,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
     Conn, Mutation, Result,
     db::{
-        Params, col, decode, deferred, encode, enum_text, error, integer, invalid, slug_guard,
+        Params, col, deferred, encode, enum_text, error, integer, invalid, slug_guard,
         unique_violation,
     },
 };
@@ -1032,8 +1032,7 @@ pub(crate) fn lookup_idempotency(
     }
     Ok(Some(board_store::StoredResult {
         erasure: None,
-        // A hosted result (`hosted::remember`) is not JSON: refused here.
-        value: decode(col(&row, 2)?)?,
+        value: super::hosted::plain(col(&row, 2)?)?,
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))

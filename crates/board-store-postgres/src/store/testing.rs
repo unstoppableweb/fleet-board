@@ -1200,11 +1200,14 @@ pub fn failed_writer_checks_close_the_session(new: NewFixture<'_>) -> TestResult
             assert!(seen, "the write never waited on the lock");
             proxy.hold(0, true)?;
             as_admin(&admin, format!("SELECT pg_cancel_backend(pid) {waiting}")).await?;
-            Ok::<_, Box<dyn Error>>(())
+            Ok::<_, Box<dyn Error>>(std::time::Instant::now())
         };
         let (written, steps) = tokio::join!(store.create_board(&ctx, board("held")?), steps);
-        steps?;
+        let canceled = steps?;
         expect!(written, Err(StoreError::Unavailable(_)));
+        // The reply waits for the health check (2 s), not for a graceful close.
+        let replied = canceled.elapsed();
+        assert!(replied < std::time::Duration::from_secs(4), "{replied:?}");
         as_admin(&locker, "ROLLBACK".into()).await?;
         proxy.hold(0, false)?;
         until_ok(10, || async {
@@ -1263,12 +1266,24 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
         let refused = update(plain).await;
         expect!(refused, Err(StoreError::NotFound { .. }));
         store.set_grants_only(false);
-        let key = IdempotencyKey::parse("hosted")?;
-        let direct = store.lookup_idempotency(member, &key, "update_board", &fingerprint, ctx.now);
-        let direct = direct.await;
-        expect!(direct, Err(StoreError::Internal(_)));
         Ok(())
     })?;
+    // The plain lookup and replay refuse the stored form, and a bare JSON
+    // ledger (as an older build stored it) too.
+    let plain_readers = || {
+        run(async {
+            let key = IdempotencyKey::parse("hosted")?;
+            let direct =
+                store.lookup_idempotency(member, &key, "update_board", &fingerprint, ctx.now);
+            let direct = direct.await;
+            expect!(direct, Err(StoreError::Internal(_)));
+            let keyed = keyed("hosted")?;
+            let replay = store.update_board(&keyed, id, BoardPatch::default()).await;
+            expect!(replay, Err(StoreError::Internal(_)));
+            Ok(())
+        })
+    };
+    plain_readers()?;
     let sql = format!(
         "SELECT result FROM {}.idempotency WHERE key = 'hosted'",
         workspace.schema
@@ -1280,5 +1295,10 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
     );
     let json = serde_json::from_str::<serde_json::Value>(&text);
     assert!(json.is_err(), "a JSON reader decodes the hosted result");
-    Ok(())
+    let bare = format!(
+        "UPDATE {}.idempotency SET result = substr(result, 8) WHERE key = 'hosted'",
+        workspace.schema
+    );
+    workspace.admin.connect(NoTls)?.batch_execute(&bare)?;
+    plain_readers()
 }

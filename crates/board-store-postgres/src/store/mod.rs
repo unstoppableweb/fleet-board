@@ -178,21 +178,13 @@ impl PgStore {
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
         let configs = client::async_configs(&config).ok_or(RuntimeOpenError::Database)?;
-        // An attempt has `connect_timeout` (or the default) for each address
-        // that the hosts have at open.
+        // Each lookup, address and setup has `connect_timeout` (or the
+        // default); an attempt ends by the sum of them.
         let per_address = config
             .get_connect_timeout()
             .copied()
             .unwrap_or(RECONNECT_TIMEOUT);
-        let addresses: usize = configs
-            .iter()
-            .map(|one| {
-                client::targets(one, Instant::now() + per_address)
-                    .len()
-                    .max(1)
-            })
-            .sum();
-        let attempt = per_address * u32::try_from(addresses).unwrap_or(1);
+        let attempt = client::budget(configs.len(), per_address);
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
                 let deadline = Instant::now() + timeout.unwrap_or(attempt);
@@ -269,10 +261,10 @@ impl PgStore {
                         },
                     };
                     let result = (job.work)(&mut client);
-                    // A lost session closes before the reply, so it never
-                    // holds a server connection that the reconnect needs.
+                    // A lost session closes at once, before the reply, so it
+                    // holds no server connection that the reconnect needs.
                     if lost_session(&result, &mut client) {
-                        drop(client);
+                        client.abort();
                     } else {
                         writer = Some(client);
                     }
