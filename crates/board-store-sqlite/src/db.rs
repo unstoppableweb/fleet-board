@@ -1843,6 +1843,12 @@ enum EventProject {
     Explicit(Option<ProjectId>),
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NotificationSuppression<'a> {
+    pub(crate) recipients: &'a [AgentId],
+    pub(crate) mentions: &'a [AgentId],
+}
+
 impl Mutation<'_> {
     fn record_admin_board(&mut self, board: BoardId) {
         if self.admin_grants_only && !self.replay_admin_boards.contains(&board) {
@@ -1870,7 +1876,15 @@ impl Mutation<'_> {
         item: Option<ItemId>,
         body: EventBody,
     ) -> Result<()> {
-        self.emit_inner(board, item, body, EventProject::FromItem, None, &[], true)
+        self.emit_inner(
+            board,
+            item,
+            body,
+            EventProject::FromItem,
+            None,
+            NotificationSuppression::default(),
+            true,
+        )
     }
 
     /// Emits an expiry marker: the card as stored, so no status lookup and no
@@ -1887,7 +1901,7 @@ impl Mutation<'_> {
             body,
             EventProject::FromItem,
             None,
-            &[],
+            NotificationSuppression::default(),
             false,
         )
     }
@@ -1905,7 +1919,31 @@ impl Mutation<'_> {
             body,
             EventProject::FromItem,
             None,
-            suppressed_recipients,
+            NotificationSuppression {
+                recipients: suppressed_recipients,
+                ..NotificationSuppression::default()
+            },
+            true,
+        )
+    }
+
+    pub(crate) fn emit_suppressing_mentions(
+        &mut self,
+        board: BoardId,
+        item: Option<ItemId>,
+        body: EventBody,
+        suppressed_mentions: &[AgentId],
+    ) -> Result<()> {
+        self.emit_inner(
+            board,
+            item,
+            body,
+            EventProject::FromItem,
+            None,
+            NotificationSuppression {
+                mentions: suppressed_mentions,
+                ..NotificationSuppression::default()
+            },
             true,
         )
     }
@@ -1926,7 +1964,7 @@ impl Mutation<'_> {
             body,
             EventProject::FromItem,
             Some(&before),
-            &[],
+            NotificationSuppression::default(),
             true,
         )
     }
@@ -1944,14 +1982,14 @@ impl Mutation<'_> {
             body,
             EventProject::Explicit(project),
             None,
-            &[],
+            NotificationSuppression::default(),
             true,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "The four wrappers above pass their own parts; a struct would only rename them."
+        reason = "The wrappers pass only the options they use."
     )]
     fn emit_inner(
         &mut self,
@@ -1960,7 +1998,7 @@ impl Mutation<'_> {
         mut body: EventBody,
         project_override: EventProject,
         before: Option<&ItemDetail>,
-        suppressed_recipients: &[AgentId],
+        suppression: NotificationSuppression<'_>,
         project_status: bool,
     ) -> Result<()> {
         let board = board.into();
@@ -2106,7 +2144,7 @@ impl Mutation<'_> {
                 )
                 .map_err(error)?;
         }
-        crate::inbox::notify_event(self, &event, before, suppressed_recipients)?;
+        crate::inbox::notify_event(self, &event, before, suppression)?;
         self.events.push(Arc::new(event));
         Ok(())
     }

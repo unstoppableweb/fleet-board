@@ -402,15 +402,7 @@ pub(crate) fn apply_mention_subscriptions(
             );
             continue;
         }
-        let is_member: bool = m
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=?)",
-                params![item.card.board_id.to_string(), agent.id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(db::error)?;
-        if !is_member {
+        if !board_has_member(m.conn, item.card.board_id, agent.id)? {
             let member_count: u64 = m
                 .conn
                 .query_row(
@@ -6676,16 +6668,20 @@ impl Store for SqliteStore {
         })
         .await
     }
-    async fn add_comment(
+    async fn add_comment_with_options(
         &self,
         ctx: &WriteCtx,
         id: ItemId,
         body: CommentBody,
-        kind: CommentKind,
-        reply_to: Option<CommentId>,
-        pre: Precondition,
+        options: board_store::CommentOptions,
     ) -> Result<Written<CommentAdded>> {
         self.write(ctx, move |m| {
+            let board_store::CommentOptions {
+                kind,
+                reply_to,
+                precondition: pre,
+                mentions_members_only,
+            } = options;
             let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
             t.mentions = db::item_mentions(m.conn, id)?;
             t.subscribers = db::item_subscribers(m.conn, id)?;
@@ -6734,6 +6730,15 @@ impl Store for SqliteStore {
             let source_id = comment_id.to_string();
             persist_source_mentions(m, id, "comment", &source_id, &reconciled.occurrences)?;
             merge_mention_outcome(&mut mention_outcome, &reconciled);
+            let mut suppressed_mentions = Vec::new();
+            if mentions_members_only {
+                for agent in &reconciled.added {
+                    if !board_has_member(m.conn, t.card.board_id, agent.id)? {
+                        suppressed_mentions.push(agent.id);
+                    }
+                }
+                reconciled.added.retain(|agent| !suppressed_mentions.contains(&agent.id));
+            }
             apply_mention_subscriptions(m, &mut t, &reconciled.added, &mut mention_outcome)?;
             let subscriber_changes = subscriber_changes(m.conn, &before, &t)?;
             let (added_subscribers, removed_subscribers) =
@@ -6811,7 +6816,7 @@ impl Store for SqliteStore {
             // below in the same transaction, records the auto-subscription.
             let changes = mention_change.map(|change| vec![change]);
             let notice_start = m.mention_notices.len();
-            m.emit(
+            m.emit_suppressing_mentions(
                 t.card.board_id,
                 Some(id),
                 EventBody::CommentAdded {
@@ -6820,6 +6825,7 @@ impl Store for SqliteStore {
                     reply_to,
                     changes,
                 },
+                &suppressed_mentions,
             )?;
             mention_outcome.mention_notices = m.mention_notices[notice_start..].to_vec();
             if !added_subscribers.is_empty() || !removed_subscribers.is_empty() {

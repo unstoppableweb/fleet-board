@@ -413,6 +413,19 @@ impl<'de> Deserialize<'de> for ItemUpdated {
     }
 }
 
+/// Options for one comment write.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommentOptions {
+    /// Comment or progress note.
+    pub kind: CommentKind,
+    /// Root comment for a reply.
+    pub reply_to: Option<CommentId>,
+    /// Checks on the target item before writing.
+    pub precondition: Precondition,
+    /// Allow mention notices and automatic subscriptions only for board members.
+    pub mentions_members_only: bool,
+}
+
 /// The result of adding a comment and the item's new comment count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentAdded {
@@ -1620,7 +1633,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         item: ItemId,
     ) -> Result<Written<()>, StoreError>;
 
-    /// Adds an immutable comment or progress note to a item.
+    /// Adds a comment or progress note with the default mention behavior.
     async fn add_comment(
         &self,
         ctx: &WriteCtx,
@@ -1629,6 +1642,29 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         kind: CommentKind,
         reply_to: Option<CommentId>,
         pre: Precondition,
+    ) -> Result<Written<CommentAdded>, StoreError> {
+        self.add_comment_with_options(
+            ctx,
+            item,
+            body,
+            CommentOptions {
+                kind,
+                reply_to,
+                precondition: pre,
+                ..CommentOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Adds a comment or progress note. If requested, checks membership for
+    /// mention side effects in the same transaction as the comment write.
+    async fn add_comment_with_options(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        body: CommentBody,
+        options: CommentOptions,
     ) -> Result<Written<CommentAdded>, StoreError>;
 
     /// Gets one comment by id. A deleted comment returns its tombstone.

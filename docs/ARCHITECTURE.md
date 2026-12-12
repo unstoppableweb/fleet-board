@@ -1026,6 +1026,14 @@ description or in a comment (maintainer request, phase 15).
   the result lists `not_subscribed`. A removed mention neither unsubscribes
   nor notifies. A recipient who would also get a subscriber notice for the
   same event gets only the `mentioned` one.
+- **Members-only comment mentions** (`comment.mentions_members_only`):
+  `add_comment` with `mentions_members_only: true` checks membership in the
+  comment write transaction. It records every resolved mention. A mention
+  of a non-member sends no `mentioned` notice and adds no membership or
+  subscription. Existing subscriptions and ownership still route notices
+  as usual. Omit the field to use the default behavior above.
+  The mode controls only mention-caused joins, subscriptions, and notices,
+  and the existing access rules govern who can read comments and events.
 - **Rate limits**, counted from `mention_events` in the write transaction
   (so a rolled-back write consumes nothing, and a restart forgets nothing).
   They can't be read from `mentions`, which holds only the current

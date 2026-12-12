@@ -1251,6 +1251,7 @@ fn requests() -> Vec<Request> {
             reply_to: Some(comment_id()),
             if_version: Some(4),
             if_owner: Some(Some(agent_ref())),
+            mentions_members_only: true,
         })),
         request(RequestBody::ListComments(ListCommentsParams {
             item: item_ref(),
