@@ -732,7 +732,19 @@ export function RichInput(props: RichInputProps): JSX.Element {
     if (cut && !props.readOnly) apply(replaceRange(segments, range.from, range.to, []));
   };
 
-  const onInput = (): void => {
+  /**
+   * A browser edit that leaves the editor empty (deleting the last character)
+   * keeps a filler `<br>`, and the caret would sit behind the placeholder.
+   * With an empty value everything left in the editor is such filler, so it is
+   * cleared. The value is read from the editor now, not from the last report:
+   * a composition can end before its input event, with its text already there.
+   * The caller skips this while an input method is composing.
+   */
+  const clearFiller = (): void => {
+    if (root.childNodes.length > 0 && serialize(model()) === "") render([], 0);
+  };
+
+  const onInput = (e: InputEvent): void => {
     typed = true;
     touched += 1;
     // A chip an edit put after a backslash, in code or in a URL is no longer a mention: it turns back into text.
@@ -740,6 +752,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
     const demoted = demoteChips(model(), range?.to ?? 0);
     if (demoted.changed) render(demoted.segments, range === null ? undefined : demoted.pos);
     changed();
+    if (!e.isComposing && empty()) clearFiller();
     update();
     // The chips' statuses are rewritten only when the set of chips changed (render bumps itself).
     const count = root.querySelectorAll(".mention-chip").length;
@@ -895,7 +908,10 @@ export function RichInput(props: RichInputProps): JSX.Element {
         onDragOver={onDragOver}
         onDrop={onDrop}
         onDragEnd={onDragEnd}
-        onCompositionEnd={() => (compositionEnded = performance.now())}
+        onCompositionEnd={() => {
+          compositionEnded = performance.now();
+          clearFiller();
+        }}
         onCopy={(e) => onCopy(e, false)}
         onCut={(e) => onCopy(e, true)}
         onClick={() => {
