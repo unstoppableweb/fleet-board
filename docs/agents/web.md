@@ -2952,23 +2952,24 @@ decisions:
 - **Board and List layouts:** a Board / List toggle in the toolbar and the
   `v` shortcut switch between the six category columns and the lazy
   `GroupedList` (`ListView.tsx`, shared with per-board list view without
-  faking a single `BoardCtx`). The layout and collapsed category groups are
-  saved separately in `localStorage` (`board.view.unified`). Route, filters,
-  server paging (`Load more` / `Retry` per category group) and the item
-  opener stay outside the layout switch; an open peek stays open across
-  layout switches, and closing a peek restores focus to the matching row
-  (resolved by stable item id and owning board) or to the active layout
-  control. List rows show the board chip, owning-board labels and owning
-  status note when it differs from the category title, and disable drag.
-  Against base `5eff453b`, gzip level 9: first load `76,605 B` -> `76,607 B`
-  (`+2 B`, 80 KB cap), total `292,406 B` -> `294,457 B` (`+2,051 B`, 288 KB
-  cap).
+  faking a single `BoardCtx`). List requires server-ordered paging
+  (`board.unified_column`): when that feature is absent, the toggle and `v`
+  shortcut are not offered and Unified stays in Board layout. The layout and
+  collapsed category groups are saved separately in `localStorage`
+  (`board.view.unified`). Route, filters, server paging (`Load more` / `Retry`
+  per category group) and the item opener stay outside the layout switch; an
+  open peek stays open across layout switches, and closing a peek reveals or
+  restores focus to the matching row or to the active layout control. List rows
+  show the board chip, owning-board labels and owning status note when it
+  differs from the category title (kept visible and truncated below 768 px),
+  filter their links through `egressText`, and disable drag.
 - **Tests:** `store/unified.test.ts` (category mapping, the cross-board merge
   and order, an event on one board updating only its card, the drop targets,
   and the server order: held cards up to `through`, merged by version, live
   changes across it), `list-view.spec.ts` (per-board list and unified
   board/list switch with filter preservation, open peek and focus return),
-  and `board.spec.ts` ("unified: …": two boards, the
+  `security.spec.ts` (unified list row links redact a token-shaped search
+  query), and `board.spec.ts` ("unified: …": two boards, the
   Board filter, a drag that moves a card to its board's status, a refused
   drop, the panel; and the daemon's order with an urgent card past a
   board's first page). The daemon side is the store conformance case

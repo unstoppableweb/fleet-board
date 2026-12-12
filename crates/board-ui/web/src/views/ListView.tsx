@@ -159,7 +159,10 @@ export function GroupedList(props: {
     queueMicrotask(() => {
       if (at !== focusEpoch || document.activeElement !== document.body || !document.hasFocus()) return;
       const element = target();
-      if (element?.isConnected) element.focus();
+      if (element?.isConnected) {
+        element.scrollIntoView({ block: "nearest", inline: "nearest" });
+        element.focus({ preventScroll: true });
+      }
     });
   };
   createEffect(() => reconcileRowFocus());

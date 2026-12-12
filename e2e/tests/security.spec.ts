@@ -2043,3 +2043,45 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
   expect(tokenBackstop.every((where) => where === "text" || where === "text joined across elements"), "the backstop's hits are the composer's text").toBe(true);
   tokenBackstop.splice(0);
 });
+
+test("unified list row links redact a token-shaped search query", async ({ browser }) => {
+  const state = readState();
+  const slug = await createBoard(state, "ul-egress");
+  const task = await createTask(state, slug, "Unified list row link task", { status: "Queued" });
+
+  const context = await browser.newContext();
+  const hits = await installBackstop(context);
+  try {
+    const page = await context.newPage();
+    await authorize(page, state);
+    // Abort the fuzzy filter chunk so rows stay mounted while the search field holds the token.
+    await page.route("**/assets/filter-*.js", (route) => route.abort());
+
+    await page.goto(`${state.httpUrl}/#/unified`);
+    await expect(page.getByTestId("unified")).toBeVisible();
+    await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+
+    await page.getByTestId("board-filter-toggle").click();
+    const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
+    await page.keyboard.press("Escape");
+
+    const body = seededBody(0x4601, 52);
+    const synthetic = `${["b", "a", "t", "_"].join("")}${body}`;
+    const piece = body.slice(0, 20);
+    await page.getByTestId("board-search").fill(synthetic);
+    await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();
+
+    const row = page.locator(`a.grouped-row[data-task="${task.item.id}"]`);
+    await expect(row).toBeVisible();
+    await expect.poll(async () => (await row.getAttribute("href")) ?? "").toContain("?q=");
+    const href = (await row.getAttribute("href")) ?? "";
+    expect(href.includes(piece), "row href holds no raw token").toBe(false);
+    expect(decodeURIComponent(href).includes(piece), "decoded row href holds no token").toBe(false);
+    await flagsArrived(page, hits);
+    expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);
+  } finally {
+    await quietRoutes(context);
+    await context.close();
+  }
+});

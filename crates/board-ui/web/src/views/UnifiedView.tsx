@@ -42,7 +42,7 @@ import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/short
 import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
-import { applyServerPage, CATEGORY_LABEL, categoryOf, fallbackPageTargets, fallbackRetryTargets, newServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
+import { applyServerPage, CATEGORY_LABEL, categoryOf, newServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { allBoards } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
@@ -164,15 +164,18 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const { notify, view: toast, dispose: disposeToast } = createToast();
   const [announcement, setAnnouncement] = createSignal("");
   const [failed, setFailed] = createSignal<readonly string[]>([]);
-  const [listView, setListView] = createSignal(readPreference(UNIFIED_VIEW_KEY).list === true);
+  const [listView, setListView] = createSignal(serverOrder && readPreference(UNIFIED_VIEW_KEY).list === true);
   const [listOrder, setListOrder] = createSignal<() => Iterable<string>>();
   let layoutToggle: HTMLDivElement | undefined;
   let listApi: GroupedListHandle | undefined;
   const focusLayoutControl = (): void => {
-    layoutToggle?.querySelector<HTMLElement>('button[aria-pressed="true"]')?.focus({ preventScroll: true });
+    const button = layoutToggle?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    if (!button) return;
+    button.scrollIntoView({ block: "nearest", inline: "nearest" });
+    button.focus({ preventScroll: true });
   };
   const changeLayout = (list: boolean): void => {
-    if (dragging()) return;
+    if (!serverOrder || dragging()) return;
     const wasInRoot = root !== undefined && document.activeElement instanceof HTMLElement && root.contains(document.activeElement);
     setListView(list);
     writePreference(UNIFIED_VIEW_KEY, { ...readPreference(UNIFIED_VIEW_KEY), list });
@@ -522,18 +525,6 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     }, undefined, { equals: false });
     const rowOrder = createMemo(() => ({ rows: catEntries().map((entry) => entry.id) }), undefined, { equals: false });
     const ids = (): readonly string[] => rowOrder().rows;
-    const loaded = (): number => {
-      let sum = 0;
-      for (const board of included()) {
-        board.view.board();
-        for (const status of board.store.statuses()) {
-          if (status.category !== category) continue;
-          board.view.column(status.id);
-          sum += board.store.columnIds(status.id).length;
-        }
-      }
-      return sum;
-    };
     const total = (): number => {
       let sum = 0;
       for (const board of included()) {
@@ -546,64 +537,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       }
       return sum;
     };
-    const more = (): Array<{ board: UnifiedBoard; status: { id: string } }> => {
-      for (const board of included()) {
-        board.view.board();
-        for (const status of board.store.statuses()) {
-          if (status.category === category) board.view.column(status.id);
-        }
-      }
-      return statusesWithMore(included(), category);
-    };
-    const failedPages = (): Array<{ entry: Entry; status: string }> => {
-      const out: Array<{ entry: Entry; status: string }> = [];
-      for (const board of included()) {
-        board.view.board();
-        for (const status of board.store.statuses()) {
-          if (status.category !== category) continue;
-          board.view.column(status.id);
-          if (board.store.pageError(status.id)) out.push({ entry: board, status: status.id });
-        }
-      }
-      return out;
-    };
-    const hasMore = (): boolean => {
-      const col = serverCol();
-      return col === null ? more().length > 0 : serverHasMore(col);
-    };
-    const loadingMore = (): boolean => {
-      const col = serverCol();
-      if (col !== null) return col.loading;
-      const pending = more();
-      return pending.length > 0 && pending.every(({ board, status }) => board.store.isLoading(status.id));
-    };
-    const pageFailed = (): boolean => {
-      const col = serverCol();
-      return col === null ? failedPages().length > 0 : col.failed;
-    };
-    const loadNext = (manual: boolean): void => {
-      if (serverCol() !== null) {
-        loadServerPage(category, manual);
-        return;
-      }
-      for (const { board, status } of fallbackPageTargets(included(), category, manual)) {
-        void (board as Entry).controller.loadMore(status.id, manual);
-      }
-    };
     return {
       category,
       title: CATEGORY_LABEL[category],
       entries: catEntries,
       rowOrder,
       ids,
-      loaded,
       total,
-      more,
-      hasMore,
-      loading: loadingMore,
-      pageFailed,
       server: serverCol,
-      loadNext,
     };
   });
   const categoryByName = new Map<Category, UnifiedCategoryModel>(categories.map((cat) => [cat.category, cat]));
@@ -661,11 +602,11 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
 
   const [pendingDrop, setPendingDrop] = createSignal<{ entry: Entry; drop: PendingDrop } | null>(null);
 
-  /** Stable item id by `${boardId} ${number}`, recorded on open for O(1) focus restoration. */
-  const openedIds = new Map<string, string>();
+  /** Stable id and key of the task actually opened, cleared after focus restoration. */
+  let openedItem: { key: string; id: string } | null = null;
   const resolveItemId = (entry: Entry, number: number): string | undefined => {
-    const cached = openedIds.get(`${entry.id} ${number}`);
-    if (cached !== undefined && entry.store.card(cached)?.number === number) return cached;
+    const key = `${entry.id} ${number}`;
+    if (openedItem?.key === key && entry.store.card(openedItem.id)?.number === number) return openedItem.id;
     for (const status of entry.store.statuses()) {
       for (const id of entry.store.heldIds(status.id)) {
         if (entry.store.card(id)?.number === number) return id;
@@ -676,10 +617,10 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   /** A task of this view, as the opener takes it (a click or Enter: the page; `Space`: the peek). */
   const openable = (entry: Entry, number: number, id?: string): Openable => {
     const key = `${entry.id} ${number}`;
-    if (id !== undefined) openedIds.set(key, id);
     return {
       key,
       go: () => {
+        openedItem = id === undefined ? null : { key, id };
         setHash(unifiedRowHref(entry.ctx.slug(), number, query()));
       },
     };
@@ -689,8 +630,10 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (props.item() !== null) setHash(withQuery(UNIFIED_HASH, egressText(query())));
   };
   const pageOpen = (): boolean => opener.pageOpen();
-  const layoutAvailable = (): boolean => !pageOpen() && pendingDrop() === null && !modalOpen() && dragging() === null;
-  onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listView()) }));
+  const layoutAvailable = (): boolean => serverOrder && !pageOpen() && pendingDrop() === null && !modalOpen() && dragging() === null;
+  if (serverOrder) {
+    onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listView()) }));
+  }
   const layoutKey = shortcutKey("board.layout");
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
@@ -866,16 +809,15 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && r.bottom > box.top && r.top < box.bottom && r.right > box.left && r.left < box.right;
   };
-  const cardVisible = (el: HTMLElement): boolean => {
+  const elementVisible = (el: HTMLElement, container: HTMLElement | null | undefined): boolean => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
     if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
     if (root !== undefined && !visibleIn(el, root.getBoundingClientRect())) return false;
-    const col = el.closest<HTMLElement>(".column-scroll");
-    return col === null || visibleIn(el, col.getBoundingClientRect());
+    return container === null || container === undefined || visibleIn(el, container.getBoundingClientRect());
   };
-  // When a peek closes after a layout switch (or when its trigger unmounted),
-  // scroll and restore focus to the matching row/card if visible, else the active layout control.
+  // When a peek closes, reveal a clipped matching row/card or restore focus
+  // to the matching row/card after a layout switch, else the active layout control.
   createEffect(
     on(
       open,
@@ -883,12 +825,26 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         if (current !== null || before === null || before === undefined) return;
         const meta = openMeta;
         openMeta = null;
+        const id = meta?.id ?? resolveItemId(before.entry, before.number);
+        openedItem = null;
         if (meta?.layout !== "peek") return;
-        const id = meta.id ?? resolveItemId(before.entry, before.number);
         queueMicrotask(() =>
           queueMicrotask(() => {
             if (open() !== null) return;
             const active = document.activeElement;
+            const matchingActive =
+              id !== undefined &&
+              active instanceof HTMLElement &&
+              active.dataset.task === id &&
+              root?.contains(active) === true;
+            if (matchingActive) {
+              const scroller = listView() ? active.closest<HTMLElement>(".board-list") : active.closest<HTMLElement>(".column-scroll");
+              if (!elementVisible(active, scroller)) {
+                active.scrollIntoView({ block: "nearest", inline: "nearest" });
+                if (!elementVisible(active, scroller)) focusLayoutControl();
+              }
+              return;
+            }
             if (active !== null && active !== document.body && active !== root) return;
             if (listView()) {
               if (id !== undefined && listApi?.focusItem(id)) return;
@@ -897,7 +853,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
               const card = id !== undefined ? root?.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`) : null;
               if (card?.isConnected) {
                 card.scrollIntoView({ block: "nearest", inline: "nearest" });
-                if (cardVisible(card)) {
+                if (elementVisible(card, card.closest<HTMLElement>(".column-scroll"))) {
                   card.focus({ preventScroll: true });
                   return;
                 }
@@ -947,29 +903,31 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         connection={conn()}
       />
       <div class="toolbar" inert={pageOpen()}>
-        <div class="view-toggle" ref={layoutToggle} role="group" aria-label="Board layout" data-testid="view-toggle">
-          {[false, true].map((next) => {
-            const pressed = () => next === listView();
-            return (
-              <button
-                type="button"
-                class="ui-button"
-                data-size="sm"
-                data-variant={pressed() ? "secondary" : "ghost"}
-                disabled={!!dragging()}
-                aria-disabled={!!dragging()}
-                aria-pressed={pressed()}
-                aria-keyshortcuts={pressed() ? undefined : layoutKey}
-                onPointerEnter={next ? GroupedList.preload : undefined}
-                onFocus={next ? GroupedList.preload : undefined}
-                onClick={() => changeLayout(next)}
-              >
-                {next ? "List" : "Board"}
-                <Show when={!pressed()}><kbd class="ui-button-shortcut" aria-hidden="true">{keyLabel(layoutKey)}</kbd></Show>
-              </button>
-            );
-          })}
-        </div>
+        <Show when={serverOrder}>
+          <div class="view-toggle" ref={layoutToggle} role="group" aria-label="Board layout" data-testid="view-toggle">
+            {[false, true].map((next) => {
+              const pressed = () => next === listView();
+              return (
+                <button
+                  type="button"
+                  class="ui-button"
+                  data-size="sm"
+                  data-variant={pressed() ? "secondary" : "ghost"}
+                  disabled={!!dragging()}
+                  aria-disabled={!!dragging()}
+                  aria-pressed={pressed()}
+                  aria-keyshortcuts={pressed() ? undefined : layoutKey}
+                  onPointerEnter={next ? GroupedList.preload : undefined}
+                  onFocus={next ? GroupedList.preload : undefined}
+                  onClick={() => changeLayout(next)}
+                >
+                  {next ? "List" : "Board"}
+                  <Show when={!pressed()}><kbd class="ui-button-shortcut" aria-hidden="true">{keyLabel(layoutKey)}</kbd></Show>
+                </button>
+              );
+            })}
+          </div>
+        </Show>
         <div class="board-search">
           <SearchField label="Search tasks" placeholder="Search tasks" shortcut="/" value={query()} onInput={setQuery} onEnter={() => setPaletteOpen(true)} testid="board-search" ref={(el) => (searchField = el)} />
         </div>
@@ -1038,15 +996,17 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       </Show>
       <main ref={root} class="board unified" data-testid="unified" data-kind="task" data-boards={included().length} inert={pageOpen()}>
         <Show
-          when={listView()}
+          when={serverOrder && listView()}
           fallback={
             <For each={categories}>
               {(model) => (
                 <UnifiedColumn
                   model={model}
+                  boards={included}
                   filtering={filtering}
                   dragging={dragging}
                   entryOf={entryOf}
+                  loadMore={(manual) => loadServerPage(model.category, manual)}
                 />
               )}
             </For>
@@ -1101,23 +1061,16 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
             }}
             footer={(group) => {
               const cat = categoryByName.get(group.id as Category);
-              if (cat === undefined) return null;
-              createEffect(() => {
-                if (cat.server() !== null) return;
-                cat.more();
-                for (const { board, status } of fallbackRetryTargets(included(), cat.category)) {
-                  void (board as Entry).controller.loadMore(status.id);
-                }
-              });
+              const col = (): ServerColumn | null => cat?.server() ?? null;
               return (
-                <Show when={cat.hasMore()}>
-                  <Show when={cat.pageFailed()}>
+                <Show when={col() !== null && serverHasMore(col()!)}>
+                  <Show when={col()!.failed}>
                     <span class="column-error" role="alert" data-testid="page-error">
                       Could not load more tasks.
                     </span>
                   </Show>
-                  <Button size="sm" variant="ghost" class="list-more" busy={cat.loading()} onClick={() => cat.loadNext(true)}>
-                    {cat.loading() ? "Loading…" : cat.pageFailed() ? "Retry" : "Load more"}
+                  <Button size="sm" variant="ghost" class="list-more" busy={col()!.loading} onClick={() => loadServerPage(group.id as Category, true)}>
+                    {col()!.loading ? "Loading…" : col()!.failed ? "Retry" : "Load more"}
                   </Button>
                 </Show>
               );
@@ -1199,35 +1152,70 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   );
 }
 
-/** One workflow category's shared data, counts and paging across Unified Board and List. */
+/** One workflow category's shared data, counts and server paging across Unified Board and List. */
 interface UnifiedCategoryModel {
   category: Category;
   title: string;
   entries: () => readonly UnifiedEntry[];
   rowOrder: () => { rows: readonly string[] };
   ids: () => readonly string[];
-  loaded: () => number;
   total: () => number;
-  more: () => Array<{ board: UnifiedBoard; status: { id: string } }>;
-  hasMore: () => boolean;
-  loading: () => boolean;
-  pageFailed: () => boolean;
   server: () => ServerColumn | null;
-  loadNext: (manual: boolean) => void;
 }
 
 /** A windowed category column: the merged cards of every included board. */
 function UnifiedColumn(props: {
   model: UnifiedCategoryModel;
+  boards: () => readonly Entry[];
   filtering: () => boolean;
   dragging: () => string | null;
   entryOf: (task: string) => Entry | undefined;
+  loadMore: (manual: boolean) => void;
 }): JSX.Element {
   const { model } = props;
   let scroll: HTMLDivElement | undefined;
   const [top, setTop] = createSignal(0);
   const [height, setHeight] = createSignal(800);
   const entryById = createMemo(() => new Map(model.entries().map((entry) => [entry.id, entry.board as Entry])));
+  const loaded = (): number => {
+    let sum = 0;
+    for (const board of props.boards()) {
+      board.view.board();
+      for (const status of board.store.statuses()) {
+        if (status.category !== model.category) continue;
+        board.view.column(status.id);
+        sum += board.store.columnIds(status.id).length;
+      }
+    }
+    return sum;
+  };
+  const more = (): Array<{ board: UnifiedBoard; status: { id: string } }> => {
+    for (const board of props.boards()) {
+      board.view.board();
+      for (const status of board.store.statuses()) board.view.column(status.id);
+    }
+    return statusesWithMore(props.boards(), model.category);
+  };
+  const failedPages = (): Array<{ entry: Entry; status: string }> => {
+    const out: Array<{ entry: Entry; status: string }> = [];
+    for (const board of props.boards()) {
+      board.view.board();
+      for (const status of board.store.statuses()) {
+        if (status.category !== model.category) continue;
+        board.view.column(status.id);
+        if (board.store.pageError(status.id)) out.push({ entry: board, status: status.id });
+      }
+    }
+    return out;
+  };
+  const hasMore = (): boolean => {
+    const col = model.server();
+    return col === null ? more().length > 0 : serverHasMore(col);
+  };
+  const pageFailed = (): boolean => {
+    const col = model.server();
+    return col === null ? failedPages().length > 0 : col.failed;
+  };
   const range = createMemo(() => {
     const n = model.ids().length;
     const start = Math.max(0, Math.floor(top() / ROW) - OVERSCAN);
@@ -1258,9 +1246,15 @@ function UnifiedColumn(props: {
   createEffect(() => {
     const { end } = range();
     if (end + PREFETCH < model.ids().length) return;
-    if (!model.hasMore()) return;
-    if (model.server() !== null && (model.loading() || model.pageFailed())) return;
-    model.loadNext(false);
+    const col = model.server();
+    if (col !== null) {
+      if (serverHasMore(col) && !col.loading && !col.failed) props.loadMore(false);
+      return;
+    }
+    for (const { board, status } of more()) {
+      const entry = board as Entry;
+      if (!entry.store.isLoading(status.id)) void entry.controller.loadMore(status.id);
+    }
   });
   onMount(() => {
     if (!scroll) return;
@@ -1292,29 +1286,32 @@ function UnifiedColumn(props: {
         <span class="column-total" data-total={model.total()} data-shown={props.filtering() ? model.ids().length : undefined}>
           {props.filtering() ? `${model.ids().length}/${model.total()}` : model.total()}
         </span>
-        <Show when={model.server() === null && model.more().length > 0}>
+        <Show when={model.server() === null && more().length > 0}>
           {/* An older daemon: each board pages its own statuses, so the order covers what is loaded so far. */}
           <span class="column-partial muted" data-testid="column-partial" title="More load as you scroll; they take their place in the order">
-            Ordered among {model.loaded()} loaded of {model.total()}
+            Ordered among {loaded()} loaded of {model.total()}
           </span>
         </Show>
       </header>
       <div class="column-scroll" data-scroll ref={scroll} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
-        <div class="column-space" data-space style={{ height: `${(model.ids().length + (model.hasMore() ? 1 : 0)) * ROW}px` }}>
+        <div class="column-space" data-space style={{ height: `${(model.ids().length + (hasMore() ? 1 : 0)) * ROW}px` }}>
           <For each={visible()}>
             {(task, i) => (
               <Show when={entryById().get(task)}>{(entry) => <Card id={task} top={rowOf(i()) * ROW} ctx={entry().ctx} />}</Show>
             )}
           </For>
-          <Show when={model.hasMore()}>
+          <Show when={hasMore()}>
             <div class="column-more" style={{ transform: `translateY(${model.ids().length * ROW}px)` }}>
-              <Show when={model.pageFailed()} fallback="Loading…">
+              <Show when={pageFailed()} fallback="Loading…">
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more tasks.{" "}
                   <button
                     type="button"
                     class="retry"
-                    onClick={() => model.loadNext(true)}
+                    onClick={() => {
+                      if (model.server() !== null) props.loadMore(true);
+                      else for (const { entry, status } of failedPages()) void entry.controller.loadMore(status, true);
+                    }}
                   >
                     Retry
                   </button>
@@ -1322,7 +1319,7 @@ function UnifiedColumn(props: {
               </Show>
             </div>
           </Show>
-          <Show when={model.ids().length === 0 && !model.hasMore()}>
+          <Show when={model.ids().length === 0 && !hasMore()}>
             <p class="column-empty muted">{props.filtering() ? "No matches" : "No tasks"}</p>
           </Show>
         </div>
