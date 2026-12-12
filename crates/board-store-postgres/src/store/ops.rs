@@ -941,6 +941,7 @@ pub(crate) fn lookup_idempotency(
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(board_store::StoredResult {
+        erasure: None,
         value: decode(col(&row, 2)?)?,
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: None,

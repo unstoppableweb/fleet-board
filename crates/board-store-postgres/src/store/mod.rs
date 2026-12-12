@@ -361,7 +361,9 @@ impl PgStore {
         let outcome = receive
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
+        // No delete exists in this backend yet, so no write has an erasure.
         Ok(Written {
+            erasure: None,
             value: serde_json::from_value(outcome.value).map_err(db::json_error)?,
             events: outcome.events,
             cursor: outcome.cursor,
