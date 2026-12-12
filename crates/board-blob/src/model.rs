@@ -499,7 +499,7 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            .map_err(|_| fixed_unavailable("the backup directory could not be created"))?;
     }
     let create_path = destination.clone();
     let (file, mut cleanup) = tokio::task::spawn_blocking(move || {
@@ -514,19 +514,20 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
         Ok::<_, BlobError>((file, DestinationGuard::new(create_path)))
     })
     .await
-    .map_err(|error| BlobError::Internal(error.to_string()))??;
+    .map_err(|_| BlobError::Internal("the backup copy task failed".to_owned()))??;
     let mut file = tokio::fs::File::from_std(file);
     let mut reader = object.reader;
     let mut copied = 0_u64;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
+        // Error text stays fixed: an I/O error can carry a path or a body.
         let read = reader.read(&mut buffer).await.map_err(|error| {
             // A backend reports bytes that do not match the blob as invalid data.
             if error.kind() == std::io::ErrorKind::InvalidData {
-                BlobError::Corrupt(error.to_string())
+                BlobError::Corrupt("the blob read returned bytes that do not match".to_owned())
             } else {
-                BlobError::Unavailable(error.to_string())
+                fixed_unavailable("the blob read failed")
             }
         })?;
         if read == 0 {
@@ -537,7 +538,7 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
         })?;
         file.write_all(&buffer[..read])
             .await
-            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            .map_err(|_| fixed_unavailable("the backup copy write failed"))?;
         hasher.update(&buffer[..read]);
     }
     if copied != object.size {
@@ -552,7 +553,7 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
     }
     file.sync_all()
         .await
-        .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        .map_err(|_| fixed_unavailable("the backup copy sync failed"))?;
     cleanup.disarm();
     Ok(copied)
 }
@@ -575,8 +576,12 @@ fn map_copy_io(error: std::io::Error) -> BlobError {
     if error.kind() == std::io::ErrorKind::NotFound {
         BlobError::NotFound
     } else {
-        BlobError::Unavailable(error.to_string())
+        fixed_unavailable("the backup copy could not be created")
     }
+}
+
+fn fixed_unavailable(message: &str) -> BlobError {
+    BlobError::Unavailable(message.to_owned())
 }
 
 pub(crate) fn copy_destination(key: &BlobKey, dest_root: &std::path::Path) -> std::path::PathBuf {
@@ -608,7 +613,96 @@ impl Drop for DestinationGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::WorkspaceId;
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use super::{
+        BlobError, BlobKey, BlobObject, BlobRef, BlobStat, BlobStore, Staged, WorkspaceId,
+        copy_to_dir_streaming,
+    };
+
+    /// A store whose reads fail with the given error kind and a marker text.
+    #[derive(Debug)]
+    struct Failing(io::ErrorKind);
+
+    impl tokio::io::AsyncRead for Failing {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(self.0, "MARKER-7f3a")))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for Failing {
+        async fn get(&self, _: &BlobKey) -> Result<BlobObject, BlobError> {
+            let reader = Box::pin(Failing(self.0));
+            Ok(BlobObject { size: 1, reader })
+        }
+
+        async fn stage(
+            &self,
+            _: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            _: u64,
+        ) -> Result<Staged, BlobError> {
+            unreachable!()
+        }
+
+        async fn publish(&self, _: Staged) -> Result<BlobRef, BlobError> {
+            unreachable!()
+        }
+
+        async fn discard(&self, _: Staged) {}
+
+        async fn stat(&self, _: &BlobKey) -> Result<BlobStat, BlobError> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _: &BlobKey) -> Result<(), BlobError> {
+            unreachable!()
+        }
+
+        async fn list(&self, _: Option<&BlobKey>, _: u32) -> Result<Vec<BlobKey>, BlobError> {
+            unreachable!()
+        }
+
+        async fn presign_get(
+            &self,
+            _: &BlobKey,
+            _: std::time::Duration,
+        ) -> Result<Option<url::Url>, BlobError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_errors_carry_fixed_text_and_keep_their_class() {
+        let key: BlobKey = format!("sha256/{}", "a".repeat(64)).parse().expect("key");
+        let directory = tempfile::tempdir().expect("directory");
+        for (kind, corrupt) in [
+            (io::ErrorKind::InvalidData, true),
+            (io::ErrorKind::Other, false),
+        ] {
+            let copied = Box::pin(copy_to_dir_streaming(
+                &Failing(kind),
+                &key,
+                directory.path(),
+            ))
+            .await;
+            let text = format!("{copied:?}");
+            assert_eq!(
+                matches!(copied, Err(BlobError::Corrupt(_))),
+                corrupt,
+                "{text}"
+            );
+            assert!(copied.is_err() && !text.contains("MARKER"), "{text}");
+        }
+    }
 
     #[test]
     fn workspace_id_accepts_only_safe_ascii_identifiers() {
