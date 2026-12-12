@@ -1684,6 +1684,31 @@ Byte counts accept `K`, `M`, or `G` suffixes for binary multiples. An invalid
 limit prevents startup. Lower limits do not change existing pages. This route
 does not supply a CLI command, UI, or import or export surface.
 
+### Wiki read transport
+
+The `wiki.read` feature announces two routes on both listeners. They require
+an agent token. They follow the local task read rule: a registered agent can
+read a vault without board membership. Hosted agents must be board members.
+The Store checks credentials, expiry, and board access in the same snapshot
+as the read. For a hosted non-member, both routes return the same response
+as they return for an unknown board.
+
+- `POST /api/v1/wiki/read` takes `X-Board-Wiki-Board` and
+  `X-Board-Wiki-Path` with an empty body. Use the same header validation,
+  single percent decoding, and 8,192-byte metadata cap as the write route.
+  Success returns `id`, `path`, `revision`, and `markdown` in `result`.
+  An unknown or inaccessible page returns `wiki page not found`.
+- `GET /api/v1/wiki/pages?board=<board-id>` takes an optional `limit` and
+  `after`. Results contain `items` with `id`, `path`, and `revision`, a
+  snapshot `cursor`, and `next` when more pages exist. Pass `next` as `after`
+  to continue in exact path order. The `next` value is scoped to its board and
+  contains a page ID.
+
+The read route allows six JSON bytes per Markdown or metadata byte, plus
+1,024 bytes for the JSON envelope. Its bound uses the 2 MiB maximum so a
+lower write limit does not stop reads of existing pages. The HTTP guard
+checks the credential again before it sends the assembled response.
+
 ### Attachment transport and blob I/O
 
 - **I/O rule.** Outbound I/O (network calls, spawned processes) happens only in

@@ -36,7 +36,8 @@ use board_core::{
 mod inbox;
 pub use inbox::*;
 mod wiki;
-pub use wiki::{WikiPage, WikiPageHead, WikiRevision};
+pub use board_core::wiki::{WikiPage, WikiPageHead};
+pub use wiki::WikiRevision;
 
 pub mod commit_note;
 #[cfg(feature = "conformance")]
@@ -2005,9 +2006,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Reads current Markdown by exact path in one board vault. Check the
     /// credential and current board read access in the same snapshot before
-    /// returning the page. Local task reads do not require membership. Check
-    /// expiry against trusted time sampled after acquiring the reader, no
-    /// earlier than the request timestamp `now`.
+    /// returning the page. Local task reads do not require membership. When
+    /// administrator grants are required, check membership in that same
+    /// snapshot and return not found for a hidden board. Check expiry against
+    /// trusted time sampled after acquiring the reader, no earlier than `now`.
     async fn read_wiki_page(
         &self,
         actor: &ActorRef,
@@ -2019,9 +2021,22 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(wiki::unavailable())
     }
 
+    /// Lists page metadata in exact path order with the same access check as
+    /// [`Store::read_wiki_page`]. The page token is scoped to the board.
+    async fn list_wiki_pages(
+        &self,
+        actor: &ActorRef,
+        board: BoardId,
+        page: PageRequest,
+        now: Timestamp,
+    ) -> Result<Page<WikiPageHead>, StoreError> {
+        let _ = (actor, board, page, now);
+        Err(wiki::unavailable())
+    }
+
     /// Reads the retained prior revisions, newest first, excluding current text.
-    /// Apply the same read check as [`Store::read_wiki_page`] before returning
-    /// text or counts. The page id must belong to the selected board.
+    /// Check the credential and board access in the same snapshot before
+    /// returning text or counts. The page id must belong to the selected board.
     async fn list_wiki_revisions(
         &self,
         actor: &ActorRef,

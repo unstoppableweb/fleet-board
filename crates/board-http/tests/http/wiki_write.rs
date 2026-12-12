@@ -16,6 +16,15 @@ const PAGE: &str = "X-Board-Wiki-Page";
 const REVISION: &str = "X-Board-Wiki-Expected-Revision";
 const KEY: &str = "X-Board-Idempotency-Key";
 
+fn read(board: &str, path: &str) -> Builder {
+    Request::builder()
+        .method("POST")
+        .uri("/api/v1/wiki/read")
+        .header("Host", "localhost")
+        .header(BOARD, board)
+        .header(PAGE_PATH, path)
+}
+
 fn write(board: &str, operation: &str) -> Builder {
     Request::builder()
         .method("POST")
@@ -82,6 +91,162 @@ async fn refuse(
     assert_eq!(error["ok"], false);
     assert_eq!(harness.board.store().head().await?, head);
     Ok(error)
+}
+
+#[tokio::test]
+async fn wiki_reads_use_registered_agent_access_and_isolate_vaults() -> TestResult {
+    let harness = Harness::start().await?;
+    let board = create_board(&harness, "wiki-read").await?;
+    let other = create_board(&harness, "wiki-read-other").await?;
+    let path = "caf%C3%A9%252Fnotes.md";
+    let created = send_write(&harness, create(&board, path), b"wiki note").await?;
+    send_write(&harness, create(&board, "z.md"), b"other note").await?;
+    let (status, registered) = harness
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"wiki-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let token = registered["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?;
+    let bearer = format!("Bearer {token}");
+    let request = |board, path| read(board, path).header("Authorization", &bearer);
+    let empty = || Full::new(Bytes::new());
+    let list = |board: &str| format!("/api/v1/wiki/pages?board={board}&limit=1");
+    for unauthenticated in [read(&board, path).body(empty())?, get(&list(&board))?] {
+        reply(
+            harness.uds_raw(unauthenticated).await?,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await?;
+    }
+    let read = reply(
+        harness.uds(request(&board, path).body(empty())?).await?,
+        StatusCode::OK,
+    )
+    .await?;
+    let id = &created["result"]["id"];
+    let metadata = json!({"id": id, "path": "café%2Fnotes.md", "revision": 1});
+    assert_eq!(
+        read["result"],
+        json!({"id": id, "path": "café%2Fnotes.md", "revision": 1, "markdown": "wiki note"})
+    );
+    let mut list_request = get(&list(&board))?;
+    list_request
+        .headers_mut()
+        .insert("Authorization", bearer.parse()?);
+    let listed = reply(harness.uds(list_request).await?, StatusCode::OK).await?;
+    assert_eq!(listed["result"]["items"], json!([metadata]));
+    let next = listed["result"]["next"]
+        .as_str()
+        .ok_or("missing next page")?;
+    let mut next_request = get(&format!(
+        "{}&after={}",
+        list(&board),
+        next.replace('"', "%22")
+    ))?;
+    next_request
+        .headers_mut()
+        .insert("Authorization", bearer.parse()?);
+    let last = reply(harness.uds(next_request).await?, StatusCode::OK).await?;
+    assert_eq!(last["result"]["items"][0]["path"], "z.md");
+    assert!(last["result"].get("next").is_none());
+    let absent = reply(
+        harness
+            .uds(request(&board, "missing.md").body(empty())?)
+            .await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    let elsewhere = reply(
+        harness.uds(request(&other, path).body(empty())?).await?,
+        StatusCode::NOT_FOUND,
+    )
+    .await?;
+    assert_eq!(absent, elsewhere);
+    assert_eq!(absent["error"]["message"], "wiki page not found");
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn hosted_wiki_reads_require_board_membership() -> TestResult {
+    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let board = fixture_id(
+        &harness.create_fixture_board("hosted-wiki-reads").await?,
+        "board",
+    )?;
+    let (agent, token) = harness.fixture_agent("wiki-reader").await?;
+    let bearer = format!("Bearer {token}");
+    harness
+        .fixture_membership("add_member", &board, &agent)
+        .await?;
+    send_write(
+        &harness,
+        create(&board, "page.md").header("Authorization", &bearer),
+        b"page body",
+    )
+    .await?;
+    let missing_board = board_core::BoardId::new().to_string();
+    for (target, status) in [
+        (&board, StatusCode::OK),
+        (&missing_board, StatusCode::NOT_FOUND),
+        (&board, StatusCode::NOT_FOUND),
+    ] {
+        if target == &missing_board {
+            harness
+                .fixture_membership("remove_member", &board, &agent)
+                .await?;
+        }
+        let read_request = read(target, "page.md")
+            .header("Authorization", &bearer)
+            .body(Full::new(Bytes::new()))?;
+        let mut list_request = get(&format!("/api/v1/wiki/pages?board={target}"))?;
+        list_request
+            .headers_mut()
+            .insert("Authorization", bearer.parse()?);
+        let read_result = reply(harness.uds(read_request).await?, status).await?;
+        let list_result = reply(harness.uds(list_request).await?, status).await?;
+        if status == StatusCode::NOT_FOUND {
+            assert_eq!(
+                read_result,
+                json!({"ok":false,"error":{"code":"not_found","message":"wiki page not found","retryable":false}})
+            );
+            assert_eq!(
+                list_result,
+                json!({"ok":false,"error":{"code":"not_found","message":"board not found","retryable":false}})
+            );
+        } else {
+            assert_eq!(read_result["result"]["markdown"], "page body");
+            assert_eq!(list_result["result"]["items"][0]["path"], "page.md");
+        }
+    }
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn wiki_read_checks_the_credential_before_sending_markdown() -> TestResult {
+    let (harness, gate) = start_reply_gated(1024).await?;
+    let board = create_board(&harness, "wiki-read-revoked").await?;
+    send_write(&harness, create(&board, "note.md"), b"wiki note").await?;
+    let request = read(&board, "note.md").body(Full::new(Bytes::new()))?;
+    let (held, release) = gate.hold_next_guard();
+    let rotate = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let (status, _) = harness
+            .rpc(json!({"method":"rotate_agent_token","params":{}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (response, rotated) = tokio::join!(harness.uds(request), rotate);
+    rotated?;
+    let denied = reply(response?, StatusCode::UNAUTHORIZED).await?;
+    assert!(denied.get("result").is_none());
+    harness.finish().await
 }
 
 #[tokio::test]

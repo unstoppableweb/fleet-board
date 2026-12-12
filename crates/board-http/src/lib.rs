@@ -401,6 +401,8 @@ fn router_with(
         .route(PATH_HELLO, get(hello))
         .route(PATH_RPC, post(rpc))
         .route(board_protocol::wiki::PATH_WIKI_WRITE, post(wiki::write))
+        .route(board_protocol::wiki::PATH_WIKI_READ, post(wiki::read))
+        .route(board_protocol::wiki::PATH_WIKI_PAGES, get(wiki::list))
         .route(PATH_ATTACHMENTS, put(upload_attachment))
         .route(PATH_ATTACHMENT_CONTENT, get(download_attachment))
         .route(PATH_EVENTS, get(events))

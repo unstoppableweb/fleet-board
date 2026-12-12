@@ -205,6 +205,8 @@ pub mod feature {
     pub const ATTACHMENTS: &str = "attachments";
     /// The raw Markdown wiki write route is available.
     pub const WIKI_WRITE: &str = "wiki.write";
+    /// The wiki read and list routes are available.
+    pub const WIKI_READ: &str = "wiki.read";
     /// `get_unified_column` lists one status category's tasks across boards
     /// in priority, board, status and rank order, keyset-paged.
     pub const BOARD_UNIFIED_COLUMN: &str = "board.unified_column";
@@ -416,6 +418,7 @@ impl Manifest {
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
                 feature::WIKI_WRITE,
+                feature::WIKI_READ,
                 feature::DELIVERY_RECOVERY,
                 feature::DELIVERY_SUMMARY,
                 feature::ITEM_OWNER_ACTIVITY,

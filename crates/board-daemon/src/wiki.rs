@@ -1,6 +1,8 @@
 use board_core::{
-    BoardId, BoardRef, ConflictReason, Fingerprint, IdempotencyKey, Surface, Timestamp, WikiPath,
+    BoardId, BoardRef, ConflictReason, Fingerprint, IdempotencyKey, Page, PageRequest, Surface,
+    Timestamp, WikiPath,
     id::WikiPageId,
+    wiki::{WikiPage, WikiPageHead},
 };
 use board_protocol::{ApiError, wiki::WikiWriteResult};
 use board_store::{Idempotency, StoreError, WriteCtx, write_scope};
@@ -19,6 +21,38 @@ pub enum WikiWriteTarget {
 }
 
 impl Board {
+    /// Reads a page under the local or hosted board read rule.
+    pub async fn read_wiki(
+        &self,
+        auth: &Authenticated,
+        board: BoardId,
+        path: &WikiPath,
+    ) -> Result<WikiPage, ApiError> {
+        self.store()
+            .read_wiki_page(&auth.actor(), board, path, Timestamp::now())
+            .await
+            .map(|snapshot| snapshot.value)
+            .map_err(|error| match error {
+                StoreError::NotFound { .. } | StoreError::Forbidden(_) => {
+                    ApiError::not_found("wiki page not found")
+                }
+                error => map_store_error(error),
+            })
+    }
+
+    /// Lists metadata under the same access rule as [`Self::read_wiki`].
+    pub async fn list_wiki(
+        &self,
+        auth: &Authenticated,
+        board: BoardId,
+        page: PageRequest,
+    ) -> Result<Page<WikiPageHead>, ApiError> {
+        self.store()
+            .list_wiki_pages(&auth.actor(), board, page, Timestamp::now())
+            .await
+            .map_err(map_store_error)
+    }
+
     /// Writes raw Markdown after transport validation. The Store checks access,
     /// the revision, and any retry key in the same transaction as the edit.
     pub async fn write_wiki(
