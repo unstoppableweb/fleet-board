@@ -173,8 +173,12 @@ pub(crate) fn list(
     item: ItemId,
     comment: Option<CommentId>,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Attachment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    let detail: ItemDetail = db::one(conn, "items", item, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, detail.card.board_id, member)?;
+    }
     if let Some(comment) = comment {
         let owning_item: Option<String> = conn
             .query_row(

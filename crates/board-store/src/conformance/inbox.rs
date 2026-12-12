@@ -503,8 +503,15 @@ pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
         );
     }
     assert_eq!(second_reply.author.id, second_id);
+    let outsider = context_as(store.as_ref(), "thread-outsider", 120).await?;
+    assert!(matches!(
+        store
+            .list_thread_for_member(root.id, PageRequest::first(), actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "comment" })
+    ));
     let thread_first = store
-        .list_thread(root.id, PageRequest::new(Some(1), None)?)
+        .list_thread_for_member(root.id, PageRequest::new(Some(1), None)?, root_id)
         .await?;
     assert_eq!(thread_first.items.len(), 1);
     assert_eq!(thread_first.items[0].id, first_reply.value.comment.id);
@@ -3458,6 +3465,12 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
     let item = make_item(&store, board.id, None, "Reactivate wait", 500)
         .await?
         .item;
+    assert!(matches!(
+        store
+            .get_wait_for_member(&board_core::ItemRef::Id(item.id), None, actor_id(&other)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
     for member in [&asker, &target, &other] {
         store.join_board(member, board.id).await?;
     }
@@ -3490,7 +3503,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         .wait_id
         .ok_or_else(|| StoreError::Internal("structured wait has no id".into()))?;
     let active = store
-        .get_wait(item.id)
+        .get_wait_for_member(&board_core::ItemRef::Id(item.id), None, asker_id)
         .await?
         .wait
         .ok_or_else(|| StoreError::Internal("no active wait".into()))?;

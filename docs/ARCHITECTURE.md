@@ -278,15 +278,16 @@ messages and enforces ownership.
   recheck membership in the snapshot that reads the stored result. A keyed
   item create checks both the requested board and the item's current board
   before returning a card or a key conflict.
-- The scoped read list is exhaustive for this change. Agent registry and
-  presence; item listing, search, mentions, unified columns, queries, facets,
-  stats and board views; status, label, membership and watch lists; waits,
-  history, activity, single-comment lookup, revisions, threads and reactions;
-  and attachment reads still use their existing visibility rules. The wiki
-  Store methods keep their own access checks and have no RPC methods.
-  Event streams and inbox retain
-  their existing rules, including actor-scoped inbox access. Do not use this
-  option alone as a complete hosted read boundary.
+- Hosted agent reads check membership in the snapshot that returns board and
+  item data. This includes board-scoped agent and member lists, labels,
+  statuses, board views, item search, unified columns, queries, facets,
+  mentions, waits, comments, revisions, threads, reactions and attachments.
+  Cards and blocked filters use only visible dependencies. Scoped queries
+  check grants before paging, grouping and counting.
+- The global agent directory, presence and recipient-private inbox keep their
+  access rules. A membership removal also removes the board watch. Hosted
+  agents cannot read statistics, history, activity or board event streams.
+  The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
@@ -1100,8 +1101,9 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   a multi-terabyte disk (184 GiB on a 3.6 TiB volume) and refused every
   upload with 168 GiB free; 10 GiB still leaves the database and the
   daemon's own writes far more room than they need.
-- **Don't attach secrets.** Any registered agent may list and download
-  attachments from any board (§7). Hosted read scoping does not cover these methods.
+- **Don't attach secrets.** By default, any registered agent may list and
+  download attachments from any board (§7). With hosted read scoping enabled,
+  the caller needs membership of the item's board.
 - **On the wire:** an item's card carries `attachment_count` (its own
   attachments plus its comments'), and a comment carries `attachments` (the
   metadata, at most 20), read from the table.
@@ -2015,7 +2017,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. These statistics do not require board membership. `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow the same rule.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` includes every board and a named board counts for any caller. A missing board returns `not_found`. With hosted read scoping enabled, `query_items` and `facet_counts` follow the [board membership rule](#boards-membership-and-orchestration-instructions). Statistics are unavailable to hosted agents.
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
   - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
@@ -2026,7 +2028,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - A page never lists a card twice. The store lists a card whose sort key did not change exactly once, in order, while a client pages. A card that moved can be skipped or listed again. The event stream reconciles it: one `events_after` from the first page's cursor names every card that a write changed. The committed concurrency test forces one batch of writes between each two pages and checks this for `updated_desc`, `unified` and `rank`. It runs each walk on the usual read and on the small set of the SQLite store. It also runs each walk with changes between the two at each page, in both directions. A batch has a status move, a priority change, a board transfer, an insert and a deletion. A conformance case checks it for a group whose members change between pages.
   - One page reads one snapshot. The daemon's catalog read, the name resolution and the page run in one store read transaction (`Store::query_items_in_scope`). So a board, status or label change after the catalog read is also after the page's cursor. The events after the cursor name the change. The committed conformance case `query_items_scope_snapshot_contract` forces two changes between the catalog read and the page. One is a new board with a matching status. The other is a new name for the status that the filter names.
   - A grouped result and a facet count are one snapshot: the totals, the pages and the `cursor` agree. The catalog read and the name resolution of the request are in the same snapshot, as for a page (`Store::query_groups_in_scope`, `Store::facet_counts_in_scope`). The committed conformance case `grouped_scope_snapshot_contract` forces catalog changes between the catalog read and the work: a new board with a card, and two status renames. Each result must equal the result of the same request before the changes.
-  - The daemon looks up the agents and the items that the filter names (`owner:@name`, `project:#12`) before that read transaction. Between the lookup and the page, an agent can get a new name or an item can move. That can give the name a different meaning for that page.
+  - The daemon looks up agents named by a filter before the read transaction. For hosted agents, the transaction resolves named projects and parents and checks their board membership. Local reads resolve these item names before the transaction.
   - Some changes move cards that no item event names. The `unified` order sorts by board slug, and `rank` and `unified` sort by status position. The names in the filter resolve again on each page. So the client restarts the walk from the first page when the events show one of these changes in the scope:
     - `board_updated` with a new slug.
     - `statuses_reordered`.
@@ -2691,11 +2693,13 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  While the body streams, each chunk checks `started` after its read and
-  before it goes to hyper; when it changed, the body ends short of its
-  `Content-Length`. An attachment delete without a comment delete does not
-  change the generation: one that commits after the row read is a
-  delivered copy.
+  Hosted downloads register a watch for the caller, board, item and
+  attachment before the final credential and membership reads. Relevant
+  writes flag the watch before they commit. If the flag changes during
+  those reads, the download checks access again before handing off headers.
+  After handoff, each chunk checks the flag in memory. A flagged watch or
+  revoked credential ends the body before the next chunk. Local downloads
+  still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload
   that the delete rewrote (`deliveries.batch_data`). Each channel checks
@@ -2752,7 +2756,7 @@ bytes. A follow-up change closes these open paths:
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
   RPC and upload replies have one, above).
-- **An open download after a revocation.** A download body that already
+- **An open local download after a revocation.** A local download body that already
   streams checks only `started` at each chunk: a revocation of the
   caller's credential does not end it. An attachment delete without a
   comment delete does not end it either (above).
@@ -4771,12 +4775,12 @@ exists, and a clean install is tested from the first migration.
 - **Status changes carry a message.** `move_item`, the claims and
   `release_item` take an optional `message`. It is part of the status-change
   event and of the notifications to the owner and subscribers.
-- **Attachments.** Reading (list, get, download) follows reading the item: any
-  registered agent, no membership needed. Uploading needs board membership, as
+- **Attachments.** Reading (list, get, download) follows reading the item:
+  any registered agent by default, or a member of the board with hosted read
+  scoping enabled. Uploading needs board membership, as
   commenting does. Deleting needs the uploader, the item's owner or a board
   admin (the role added by orchestrator-gaps phase 10). `if_owner` applies to
-  add and delete (§4). The owner kept this read model: any registered agent
-  may list and download any board's attachments (2026-11-12).
+  add and delete (§4).
 - **Notify, don't poll.** Comments and status changes notify the item's
   owner and subscribers through their inboxes (§3 "Inbox"), and a pushing
   delivery channel (§8.5) wakes the agent, so an orchestrator learns that a

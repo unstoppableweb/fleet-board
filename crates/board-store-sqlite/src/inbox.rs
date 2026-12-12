@@ -687,6 +687,7 @@ pub(crate) fn prune(
         mention_notices: Vec::new(),
         replayed: false,
         checkpoint: false,
+        revoked_agents: Vec::new(),
     };
     loop {
         let mut statement = conn

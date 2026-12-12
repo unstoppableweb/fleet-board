@@ -1297,8 +1297,8 @@ fn clear_event_answers_is_idempotent() {
     assert!(plain_map.get("answers").is_none());
 }
 
-#[test]
-fn item_searches_use_their_lookup_indexes() -> TestResult {
+#[tokio::test]
+async fn item_searches_use_their_lookup_indexes() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("search-plan.db");
     let store = SqliteStore::open(&path)?;
@@ -1430,6 +1430,34 @@ fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{name} search did not use {index}: {plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "{name} search sorts: {plan}");
+    }
+    let reader = fixture_actor(&store, "title-reader", 22, 10).await?;
+    let member = reader.id().ok_or("missing reader")?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
+    scoped_fixture_board(&store, &admin, "title-private").await?;
+    for granted in [false, true] {
+        if granted {
+            store
+                .add_member(&admin, board, board_core::AgentLookup::Id(member), None)
+                .await?;
+        }
+        let plan = test_support::hosted_title_plan(&connection, member)?;
+        assert!(plan[0].contains("board_members_agent"), "{plan:?}");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH i ") && step.contains("(board_id=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN i ")),
+            "{plan:?}"
+        );
     }
     drop(store);
     Ok(())
@@ -4801,8 +4829,10 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         .query_items_in_scope(
             board_store::CatalogQuery {
                 boards: None,
+                member: None,
                 statuses: false,
                 labels: false,
+                item_names: std::collections::BTreeSet::new(),
             },
             Box::new(move |scope| {
                 Ok(board_store::FilterQuery {
@@ -5663,8 +5693,10 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     // The catalog read of each scoped read is inside the budget.
     let every_board = board_store::CatalogQuery {
         boards: None,
+        member: None,
         statuses: false,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let (seen, probe) = watch(Step::Catalog, 1, PAUSE);
     test_support::set_query_probe(&store, Some(probe));
@@ -6171,8 +6203,10 @@ async fn query_items_scope_reads_no_board_record() -> TestResult {
 
     let scoped = |boards: Option<Vec<board_core::BoardRef>>| board_store::CatalogQuery {
         boards,
+        member: None,
         statuses: true,
         labels: true,
+        item_names: std::collections::BTreeSet::new(),
     };
     let resolve = || -> board_store::ScopeResolver {
         Box::new(|scope| {
