@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show, untrack, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft, relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
 import { createBoardSlugs } from "./boardSlugs";
@@ -743,8 +743,8 @@ export function BoardView(props: {
 
   let root: HTMLElement | undefined;
   let suppressClick = false;
-  onMount(() => {
-    if (!root) return;
+  createEffect(() => {
+    if (unavailable() || !root) return;
     const detach = attachDnd({
       root,
       row: ROW,

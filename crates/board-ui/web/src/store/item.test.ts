@@ -1574,6 +1574,65 @@ describe("ItemController: reload after a gap (findings 2-4)", () => {
     expect(c.store.deleted).toBe(true);
   });
 
+  it.each(["reload", "re-pull"] as const)("blocks writes after a hosted %s returns not_found", async (read) => {
+    const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
+    const fake = reloadable(() => { throw missing; });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+
+    if (read === "reload") await expect(c.load()).rejects.toBe(missing);
+    else await expect(c.repull()).resolves.toBe(false);
+    expect(c.loadError).toBe(missing);
+    expect(c.store.deleted).toBe(false);
+    expect(c.isDisposed).toBe(false);
+    await expect(c.addComment("draft", "comment")).rejects.toThrow("the item is closed");
+    await expect(c.setPriority("high", "priority", 10)).rejects.toThrow("the item is closed");
+    expect(fake.calls.filter(({ method }) => method === "add_comment" || method === "update_item")).toEqual([]);
+    c.dispose();
+  });
+
+  it.each([
+    ["description", "reload"], ["description", "re-pull"],
+    ["title", "reload"], ["title", "re-pull"],
+  ] as const)("keeps the %s draft when a hosted %s fails during a version retry", async (field, read) => {
+    const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
+    let rejectRead = (_error: unknown): void => undefined;
+    let rejectWrite = (_error: unknown): void => undefined;
+    const fake = fakeRpc({
+      get_item: (_params, n) => n === 2
+        ? new Promise((_, reject) => (rejectRead = reject))
+        : { item: detail(3, "before"), cursor: cursor(5) },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: (_params, n) => n === 1
+        ? new Promise((_, reject) => (rejectWrite = reject))
+        : { item: card(4), cursor: cursor(6) },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+    const draft = "my draft";
+    const save = () => field === "title"
+      ? c.saveTitle(draft, c.titleBase()!)
+      : c.saveDescription(draft, c.editBase()!);
+
+    const saving = save();
+    const reloading = read === "reload" ? expect(c.load()).rejects.toBe(missing) : undefined;
+    rejectWrite(conflict("version_mismatch"));
+    await settle();
+    expect(fake.calls.filter(({ method }) => method === "get_item")).toHaveLength(2);
+    rejectRead(missing);
+    await reloading;
+    expect(await saving).toEqual({ ok: false, conflict: false, error: missing });
+    const updates = () => fake.calls.filter(({ method }) => method === "update_item").map(({ params }) => params[field]);
+    expect(updates()).toEqual([draft]);
+
+    await c.load();
+    expect(await save()).toEqual({ ok: true });
+    expect(updates()).toEqual([draft, draft]);
+    c.dispose();
+  });
+
   it("keeps the old item and its events on a transient reload failure", async () => {
     const fake = reloadable(() => {
       throw new ApiError({ code: "unavailable", message: "down", retryable: true }, 503);

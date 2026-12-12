@@ -907,7 +907,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       tap={props.tap}
                       onReload={props.onReload}
                       href={(number) => itemHash(addressBoard(), "task", number)}
-                      frozen={reloading}
+                      frozen={() => blocked() || reloading()}
+                      blocked={blocked}
                       notify={setNotice}
                     />
                   </Show>
