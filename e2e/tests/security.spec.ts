@@ -2064,13 +2064,16 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
 test("the Waiting on you view hides sensitive text in row labels", async ({ page, tokenBackstop }) => {
   const state = readState();
   const slug = BOARD_TAIL.slice(12);
+  const shown = new Shown();
+  const metadataTail = `${"e".repeat(51)}j`;
   await rpc(state, "create_board", { slug, name: "E2E split row" }).catch(() => undefined);
   const viewer = await newAgent(state, "split-row-viewer", "human");
-  const asker = await newAgent(state, "split-row-asker");
+  const asker = await newAgent(state, "split-row-asker", "agent", shown.seed(`bat_${metadataTail.slice(0, 51)}`));
   await joinBoard(state, slug, asker);
   await joinBoard(state, slug, viewer);
   const created = await createTask(state, slug, `Rotate bat_${BOARD_TAIL.slice(0, 12)}`);
   await rpc(state, "set_waiting", { item: `${slug}#${created.item.number}`, agent: viewer.agent.name, question: "Done?" }, asker);
+  await shown.install(page);
   await authorize(page, state, viewer);
   await page.goto(`${state.httpUrl}/#/waiting`);
   const rows = page.getByTestId("waiting-row");
@@ -2078,6 +2081,6 @@ test("the Waiting on you view hides sensitive text in row labels", async ({ page
   const labels = rows.locator(".waiting-row-line").first();
   expect(await labels.evaluate((el) => (el.textContent ?? "").includes(" · ")), "the split row keeps a visible boundary in its text").toBe(true);
   await expect(page.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]')).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-  expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
+  expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`, `bat_${metadataTail}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
   expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);
 });

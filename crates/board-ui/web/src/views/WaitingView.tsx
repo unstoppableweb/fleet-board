@@ -754,11 +754,12 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                           <span class="waiting-row-meta">
                             <span class="waiting-row-asker">{askedBy(row().card) === null ? "asked" : redactText(`@${askedBy(row().card)}`)}</span>
                             <Show when={questions() > 0}>
+                              {" · "}
                               <span class="waiting-row-mark">{questionCount(questions())}</span>
                             </Show>
                           </span>
                           <span class="waiting-row-age muted">
-                            <Show when={row().card.waiting_since}>{(since) => ago(since(), minuteNow())}</Show>
+                            <Show when={row().card.waiting_since}>{(since) => <> · {ago(since(), minuteNow())}</>}</Show>
                           </span>
                         </span>
                       </li>

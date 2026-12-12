@@ -89,6 +89,7 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
           {askedBy(p.item) === null ? "asked" : redactText(`@${askedBy(p.item)} asked`)}
           <Show when={p.item.waiting_since}>{(since) => <> · {ago(since(), p.now())}</>}</Show>
         </span>
+        {" · "}
         <span class="waiting-question" data-testid="waiting-question">
           {questions() !== undefined ? redactText(`${questionCount(questions()?.length ?? 0)}: ${questions()?.map((q) => q.header).join(" · ") ?? ""}`) : redactText(p.item.waiting_question ?? "")}
         </span>
