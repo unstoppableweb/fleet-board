@@ -980,9 +980,21 @@ impl DeliverySummary {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
+        let subject = if matches!(message.topic, Some(Topic::Comment | Topic::Mentioned))
+            && message
+                .reference
+                .as_ref()
+                .and_then(|reference| reference.comment)
+                .is_some()
+            && comment_notice_author(message).is_none()
+        {
+            None
+        } else {
+            message.subject.as_ref().map(|s| s.as_str().to_owned())
+        };
         Self {
             preamble: untrusted_preamble(message.sender),
-            subject: message.subject.as_ref().map(|s| s.as_str().to_owned()),
+            subject,
             body_excerpt: text[..end].to_owned(),
         }
     }
@@ -1072,6 +1084,9 @@ fn comment_notice_author(message: &Message) -> Option<String> {
     // Only the leading handle from the generated subject is delivery metadata.
     let (handle, _) = message.subject.as_ref()?.as_str().split_once(' ')?;
     let name = AgentName::parse(handle.strip_prefix('@')?).ok()?;
+    if crate::holds_token(name.as_str()) {
+        return None;
+    }
     Some(format!("@{name}"))
 }
 
@@ -1340,13 +1355,14 @@ mod tests {
         let comment_id = crate::CommentId::new();
         let mentioned_comment_id = crate::CommentId::new();
         let author = format!("@{}", "a".repeat(crate::limits::MAX_AGENT_NAME_LEN));
+        let author_subject = format!("{author} commented on atlas#7 Improve docs");
         let messages = [
             message(
                 first_id,
                 None,
                 Topic::Comment,
                 Some(comment_id),
-                &format!("{author} commented on atlas#7 Improve docs"),
+                &author_subject,
             ),
             message(
                 second_id,
@@ -1371,12 +1387,30 @@ mod tests {
             ),
         ];
         let mut payload =
-            DeliveryPayload::from_messages(sender, &messages, 5, DeliveryContent::Summary);
+            DeliveryPayload::from_messages(sender.clone(), &messages, 5, DeliveryContent::Summary);
         assert_eq!(
             serde_json::to_value(&payload).unwrap()["messages"][0]["sender_name"],
             author
         );
         assert!(payload.messages[1].sender_name.is_none());
+        let legacy_author = format!("bat_{}", "a".repeat(52));
+        let legacy_mention = message(
+            mention_id,
+            None,
+            Topic::Mentioned,
+            Some(mentioned_comment_id),
+            &format!("@{legacy_author} mentioned you in a comment on atlas#7 Improve docs"),
+        );
+        let legacy_payload =
+            DeliveryPayload::from_messages(sender, &[legacy_mention], 1, DeliveryContent::Summary);
+        assert!(
+            legacy_payload.messages[0].sender_name.is_none(),
+            "delivery metadata contains the legacy credential-shaped name"
+        );
+        assert!(
+            legacy_payload.summary.unwrap().subject.is_none(),
+            "the delivery summary contains the legacy credential-shaped name"
+        );
         payload.messages[0].item_ref = Some("atlas#7".to_owned());
         payload.messages[0].item_title = Some("Improve docs".to_owned());
         payload.messages[1].sender_name = Some("fleet-board".to_owned());

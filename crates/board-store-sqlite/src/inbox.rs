@@ -1077,9 +1077,14 @@ pub(crate) fn notify_event(
         for (recipient, agent, notice) in mention_decisions {
             if notice == board_core::MentionNoticeStatus::Sent {
                 let subject = if let Some(comment) = mention_comment {
+                    let author = if board_core::holds_token(comment.author.name.as_str()) {
+                        "comment author".to_owned()
+                    } else {
+                        format!("@{}", comment.author.name)
+                    };
                     format!(
-                        "@{} mentioned you in a comment on {}#{} {}",
-                        comment.author.name, board.slug, item.number, item.title
+                        "{author} mentioned you in a comment on {}#{} {}",
+                        board.slug, item.number, item.title
                     )
                 } else if item.kind == board_core::ItemKind::Project {
                     format!(
