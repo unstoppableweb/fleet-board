@@ -25,6 +25,9 @@ pub use start::{check_daemon_start, prepare_daemon_start, scrubbed_env_names};
 mod inbox;
 pub use inbox::ClientInboxEvent;
 
+mod wiki;
+pub use wiki::WikiWriteTarget;
+
 use board_core::{
     Attachment, AttachmentId, BoardId, BoardRef, CommentId, Cursor, EventBody, EventKind,
     IdempotencyKey, ItemId, ItemRef,
@@ -831,17 +834,8 @@ impl Client {
         body: Bytes,
     ) -> Result<serde_json::Value, ClientError> {
         let deadline = Instant::now() + self.options.request_timeout;
-        let connection = match timeout_at(deadline, unix_connection(&self.daemon.socket)).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(ClientError::Io(error))) => return Err(ClientError::NotSent(error)),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Err(ClientError::NotSent(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("no connection to the daemon before the {method} deadline"),
-                )));
-            }
-        };
+        let connection =
+            connect_until(deadline, method, unix_connection(&self.daemon.socket)).await?;
         self.post_rpc(connection, method, body, deadline).await
     }
 
@@ -1860,6 +1854,21 @@ fn connect_not_sent(error: ClientError) -> ClientError {
     }
 }
 
+/// Opens a connection before the request deadline. A setup timeout sends nothing.
+async fn connect_until(
+    deadline: Instant,
+    method: &'static str,
+    connection: impl Future<Output = Result<HttpConnection, ClientError>>,
+) -> Result<HttpConnection, ClientError> {
+    match timeout_at(deadline, connection).await {
+        Ok(result) => result.map_err(connect_not_sent),
+        Err(_) => Err(ClientError::NotSent(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no connection to the daemon before the {method} deadline"),
+        ))),
+    }
+}
+
 /// One HTTP/1 connection to the daemon's Unix socket.
 async fn unix_connection(socket: &Path) -> Result<HttpConnection, ClientError> {
     let stream = UnixStream::connect(socket).await?;
@@ -2761,6 +2770,14 @@ mod tests {
                 cursor: Cursor::start(store_id),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn connection_setup_deadline_reports_not_sent() {
+        let result = connect_until(Instant::now(), "wiki.create", std::future::pending()).await;
+        assert!(
+            matches!(result, Err(ClientError::NotSent(source)) if source.kind() == io::ErrorKind::TimedOut),
+        );
     }
 
     fn assert_request_timeout(error: &ClientError, method: &str, client: &Client) {
