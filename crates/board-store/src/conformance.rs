@@ -484,6 +484,18 @@ pub async fn board_status_contract(store: Arc<dyn Store>) -> CaseResult {
             .await,
         Err(StoreError::Conflict(ConflictReason::NameTaken))
     ));
+    // Names fold ASCII letters only (SQLite NOCASE): both of these exist.
+    for name in ["\u{fc}ber", "\u{dc}ber"] {
+        store
+            .create_status(
+                &context(store.as_ref(), 105).await?,
+                board.board.id,
+                board_core::ItemKind::Task,
+                status_input(name, StatusCategory::Review)?,
+                None,
+            )
+            .await?;
+    }
     let updated = store
         .update_status(
             &context(store.as_ref(), 106).await?,
@@ -2303,6 +2315,29 @@ pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         .value;
     let (id, status) = (board.board.id, board.task_statuses[0].id);
     store.join_board(&member, id).await?;
+    // Former slugs: one of a board the member cannot see, one of its own.
+    let rename = |slug: &str| -> CaseResult<BoardPatch> {
+        Ok(BoardPatch {
+            slug: Some(BoardSlug::parse(slug)?),
+            ..BoardPatch::default()
+        })
+    };
+    let mut boards = Vec::new();
+    for (ctx, slug) in [
+        (&owner, "hosted-hidden"),
+        (&member, "hosted-mine"),
+        (&member, "hosted-other"),
+    ] {
+        let new = board_input(slug, None)?;
+        boards.push(store.create_board(ctx, new).await?.value.board.id);
+    }
+    let (hidden, mine, other) = (boards[0], boards[1], boards[2]);
+    store
+        .update_board(&owner, hidden, rename("hosted-hidden-new")?)
+        .await?;
+    store
+        .update_board(&member, other, rename("hosted-other-new")?)
+        .await?;
     store.set_admin_grants_only(true);
     let slug = BoardRef::Slug(board.board.slug.clone());
     let join = run(
@@ -2357,6 +2392,26 @@ pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?,
         id
+    );
+    // A reserved slug names its board only to that board's members.
+    let mut onto = Vec::new();
+    for slug in ["hosted-hidden", "hosted-other"] {
+        let write = store.update_board(&member, mine, rename(slug)?);
+        let target = Target::Board(BoardRef::Id(mine));
+        onto.push(run(member_id, "update_board", target, write).await);
+    }
+    assert!(
+        matches!(
+            onto[0],
+            Err(StoreError::Conflict(ConflictReason::SlugTaken))
+        ),
+        "{:?}",
+        onto[0]
+    );
+    assert!(
+        matches!(onto[1], Err(StoreError::Conflict(ConflictReason::SlugReserved { board })) if board == other),
+        "{:?}",
+        onto[1]
     );
     let mut keyed = member.clone();
     keyed.idempotency = Some(Idempotency {

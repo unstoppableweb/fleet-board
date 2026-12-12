@@ -745,9 +745,10 @@ pub(crate) fn leave_board(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()
 // --- Statuses ---------------------------------------------------------------
 
 fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
+    // ASCII-only folding on both sides, like `statuses_name_nocase`.
     if c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.statuses WHERE board_id=$1 AND kind=$2 \
-         AND lower(name)=lower($3) AND id<>$4)",
+         AND lower(name COLLATE \"C\")=lower($3 COLLATE \"C\") AND id<>$4)",
         &[
             &s.board_id.to_string(),
             &enum_text(&s.kind)?,

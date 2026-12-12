@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -45,6 +45,9 @@ const SEARCH_PATH: &str = "SET search_path TO pg_catalog, pg_temp";
 const RETRY: &str = "PostgreSQL transaction conflict; retry the request";
 /// The `Unavailable` text of a canceled statement (SQLSTATE 57014).
 const CANCELED: &str = "PostgreSQL statement canceled";
+/// The deadline of one session reconnect when the configuration sets no
+/// `connect_timeout`.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A committed write: its value as JSON and its events.
 struct Outcome {
@@ -76,7 +79,7 @@ pub(crate) struct PgStore {
     writer: Option<thread::JoinHandle<()>>,
     feed: broadcast::Sender<Arc<Event>>,
     inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
-    connect: Connector,
+    reconnect: Arc<Reconnect>,
     readers: Arc<Pool>,
     permits: Arc<Semaphore>,
     query_permits: Arc<Semaphore>,
@@ -170,6 +173,10 @@ impl PgStore {
         // Writes and snapshots need the primary, never a standby.
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
+        let attempt = config
+            .get_connect_timeout()
+            .copied()
+            .unwrap_or(RECONNECT_TIMEOUT);
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
                 let mut session = config.clone();
@@ -235,7 +242,7 @@ impl PgStore {
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
                     if stale || writer.is_closed() {
-                        match reconnect.as_ref()(Some(store_id), None) {
+                        match reconnect.as_ref()(Some(store_id), Some(attempt)) {
                             Ok((client, _)) => writer = client,
                             Err(error) => {
                                 let _ = job.reply.send(Err(lost(error)));
@@ -261,7 +268,12 @@ impl PgStore {
             writer: Some(writer),
             feed,
             inbox_feed,
-            connect,
+            reconnect: Arc::new(Reconnect {
+                open: connect,
+                attempt,
+                running: AtomicUsize::new(0),
+                next: AtomicU64::new(0),
+            }),
             readers: Arc::new(Mutex::new(readers)),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
@@ -292,7 +304,7 @@ impl PgStore {
             None => None,
         };
         let permit = acquire(&self.permits, deadline).await?;
-        let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.connect));
+        let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.reconnect));
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
         // The worker owns the permits until it returns its connection, also
@@ -418,14 +430,30 @@ impl PgStore {
     }
 }
 
-/// A reader slot. At most one reader reconnect runs at a time: its slot is
-/// `Reconnecting` until the connect ends, then it holds the session or is
-/// empty again. So a stalled connect holds one thread and one socket at
-/// most (TCP keepalives close a dead peer), and never a caller's permits.
+/// A reader slot. At most one reader reconnect claims a slot at a time: the
+/// slot is `Reconnecting` until the attempt ends or its own deadline
+/// passes, then it holds the session or is empty again. A caller's permits
+/// never wait on an attempt past that deadline.
 enum Slot {
     Live(Box<Client>),
     Empty,
-    Reconnecting,
+    Reconnecting { id: u64, until: Instant },
+}
+
+/// Opens reader sessions again, within bounds.
+///
+/// The sync client cannot stop a connect whose server accepts TCP and then
+/// never answers the startup (`connect_timeout` bounds the TCP connect
+/// only, and keepalives end only a dead peer). Such an attempt keeps its
+/// thread and socket until the peer goes away, so at most `READERS`
+/// attempt threads run at once; past that, a read is `Unavailable`.
+struct Reconnect {
+    open: Connector,
+    /// The deadline of one attempt: `connect_timeout`, or [`RECONNECT_TIMEOUT`].
+    attempt: Duration,
+    /// Attempt threads that have not ended, expired or not.
+    running: AtomicUsize,
+    next: AtomicU64,
 }
 
 /// A FIFO queue of the reader slots.
@@ -445,20 +473,31 @@ fn busy(budget: Duration) -> StoreError {
 }
 
 /// Takes a live idle reader; with none, opens an empty slot again on its own
-/// thread and waits for it until the deadline. A caller that gives up leaves
-/// the connect running: it puts its session (or an empty slot) back itself.
+/// thread and waits for it until the caller's deadline or the attempt's,
+/// whichever comes first. A caller that gives up leaves the connect running:
+/// it puts its session (or an empty slot) back itself while its claim holds.
 fn checkout(
     readers: &Arc<Pool>,
-    connect: &Connector,
+    reconnect: &Arc<Reconnect>,
     store_id: StoreId,
     deadline: Option<(Duration, Instant)>,
 ) -> Result<Client> {
     loop {
-        let left = deadline.map(|(_, at)| at.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        let left = deadline.map(|(_, at)| at.saturating_duration_since(now));
+        let mut claim = None;
         let taken = {
             let mut pool = pool(readers)?;
+            // An attempt past its own deadline no longer holds its slot.
+            for slot in pool.iter_mut() {
+                if matches!(slot, Slot::Reconnecting { until, .. } if *until <= now) {
+                    *slot = Slot::Empty;
+                }
+            }
             let live = pool.iter().position(|slot| matches!(slot, Slot::Live(_)));
-            let busy = pool.iter().any(|slot| matches!(slot, Slot::Reconnecting));
+            let busy = pool
+                .iter()
+                .any(|slot| matches!(slot, Slot::Reconnecting { .. }));
             match (
                 live,
                 busy,
@@ -474,7 +513,18 @@ fn checkout(
                     return Err(StoreError::QueryBudget(String::new()));
                 }
                 (None, false, Some(empty)) => {
-                    pool[empty] = Slot::Reconnecting;
+                    if reconnect.running.fetch_add(1, Ordering::SeqCst) >= READERS {
+                        reconnect.running.fetch_sub(1, Ordering::SeqCst);
+                        return Err(StoreError::Unavailable(
+                            "reader reconnects are stalled".into(),
+                        ));
+                    }
+                    let id = reconnect.next.fetch_add(1, Ordering::SeqCst);
+                    pool[empty] = Slot::Reconnecting {
+                        id,
+                        until: now + reconnect.attempt,
+                    };
+                    claim = Some(id);
                     None
                 }
                 (None, false, None) => {
@@ -484,41 +534,40 @@ fn checkout(
                 }
             }
         };
-        match taken {
-            Some(Slot::Live(client)) if !client.is_closed() => return Ok(*client),
-            Some(_) => pool(readers)?.push_back(Slot::Empty),
-            None => {
-                let (done, finished) = std::sync::mpsc::sync_channel(1);
-                let (shared, connect) = (Arc::clone(readers), Arc::clone(connect));
-                thread::spawn(move || {
-                    let opened = connect.as_ref()(Some(store_id), left);
-                    let failed = opened.as_ref().err().copied();
-                    let mut session = opened.ok().map(|(client, _)| client);
-                    if let Ok(mut pool) = shared.lock()
-                        && let Some(slot) = pool
-                            .iter_mut()
-                            .find(|slot| matches!(slot, Slot::Reconnecting))
-                    {
-                        *slot = session
-                            .take()
-                            .map_or(Slot::Empty, |c| Slot::Live(Box::new(c)));
-                    }
-                    // The store is gone: close the session here, off the lock.
-                    drop(session);
-                    let _ = done.send(failed);
-                });
-                let failed = match left {
-                    Some(left) => finished
-                        .recv_timeout(left)
-                        .map_err(|_| StoreError::QueryBudget(String::new()))?,
-                    None => finished
-                        .recv()
-                        .map_err(|_| StoreError::Internal("reconnect thread ended".into()))?,
-                };
-                if let Some(error) = failed {
-                    return Err(lost(error));
-                }
+        let Some(id) = claim else {
+            match taken {
+                Some(Slot::Live(client)) if !client.is_closed() => return Ok(*client),
+                _ => pool(readers)?.push_back(Slot::Empty),
             }
+            continue;
+        };
+        let (done, finished) = std::sync::mpsc::sync_channel(1);
+        let (shared, attempt) = (Arc::clone(readers), Arc::clone(reconnect));
+        thread::spawn(move || {
+            let opened = attempt.open.as_ref()(Some(store_id), Some(attempt.attempt));
+            let failed = opened.as_ref().err().copied();
+            let mut session = opened.ok().map(|(client, _)| client);
+            // Only a claim that still holds gets the session; else (expired,
+            // or the store is gone) it closes here, off the lock.
+            if let Ok(mut pool) = shared.lock()
+                && let Some(slot) = pool
+                    .iter_mut()
+                    .find(|slot| matches!(slot, Slot::Reconnecting { id: mine, .. } if *mine == id))
+            {
+                *slot = session
+                    .take()
+                    .map_or(Slot::Empty, |c| Slot::Live(Box::new(c)));
+            }
+            drop(session);
+            attempt.running.fetch_sub(1, Ordering::SeqCst);
+            let _ = done.send(failed);
+        });
+        let wait = left.map_or(reconnect.attempt, |left| left.min(reconnect.attempt));
+        let failed = finished
+            .recv_timeout(wait)
+            .map_err(|_| StoreError::Unavailable("a reader session did not open in time".into()))?;
+        if let Some(error) = failed {
+            return Err(lost(error));
         }
     }
 }
@@ -551,11 +600,12 @@ fn read_once<T>(
         .read_only(true)
         .start()
         .map_err(db::error)?;
-    db::same_workspace(&mut Conn::new(&mut tx, schema), store_id)?;
     if let Some(ms) = timeout_ms {
         tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
             .map_err(db::error)?;
     }
+    // Under the bound: a locked `meta` must not hold a budgeted reader.
+    db::same_workspace(&mut Conn::new(&mut tx, schema), store_id)?;
     let value = f(&mut Conn::new(&mut tx, schema), store_id)?;
     tx.commit().map_err(db::error)?;
     Ok(value)

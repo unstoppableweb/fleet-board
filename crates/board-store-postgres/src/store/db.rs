@@ -363,7 +363,11 @@ pub(super) fn write_once<T: Serialize>(
             admin_grants_only,
             admin_boards: Vec::new(),
         };
-        let mut value = serde_json::to_value(f(&mut m)?).map_err(json_error)?;
+        let value = f(&mut m).map_err(|error| match hosted {
+            Some((member, _)) => hosted::error(&mut m.c, member, error),
+            None => error,
+        });
+        let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
         let cursor = head(&mut m.c, store_id)?;
         if let Some(idem) = &ctx.idempotency {

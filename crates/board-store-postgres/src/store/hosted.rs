@@ -5,7 +5,7 @@
 
 use board_core::{AgentId, BoardId, BoardRef, ConflictReason, ItemId};
 use board_store::{
-    StoreError, StoredResult, WriteCtx,
+    ForbiddenReason, StoreError, StoredResult, WriteCtx,
     write_scope::{Scope, Target},
 };
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,29 @@ fn hidden(error: StoreError) -> StoreError {
             StoreError::NotFound { what: "board" }
         }
         error => error,
+    }
+}
+
+/// What a refused write tells a member about a board it cannot see, as in
+/// the SQLite store: a reserved slug is only taken, and a board conflict is
+/// a missing item. A failed membership check (an aborted transaction too)
+/// hides the board as well.
+pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) -> StoreError {
+    let board = match &error {
+        StoreError::Conflict(
+            ConflictReason::SlugReserved { board }
+            | ConflictReason::LastAdmin { board }
+            | ConflictReason::NotAMember { board },
+        )
+        | StoreError::Forbidden(ForbiddenReason::AdminRequired { board }) => *board,
+        _ => return error,
+    };
+    match (ops::require_member(c, board, member), error) {
+        (Ok(()), error) => error,
+        (Err(_), StoreError::Conflict(ConflictReason::SlugReserved { .. })) => {
+            StoreError::Conflict(ConflictReason::SlugTaken)
+        }
+        (Err(_), _) => StoreError::NotFound { what: "item" },
     }
 }
 

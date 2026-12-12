@@ -440,10 +440,11 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
         )
     };
     run(async {
-        for table in ["meta", "events"] {
-            // `meta` stops the reconnect (every reader slot is empty), `events` the
-            // statement of a live reader, warmed first (a reconnect can still run).
-            if table == "events" {
+        for (table, warm) in [("meta", false), ("meta", true), ("events", true)] {
+            // A cold `meta` stops the reconnect (every reader slot is empty); a
+            // warm one the `store_id` check of a live reader, and `events` its
+            // statement. A live reader is warmed first (a reconnect can still run).
+            if warm {
                 for _ in 0..30 {
                     if store.head().await.is_ok() {
                         break;
@@ -467,9 +468,9 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
             expect!(spent, Err(StoreError::QueryBudget(_)));
             assert!(
                 waited < std::time::Duration::from_secs(2),
-                "{table}: waited {waited:?}"
+                "{table} (warm {warm}): waited {waited:?}"
             );
-            assert!(back, "{table}: the permits did not come back");
+            assert!(back, "{table} (warm {warm}): the permits did not come back");
         }
         let _held = store.hold_query_permits().await?;
         let busy = store.events_after_budgeted(&start, &filter, 10).await;
@@ -633,18 +634,30 @@ pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
         let id = store_board(&store, &ctx, "sentinel-slug-7e7e").await?;
         let taken = store.create_board(&ctx, board("sentinel-slug-7e7e")?).await;
         expect!(taken, Err(StoreError::Conflict(ConflictReason::SlugTaken)));
-        let status = || -> Result<board_core::input::NewStatus, StoreError> {
+        let status = |name: &str| -> Result<board_core::input::NewStatus, StoreError> {
             Ok(board_core::input::NewStatus {
-                name: StatusName::parse("sentinel-status-7e7e")?,
+                name: StatusName::parse(name)?,
                 category: board_core::StatusCategory::Backlog,
                 color: None,
             })
         };
         store
-            .create_status(&ctx, id, ItemKind::Task, status()?, None)
+            .create_status(
+                &ctx,
+                id,
+                ItemKind::Task,
+                status("sentinel-status-7e7e")?,
+                None,
+            )
             .await?;
         let named = store
-            .create_status(&ctx, id, ItemKind::Task, status()?, None)
+            .create_status(
+                &ctx,
+                id,
+                ItemKind::Task,
+                status("Sentinel-Status-7e7e")?,
+                None,
+            )
             .await;
         expect!(named, Err(StoreError::Conflict(ConflictReason::NameTaken)));
         Ok(())
@@ -652,8 +665,9 @@ pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
 }
 
 /// A reconnect to a server that accepts and never answers: the budgeted
-/// poll ends at its budget with its permits back at once, and the next poll
-/// starts no second connect while that one is in flight.
+/// poll ends at its budget with its permits back at once, the next poll
+/// starts no second connect while that one holds its slot, and once the
+/// attempt's own deadline passes a read reconnects to the healthy server.
 pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
     use std::{
         io::copy,
@@ -698,7 +712,11 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         }
     });
     let mut proxied = Config::new();
-    proxied.host("127.0.0.1").port(port);
+    // Each reconnect attempt ends at 1 s, past the 500 ms poll budget.
+    proxied
+        .host("127.0.0.1")
+        .port(port)
+        .connect_timeout(std::time::Duration::from_secs(1));
     proxied.user(workspace.runtime.get_user().unwrap_or_default());
     proxied.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
     if let Some(password) = workspace.runtime.get_password() {
@@ -732,6 +750,12 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
             before + 1,
             "a second connect started"
         );
+        // The stalled attempt ends its claim at its own deadline: once the
+        // server answers again, the next read opens a healthy reader.
+        stall.store(false, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        store.head().await?;
+        assert_eq!(accepted.load(Ordering::SeqCst), before + 2);
         Ok(())
     });
     // Ends the stalled connect: its thread puts an empty slot back.

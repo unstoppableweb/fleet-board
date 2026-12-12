@@ -4743,9 +4743,11 @@ the dispatch's board targets again in its transaction, enrollment needs a
 grant, and a keyed result keeps its proof of access, so its replay is refused
 after the caller lost that access (as in the SQLite store). Expected slug and
 status-name conflicts are refused before the write, so the server never logs
-the refused row. At most one reader reconnect runs at a time; a budgeted read
-never waits for it past its deadline, and a stalled connect holds one thread
-and one socket only (TCP keepalives close a dead peer). The feed carries only
+the refused row. At most one reader reconnect claims a slot at a time, until
+it ends or its own deadline (`connect_timeout`, else 10 s) passes; no read
+waits for it past either deadline. The sync client cannot stop a startup
+that a peer never answers, so such an attempt keeps its thread and socket
+until the peer goes away: at most five run at once. The feed carries only
 the events of the same handle until `LISTEN/NOTIFY` is added.
 
 Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
