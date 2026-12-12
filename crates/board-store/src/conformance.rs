@@ -75,16 +75,17 @@ pub use item_redaction::{
 };
 mod inbox;
 pub use inbox::{
-    comment_threads_contract, inbox_board_access_contract, inbox_direct_contract,
-    inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
-    inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
-    structured_wait_answer_race_contract, structured_wait_contract,
-    wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
-    wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
-    wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
-    wait_reactivate_stored_text_contract, wait_target_expired_concurrency_contract,
-    wait_target_expired_contract, wait_target_expired_delivery_contract,
-    wait_target_expired_stored_text_contract, waiting_on_contract,
+    comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
+    inbox_direct_contract, inbox_keyed_replay_and_settings_patch_contract,
+    inbox_notifications_contract, inbox_overflow_contract, inbox_races_contract,
+    inbox_retention_horizon_contract, structured_wait_answer_race_contract,
+    structured_wait_contract, wait_answered_comment_delete_contract,
+    wait_lookup_ignores_custom_field_contract, wait_reactivate_attachment_context_board_contract,
+    wait_reactivate_concurrency_contract, wait_reactivate_contract,
+    wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
+    wait_target_expired_concurrency_contract, wait_target_expired_contract,
+    wait_target_expired_delivery_contract, wait_target_expired_stored_text_contract,
+    waiting_on_contract,
 };
 mod history;
 pub use history::{
@@ -2604,19 +2605,6 @@ fn test_event(seq: u64) -> Event {
         surface: None,
         redacted: false,
     }
-}
-
-/// Checks board notification admission with the store's default policy.
-pub async fn inbox_board_access_local_contract(store: Arc<dyn Store>) -> CaseResult {
-    let admin = context(store.as_ref(), 1).await?;
-    let board = store
-        .create_board(&admin, board_input("inbox-access", None)?)
-        .await?
-        .value
-        .board
-        .id;
-    let recipient = owner(store.as_ref(), "inbox-recipient").await?;
-    inbox_board_access_contract(store.as_ref(), &admin, board, recipient).await
 }
 
 /// Runs the cases sequentially, creating a fresh store for each case.

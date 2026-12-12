@@ -1320,6 +1320,7 @@ export interface WaitingSnapshot {
 
 /** The manifest feature behind waiting on someone (card fields, `set_waiting`, `clear_waiting`, `find_items.waiting_on`). */
 export const WAITING_FEATURE = "item.waiting";
+export const WAITING_ORDER_FEATURE = "query.waiting_order";
 
 /** A waiting question's limit in bytes (UTF-8, after trimming), as the daemon enforces it. */
 export const MAX_WAITING_QUESTION = 2048;
@@ -1377,6 +1378,8 @@ export interface Methods {
   list_items: { params: ListItemsParams; result: Paged<ItemCard> };
   /** Items across every board, ordered by `(board_id, number)`. */
   find_items: { params: FindItemsParams; result: Paged<ItemCard> };
+  /** Cards matching a filter across boards, in one order (manifest feature `query`); the web UI reads only waits with it. */
+  query_items: { params: { all_boards: true; kind: ItemKind; filter: string; order: string; limit?: number; after?: PageToken }; result: Paged<ItemCard> };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
   get_unified_column: {
     params: { category: Exclude<StatusCategory, "unknown">; boards?: string[]; limit?: number; after?: PageToken };

@@ -40,6 +40,8 @@ export interface QuestionGroupFormProps {
   asker?: string;
   /** Sends the answers with an idempotency key; resolves once written, throws on a refusal. */
   submit: (answers: WaitAnswer[], key: string) => Promise<void>;
+  /** Keeps the item pane open through the answer and its inline result. */
+  beginWrite?: () => () => void;
   /**
    * Why the form is closed, when the wait was answered, cleared or replaced
    * meanwhile ("Answered by @x"); null while it can be answered.
@@ -133,6 +135,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
     const key = keys.for(`${p.waitId ?? ""}\n${draftText(p.questions, draft())}`);
     setBusy(true);
     setError(null);
+    const done = p.beginWrite?.();
     p.submit(answers, key).then(
       () => {
         keys.settle();
@@ -151,7 +154,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
         }
         setError(err instanceof Error && err.message !== "" ? redactText(`Could not send the answers: ${err.message}`) : "Could not send the answers.");
       },
-    );
+    ).finally(done);
   };
 
   const fields = (): JSX.Element => (
@@ -161,6 +164,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
           {(asker) => redactText(`@${asker()} asks you ${questionCount(p.questions.length)}`)}
         </Show>
       </p>
+      {"\n\n"}
       <For each={p.questions}>
         {(q, at) => {
           const name = `${base}-${at()}`;
@@ -183,11 +187,14 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
               <legend class="qg-legend">
                 {/* The kit Badge's look, from this chunk's own stylesheet (`questions.css`). */}
                 <span class="qg-badge">{redactText(q.header)}</span>
+                {" · "}
                 <span class="qg-count">
                   {at() + 1} of {p.questions.length}
                 </span>
               </legend>
+              {"\n\n"}
               <Markdown text={q.question} class="qg-prompt" testid="question-prompt" />
+              {"\n\n"}
               <Show when={q.context}>
                 {(context) => (
                   <p class="qg-context">
@@ -218,6 +225,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
                   </p>
                 )}
               </Show>
+              {"\n\n"}
               <Show when={options() > 0}>
                 <div class="qg-options" role={q.multi_select === true ? "group" : "radiogroup"} aria-label={redactText(q.header)} onKeyDown={rove}>
                   <For each={q.options}>
@@ -233,13 +241,15 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
                           <span class="qg-option-label">
                             {redactText(option.label)}
                             <Show when={q.recommended === index()}>
-                              {" "}
+                              {" · "}
                               <span class="qg-badge" data-tone="info">
                                 Recommended
                               </span>
                             </Show>
                           </span>
-                          <Show when={option.description}>{(d) => <span class="qg-option-description">{redactText(d())}</span>}</Show>
+                          {/* Preserve the field boundary in the joined text. */}
+                          <Show when={option.description}>{(d) => <>{"\n\n"}<span class="qg-option-description">{redactText(d())}</span></>}</Show>
+                          {"\n\n"}
                         </span>
                       </label>
                     )}
@@ -271,6 +281,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
                   </p>
                 )}
               </Show>
+              {"\n\n"}
             </fieldset>
           );
         }}
@@ -283,6 +294,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
             {(line) => (
               <li data-testid="question-form-preview-line">
                 <span class="qg-summary-header">{redactText(line.header)}</span> → <span class="qg-summary-detail">{redactText(line.text)}</span>
+                {"\n\n"}
               </li>
             )}
           </For>
@@ -323,6 +335,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
     >
       <Show when={showFields()}>{fields()}</Show>
       <div class="qg-actions">
+        {"\n\n"}
         <span class="qg-status" role="status" data-testid="question-form-status">
           {redactText(closed() ?? (unpinned() ? NO_WAIT_ID : sent() ? "Sent. The wait clears when the update arrives." : "Answers all at once · Ctrl+Enter or ⌘+Enter"))}
         </span>

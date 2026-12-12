@@ -72,6 +72,14 @@ the keyboard can do, and the frequent things take one key.
   registered in any scope, and `⌘R` / `Ctrl+R` stays the browser's reload
   (the registry matches exact modifiers). The closed composer, and a root's
   Reply button when the root has no replies yet, show the key.
+- **In the Waiting on you view** (`#/waiting`): in the list, `J` / `K` and
+  Arrow Down / Arrow Up select the next and previous row (the selection
+  opens the item at once), `Home` and `End` the first and last row, and
+  `Enter` or `O` moves the focus into the item. The list is a `listbox`, so
+  these keys are local to it (as in a menu) and the registry does not see
+  them. In the item, the task page's `J` / `K` walk the list's order, and
+  `Esc` moves the focus back to the list (also at narrow widths). The item
+  stays open on wide layouts.
 - **In the item panel**: `Shift D` opens the due date picker (Target date on
   a project), Linear's key. Registered as `item.due` (scope
   `panel`); the Due date button shows the key. In the picker's month grid

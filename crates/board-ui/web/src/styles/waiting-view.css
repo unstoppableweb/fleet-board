@@ -1,0 +1,163 @@
+/* ---- The "Waiting on you" view -------------------------
+   A list of the waits on the viewer on the left (its own scroll) and the
+   selected item's panel in the main panel (the item panel's `pane` layout).
+   One column below 768 px: the list, or the selected item. Loaded with the
+   view's lazy chunk. */
+
+.waiting-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.waiting-gutter {
+  flex: 0 0 360px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--line-primary);
+  background: var(--bg-primary);
+}
+
+.waiting-gutter-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  padding: var(--space-item) var(--space-item) 0;
+}
+
+.waiting-gutter-head h2 {
+  margin: 0;
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+  font-weight: var(--font-weight-medium);
+}
+
+.waiting-gutter-note {
+  padding: 0 var(--space-item);
+}
+
+.waiting-rows {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 var(--space-tight) var(--space-item);
+  list-style: none;
+}
+
+.waiting-rows:focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: -2px;
+}
+
+/* Linear's rows: the title and the ID on top, the asker and the age under them.
+   The title gets the width: the ID takes at most 40% of the line, and its
+   board slug gives way (an ellipsis) before the title does; "#n" stays. */
+.waiting-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-tight);
+  padding: var(--space-item);
+  border-radius: var(--radius-row);
+  cursor: pointer;
+}
+
+.waiting-row:hover {
+  background: var(--overlay-hover);
+}
+
+.waiting-row[aria-selected="true"] {
+  background: var(--overlay-selected);
+}
+
+.waiting-row-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-item);
+  min-width: 0;
+}
+
+.waiting-row-title {
+  flex: 1 1 auto;
+  font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
+}
+
+.waiting-row-title,
+.waiting-row-slug,
+.waiting-row-asker {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.waiting-row-ref {
+  flex: 0 1 auto;
+  display: flex;
+  min-width: 0;
+  max-width: 40%;
+  white-space: nowrap;
+}
+
+.waiting-row-number,
+.waiting-row-age {
+  flex: none;
+  white-space: nowrap;
+}
+
+.waiting-row-meta {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  color: var(--fg-secondary);
+}
+
+.waiting-row-meta,
+.waiting-row-age {
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.waiting-row-mark {
+  flex: none;
+  padding: 0 var(--space-tight);
+  border: 1px solid var(--line-secondary);
+  border-radius: var(--radius-full);
+}
+
+.waiting-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.waiting-pane-note {
+  padding: var(--space-section);
+}
+
+/* The item panel's page layout, placed in the main panel rather than over the view. */
+.item-panel[data-layout="pane"] {
+  position: relative;
+  inset: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  z-index: auto;
+}
+
+@media (max-width: 767px) {
+  .waiting-gutter {
+    flex: 1 1 auto;
+    border-right: 0;
+  }
+
+  .waiting-view[data-open] .waiting-gutter,
+  .waiting-view:not([data-open]) .waiting-pane {
+    display: none;
+  }
+}

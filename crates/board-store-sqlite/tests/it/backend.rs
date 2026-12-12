@@ -2716,6 +2716,7 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
     let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
     let path = dir.path().join("board.db");
     let board = scoped_fixture_board(&store, &admin, "audited").await?;
+    let other = scoped_fixture_board(&store, &admin, "other").await?;
     let retained = fixture_actor(&store, "retained", 12, 10).await?;
     let removed = fixture_actor(&store, "removed", 13, 10).await?;
     for actor in [&retained, &removed] {
@@ -2731,7 +2732,8 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
     }
     let retained = retained.id().ok_or("missing retained agent")?;
     let removed = removed.id().ok_or("missing removed agent")?;
-    board_store::conformance::inbox_board_access_contract(&store, &admin, board, removed).await?;
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
     let cursor = store.head().await?;
     store.close().await?;
 
@@ -2751,7 +2753,8 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
         store.get_board_for_member(board, removed).await,
         Err(StoreError::NotFound { what: "board" })
     ));
-    board_store::conformance::inbox_board_access_contract(&store, &admin, board, removed).await?;
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
     store.close().await?;
     Ok(())
 }
