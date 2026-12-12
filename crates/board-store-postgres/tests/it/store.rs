@@ -36,7 +36,8 @@ macro_rules! cases {
 
 cases! {
     board_status_contract, estimate_scale_contract, list_boards_member_filter_contract,
-    concurrent_event_order_contract, slug_guard_conflicts_and_idempotent_replay,
+    concurrent_event_order_contract, idempotent_board_replay_contract,
+    slug_conflicts_digests_and_statuses,
     workspaces_are_isolated, two_writers_keep_one_event_order,
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,

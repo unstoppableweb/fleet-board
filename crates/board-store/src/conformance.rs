@@ -2283,6 +2283,42 @@ pub async fn claim_next_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
     Ok(elapsed)
 }
 
+/// A board write with an idempotency key replays its first value and cursor
+/// with no new event; the same key with another request is refused.
+#[doc(hidden)]
+pub async fn idempotent_board_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    let keyed = |bytes| {
+        let fingerprint = Fingerprint::from_bytes(bytes);
+        context_with_idempotency(
+            store.as_ref(),
+            300,
+            "board-replay",
+            "board.create",
+            fingerprint,
+        )
+    };
+    let ctx = keyed([1; 32]).await?;
+    let first = store
+        .create_board(&ctx, board_input("replayed", None)?)
+        .await?;
+    let head = store.head().await?;
+    let again = store
+        .create_board(&ctx, board_input("replayed", None)?)
+        .await?;
+    assert!(!first.replayed && again.replayed && again.events.is_empty());
+    assert_eq!((again.value, again.cursor), (first.value, first.cursor));
+    assert_eq!(store.head().await?, head);
+    let other = keyed([2; 32]).await?;
+    let reused = store
+        .create_board(&other, board_input("replayed", None)?)
+        .await;
+    assert!(matches!(
+        reused,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+    Ok(())
+}
+
 /// Concurrent writes commit with one event per `seq`, in order from the
 /// head before them, and the log holds the creation of every board.
 #[doc(hidden)]
@@ -2676,6 +2712,7 @@ where
     let _elapsed = claim_next_concurrency_contract(factory().await).await?;
     events_feed_cursor_contract(factory().await).await?;
     concurrent_event_order_contract(factory().await).await?;
+    idempotent_board_replay_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
     Box::pin(item_key_precondition_contract(factory().await)).await?;
     idempotency_contract(factory().await).await?;
@@ -3486,6 +3523,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::concurrent_event_order_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn idempotent_board_replay_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::idempotent_board_replay_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

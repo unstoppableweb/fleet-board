@@ -323,18 +323,15 @@ pub(super) fn write_once<T: Serialize>(
         let cursor = head(&mut m.c, store_id)?;
         if let Some(idem) = &ctx.idempotency {
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            #[rustfmt::skip]
+            let params: Params<'_> = &[
+                &agent.to_string(), &idem.key.as_str(), &idem.method,
+                &idem.fingerprint.to_string(), &encode(&value)?, &cursor.to_string(), &ctx.now.0,
+            ];
             m.c.exec(
                 "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
                  VALUES($1,$2,$3,$4,$5,$6,$7)",
-                &[
-                    &agent.to_string(),
-                    &idem.key.as_str(),
-                    &idem.method,
-                    &idem.fingerprint.to_string(),
-                    &encode(&value)?,
-                    &cursor.to_string(),
-                    &ctx.now.0,
-                ],
+                params,
             )?;
         }
         Outcome {
@@ -442,22 +439,19 @@ impl Mutation<'_, '_> {
                 .row("SELECT COALESCE(MAX(seq), 0) + 1 FROM @.events", &[])?,
             0,
         )?;
+        #[rustfmt::skip]
+        let params: Params<'_> = &[
+            &seq, &i64::from(tag.0), &self.ctx.now.0, &board.map(|board| board.to_string()),
+            &actor.map(|actor| actor.to_string()), &self.ctx.actor.name(),
+            &actor_parent.map(|parent| parent.to_string()),
+            &via.as_ref().map(enum_text).transpose()?,
+            &self.ctx.stored_surface().map(board_core::Surface::as_str), &body.kind().as_str(),
+            &encode(&json["data"])?,
+        ];
         self.c.exec(
             "INSERT INTO @.events(seq,tag,at,board_id,actor,actor_name,actor_parent,via,surface,\
              kind,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-            &[
-                &seq,
-                &i64::from(tag.0),
-                &self.ctx.now.0,
-                &board.map(|board| board.to_string()),
-                &actor.map(|actor| actor.to_string()),
-                &self.ctx.actor.name(),
-                &actor_parent.map(|parent| parent.to_string()),
-                &via.as_ref().map(enum_text).transpose()?,
-                &self.ctx.stored_surface().map(board_core::Surface::as_str),
-                &body.kind().as_str(),
-                &encode(&json["data"])?,
-            ],
+            params,
         )?;
         if let Some(board) = board {
             self.board_side_effects(board, &body)?;

@@ -13,7 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
     Conn, Mutation, Result,
     db::{
-        col, decode, deferred, encode, enum_text, error, integer, invalid, slug_guard,
+        Params, col, decode, deferred, encode, enum_text, error, integer, invalid, slug_guard,
         unique_violation,
     },
 };
@@ -113,23 +113,19 @@ pub(crate) fn register_agent(
         // SQLite refuses a taken name or token digest as `name_taken`.
         return Err(StoreError::Conflict(ConflictReason::NameTaken));
     }
+    #[rustfmt::skip]
+    let params: Params<'_> = &[
+        &agent.id.to_string(), &agent.name.as_str(), &digest.as_bytes().as_slice(),
+        &enum_text(&agent.kind)?, &agent.display_name,
+        &agent.harness.map(|h| enum_text(&h)).transpose()?,
+        &agent.harness_ref.as_ref().map(String::as_bytes), &enum_text(&agent.state)?,
+        &agent.created_at.0, &agent.parent.as_ref().map(|parent| parent.id.to_string()),
+        &agent.expires_at.map(|at| at.0), &encode(&agent)?,
+    ];
     m.c.exec(
         "INSERT INTO @.agents(id,name,token_sha256,kind,display_name,harness,harness_ref,state,\
          created_at,parent,expires_at,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
-        &[
-            &agent.id.to_string(),
-            &agent.name.as_str(),
-            &digest.as_bytes().as_slice(),
-            &enum_text(&agent.kind)?,
-            &agent.display_name,
-            &agent.harness.map(|h| enum_text(&h)).transpose()?,
-            &agent.harness_ref.as_ref().map(String::as_bytes),
-            &enum_text(&agent.state)?,
-            &agent.created_at.0,
-            &agent.parent.as_ref().map(|parent| parent.id.to_string()),
-            &agent.expires_at.map(|at| at.0),
-            &encode(&agent)?,
-        ],
+        params,
     )?;
     m.emit(
         None,
@@ -314,22 +310,13 @@ fn save_board(c: &mut Conn<'_, '_>, p: &Board, old_slug: Option<&BoardSlug>) -> 
              AND created_by=$8 AND created_at=$9"
         }
     };
-    let written = c.guarded(
-        sql,
-        &[
-            &p.id.to_string(),
-            &p.slug.as_str(),
-            &p.name,
-            &p.description,
-            &p.instructions.as_str(),
-            &integer(p.instructions_version)?,
-            &integer(p.version)?,
-            &p.created_by.id.to_string(),
-            &p.created_at.0,
-            &p.updated_at.0,
-            &encode(p)?,
-        ],
-    )?;
+    #[rustfmt::skip]
+    let params: Params<'_> = &[
+        &p.id.to_string(), &p.slug.as_str(), &p.name, &p.description, &p.instructions.as_str(),
+        &integer(p.instructions_version)?, &integer(p.version)?, &p.created_by.id.to_string(),
+        &p.created_at.0, &p.updated_at.0, &encode(p)?,
+    ];
+    let written = c.guarded(sql, params)?;
     match written {
         Ok(_) => Ok(()),
         Err(e) if slug_guard(&e) => Err(slug_holder(c, p.slug.as_str(), p.id)?),
@@ -683,22 +670,19 @@ pub(crate) fn leave_board(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()
 // --- Statuses ---------------------------------------------------------------
 
 fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
+    #[rustfmt::skip]
+    let params: Params<'_> = &[
+        &s.id.to_string(), &s.board_id.to_string(), &enum_text(&s.kind)?, &s.name.as_str(),
+        &s.category.as_str(), &i64::from(s.position),
+        &s.color.as_ref().map(board_core::Color::as_str),
+        &s.role.map(|role| enum_text(&role)).transpose()?, &encode(s)?,
+    ];
     let written = c.guarded(
         "INSERT INTO @.statuses(id,board_id,kind,name,category,position,color,role,data) \
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(id) DO UPDATE SET name=excluded.name,\
          category=excluded.category,position=excluded.position,color=excluded.color,\
          role=excluded.role,data=excluded.data",
-        &[
-            &s.id.to_string(),
-            &s.board_id.to_string(),
-            &enum_text(&s.kind)?,
-            &s.name.as_str(),
-            &s.category.as_str(),
-            &i64::from(s.position),
-            &s.color.as_ref().map(board_core::Color::as_str),
-            &s.role.map(|role| enum_text(&role)).transpose()?,
-            &encode(s)?,
-        ],
+        params,
     )?;
     written.map(|_| ()).map_err(|e| {
         if unique_violation(&e).is_some() {

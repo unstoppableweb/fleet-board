@@ -9,12 +9,11 @@ use std::{
 };
 
 use board_core::{
-    ActorRef, AgentKind, AgentName, BoardRef, BoardSlug, ConflictReason, EventBody, Fingerprint,
-    IdempotencyKey, ItemKind, NewAgent, PageRequest, Seq, StatusName, StatusRef, StoreId,
-    Timestamp, TokenDigest,
+    ActorRef, AgentKind, AgentName, BoardRef, BoardSlug, ConflictReason, EventBody, ItemKind,
+    NewAgent, PageRequest, Seq, StatusName, StatusRef, StoreId, Timestamp, TokenDigest,
     input::{BoardPatch, NewBoard},
 };
-use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
+use board_store::{EventFilter, Store, StoreError, WriteCtx, conformance};
 use postgres::{Config, NoTls};
 
 use super::PgStore;
@@ -41,9 +40,7 @@ pub struct Fixture {
 
 impl std::fmt::Debug for Fixture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Fixture")
-            .field("schema", &self.schema)
-            .finish_non_exhaustive()
+        f.write_str(&self.schema)
     }
 }
 
@@ -132,7 +129,7 @@ fn board(slug: &str) -> Result<NewBoard, StoreError> {
     })
 }
 
-pub fn slug_guard_conflicts_and_idempotent_replay(new: NewFixture<'_>) -> TestResult {
+pub fn slug_conflicts_digests_and_statuses(new: NewFixture<'_>) -> TestResult {
     let (_workspace, store) = workspace(new)?;
     run(async move {
         let ctx = agent(&store, "slug-owner").await?;
@@ -151,26 +148,6 @@ pub fn slug_guard_conflicts_and_idempotent_replay(new: NewFixture<'_>) -> TestRe
         let slug = BoardRef::Slug(BoardSlug::parse("alpha")?);
         assert_eq!(store.resolve_board(&slug).await?, first.board.id);
 
-        let mut keyed = ctx.clone();
-        keyed.idempotency = Some(Idempotency {
-            key: IdempotencyKey::parse("create-gamma")?,
-            method: "board.create".into(),
-            fingerprint: Fingerprint::from_bytes([7; 32]),
-        });
-        let created = store.create_board(&keyed, board("gamma")?).await?;
-        let replayed = store.create_board(&keyed, board("gamma")?).await?;
-        assert!(!created.replayed && replayed.replayed);
-        assert_eq!(replayed.events, Vec::new());
-        assert_eq!(replayed.value, created.value);
-        assert_eq!(replayed.cursor, created.cursor);
-        if let Some(idempotency) = &mut keyed.idempotency {
-            idempotency.fingerprint = Fingerprint::from_bytes([8; 32]);
-        }
-        let reused = store.create_board(&keyed, board("gamma")?).await;
-        expect!(
-            reused,
-            Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
-        );
         // A taken token digest (same name length, same test digest) is
         // refused before any insert, so no refused row reaches the server log.
         let taken = agent(&store, "same-len-x").await.err();
@@ -234,24 +211,27 @@ async fn store_board(
     Ok(store.create_board(ctx, board(slug)?).await?.value.board.id)
 }
 
+pub fn idempotent_board_replay_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::idempotent_board_replay_contract)
+}
+
 pub fn concurrent_event_order_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::concurrent_event_order_contract)
 }
 
 /// Two handles on one workspace stand for two processes. A test trigger
-/// stops each writer at its board's first event, before its commit, on its
-/// own advisory lock (key 4242, or 4243 for `race-two`). While writer 1 is
-/// stopped and writer 2 waits for the write lock, a reader sees no event.
-/// After writer 1 commits, the reader sees its board and not writer 2's;
-/// after writer 2 commits, one event per number, writer 1's board first.
+/// stops writer 1 at its board's first event, before its commit. Writer 2
+/// has no gate: it waits on the store's own write lock (a row lock held by
+/// writer 1), and a reader sees no event of either. After the release both
+/// commit, with one event per number from the head before, writer 1 first.
 pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     let (workspace, first) = workspace(new)?;
     let second = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
     let admin = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
     workspace.migrator.connect(NoTls)?.batch_execute(&format!(
         "CREATE FUNCTION {s}.pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
-         PERFORM pg_catalog.pg_advisory_xact_lock(CASE WHEN NEW.data LIKE '%race-two%' \
-         THEN 4243 ELSE 4242 END); RETURN NEW; END $$; \
+         IF NEW.data LIKE '%race-one%' THEN PERFORM pg_catalog.pg_advisory_xact_lock(4242); \
+         END IF; RETURN NEW; END $$; \
          CREATE TRIGGER pause AFTER INSERT ON {s}.events FOR EACH ROW EXECUTE FUNCTION {s}.pause()",
         s = workspace.schema
     ))?;
@@ -273,35 +253,30 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
             let seqs: Vec<u64> = events.iter().map(|event| event.seq.0).collect();
             Ok::<_, StoreError>((boards, seqs))
         };
-        as_admin(
-            &admin,
-            "SELECT pg_advisory_lock(4242), pg_advisory_lock(4243)".into(),
-        )
-        .await?;
+        as_admin(&admin, "SELECT pg_advisory_lock(4242)".into()).await?;
         let write = |store: &Arc<PgStore>, slug: &'static str| {
             let (store, ctx) = (Arc::clone(store), ctx.clone());
             tokio::spawn(async move { store.create_board(&ctx, board(slug)?).await })
         };
-        let pause = || tokio::time::sleep(std::time::Duration::from_millis(200));
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
         let one = write(&first, "race-one");
         pause().await;
         let two = write(&second, "race-two");
-        pause().await;
+        let waits = "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted)";
+        for tries in 0.. {
+            if as_admin(&admin, waits.into()).await? {
+                break;
+            }
+            assert!(tries < 50, "writer 2 never waited for the write lock");
+            pause().await;
+        }
         assert_eq!(
             seen().await?,
             (Vec::new(), Vec::new()),
             "an event showed before its commit"
         );
         as_admin(&admin, "SELECT pg_advisory_unlock(4242)".into()).await?;
-        let one = one.await??.value.board.id;
-        pause().await;
-        assert_eq!(
-            seen().await?.0,
-            vec![one],
-            "writer 2 showed before its commit"
-        );
-        as_admin(&admin, "SELECT pg_advisory_unlock(4243)".into()).await?;
-        let two = two.await??.value.board.id;
+        let (one, two) = (one.await??.value.board.id, two.await??.value.board.id);
         let (boards, seqs) = seen().await?;
         assert_eq!(boards, vec![one, two]);
         let from = start.seq.0 + 1;
@@ -313,17 +288,23 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     })
 }
 
-/// Runs `sql` as the server administrator, off the runtime threads.
-async fn as_admin(admin: &Arc<Mutex<postgres::Client>>, sql: String) -> TestResult {
+/// Runs `sql` as the server administrator, off the runtime threads: true
+/// when a returned row starts with `t`.
+async fn as_admin(
+    admin: &Arc<Mutex<postgres::Client>>,
+    sql: String,
+) -> Result<bool, Box<dyn Error>> {
     let admin = Arc::clone(admin);
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let rows = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let mut admin = admin.lock().map_err(|e| e.to_string())?;
         admin
-            .batch_execute(&sql)
+            .simple_query(&sql)
             .map_err(|e| format!("admin statement ({:?})", e.code()))
     })
     .await??;
-    Ok(())
+    Ok(rows.iter().any(
+        |row| matches!(row, postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t")),
+    ))
 }
 
 /// Calls `op` until it succeeds, at most `tries` times. Every failure must
@@ -432,10 +413,25 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
                 waited < std::time::Duration::from_secs(2),
                 "{table}: waited {waited:?}"
             );
+            // The stopped work gave its permits back: the next poll runs.
+            store.events_after_budgeted(&start, &filter, 10).await?;
         }
         let _held = store.hold_query_permits().await?;
         let busy = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(busy, Err(StoreError::QueryBusy(_)));
+        Ok(())
+    })?;
+    // A poll whose worker cannot start before its deadline (the one blocking
+    // thread is busy) is `QueryBusy`, and its permits come back.
+    let mut one_thread = tokio::runtime::Builder::new_multi_thread();
+    one_thread.max_blocking_threads(1).enable_all();
+    one_thread.build()?.block_on(async {
+        let sleep = || std::thread::sleep(std::time::Duration::from_millis(800));
+        let busy_thread = tokio::task::spawn_blocking(sleep);
+        let queued = store.events_after_budgeted(&start, &filter, 10).await;
+        expect!(queued, Err(StoreError::QueryBusy(_)));
+        busy_thread.await?;
+        store.events_after_budgeted(&start, &filter, 10).await?;
         Ok(())
     })
 }
@@ -463,6 +459,19 @@ pub fn sessions_refuse_parameter_logging(new: NewFixture<'_>) -> TestResult {
             "{max} {source}"
         );
     }
+    // A loaded `auto_explain` has its own limit, held to the same rule.
+    let mut explain = settings("0", "user").to_vec();
+    explain.push((
+        "auto_explain.log_parameter_max_length".into(),
+        "-1".into(),
+        "default".into(),
+    ));
+    assert!(
+        !super::logs_no_bind_values(&explain),
+        "auto_explain can log bind values"
+    );
+    explain[2] = (explain[2].0.clone(), "0".into(), "database".into());
+    assert!(super::logs_no_bind_values(&explain));
     let workspace = new()?;
     let role = workspace.runtime.get_user().ok_or("no runtime user")?;
     let sql = format!("ALTER ROLE {role} SET log_parameter_max_length = -1");
@@ -503,5 +512,10 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
     assert!(text.contains("executing statement"), "no statement");
     assert!(text.contains("<hidden>"), "no hidden value");
     assert!(!text.contains("5c1e"), "a bind value reached the log");
+    // `agent` derives the digest from the name length (17): no byte list either.
+    assert!(
+        !text.contains(&format!("{:?}", [17_u8; 32].as_slice())),
+        "a digest reached the log"
+    );
     Ok(())
 }

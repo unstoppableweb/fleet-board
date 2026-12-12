@@ -9,7 +9,10 @@ pub mod testing;
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -95,19 +98,20 @@ fn alive(client: &mut Client) -> bool {
 /// main one is pinned for the role, database or session, not in a
 /// configuration file that a reload can change.
 fn logs_no_bind_values(settings: &[(String, String, String)]) -> bool {
-    settings.len() == 2
+    let pinned = |source: &str| {
+        matches!(
+            source,
+            "user" | "database" | "database user" | "session" | "client" | "command line"
+        )
+    };
+    // `auto_explain.log_parameter_max_length` is present only when that module is loaded.
+    settings
+        .iter()
+        .filter(|(name, ..)| !name.starts_with("auto_explain"))
+        .count()
+        == 2
         && settings.iter().all(|(name, setting, source)| {
-            setting == "0"
-                && (name != "log_parameter_max_length"
-                    || matches!(
-                        source.as_str(),
-                        "user"
-                            | "database"
-                            | "database user"
-                            | "session"
-                            | "client"
-                            | "command line"
-                    ))
+            setting == "0" && (name == "log_parameter_max_length_on_error" || pinned(source))
         })
 }
 
@@ -148,16 +152,21 @@ impl PgStore {
                 let mut client = session
                     .connect(tls.clone())
                     .map_err(|_| RuntimeOpenError::Database)?;
-                // The server must never log bind values (token digests, text).
+                // The server must never log bind values (token digests, text). A
+                // budgeted reconnect bounds every statement, `open_runtime` too.
+                let limit = timeout.map_or(String::new(), |t| {
+                    format!("; SET statement_timeout = {}", t.as_millis().max(1))
+                });
                 client
                     .batch_execute(&format!(
-                        "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0"
+                        "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0{limit}"
                     ))
                     .map_err(|_| RuntimeOpenError::Database)?;
                 let settings = client
                 .query(
                     "SELECT name, setting, source FROM pg_settings WHERE name IN \
-                     ('log_parameter_max_length', 'log_parameter_max_length_on_error')",
+                     ('log_parameter_max_length', 'log_parameter_max_length_on_error', \
+                     'auto_explain.log_parameter_max_length')",
                     &[],
                 )
                 .and_then(|rows| {
@@ -170,6 +179,11 @@ impl PgStore {
                     return Err(RuntimeOpenError::ParameterLogging);
                 }
                 let store_id = open_runtime(&mut client, &workspace, expected)?;
+                if timeout.is_some() {
+                    client
+                        .batch_execute("SET statement_timeout TO DEFAULT")
+                        .map_err(|_| RuntimeOpenError::Database)?;
+                }
                 Ok((client, store_id))
             },
         );
@@ -251,8 +265,15 @@ impl PgStore {
         let store_id = self.store_id;
         // The worker owns the permits until it returns its connection, also
         // when the caller stops waiting.
+        // Whoever sets it first wins: a worker that starts after its caller
+        // gave up frees its permits and does nothing (the caller is `QueryBusy`).
+        let claimed = Arc::new(AtomicBool::new(false));
+        let started = Arc::clone(&claimed);
         let work = tokio::task::spawn_blocking(move || {
             let _permits = (permit, query_permit);
+            if started.swap(true, Ordering::SeqCst) {
+                return Err(StoreError::QueryBusy(String::new()));
+            }
             // A live idle reader first; an empty slot only when none is left.
             let slot = {
                 let mut pool = pool(&readers)?;
@@ -312,7 +333,11 @@ impl PgStore {
         // Nothing waits past the deadline: a stalled reconnect or statement
         // keeps its permits until it ends, but the caller gets its answer.
         let Ok(result) = tokio::time::timeout_at(at.into(), work).await else {
-            return Err(spent());
+            return Err(if claimed.swap(true, Ordering::SeqCst) {
+                spent()
+            } else {
+                busy(budget)
+            });
         };
         match joined(result) {
             Err(StoreError::QueryBudget(_)) => Err(spent()),

@@ -36,16 +36,14 @@ workspace with another `store_id` is refused. Each refusal has its own
 `PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
 does not run migrations or require access to either private lock table.
 
-`PgStore` (crate private; it builds only with `pg-tests`) validates one
-workspace with `open_runtime` and opens one writer and five readers as the
-runtime role. Every session must reach the read-write primary and show the
-same `store_id`, also after it opens again. Each connection uses the search
-path `pg_catalog, pg_temp`. Besides read access, the store needs `INSERT`,
-`UPDATE` and `DELETE` on `agents`, `events`, `settings`, `idempotency`,
-`boards`, `board_aliases`, `board_members`, `statuses` and
-`instruction_revisions`; grant them by name. Store errors hold the SQLSTATE
-only. Server notices are dropped, and the driver's debug log shows each bind
-value as `<hidden>`. The server must not log bind values: pin
-`log_parameter_max_length = 0` with `ALTER ROLE` or `ALTER DATABASE` (a
-superuser setting; a configuration-file value is refused, because a reload can
-change it). Each session sets `log_parameter_max_length_on_error = 0`.
+`PgStore` (crate private; built only with `pg-tests`) opens one writer and
+five readers as the runtime role. Every session needs the read-write primary,
+passes `open_runtime` with the same `store_id`, and uses the search path
+`pg_catalog, pg_temp`. Grant `INSERT`, `UPDATE` and `DELETE` by name on
+`agents`, `events`, `settings`, `idempotency`, `boards`, `board_aliases`,
+`board_members`, `statuses` and `instruction_revisions`. Pin
+`log_parameter_max_length = 0` (and `auto_explain.log_parameter_max_length`
+when that module is loaded) with `ALTER ROLE` or `ALTER DATABASE`; a session
+refuses a configuration-file value, because a reload can change it. Store errors
+hold the SQLSTATE only, server notices are dropped, and the driver's debug
+log shows each bind value as `<hidden>`.
