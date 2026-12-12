@@ -4,7 +4,7 @@ use super::{
     StoreError, Timestamp, WriteCtx, context, context_as, context_with_idempotency, item_input,
     make_board,
 };
-use crate::{ActivityQuery, FindItemsQuery, InboxFilter, ItemSearch};
+use crate::{ActivityQuery, CommentOptions, FindItemsQuery, InboxFilter, ItemSearch};
 use board_core::{
     ActivityKind, ActivityScope, AgentRef, Description, EventBody, ItemChange, ItemPatch,
     ItemTitle, MentionNoticeStatus, MentionSource, SubscriptionLevel, Topic, input::NewItem,
@@ -679,6 +679,21 @@ pub async fn mentions_side_effects_and_current_search_contract(
         2
     );
     let mut current = store.mentions_of(target_id, PageRequest::first()).await?;
+    let outsider = context_as(store.as_ref(), "mention-read-outsider", 60_019).await?;
+    assert_eq!(
+        store
+            .mentions_of_for_member(target_id, PageRequest::first(), actor_id(&outsider)?)
+            .await?
+            .items,
+        []
+    );
+    assert_eq!(
+        store
+            .mentions_of_for_member(target_id, PageRequest::first(), owner_id)
+            .await?
+            .items,
+        current.items
+    );
     assert_eq!(current.items.len(), 1);
     assert_eq!(current.items[0].item.id, plain_id);
     assert_eq!(
@@ -781,6 +796,136 @@ pub async fn mentions_side_effects_and_current_search_contract(
             .items
             .iter()
             .any(|message| message.topic == Some(Topic::Subscribe))
+    );
+
+    let outside = actor_id(&context_as(store.as_ref(), "mention-outside", 60_040).await?)?;
+    let mut former_member = context_as(store.as_ref(), "mention-former", 60_041).await?;
+    let former_id = actor_id(&former_member)?;
+    let membership_item = store
+        .create_item(
+            &context(store.as_ref(), 60_042).await?,
+            mention_item(board.board.id, "Check membership", "", None)?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &context(store.as_ref(), 60_043).await?,
+            membership_item.id,
+            vec![former_id],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    former_member.now = Timestamp(60_044);
+    store.leave_board(&former_member, board.board.id).await?;
+
+    let restricted = store
+        .add_comment_with_options(
+            &context(store.as_ref(), 60_045).await?,
+            membership_item.id,
+            CommentBody::parse("Ask @mention-target @mention-outside @mention-former")?,
+            CommentOptions {
+                mentions_members_only: true,
+                ..CommentOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(restricted.value.comment.mentions.len(), 3);
+    assert_eq!(restricted.value.mentions.mention_notices.len(), 1);
+    assert_eq!(
+        restricted.value.mentions.mention_notices[0].agent.id,
+        target_id
+    );
+    assert_eq!(
+        restricted.value.mentions.mention_notices[0].notice,
+        MentionNoticeStatus::Sent
+    );
+    assert!(
+        !restricted
+            .events
+            .iter()
+            .any(|event| matches!(event.body, EventBody::MemberJoined { .. }))
+    );
+
+    let members = store
+        .list_members(board.board.id, PageRequest::first())
+        .await?;
+    assert!(
+        members
+            .items
+            .iter()
+            .any(|member| member.agent.id == target_id)
+    );
+    assert!(
+        members
+            .items
+            .iter()
+            .all(|member| member.agent.id != outside && member.agent.id != former_id)
+    );
+    let item = store.get_item(membership_item.id).await?.value;
+    assert_eq!(item.subscribers.len(), 2);
+    assert!(
+        item.subscribers
+            .iter()
+            .any(|sub| sub.agent.id == target_id && sub.level == SubscriptionLevel::Status)
+    );
+    assert!(
+        item.subscribers
+            .iter()
+            .any(|sub| sub.agent.id == former_id && sub.level == SubscriptionLevel::All)
+    );
+
+    let comment_id = restricted.value.comment.id;
+    for (recipient, expected) in [
+        (target_id, Some(Topic::Mentioned)),
+        (outside, None),
+        (former_id, Some(Topic::Comment)),
+    ] {
+        let inbox = store
+            .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+            .await?;
+        let topics = inbox
+            .items
+            .iter()
+            .filter_map(|message| {
+                message
+                    .reference
+                    .as_ref()
+                    .filter(|reference| reference.comment == Some(comment_id))
+                    .and(message.topic)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(topics, expected.into_iter().collect::<Vec<_>>());
+    }
+
+    let default = store
+        .add_comment(
+            &context(store.as_ref(), 60_046).await?,
+            membership_item.id,
+            CommentBody::parse("Ask @mention-outside")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert!(default.events.iter().any(|event| matches!(&event.body, EventBody::MemberJoined { agent, auto: true, .. } if agent.id == outside)));
+    assert_eq!(default.value.mentions.mention_notices.len(), 1);
+    assert_eq!(default.value.mentions.mention_notices[0].agent.id, outside);
+    assert_eq!(
+        default.value.mentions.mention_notices[0].notice,
+        MentionNoticeStatus::Sent
+    );
+    let members = store
+        .list_members(board.board.id, PageRequest::first())
+        .await?;
+    assert!(
+        members
+            .items
+            .iter()
+            .any(|member| member.agent.id == outside)
     );
     Ok(())
 }
@@ -955,6 +1100,49 @@ pub async fn mentions_notice_routing_and_hourly_cap_contract(store: Arc<dyn Stor
         MentionNoticeStatus::Coalesced
     );
     comment_notices(1).await?;
+    let inbox = store
+        .list_inbox(
+            target_id,
+            InboxFilter {
+                topic: Some(Topic::Mentioned),
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let source = inbox
+        .items
+        .first()
+        .and_then(|notice| notice.reference.as_ref())
+        .and_then(|reference| reference.comment);
+    assert_eq!(source, Some(first.value.comment.id));
+    assert!(
+        store
+            .get_live_comment_body(first.value.comment.id)
+            .await?
+            .as_ref()
+            .is_some_and(|body| body.as_str() == "First @mention-routing-target"),
+        "the notice source is the older exact comment"
+    );
+    let source = first.value.comment.id;
+    let current = CommentBody::parse("Current comment text")?;
+    let actor = context(store.as_ref(), 11_500).await?;
+    store
+        .edit_comment(&actor, source, current.clone(), None)
+        .await?;
+    assert_eq!(
+        store.purge_comment_revisions(&actor, source).await?.value,
+        1
+    );
+    assert!(
+        store.get_live_comment_body(source).await?.as_ref() == Some(&current),
+        "purging an old revision must keep the live body"
+    );
+    store.delete_comment(&actor, source).await?;
+    assert!(
+        store.get_live_comment_body(source).await?.is_none(),
+        "a deleted source must not supply a live body"
+    );
 
     // A description mention's auto-subscription is recorded once.
     context_as(store.as_ref(), "mention-routing-second", 12_000).await?;

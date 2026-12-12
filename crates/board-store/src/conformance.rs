@@ -75,7 +75,7 @@ pub use item_redaction::{
 };
 mod inbox;
 pub use inbox::{
-    comment_threads_contract, inbox_direct_contract,
+    comment_threads_contract, inbox_board_access_contract, inbox_direct_contract,
     inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
     inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
     structured_wait_answer_race_contract, structured_wait_contract,
@@ -186,6 +186,12 @@ pub use relations::{
     duplicate_dependency_repoint_contract, duplicate_mark_and_reopen_contract,
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
+};
+mod wiki;
+pub use wiki::{
+    wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,
+    wiki_revision_byte_limits_contract, wiki_revision_expiry_contract,
+    wiki_revision_keyed_replay_contract, wiki_revision_rollback_contract,
 };
 
 type CaseResult<T = ()> = Result<T, StoreError>;
@@ -2277,6 +2283,83 @@ pub async fn claim_next_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
     Ok(elapsed)
 }
 
+/// A board write with an idempotency key replays its first value and cursor
+/// with no new event; the same key with another request is refused.
+#[doc(hidden)]
+pub async fn idempotent_board_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    let keyed = |bytes| {
+        let fingerprint = Fingerprint::from_bytes(bytes);
+        context_with_idempotency(
+            store.as_ref(),
+            300,
+            "board-replay",
+            "board.create",
+            fingerprint,
+        )
+    };
+    let ctx = keyed([1; 32]).await?;
+    let first = store
+        .create_board(&ctx, board_input("replayed", None)?)
+        .await?;
+    let head = store.head().await?;
+    let again = store
+        .create_board(&ctx, board_input("replayed", None)?)
+        .await?;
+    assert!(!first.replayed && again.replayed && again.events.is_empty());
+    assert_eq!((again.value, again.cursor), (first.value, first.cursor));
+    assert_eq!(store.head().await?, head);
+    let other = keyed([2; 32]).await?;
+    let reused = store
+        .create_board(&other, board_input("replayed", None)?)
+        .await;
+    assert!(matches!(
+        reused,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+    Ok(())
+}
+
+/// Concurrent writes commit with one event per `seq`, in order from the
+/// head before them, and the log holds the creation of every board.
+#[doc(hidden)]
+pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let start = store.head().await?;
+    let mut writes = tokio::task::JoinSet::new();
+    for n in 0..16 {
+        let (store, ctx) = (Arc::clone(&store), ctx.clone());
+        writes.spawn(async move {
+            store
+                .create_board(&ctx, board_input(&format!("order-{n}"), None)?)
+                .await
+        });
+    }
+    let mut created = HashSet::new();
+    while let Some(write) = writes.join_next().await {
+        let write = write.map_err(|error| StoreError::Internal(error.to_string()))??;
+        created.insert(write.value.board.id);
+    }
+    assert_eq!(created.len(), 16);
+    let events = store
+        .events_after(&start, &EventFilter::default(), 500)
+        .await?;
+    let first = start.seq.0 + 1;
+    let expected: Vec<u64> = (first..first + u64::try_from(events.len()).unwrap_or(0)).collect();
+    assert_eq!(
+        events.iter().map(|event| event.seq.0).collect::<Vec<_>>(),
+        expected
+    );
+    let logged: HashSet<BoardId> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::BoardCreated { board, .. } => Some(board.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logged, created);
+    Ok(())
+}
+
 /// Checks the event feed, cursor validation, ordered event replay, and filters.
 #[doc(hidden)]
 pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
@@ -2493,6 +2576,19 @@ fn test_event(seq: u64) -> Event {
     }
 }
 
+/// Checks board notification admission with the store's default policy.
+pub async fn inbox_board_access_local_contract(store: Arc<dyn Store>) -> CaseResult {
+    let admin = context(store.as_ref(), 1).await?;
+    let board = store
+        .create_board(&admin, board_input("inbox-access", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    let recipient = owner(store.as_ref(), "inbox-recipient").await?;
+    inbox_board_access_contract(store.as_ref(), &admin, board, recipient).await
+}
+
 /// Runs the cases sequentially, creating a fresh store for each case.
 pub async fn run_all<F, Fut>(factory: F) -> CaseResult
 where
@@ -2569,6 +2665,7 @@ where
     write_surface_contract(factory().await).await?;
     delivery_repoint_contract(factory().await).await?;
     owner_activity_queries_contract(factory().await).await?;
+    inbox_board_access_local_contract(factory().await).await?;
     waiting_on_contract(factory().await).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
@@ -2628,10 +2725,16 @@ where
     claim_next_ordering_contract(factory().await).await?;
     let _elapsed = claim_next_concurrency_contract(factory().await).await?;
     events_feed_cursor_contract(factory().await).await?;
+    concurrent_event_order_contract(factory().await).await?;
+    idempotent_board_replay_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
     Box::pin(item_key_precondition_contract(factory().await)).await?;
     idempotency_contract(factory().await).await?;
     idempotency_lookup_contract(factory().await).await?;
+    wiki_board_delete_contract(factory().await).await?;
+    Box::pin(wiki_append_contract(factory().await)).await?;
+    wiki_revision_byte_limits_contract(factory().await).await?;
+    Box::pin(wiki_revision_keyed_replay_contract(factory().await)).await?;
     Ok(())
 }
 
@@ -3116,6 +3219,13 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_board_access_local_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_board_access_local_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn comment_threads_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -3427,6 +3537,20 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::events_feed_cursor_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn concurrent_event_order_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::concurrent_event_order_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn idempotent_board_replay_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::idempotent_board_replay_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -3929,6 +4053,34 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_member_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_board_delete_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_board_delete_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_append_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::wiki_append_contract($store)).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_byte_limits_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_revision_byte_limits_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_keyed_replay_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::wiki_revision_keyed_replay_contract($store)).await
             }
         }
     };

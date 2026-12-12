@@ -1,0 +1,564 @@
+//! Statement helpers, the write transaction, idempotent replay and the event
+//! log. The SQLite store's `db` module is the behavior this one follows.
+
+use std::sync::Arc;
+
+use board_core::{
+    AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, Seq, Settings,
+    StoreId, Timestamp,
+};
+use board_store::{StoreError, WriteCtx};
+use bytes::BytesMut;
+use postgres::{
+    Client, IsolationLevel, Row, Transaction,
+    error::SqlState,
+    types::{Format, FromSql, IsNull, ToSql, Type},
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+use super::{CANCELED, Outcome, RETRY, Result};
+
+/// The `settings` key of the row that serializes writers.
+pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
+
+pub(crate) type Params<'p> = &'p [&'p (dyn ToSql + Sync)];
+
+/// Maps a driver error to a store error with no server text: a message or
+/// detail can hold row values.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Owned error adapter is passed directly to map_err."
+)]
+pub(crate) fn error(error: postgres::Error) -> StoreError {
+    let Some(code) = error.code().map(SqlState::code) else {
+        let io = std::error::Error::source(&error)
+            .is_some_and(<dyn std::error::Error>::is::<std::io::Error>);
+        return if error.is_closed() || io {
+            StoreError::Unavailable("PostgreSQL connection closed".into())
+        } else {
+            StoreError::Internal("PostgreSQL client error".into())
+        };
+    };
+    let code = if code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        code
+    } else {
+        "?????"
+    };
+    match code {
+        "40001" | "40P01" => StoreError::Unavailable(RETRY.into()),
+        // A budgeted read turns this into `QueryBudget` (`PgStore::lease`).
+        "57014" => StoreError::Unavailable(CANCELED.into()),
+        "55P03" | "53300" => StoreError::Unavailable(format!("PostgreSQL busy (SQLSTATE {code})")),
+        _ if code.starts_with("08") || code.starts_with("57") => {
+            StoreError::Unavailable(format!("PostgreSQL unavailable (SQLSTATE {code})"))
+        }
+        _ => StoreError::Internal(format!("PostgreSQL error (SQLSTATE {code})")),
+    }
+}
+
+/// The constraint a unique violation names.
+pub(crate) fn unique_violation(error: &postgres::Error) -> Option<&str> {
+    error
+        .as_db_error()
+        .filter(|db| db.code() == &SqlState::UNIQUE_VIOLATION)
+        .map(|db| db.constraint().unwrap_or_default())
+}
+
+/// Whether the board slug guard refused the write (`slug_reserved`).
+pub(crate) fn slug_guard(error: &postgres::Error) -> bool {
+    error.code().map(SqlState::code) == Some("FB001")
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Owned error adapter is passed directly to map_err."
+)]
+pub(crate) fn json_error(error: serde_json::Error) -> StoreError {
+    StoreError::Internal(error.to_string())
+}
+pub(crate) fn invalid(error: impl std::fmt::Display) -> StoreError {
+    StoreError::Invalid(error.to_string())
+}
+/// A method or a case that a later change of this backend adds.
+pub(crate) fn deferred(what: &str) -> StoreError {
+    StoreError::Internal(format!("{what} not yet implemented in PostgreSQL backend"))
+}
+pub(crate) fn integer(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(invalid)
+}
+pub(crate) fn unsigned(value: i64) -> Result<u64> {
+    u64::try_from(value).map_err(|e| StoreError::Internal(e.to_string()))
+}
+pub(crate) fn encode(value: &impl Serialize) -> Result<String> {
+    let mut projection = serde_json::to_value(value).map_err(json_error)?;
+    board_core::strip_agent_presence(&mut projection);
+    serde_json::to_string(&projection).map_err(json_error)
+}
+pub(crate) fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
+    serde_json::from_str(value).map_err(json_error)
+}
+pub(crate) fn enum_text(value: &impl Serialize) -> Result<String> {
+    serde_json::to_value(value)
+        .map_err(json_error)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| StoreError::Internal("expected a leaf enum".into()))
+}
+pub(crate) fn col<'r, T: FromSql<'r>>(row: &'r Row, index: usize) -> Result<T> {
+    row.try_get(index).map_err(error)
+}
+/// A nullable id column, parsed.
+fn parsed<T: std::str::FromStr<Err: std::fmt::Display>>(
+    row: &Row,
+    index: usize,
+) -> Result<Option<T>> {
+    col::<Option<&str>>(row, index)?
+        .map(|value| value.parse().map_err(invalid))
+        .transpose()
+}
+
+/// A bind value whose `Debug` shows no value.
+struct Hidden<'p>(&'p (dyn ToSql + Sync));
+
+impl std::fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<hidden>")
+    }
+}
+
+impl ToSql for Hidden<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
+        self.0.to_sql_checked(ty, out)
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+    fn to_sql_checked(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
+        self.0.to_sql_checked(ty, out)
+    }
+    fn encode_format(&self, ty: &Type) -> Format {
+        self.0.encode_format(ty)
+    }
+}
+
+type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>>;
+
+/// A transaction bound to one workspace schema. Statements write each table
+/// as `@.name`, which becomes `"schema".name`.
+pub(crate) struct Conn<'a, 'c> {
+    tx: &'a mut Transaction<'c>,
+    schema: &'a str,
+}
+
+impl<'a, 'c> Conn<'a, 'c> {
+    pub(crate) fn new(tx: &'a mut Transaction<'c>, schema: &'a str) -> Self {
+        Self { tx, schema }
+    }
+    fn sql(&self, sql: &str) -> String {
+        // The schema name is a checked plain identifier (`open_runtime`).
+        sql.replace("@.", &format!("\"{}\".", self.schema))
+    }
+    /// Runs one driver call. The driver logs bind values at debug level, so
+    /// each one goes in behind [`Hidden`].
+    fn call<R>(
+        &mut self,
+        sql: &str,
+        params: Params<'_>,
+        run: impl FnOnce(
+            &mut Transaction<'c>,
+            &str,
+            Params<'_>,
+        ) -> std::result::Result<R, postgres::Error>,
+    ) -> std::result::Result<R, postgres::Error> {
+        let sql = self.sql(sql);
+        let hidden: Vec<Hidden<'_>> = params.iter().map(|param| Hidden(*param)).collect();
+        let params: Vec<&(dyn ToSql + Sync)> = hidden.iter().map(|param| param as _).collect();
+        run(&mut *self.tx, &sql, &params)
+    }
+    pub(crate) fn rows(&mut self, sql: &str, params: Params<'_>) -> Result<Vec<Row>> {
+        self.call(sql, params, |tx, sql, p| tx.query(sql, p))
+            .map_err(error)
+    }
+    pub(crate) fn opt(&mut self, sql: &str, params: Params<'_>) -> Result<Option<Row>> {
+        self.call(sql, params, |tx, sql, p| tx.query_opt(sql, p))
+            .map_err(error)
+    }
+    pub(crate) fn row(&mut self, sql: &str, params: Params<'_>) -> Result<Row> {
+        self.call(sql, params, |tx, sql, p| tx.query_one(sql, p))
+            .map_err(error)
+    }
+    pub(crate) fn exec(&mut self, sql: &str, params: Params<'_>) -> Result<u64> {
+        self.call(sql, params, |tx, sql, p| tx.execute(sql, p))
+            .map_err(error)
+    }
+    /// One statement in a savepoint: a refused statement leaves the
+    /// transaction usable, so the caller can read why it was refused.
+    pub(crate) fn guarded(
+        &mut self,
+        sql: &str,
+        params: Params<'_>,
+    ) -> Result<std::result::Result<u64, postgres::Error>> {
+        let mut savepoint = self.tx.savepoint("guarded").map_err(error)?;
+        let result = Conn::new(&mut savepoint, self.schema)
+            .call(sql, params, |tx, sql, p| tx.execute(sql, p));
+        match result {
+            Ok(count) => savepoint.commit().map(|()| Ok(count)).map_err(error),
+            Err(refused) => savepoint.rollback().map(|()| Err(refused)).map_err(error),
+        }
+    }
+    pub(crate) fn flag(&mut self, sql: &str, params: Params<'_>) -> Result<bool> {
+        col(&self.row(sql, params)?, 0)
+    }
+    /// The decoded `data` of the first column of each row.
+    pub(crate) fn datas<T: DeserializeOwned>(
+        &mut self,
+        sql: &str,
+        params: Params<'_>,
+    ) -> Result<Vec<T>> {
+        self.rows(sql, params)?
+            .iter()
+            .map(|row| decode(col::<&str>(row, 0)?))
+            .collect()
+    }
+    /// The decoded `data` of the row of `table` with `id`.
+    pub(crate) fn data<T: DeserializeOwned>(
+        &mut self,
+        table: &str,
+        id: impl ToString + Copy,
+        what: &'static str,
+    ) -> Result<T> {
+        let row = self.opt(
+            &format!("SELECT data FROM @.{table} WHERE id=$1"),
+            &[&id.to_string()],
+        )?;
+        decode(col(&row.ok_or(StoreError::NotFound { what })?, 0)?)
+    }
+}
+
+pub(crate) fn head(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<Cursor> {
+    let row = c.opt(
+        "SELECT seq,tag FROM @.events ORDER BY seq DESC LIMIT 1",
+        &[],
+    )?;
+    row.map_or(Ok(Cursor::start(store_id)), |row| {
+        Ok(Cursor {
+            store_id,
+            seq: Seq(unsigned(col(&row, 0)?)?),
+            tag: EventTag(u32::try_from(col::<i64>(&row, 1)?).map_err(invalid)?),
+        })
+    })
+}
+
+pub(crate) fn check_cursor(c: &mut Conn<'_, '_>, store_id: StoreId, cursor: &Cursor) -> Result<()> {
+    if cursor.store_id != store_id {
+        return Err(StoreError::SnapshotRequired);
+    }
+    if cursor.seq == Seq::ZERO {
+        return Ok(());
+    }
+    let seq = i64::try_from(cursor.seq.0).map_err(|_| StoreError::SnapshotRequired)?;
+    let tag = c.opt("SELECT tag FROM @.events WHERE seq=$1", &[&seq])?;
+    match tag.map(|row| col::<i64>(&row, 0)).transpose()? {
+        Some(tag) if tag == i64::from(cursor.tag.0) => Ok(()),
+        _ => Err(StoreError::SnapshotRequired),
+    }
+}
+
+pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
+    c.opt("SELECT value FROM @.settings WHERE key='inbox'", &[])?
+        .map_or_else(|| Ok(Settings::default()), |row| decode(col(&row, 0)?))
+}
+
+/// One write transaction (see `PgStore::write`).
+pub(super) fn write_once<T: Serialize>(
+    client: &mut Client,
+    schema: &str,
+    store_id: StoreId,
+    ctx: &WriteCtx,
+    f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
+) -> Result<Outcome> {
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .map_err(error)?;
+    let mut c = Conn::new(&mut tx, schema);
+    c.tx.batch_execute("SET LOCAL lock_timeout = '5s'")
+        .map_err(error)?;
+    // One writer per workspace at a time, across processes: `events.seq` is
+    // the next number, so the log order is the commit order. A row lock on
+    // the workspace's own `settings` row conflicts with no table lock, so
+    // VACUUM and ANALYZE never wait for it. The first write adds the row.
+    let lock = format!("SELECT 1 FROM @.settings WHERE key='{WRITE_LOCK}' FOR UPDATE");
+    if c.opt(&lock, &[])?.is_none() {
+        c.exec(
+            &format!(
+                "INSERT INTO @.settings(key,value) VALUES('{WRITE_LOCK}','') ON CONFLICT DO NOTHING"
+            ),
+            &[],
+        )?;
+        c.opt(&lock, &[])?
+            .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
+    }
+    authorize_write(&mut c, ctx)?;
+    // Retention uses the caller's time and runs before the replay lookup,
+    // so an expired key can be used again.
+    c.exec(
+        "DELETE FROM @.idempotency WHERE created_at<$1",
+        &[&ctx
+            .now
+            .0
+            .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
+    )?;
+    let outcome = if let Some(outcome) = replay(&mut c, ctx)? {
+        outcome
+    } else {
+        let mut m = Mutation {
+            c,
+            ctx,
+            events: Vec::new(),
+        };
+        let mut value = serde_json::to_value(f(&mut m)?).map_err(json_error)?;
+        board_core::strip_agent_presence(&mut value);
+        let cursor = head(&mut m.c, store_id)?;
+        if let Some(idem) = &ctx.idempotency {
+            let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            #[rustfmt::skip]
+            let params: Params<'_> = &[
+                &agent.to_string(), &idem.key.as_str(), &idem.method,
+                &idem.fingerprint.to_string(), &encode(&value)?, &cursor.to_string(), &ctx.now.0,
+            ];
+            m.c.exec(
+                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
+                 VALUES($1,$2,$3,$4,$5,$6,$7)",
+                params,
+            )?;
+        }
+        Outcome {
+            value,
+            events: m.events,
+            cursor,
+            replayed: false,
+        }
+    };
+    tx.commit().map_err(error)?;
+    Ok(outcome)
+}
+
+/// The same transaction checks the credential and applies the write, so a
+/// request cannot outlive the token it was sent with.
+fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<()> {
+    let board_core::ActorRef::Agent {
+        agent,
+        token_digest,
+    } = &ctx.actor
+    else {
+        return Ok(());
+    };
+    let valid = c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
+         AND (expires_at IS NULL OR expires_at>$3))",
+        &[
+            &agent.id.to_string(),
+            &token_digest.as_bytes().as_slice(),
+            &ctx.now.0,
+        ],
+    )?;
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::Unauthorized)
+    }
+}
+
+fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
+    let Some(idem) = &ctx.idempotency else {
+        return Ok(None);
+    };
+    let agent = ctx
+        .actor
+        .id()
+        .filter(|_| !ctx.actor.is_local_admin())
+        .ok_or_else(|| StoreError::Invalid("local administration cannot use idempotency".into()))?;
+    let Some(row) = c.opt(
+        "SELECT method,fingerprint,result,cursor FROM @.idempotency WHERE agent=$1 AND key=$2",
+        &[&agent.to_string(), &idem.key.as_str()],
+    )?
+    else {
+        return Ok(None);
+    };
+    if col::<&str>(&row, 0)? != idem.method || col::<&str>(&row, 1)? != idem.fingerprint.to_string()
+    {
+        return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
+    }
+    Ok(Some(Outcome {
+        value: decode(col(&row, 2)?)?,
+        events: Vec::new(),
+        cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
+        replayed: true,
+    }))
+}
+
+/// The state of one write: its transaction, caller and events.
+pub(crate) struct Mutation<'a, 'c> {
+    pub(crate) c: Conn<'a, 'c>,
+    pub(crate) ctx: &'a WriteCtx,
+    pub(crate) events: Vec<Arc<Event>>,
+}
+
+impl Mutation<'_, '_> {
+    /// Appends an event to the log in this transaction.
+    pub(crate) fn emit(&mut self, board: Option<BoardId>, mut body: EventBody) -> Result<()> {
+        let tag = EventTag(rand::random());
+        if let EventBody::AgentRegistered { agent } | EventBody::AgentUpdated { agent } = &mut body
+        {
+            agent.delivery_channels.clear();
+        }
+        let mut json = serde_json::to_value(&body).map_err(json_error)?;
+        board_core::strip_agent_presence(&mut json);
+        body = serde_json::from_value(json.clone()).map_err(json_error)?;
+        let actor = self.ctx.actor.id();
+        let actor_parent: Option<AgentId> = match actor {
+            Some(actor) => parsed(
+                &self.c.row(
+                    "SELECT parent FROM @.agents WHERE id=$1",
+                    &[&actor.to_string()],
+                )?,
+                0,
+            )?,
+            None => None,
+        };
+        let via = self
+            .ctx
+            .actor
+            .is_on_behalf_of()
+            .then_some(board_core::EventVia::LocalAdmin);
+        let seq: i64 = col(
+            &self
+                .c
+                .row("SELECT COALESCE(MAX(seq), 0) + 1 FROM @.events", &[])?,
+            0,
+        )?;
+        #[rustfmt::skip]
+        let params: Params<'_> = &[
+            &seq, &i64::from(tag.0), &self.ctx.now.0, &board.map(|board| board.to_string()),
+            &actor.map(|actor| actor.to_string()), &self.ctx.actor.name(),
+            &actor_parent.map(|parent| parent.to_string()),
+            &via.as_ref().map(enum_text).transpose()?,
+            &self.ctx.stored_surface().map(board_core::Surface::as_str), &body.kind().as_str(),
+            &encode(&json["data"])?,
+        ];
+        self.c.exec(
+            "INSERT INTO @.events(seq,tag,at,board_id,actor,actor_name,actor_parent,via,surface,\
+             kind,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            params,
+        )?;
+        if let Some(board) = board {
+            self.board_side_effects(board, &body)?;
+        }
+        self.events.push(Arc::new(Event {
+            seq: Seq(unsigned(seq)?),
+            tag,
+            at: self.ctx.now,
+            actor,
+            actor_name: self.ctx.actor.name().to_owned(),
+            actor_parent,
+            via,
+            board,
+            item: None,
+            body,
+            surface: self.ctx.stored_surface(),
+            redacted: false,
+        }));
+        Ok(())
+    }
+
+    /// The instruction revision of a new board or of an instructions change.
+    /// The inbox notices of a change come with the inbox: until then a
+    /// change that would notify another active member is refused.
+    fn board_side_effects(&mut self, board_id: BoardId, body: &EventBody) -> Result<()> {
+        let changed = matches!(body, EventBody::BoardUpdated { fields, .. }
+            if fields.iter().any(|field| field == "instructions"));
+        if !changed && !matches!(body, EventBody::BoardCreated { .. }) {
+            return Ok(());
+        }
+        let board: Board = self.c.data("boards", board_id, "board")?;
+        let actor = self.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+        self.c.exec(
+            "INSERT INTO @.instruction_revisions(board,version,text,created_at,created_by) \
+             VALUES($1,$2,$3,$4,$5)",
+            &[
+                &board_id.to_string(),
+                &integer(board.instructions_version)?,
+                &board.instructions.as_str(),
+                &self.ctx.now.0,
+                &actor.to_string(),
+            ],
+        )?;
+        if changed {
+            let notify_self = settings(&mut self.c)?.inbox.notify_self;
+            if self.c.flag(
+                "SELECT EXISTS(SELECT 1 FROM @.board_members m JOIN @.agents a ON a.id=m.agent_id \
+                 WHERE m.board_id=$1 AND a.state='active' \
+                 AND (a.expires_at IS NULL OR a.expires_at>$2) AND (a.id<>$3 OR $4))",
+                &[
+                    &board_id.to_string(),
+                    &self.ctx.now.0,
+                    &actor.to_string(),
+                    &notify_self,
+                ],
+            )? {
+                return Err(deferred("instruction change notices"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Events after `after`, in log order.
+pub(crate) fn events(
+    c: &mut Conn<'_, '_>,
+    after: u64,
+    filter: &board_store::EventFilter,
+    limit: u32,
+) -> Result<Vec<Arc<Event>>> {
+    if limit == 0 || limit > 500 {
+        return Err(StoreError::Invalid("event limit must be 1 to 500".into()));
+    }
+    let boards: Vec<String> = filter.boards.iter().map(ToString::to_string).collect();
+    let rows = c.rows(
+        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,\
+         kind,data FROM @.events WHERE seq>$1 AND (cardinality($2::text[])=0 OR board_id=ANY($2)) \
+         AND ($3::text IS NULL OR item_id=$3) ORDER BY seq LIMIT $4",
+        &[
+            &integer(after)?,
+            &boards,
+            &filter.item.map(|item| item.to_string()),
+            &i64::from(limit),
+        ],
+    )?;
+    rows.iter()
+        .map(|row| {
+            let kind: &str = col(row, 11)?;
+            Ok(Arc::new(Event {
+                seq: Seq(unsigned(col(row, 0)?)?),
+                tag: EventTag(u32::try_from(col::<i64>(row, 1)?).map_err(invalid)?),
+                at: Timestamp(col(row, 2)?),
+                board: parsed(row, 3)?,
+                item: parsed(row, 4)?,
+                actor: parsed(row, 5)?,
+                actor_name: col(row, 6)?,
+                actor_parent: parsed(row, 7)?,
+                via: col::<Option<&str>>(row, 8)?.map(|via| match via {
+                    "local_admin" => board_core::EventVia::LocalAdmin,
+                    _ => board_core::EventVia::Unknown,
+                }),
+                surface: col::<Option<&str>>(row, 9)?.map(board_core::Surface::parse),
+                redacted: col::<i64>(row, 10)? == 1,
+                body: EventBody::decode(kind, decode(col(row, 12)?)?)
+                    .map_err(json_error)?
+                    .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
+            }))
+        })
+        .collect()
+}

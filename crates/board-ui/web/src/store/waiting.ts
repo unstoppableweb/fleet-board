@@ -153,7 +153,8 @@ export class WaitingFeed {
     return this.items.some((item) => item.id === id);
   }
 
-  private readSlug(board: string): void {
+  /** Reads a board's slug once (also the view's, for the items past this page). */
+  readSlug(board: string): void {
     if (this.slugs.has(board) || this.slugReads.has(board)) return;
     const read = this.rpc("get_board", { board }, this.abort.signal).then(
       (info) => {

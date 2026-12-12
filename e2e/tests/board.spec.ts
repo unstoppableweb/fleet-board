@@ -461,6 +461,23 @@ test("a human who is not a member sees the instructions, joins, and can then mov
   expect(moves).toHaveLength(1);
 });
 
+test("a board that requires an administrator grant does not offer self-join", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "grant");
+  const visitor = await newAgent(state, "grant-visitor", "human");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = (await response.json()) as { manifest: { features: string[] } };
+    welcome.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json: welcome });
+  });
+  await openBoard(page, state, board, visitor);
+
+  const prompt = page.locator('[data-testid="join-prompt"]');
+  await expect(prompt).toContainText("Ask a board administrator for access.");
+  await expect(prompt.locator('[data-testid="join-board"]')).toHaveCount(0);
+});
+
 test("a not_a_member refusal puts the card back and shows the join prompt", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "left");
@@ -896,7 +913,8 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
       await fits("board view with the members panel", width);
     }
     // Compact markers keep their names (D5).
-    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAccessibleName("Waiting on you, 8");
+    await expect(page.locator('[data-testid="waiting-link"]')).toHaveAccessibleName("Waiting on you, 8");
+    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAccessibleName("Quick view: Waiting on you, 8");
     await expect(page.locator('[data-testid="inbox-toggle"]')).toHaveAccessibleName(/^Inbox, \d+ unread$/);
     await expect(page.locator('[data-testid="connection"]')).toContainText("Live");
     await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${viewer.agent.name}`));

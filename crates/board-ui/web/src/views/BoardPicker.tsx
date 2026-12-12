@@ -1,6 +1,7 @@
 import { createResource, For, Show, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
+import { allowsBoardSelfJoin } from "../features";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
@@ -58,7 +59,9 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
                 when={list().length > 0}
                 fallback={
                   <p class="muted">
-                    No boards yet. Create one with <code>board board create &lt;slug&gt;</code>.
+                    <Show when={allowsBoardSelfJoin(props.client.manifest?.features)} fallback="You don’t have access to any boards. Ask a board administrator for access.">
+                      No boards yet. Create one with <code>board board create &lt;slug&gt;</code>.
+                    </Show>
                   </p>
                 }
               >
