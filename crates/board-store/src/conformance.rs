@@ -2414,6 +2414,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
             &EventFilter {
                 boards: vec![board_id],
                 item: None,
+                member: None,
             },
             500,
         )
@@ -2425,6 +2426,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
             &EventFilter {
                 boards: vec![board_id],
                 item: Some(ItemId::Task(board_core::TaskId::new())),
+                member: None,
             },
             500,
         )
@@ -2454,6 +2456,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
             &EventFilter {
                 boards: vec![board_id],
                 item: Some(item.value.item.id),
+                member: None,
             },
             500,
         )
@@ -2477,6 +2480,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
         EventFilter {
             boards: vec![board_id],
             item: Some(item.value.item.id),
+            member: None,
         },
     ] {
         assert_eq!(
@@ -2490,6 +2494,32 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
         .events_after_budgeted(&from_start, &EventFilter::default(), 2)
         .await?;
     assert_eq!(cut.len(), 2);
+
+    let private = store
+        .create_board(
+            &context_as(store.as_ref(), "private-log-owner", 202).await?,
+            board_input("private-log", None)?,
+        )
+        .await?;
+    let member = ctx.actor.as_agent().ok_or(StoreError::Unauthorized)?.id;
+    let scoped = EventFilter {
+        member: Some(member),
+        ..EventFilter::default()
+    };
+    assert_eq!(
+        store.events_after(&from_start, &scoped, 500).await?.len(),
+        written.events.len() + item.events.len()
+    );
+    assert_eq!(
+        store
+            .events_after_budgeted(&item.cursor, &scoped, 1)
+            .await?,
+        Vec::<Arc<Event>>::new()
+    );
+    assert_eq!(
+        store.events_after(&private.cursor, &scoped, 1).await?,
+        Vec::<Arc<Event>>::new()
+    );
 
     let wrong_board = Cursor::start(StoreId::new());
     assert!(matches!(

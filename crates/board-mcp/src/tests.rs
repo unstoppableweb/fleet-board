@@ -1345,8 +1345,13 @@ mod served {
                     })
                     .collect::<Result<_, _>>()?;
                 let cursor = events.last().map_or(after, |event| event.cursor);
-                serde_json::to_value(EventBatch { events, cursor })
-                    .map_err(|error| ApiError::internal(error.to_string()))
+                serde_json::to_value(EventBatch {
+                    snapshot_required: None,
+                    events,
+                    cursor,
+                    has_more: None,
+                })
+                .map_err(|error| ApiError::internal(error.to_string()))
             }
         }
 

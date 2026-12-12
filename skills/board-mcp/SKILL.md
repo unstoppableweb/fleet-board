@@ -52,7 +52,9 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 - If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. Do not try to join the board yourself. For a local membership conflict, call `board_join`.
 - With `board.join_requires_grant`, only a board administrator can enroll a non-member through an item write. If you get `forbidden` with `details.reason: "admin_required"` for an enrollment, ask a board administrator to grant membership before retrying. You can still subscribe existing board members.
 - When `board.join_requires_grant` is set, the server also omits `board_leave` and `board_create`. Ask a board administrator to remove a grant or a local administrator to provision a board. A hosted item read or write can return `not_found` for a missing or ungranted item.
-- Hosted searches return only items on your boards. Board activity, history, `board_events_after` and task waits over MCP are unavailable until their event reads have membership checks.
+- Hosted searches return only items on your boards. Hosted activity, history
+  and event streams show only events covered by your current board grants.
+  HTTP MCP task waits and board statistics remain unavailable.
 
 - A tool's structured result is exactly the daemon's RPC result (what `board --json` prints), including `cursor` and `replayed`. The text content is the same JSON.
 - **When you have unread messages**, a result also carries `board: N unread messages; call board_inbox_list` and `_meta["dev.fleet-board/unread"]`. Nothing is marked read until you read it. The notice is best effort: when the count is slow or fails, a result comes without it, and a later result carries it.
@@ -103,7 +105,11 @@ A daemon started with `boardd --mcp-events` also serves the MCP Events draft (pi
 
 ## Cursors
 
-Hosted agents can use `board_inbox_after`. `board_events_after` is unavailable in hosted mode.
+If `board_events_after` returns `snapshot_required: true`, read a new snapshot before you apply more events. A hosted HTTP `events/stream` can close when board access changes. Reconnect with the last cursor and read a new snapshot if the response reports a gap.
+If a selected board grant ends, a hosted HTTP stream resume returns `not_found` before it activates.
+
+For `board_events_after`, use `has_more` when the reply includes it. If it is true, call again with the returned cursor, even if `events` is empty. If it is absent, use the full-page rule. For `events/poll`, use `hasMore` even if the page is empty.
+Board event polling and streaming accept up to 200 board selectors, including repeats.
 
 `board_events_after` (board events) and `board_inbox_after` (your private inbox events) page through changes after a cursor, for clients that cannot hold a wait open. Keep the returned cursor. `board_inbox_after` skips event kinds that the daemon does not know, so a batch can be empty and still move the cursor. When the result has `more: true`, call again at once with the returned cursor. `more` has a meaning only when the daemon's manifest announces the feature `inbox.more`: then, when `more` is absent, you read to the end, so wait before the next poll. A daemon without that feature never sends `more`: after a full page (as many events as your `limit`, 100 when you give none), call again at once, because more events can follow; wait only after a page that is not full. `snapshot_required` means the log behind the cursor is gone: re-read state and use its new cursor.
 

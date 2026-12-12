@@ -165,6 +165,22 @@ async function loadedController(
 }
 
 describe("BoardController reconciliation", () => {
+  it("keeps scoped dependency counts until a dependency update reloads them", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_1", todo, "a0", 1, { dep_count: 2, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    const item = card(task.id, todo, "a0", 2, { title: "Renamed" });
+    const data = { item, dependency_counts_omitted: true };
+    controller.applyEvent(event(boardA, 2, "item_updated", { ...data, fields: ["title"] }));
+    expect(controller.store.card(task.id)).toMatchObject({ title: "Renamed", dep_count: 2, open_deps: 1 });
+    expect(controller.store.applyEvent(event(boardA, 3, "item_updated", {
+      ...data, item: { ...item, version: 3, open_deps: 0 }, fields: ["dependencies"],
+    })).reload).toBe(true);
+    expect(controller.store.card(task.id)?.open_deps).toBe(0);
+  });
+
   it("does not resurrect a task from a page delayed past task_deleted or change totals from that page", async () => {
     const fake = deferredRpc();
     const doomed = card("tsk_2", todo, "a1");

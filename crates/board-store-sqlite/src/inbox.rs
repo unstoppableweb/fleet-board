@@ -712,6 +712,7 @@ pub(crate) fn prune(
         replayed: false,
         checkpoint: false,
         revoked_agents: Vec::new(),
+        deleted_board_grants: Vec::new(),
     };
     loop {
         let mut statement = conn

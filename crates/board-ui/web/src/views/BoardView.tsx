@@ -342,6 +342,7 @@ export function BoardView(props: {
     stream = new EventStream({
       token: props.client.token,
       board: board.id,
+      resetOnSelectorNotFound: true,
       after: cursor,
       poll: (after, limit, signal) => props.client.rpc("events_after", { after, boards: [board.id], limit, budgeted: true }, signal),
       // Presence frames are global, so one stream per session carries them:

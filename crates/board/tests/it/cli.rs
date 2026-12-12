@@ -5835,6 +5835,31 @@ fn inbox_and_task_waits_exit_two_when_met_and_zero_on_timeout() -> Result<()> {
 }
 
 #[test]
+fn task_wait_keeps_a_matching_snapshot_when_replay_requires_a_reset() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    board.json(&["board", "create", "dest"])?;
+    let task = board.json(&["-b", "web", "task", "create", "Wait"])?;
+    let item = task["item"]["id"].as_str().context("missing item")?;
+    let move_to = |status| {
+        json!({"method":"move_item","params":{"item":item,"to":{"status":status}}}).to_string()
+    };
+    let rpcs = Arc::new([
+        json!({"method":"move_item_board","params":{"item":item,"to_board":"dest"}}).to_string(),
+        move_to("Done"),
+        move_to("Backlog"),
+    ]);
+    let state = Arc::new(AtomicUsize::new(0));
+    let mode = ProxyMode::WaitReplayReset(rpcs, state.clone());
+    let _proxy = TestProxy::start(board.home.path(), mode)?;
+    let args = ["task", "wait", item, "--category=done", "--timeout=3s"];
+    let mut waiter = board.cli().spawn_streaming(&args)?;
+    let code = waiter.wait_for_exit(Duration::from_secs(7))?.code();
+    assert_eq!((code, state.load(Ordering::SeqCst)), (Some(2), 4));
+    Ok(())
+}
+
+#[test]
 fn settings_preserve_other_values_and_notice_follows_the_selected_rule() -> Result<()> {
     let board = Board::new()?;
     board.board()?;
@@ -7678,6 +7703,7 @@ enum ProxyMode {
     /// cursor in `RESET_PROXY`, and records the `Last-Event-ID` of each
     /// event-stream request there; the other requests are copied.
     ResetFirstEvents,
+    WaitReplayReset(Arc<[String; 3]>, Arc<AtomicUsize>),
     ProbeError(String, &'static str),
     /// Answers the hello and then stops listening: every later connect to
     /// the socket is refused, so a request after the hello is not sent.
@@ -7787,6 +7813,7 @@ impl TestProxy {
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
+            ProxyMode::WaitReplayReset(..) => "run/wait-reset.sock",
             ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
             ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
             ProxyMode::ProbeError(..) => "run/probe-lost.sock",
@@ -8025,6 +8052,48 @@ fn proxy(
             return Ok(());
         }
         let mut body = Vec::new();
+        if let ProxyMode::WaitReplayReset(rpcs, state) = mode {
+            let current = state.load(Ordering::SeqCst);
+            if current == 0 && head.starts_with(b"GET ") && target.contains("/api/v1/events") {
+                let (_, headers) = request_line.split_once("\r\n").unwrap_or_default();
+                let rpc = format!(
+                    "POST /api/v1/rpc HTTP/1.1\r\nContent-Type: application/json\r\n{headers}"
+                );
+                side_rpc(upstream, rpc.as_bytes(), &rpcs[0])?;
+                state.store(1, Ordering::SeqCst);
+            } else if head.starts_with(b"POST ") {
+                let length = request_line
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")?
+                            .trim()
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or_default();
+                body.resize(length, 0);
+                client.read_exact(&mut body)?;
+                let request: Value = serde_json::from_slice(&body)?;
+                match (current, request["method"].as_str()) {
+                    (1, Some("events_after")) => state.store(2, Ordering::SeqCst),
+                    (2, Some("get_item")) => {
+                        side_rpc(upstream, &head, &rpcs[1])?;
+                        state.store(3, Ordering::SeqCst);
+                    }
+                    (3, Some("events_after")) => {
+                        side_rpc(upstream, &head, &rpcs[2])?;
+                        state.store(4, Ordering::SeqCst);
+                        let response = json!({"ok":false,"error":{"code":"snapshot_required","message":"read a snapshot","retryable":false}});
+                        return reply_with(&mut client,
+                            b"HTTP/1.1 410 Gone\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+                            &serde_json::to_vec(&response)?);
+                    }
+                    (4, Some("get_item")) => state.store(5, Ordering::SeqCst),
+                    _ => {}
+                }
+            }
+        }
         if let ProxyMode::ProbeError(channel, failure) = mode
             && head.starts_with(b"POST ")
         {
@@ -8121,6 +8190,7 @@ fn proxy(
         ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents
+        | ProxyMode::WaitReplayReset(..)
         | ProxyMode::ProbeError(..)
         | ProxyMode::EndAfterHello
         | ProxyMode::RefuseAttachments

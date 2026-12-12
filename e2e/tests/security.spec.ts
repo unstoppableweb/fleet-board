@@ -1439,8 +1439,16 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await check("move dialog");
   for (let i = 0; i < 3 && (await move.count()) > 0; i += 1) await page.keyboard.press("Escape");
 
-  // A board deleted while the unified view shows it.
-  await page.goto(`${state.httpUrl}/#/unified`);
+  // A board deleted while the unified view uses its all-board stream.
+  const { items: visibleBoards } = await rpc(state, "list_boards", { limit: 201 }, viewer);
+  for (let i = visibleBoards.length; i < 201; i += 1) await createBoard(state, "unified-extra");
+  await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.ok() && url.pathname === "/api/v1/events" && !url.searchParams.has("board");
+    }),
+    page.goto(`${state.httpUrl}/#/unified`),
+  ]);
   await expect(page.getByTestId("unified")).toBeVisible({ timeout: 15_000 });
   await expect(page.locator("article.card", { hasText: `${board}#${task.item.number}` })).toHaveCount(1, { timeout: 15_000 });
   await rpc(state, "delete_board", { board: gone }, viewer);
