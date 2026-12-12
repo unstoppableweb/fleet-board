@@ -87,8 +87,8 @@ export interface PageHeaderProps {
   addressBoard?: string;
   /** The board view's address (the first crumb's link). */
   boardHref: string;
-  /** The task's project or parent, as a crumb: its text and address. */
-  middle?: { text: string; href: string } | undefined;
+  /** The task's parent, else its project, as a crumb: its text and optional address. */
+  middle?: { text: string; href?: string | undefined } | undefined;
   title: string;
   kind: ItemKind;
   number: number;
@@ -146,9 +146,20 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
               <span class="page-crumb-sep" aria-hidden="true">
                 ›
               </span>
-              <a href={middle().href} class="page-crumb-middle" data-testid="page-crumb-middle">
-                {redactText(middle().text)}
-              </a>
+              <Show
+                when={middle().href}
+                fallback={
+                  <span class="page-crumb-middle" data-testid="page-crumb-middle">
+                    {redactText(middle().text)}
+                  </span>
+                }
+              >
+                {(href) => (
+                  <a href={href()} class="page-crumb-middle" data-testid="page-crumb-middle">
+                    {redactText(middle().text)}
+                  </a>
+                )}
+              </Show>
             </>
           )}
         </Show>

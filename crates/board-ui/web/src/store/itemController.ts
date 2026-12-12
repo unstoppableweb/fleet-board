@@ -2,7 +2,7 @@
 // history pages, the board's statuses (for names), and the writes the panel
 // offers. Events come from the board view's stream (`applyEvent`).
 // Framework-agnostic and unit-tested.
-import { type AgentRef, type Attachment, type AttachmentWritten, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
+import { type AgentRef, type Attachment, type AttachmentWritten, type BoardId, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
 import { errorCode, errorReason } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
@@ -302,6 +302,7 @@ export interface TitleBase {
 }
 
 export interface Related {
+  board_id: BoardId;
   number: number;
   title: string;
 }
@@ -1461,12 +1462,12 @@ export class ItemController {
     }
   }
 
-  /** The number and title of another item (the project or parent), cached. */
+  /** The board, number and title of another item (the project or parent), cached. */
   relatedItem(id: string): Promise<Related | null> {
     let found = this.related.get(id);
     if (!found) {
       found = this.call("get_item", { item: id }).then(
-        (result) => ({ number: result.item.number, title: result.item.title }),
+        (result) => ({ board_id: result.item.board_id, number: result.item.number, title: result.item.title }),
         () => null,
       );
       this.related.set(id, found);

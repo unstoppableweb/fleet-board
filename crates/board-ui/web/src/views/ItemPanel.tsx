@@ -460,21 +460,27 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     copiedTimer = setTimeout(() => setCopied(null), 2500);
   });
   onCleanup(() => clearTimeout(copiedTimer));
-  /** The breadcrumb between the board and the ref: the task's project, else its parent. */
+  /** The breadcrumb between the board and the ref: the task's parent, else its project. */
   // Keyed by a string, so a store tick that leaves it as it was reads nothing again.
   const crumbKey = createMemo((): string | null => {
     const c = card();
     if (!page() || c === null) return null;
-    if (c.project_id) return `project ${c.project_id}`;
-    return c.parent_id ? `task ${c.parent_id}` : null;
+    if (c.parent_id) return `task ${c.parent_id}`;
+    return c.project_id ? `project ${c.project_id}` : null;
   });
   const [crumbItem] = createResource(crumbKey, (key) => {
     const [kind, id] = key.split(" ") as ["task" | "project", string];
-    return controller.relatedItem(id).then((found) => (found === null ? null : { ...found, kind }));
+    return controller.relatedItem(id).then((found) => ({ found, kind, key }));
   });
-  const crumb = (): { text: string; href: string } | undefined => {
-    const found = crumbKey() === null ? null : crumbItem();
-    return found ? { text: `#${found.number} ${found.title}`, href: itemHash(addressBoard(), found.kind, found.number) } : undefined;
+  const crumb = (): { text: string; href?: string } | undefined => {
+    const key = crumbKey();
+    const resolved = key === null ? undefined : crumbItem();
+    const c = card();
+    if (resolved === undefined || resolved.key !== key || c === null) return undefined;
+    if (resolved.found !== null && resolved.found.board_id === c.board_id && resolved.found.board_id === props.boardId) {
+      return { text: `#${resolved.found.number} ${resolved.found.title}`, href: itemHash(addressBoard(), resolved.kind, resolved.found.number) };
+    }
+    return resolved.kind === "task" ? { text: "Parent task" } : undefined;
   };
   const timeline = (): number => {
     track();
