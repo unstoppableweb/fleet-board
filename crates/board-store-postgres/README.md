@@ -47,9 +47,9 @@ by name: `INSERT` only (append-only) on `events` and `instruction_revisions`;
 `INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
 locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
 `idempotency`; and `INSERT`, `UPDATE` and `DELETE` on `board_members` and
-`statuses`. Pin
-`log_parameter_max_length = 0` (and `auto_explain.log_parameter_max_length`
-when that module is loaded) with `ALTER ROLE` or `ALTER DATABASE`; a session
-refuses a configuration-file value, because a reload can change it. Store errors
+`statuses`. Pin `log_parameter_max_length = 0` and `debug_print_plan = off`
+(and `auto_explain.log_min_duration = -1` when that module is loaded) with
+`ALTER ROLE` or `ALTER DATABASE`; a session refuses a configuration-file
+value, because a reload can change it. Store errors
 hold the SQLSTATE only, server notices are dropped, and the driver's debug
 log shows each bind value as `<hidden>`.
