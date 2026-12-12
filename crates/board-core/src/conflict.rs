@@ -190,6 +190,20 @@ pub enum ConflictReason {
         /// Current comment revision.
         current_revision: u64,
     },
+    /// A wiki edit's expected revision did not match.
+    #[error("revision mismatch: the wiki page is at revision {current_revision}")]
+    WikiRevisionMismatch {
+        /// Current revision, disclosed only after checking write access.
+        current_revision: u64,
+    },
+    /// The board cannot be deleted while its paired vault contains pages.
+    #[error("wiki vault for board {board} contains {pages} pages")]
+    WikiVaultNotEmpty {
+        /// Board identifying the paired vault.
+        board: BoardId,
+        /// Number of pages preventing deletion.
+        pages: u64,
+    },
     /// A conflict reason this build does not know.
     #[serde(other)]
     #[error("conflict")]

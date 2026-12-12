@@ -53,8 +53,11 @@ const INBOX_EVENT_KINDS_SCHEMA_VERSION: u32 = 42;
 /// live head index.
 const DELIVERY_LANES_SCHEMA_VERSION: u32 = 43;
 
+/// Migration 0044 adds local wiki pages, retained revisions and vault usage.
+pub(crate) const WIKI_SCHEMA_VERSION: u32 = 44;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = DELIVERY_LANES_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = WIKI_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1003,6 +1006,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", DELIVERY_LANES_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < WIKI_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0044_wiki.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", WIKI_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1663,11 +1672,29 @@ pub(crate) fn save_label(conn: &Connection, l: &Label) -> Result<()> {
 /// Runs on the writer connection under the job savepoint. The same transaction
 /// observes credential revocation and applies the mutation, so a request cannot
 /// outlive the authority of the token it originally authenticated with.
-pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
+pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx, now: Timestamp) -> Result<()> {
+    authorize_actor(conn, &ctx.actor, now)?;
+    if ctx
+        .idempotency
+        .as_ref()
+        .is_some_and(|key| crate::wiki::is_write_method(&key.method))
+    {
+        return Err(StoreError::Invalid(
+            "wiki idempotency requires a wiki write".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_actor(
+    conn: &Connection,
+    actor: &board_core::ActorRef,
+    now: Timestamp,
+) -> Result<()> {
     let board_core::ActorRef::Agent {
         agent,
         token_digest,
-    } = &ctx.actor
+    } = actor
     else {
         return Ok(());
     };
@@ -1675,7 +1702,7 @@ pub(crate) fn authorize_write(conn: &Connection, ctx: &WriteCtx) -> Result<()> {
     let valid: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE id=? AND state='active' AND token_sha256=? AND (expires_at IS NULL OR expires_at>?))",
-            params![agent.id.to_string(), token_digest.as_bytes().as_slice(), ctx.now.0],
+            params![agent.id.to_string(), token_digest.as_bytes().as_slice(), now.0],
             |row| row.get(0),
         )
         .map_err(error)?;

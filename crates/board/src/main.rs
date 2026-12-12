@@ -1779,6 +1779,10 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 .await?,
                 "comments",
             ),
+            Comment::Show { comment } => (
+                value::<rpc::GetCommentMethod>(client, rpc::GetCommentParams { comment }).await?,
+                "comment-shown",
+            ),
             Comment::Resolve { root, answer } => (
                 value::<ResolveThreadMethod>(client, ResolveThreadParams { root, answer }).await?,
                 "thread-resolved",

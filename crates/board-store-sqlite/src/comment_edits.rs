@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use board_core::{
     ActorRef, Agent, AgentRef, Comment, CommentBody, CommentId, CommentRevision, ConflictReason,
-    DELETED_COMMENT_TEXT, EventBody, ItemDetail, MentionOccurrence, MentionOutcome, Message,
-    ReactionName, ReactionSummary, StoreId, limits,
+    DELETED_COMMENT_TEXT, DeliverySummary, EventBody, ItemDetail, MentionOccurrence,
+    MentionOutcome, Message, ReactionName, ReactionSummary, StoreId, Topic,
+    comment::REMOVED_REVISION_TEXT, limits,
 };
 use board_store::{
     CommentDeleted, CommentEdited, DeliveryBatch, ForbiddenReason, ReactionTarget, Snapshot,
@@ -23,10 +24,6 @@ use crate::{
     db::{self, Mutation},
     operations,
 };
-
-/// The text that a revision purge puts in place of an earlier text in an
-/// event payload, a keyed result or a notice.
-const REMOVED_REVISION_TEXT: &str = "(earlier text removed)";
 
 /// Replaces a comment's text: author only (agents and humans alike).
 pub(crate) fn edit(
@@ -645,9 +642,8 @@ fn drop_notice_answers(conn: &Connection, seqs: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// Redacts every stored copy of a notice of the comment, found by the
-/// notice's source and never through a live `messages` row: retention
-/// prunes a read message sooner than its copies, so a copy can outlive it.
+/// Redacts every stored copy of a notice of the comment. Finding a copy
+/// does not require the live message: retention can prune it first.
 /// A notice of the comment is a message whose `ref.comment` names it, or,
 /// for a delete, whose `ref.seq` names a rewritten event (`seqs`: the
 /// asker's wait-clear notice, which copies the structured answers). Its
@@ -660,7 +656,8 @@ fn drop_notice_answers(conn: &Connection, seqs: &[i64]) -> Result<()> {
 ///   and the item id;
 /// - the summary excerpt of a frozen delivery batch whose newest message is
 ///   one (`deliveries`, kept 1 day after delivery and 7 days when dead),
-///   found through `deliveries_batch_data`.
+///   found through `deliveries_batch_data`. A purge rebuilds the excerpt
+///   from the redacted live notice or replaces it if the notice is gone.
 ///
 /// Each lookup is bounded by the item and by its table's retention.
 fn redact_notice_copies(
@@ -748,22 +745,31 @@ fn redact_notice_copies(
     };
     for (seq, data) in batches {
         let mut batch: DeliveryBatch = db::decode(&data)?;
-        let newest_is_ours = batch.payload.messages.last().is_some_and(|message| {
+        let Some(newest) = batch.payload.messages.last().filter(|message| {
             message
                 .reference
                 .as_ref()
                 .and_then(|reference| reference.comment)
                 .is_some_and(|comment| comment.to_string() == redaction.id)
-        });
+        }) else {
+            continue;
+        };
         let Some(summary) = batch.payload.summary.as_mut() else {
             continue;
         };
-        let quotes_removed_text = match redaction.keep_body {
-            None => true,
-            Some(current) => !current.starts_with(summary.body_excerpt.as_str()),
+        let excerpt = match redaction.keep_body {
+            None => redaction.text.to_owned(),
+            Some(_) if newest.topic == Some(Topic::Comment) => {
+                match db::one(conn, "messages", newest.id, "message") {
+                    Ok(message) => DeliverySummary::of(&message).body_excerpt,
+                    Err(StoreError::NotFound { .. }) => redaction.text.to_owned(),
+                    Err(error) => return Err(error),
+                }
+            }
+            Some(_) => continue,
         };
-        if newest_is_ours && quotes_removed_text && summary.body_excerpt != redaction.text {
-            redaction.text.clone_into(&mut summary.body_excerpt);
+        if summary.body_excerpt != excerpt {
+            summary.body_excerpt = excerpt;
             conn.prepare_cached("UPDATE deliveries SET batch_data=? WHERE seq=?")
                 .map_err(db::error)?
                 .execute(params![db::encode(&batch)?, seq])

@@ -1637,6 +1637,9 @@ pub(crate) fn lookup_idempotency(
     fingerprint: &board_core::Fingerprint,
     now: Timestamp,
 ) -> Result<Option<board_store::StoredResult>> {
+    if crate::wiki::is_write_method(method) {
+        return Ok(None);
+    }
     let row = conn.query_row(
         "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
         rusqlite::params![agent.to_string(), key.as_str(), now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],

@@ -808,15 +808,24 @@ function cardKey(event: EventEnvelope): string | undefined {
  * changes"), so the change shows once. Pairs from before subscription levels
  * keep the `subscribers_changed` (their `item_updated` is the echo instead).
  */
-export function withoutSubscriberPairs(events: readonly EventEnvelope[]): EventEnvelope[] {
+export function withoutSubscriberPairs(events: readonly EventEnvelope[], reverse = false): EventEnvelope[] {
   const leveled = new Set<string>();
   for (const event of events) {
     if (event.kind !== "item_updated" || !(readChanges(event.data) ?? []).some((c) => c.field === "subscription_level")) continue;
     const key = cardKey(event);
     if (key !== undefined) leveled.add(key);
   }
-  if (leveled.size === 0) return [...events];
-  return events.filter((event) => event.kind !== "subscribers_changed" || !leveled.has(cardKey(event) ?? ""));
+  const out: EventEnvelope[] = [];
+  const keep = (event: EventEnvelope): boolean => leveled.size === 0 || event.kind !== "subscribers_changed" || !leveled.has(cardKey(event) ?? "");
+  if (reverse) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i] as EventEnvelope;
+      if (keep(event)) out.push(event);
+    }
+  } else {
+    for (const event of events) if (keep(event)) out.push(event);
+  }
+  return out;
 }
 
 /**

@@ -27,6 +27,22 @@ pub const MAX_STATUSES: usize = 32;
 pub const MAX_TITLE_LEN: usize = 300;
 /// Largest item description (markdown), in bytes.
 pub const MAX_DESCRIPTION_BYTES: usize = 64 * 1024;
+/// Default Markdown byte cap for one wiki page.
+pub const DEFAULT_WIKI_PAGE_BYTES: u64 = 1024 * 1024;
+/// Largest configurable Markdown byte cap for one wiki page.
+pub const MAX_WIKI_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+/// Default number of prior revisions retained per wiki page.
+pub const DEFAULT_WIKI_PRIOR_REVISIONS: u32 = 20;
+/// Largest configurable number of prior revisions retained per wiki page.
+pub const MAX_WIKI_PRIOR_REVISIONS: u32 = 100;
+/// Default byte cap for current and retained Markdown in one wiki vault.
+pub const DEFAULT_WIKI_VAULT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest configurable byte cap for current and retained Markdown in one wiki vault.
+pub const MAX_WIKI_VAULT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Default page count cap for one wiki import.
+pub const DEFAULT_WIKI_IMPORT_PAGES: u32 = 1_000;
+/// Largest configurable page count cap for one wiki import.
+pub const MAX_WIKI_IMPORT_PAGES: u32 = 5_000;
 /// Longest item key, in bytes.
 pub const MAX_KEY_LEN: usize = 128;
 /// Most labels on one item.
