@@ -1320,6 +1320,7 @@ export interface WaitingSnapshot {
 
 /** The manifest feature behind waiting on someone (card fields, `set_waiting`, `clear_waiting`, `find_items.waiting_on`). */
 export const WAITING_FEATURE = "item.waiting";
+export const WAITING_ORDER_FEATURE = "query.waiting_order";
 
 /** A waiting question's limit in bytes (UTF-8, after trimming), as the daemon enforces it. */
 export const MAX_WAITING_QUESTION = 2048;

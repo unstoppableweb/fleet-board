@@ -688,7 +688,7 @@ export function App(): JSX.Element {
                 <Match when={current().view === UNIFIED}>
                   <UnifiedView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
                 </Match>
-                <Match when={current().view === WAITING && waiting}>
+                <Match when={current().view === WAITING && waiting?.ordered && waiting}>
                   {(w) => <WaitingView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={w()} onUnauthorized={unauthorized} />}
                 </Match>
                 <Match when={current().view !== WAITING && current().view} keyed>
